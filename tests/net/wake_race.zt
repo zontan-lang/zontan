@@ -1,0 +1,93 @@
+module wake_race
+
+import std.io (print)
+import std.task (Shared, Change, Task, share, change, inspect, wait_until, wait_within, spawn, wait, stop)
+
+const WAITERS: Int = 300
+const ROUNDS: Int = 20
+const STOP_ROUND: Int = 7
+
+struct Gate {
+    round: Int,
+    taken: Int,
+}
+
+fn take_round(gate: Gate, round: Int, name: Int) -> Option[Change[Gate, Str]] {
+    if gate.round < round {
+        return None
+    }
+    Some(Change { state: Gate { round: gate.round, taken: gate.taken + 1 }, reply: "w${name}r${round}" })
+}
+
+fn see_round(gate: Gate, round: Int) -> Option[Change[Gate, Str]] {
+    if gate.round < round { None } else { Some(Change { state: gate, reply: "seen${round}" }) }
+}
+
+fn all_taken(gate: Gate, count: Int) -> Option[Change[Gate, Int]] {
+    if gate.taken < count { None } else { Some(Change { state: gate, reply: gate.taken }) }
+}
+
+fn open(gate: Gate, round: Int) -> Change[Gate, Unit] {
+    Change { state: Gate { round: round, taken: gate.taken }, reply: () }
+}
+
+fn take_every_round(gate: Shared[Gate], name: Int) -> Int uses task {
+    let mut length = 0
+    for round in range(1, ROUNDS + 1) {
+        let reply = gate.wait_until(fn(g) { take_round(g, round, name) })
+        length += reply.len()
+    }
+    length
+}
+
+fn watch_until_stopped(gate: Shared[Gate]) -> Unit uses task {
+    let mut round = 1
+    while true {
+        let wanted = round
+        let seen = gate.wait_until(fn(g) { see_round(g, wanted) })
+        round += 1
+    }
+}
+
+fn poll_every_millisecond(gate: Shared[Gate]) -> Int uses task {
+    let mut next = 1
+    while next <= ROUNDS {
+        let wanted = next
+        match gate.wait_within(1, fn(g) { see_round(g, wanted) }) {
+            Some(_) => next += 1,
+            None => {}
+        }
+    }
+    next - 1
+}
+
+fn open_every_round(gate: Shared[Gate]) -> Int uses task {
+    for round in range(1, ROUNDS + 1) {
+        gate.change(fn(g) { open(g, round) })
+        let taken = gate.wait_until(fn(g) { all_taken(g, WAITERS * round) })
+    }
+    ROUNDS
+}
+
+fn main() -> Result[Unit, Str] uses io, task {
+    let gate = share(Gate { round: 0, taken: 0 })
+    let mut takers: List[Task[Int]] = []
+    for name in range(0, WAITERS) {
+        takers = takers.push(spawn(fn() { take_every_round(gate, name) }))
+    }
+    let watcher = spawn(fn() { watch_until_stopped(gate) })
+    let poller = spawn(fn() { poll_every_millisecond(gate) })
+    let opener = spawn(fn() { open_every_round(gate) })
+    let reached = gate.wait_until(fn(g) { see_round(g, STOP_ROUND) })
+    stop(watcher)
+    print("main saw: ${reached}")
+    print("opened: ${wait(opener).unwrap_or(-1)}")
+    let mut length = 0
+    for taker in takers {
+        length += wait(taker).unwrap_or(-1)
+    }
+    print("reply bytes: ${length}")
+    print("poller reached: ${wait(poller).unwrap_or(-1)}")
+    print("taken: ${gate.inspect(fn(g) { g.taken })}")
+    Ok(())
+}

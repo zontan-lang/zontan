@@ -1,0 +1,156 @@
+module main
+
+import std.io (eprint)
+import std.env (args, exit)
+import std.net (listen, accept, set_timeout, close, close_listener, read_request, write_response, Conn, Listener, HttpRequest)
+
+struct Reply {
+    status: Int,
+    content_type: Str,
+    body: Str,
+}
+
+fn text_reply(status: Int, body: Str) -> Reply {
+    Reply { status: status, content_type: "text/plain; charset=utf-8", body: body }
+}
+
+fn is_key_char(c: Str) -> Bool {
+    (c >= "a" && c <= "z") || (c >= "0" && c <= "9") || c == "_" || c == "-"
+}
+
+fn valid_key(key: Str) -> Bool {
+    key.len() >= 1 && key.len() <= 64 && key.chars().all(is_key_char)
+}
+
+fn prefix_of(query: Str) -> Str {
+    for pair in query.split("&") {
+        if pair.starts_with("prefix=") {
+            return pair.slice(7, pair.len())
+        }
+    }
+    ""
+}
+
+fn listing(store: Map[Str, Str], query: Str) -> Reply {
+    let prefix = prefix_of(query)
+    let keys = store.keys().filter(fn(key) { key.starts_with(prefix) })
+    let quoted = keys.map(fn(key) { "\"${key}\"" }).join(",")
+    Reply {
+        status: 200,
+        content_type: "application/json",
+        body: "{\"count\":${keys.len()},\"keys\":[${quoted}]}",
+    }
+}
+
+fn put_value(store: mut Map[Str, Str], key: Str, value: Str) -> Reply {
+    if value == "" {
+        return text_reply(400, "empty value")
+    }
+    let existed = store.has_key(key)
+    store = store.insert(key, value)
+    if existed {
+        return text_reply(200, "replaced")
+    }
+    text_reply(201, "created")
+}
+
+fn delete_value(store: mut Map[Str, Str], key: Str) -> Reply {
+    if !store.has_key(key) {
+        return text_reply(404, "not found")
+    }
+    store = store.remove(key)
+    Reply { status: 204, content_type: "text/plain", body: "" }
+}
+
+fn get_value(store: Map[Str, Str], key: Str) -> Reply {
+    match store.get(key) {
+        Some(value) => text_reply(200, value),
+        None => text_reply(404, "not found"),
+    }
+}
+
+fn key_route(store: mut Map[Str, Str], request: HttpRequest, key: Str) -> Reply {
+    if request.method != "GET" && request.method != "PUT" && request.method != "DELETE" {
+        return text_reply(405, "method not allowed")
+    }
+    if !valid_key(key) {
+        return text_reply(400, "bad key")
+    }
+    if request.method == "PUT" {
+        return put_value(mut store, key, request.body)
+    }
+    if request.method == "DELETE" {
+        return delete_value(mut store, key)
+    }
+    get_value(store, key)
+}
+
+fn route(store: mut Map[Str, Str], request: HttpRequest) -> Reply {
+    if request.path == "/health" {
+        return text_reply(200, "ok")
+    }
+    if request.path == "/kv" {
+        if request.method != "GET" {
+            return text_reply(405, "method not allowed")
+        }
+        return listing(store, request.query)
+    }
+    if request.path.starts_with("/kv/") {
+        return key_route(mut store, request, request.path.slice(4, request.path.len()))
+    }
+    text_reply(404, "not found")
+}
+
+fn handle(store: mut Map[Str, Str], conn: Conn) -> Unit uses net {
+    let timed = set_timeout(conn, 2000)
+    let reply = match read_request(conn) {
+        Ok(request) => route(mut store, request),
+        Err(_) => text_reply(400, "bad request"),
+    }
+    let sent = write_response(conn, reply.status, ["Content-Type: ${reply.content_type}", "Connection: close"], reply.body)
+    close(conn)
+}
+
+fn serve_forever(listener: Listener) -> Unit uses net {
+    let mut store: Map[Str, Str] = empty_map()
+    while true {
+        match accept(listener) {
+            Ok(conn) => handle(mut store, conn),
+            Err(_) => {},
+        }
+    }
+}
+
+fn usage() -> Unit uses io, env {
+    eprint("usage: kv <port>")
+    exit(2)
+}
+
+fn parse_port(texts: List[Str]) -> Int uses io, env {
+    if texts.len() != 1 {
+        usage()
+    }
+    match texts[0].to_int() {
+        Some(port) => {
+            if port < 1 || port > 65535 {
+                usage()
+            }
+            port
+        },
+        None => {
+            usage()
+            0
+        },
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io, env, net {
+    let port = parse_port(args())
+    match listen("127.0.0.1", port) {
+        Ok(listener) => {
+            serve_forever(listener)
+            Ok(())
+        },
+        Err(error) => Err("cannot listen on port ${port}: ${error}"),
+    }
+}

@@ -1,0 +1,97 @@
+module bytes_files
+
+import std.io (print, print_bytes, read_line, read_chunks)
+import std.fs (read_bytes, write_bytes, read_file, read_chunks, make_dir, exists, FsError)
+
+const ROOT: Str = "/tmp/zontan-fixture-bytes-files"
+const BIG: Int = 200000
+
+fn shown(error: FsError) -> Str {
+    "${error}"
+}
+
+fn text_result(result: Result[Str, FsError]) -> Str {
+    match result {
+        Ok(text) => "Ok(${text.len()} chars, ${byte_len(text)} bytes)",
+        Err(error) => "Err(${error})",
+    }
+}
+
+fn pattern(n: Int) -> Bytes {
+    let mut data = b""
+    for i in range(0, n) {
+        data = data.push((i * 7 + i / 256) % 256)
+    }
+    data
+}
+
+fn file_chunks(path: Str) -> Result[Unit, Str] uses io, fs {
+    let mut count = 0
+    let mut total = 0
+    let mut joined = b""
+    for chunk in read_chunks(path).map_err(shown)? {
+        count += 1
+        total += chunk.len()
+        if chunk.len() == 0 || chunk.len() > 65536 {
+            print("bad chunk size ${chunk.len()}")
+        }
+        joined = joined + chunk
+    }
+    print("chunks of ${path}: ${count} chunks, ${total} bytes, same ${joined == read_bytes(path).map_err(shown)?}")
+    Ok(())
+}
+
+fn stdin_rest() -> Unit uses io {
+    let mut total = 0
+    let mut xs = 0
+    let mut last = b""
+    for chunk in read_chunks() {
+        total += chunk.len()
+        for byte in chunk {
+            if byte == 120 {
+                xs += 1
+            }
+        }
+        last = chunk
+    }
+    let tail_start = if last.len() > 6 { last.len() - 6 } else { 0 }
+    print("stdin chunks: ${total} bytes, ${xs} x, tail ${last.slice(tail_start, last.len())}")
+    let mut again = 0
+    for _ in read_chunks() {
+        again += 1
+    }
+    print("stdin chunks after the end: ${again} ${read_line()}")
+}
+
+fn main() -> Result[Unit, Str] uses io, fs {
+    if !exists(ROOT) {
+        make_dir(ROOT).map_err(shown)?
+    }
+    let small = "${ROOT}/small.bin"
+    print("write: ${write_bytes(small, b"\x00\xff\n\x80")}")
+    print("read: ${read_bytes(small)}")
+    print("missing: ${read_bytes("${ROOT}/missing")} ${write_bytes("${ROOT}/no/such/dir.bin", b"x")}")
+    print("empty: ${write_bytes(small, b"")} ${read_bytes(small)}")
+    print("${write_bytes(small, b"hi\n")} ${text_result(read_file(small))}")
+    print("${write_bytes(small, b"\xff\xfeA")} ${text_result(read_file(small))}")
+    print("${write_bytes(small, b"A\xe2\x82")} ${text_result(read_file(small))}")
+    let big_path = "${ROOT}/big.bin"
+    let big = pattern(BIG)
+    write_bytes(big_path, big).map_err(shown)?
+    let back = read_bytes(big_path).map_err(shown)?
+    print("big: ${back.len()} ${back == big} ${back.slice(BIG - 4, BIG)}")
+    file_chunks(big_path)?
+    write_bytes(small, b"one chunk").map_err(shown)?
+    file_chunks(small)?
+    write_bytes(small, b"").map_err(shown)?
+    file_chunks(small)?
+    match read_chunks("${ROOT}/missing") {
+        Ok(_) => print("missing chunks opened"),
+        Err(error) => print("missing chunks: ${error}"),
+    }
+    print_bytes(b"raw bytes: \xc3\xa9")
+    print_bytes(b"\n")
+    print("read_line: ${read_line()}")
+    stdin_rest()
+    Ok(())
+}

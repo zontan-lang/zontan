@@ -1,0 +1,160 @@
+module http_adv2
+
+import std.io (print)
+import std.net (connect, listen, accept, read, read_all, read_bytes, write, write_bytes, set_timeout, close, close_listener, read_response, read_request, Listener, NetError, HttpResponse, HttpRequest, Conn)
+
+fn describe(error: NetError) -> Str {
+    match error {
+        Refused(_) => "Refused",
+        Timeout(_) => "Timeout",
+        Closed(_) => "Closed",
+        AddressInUse(_) => "AddressInUse",
+        Unreachable(_) => "Unreachable",
+        BadAddress(reason) => "BadAddress(${reason})",
+        BadRequest(reason) => "BadRequest(${reason})",
+        BadResponse(reason) => "BadResponse(${reason})",
+        NetOther(reason) => "NetOther(${reason})",
+        BadCertificate(reason) => "BadCertificate(${reason})",
+    }
+}
+
+fn pair(listener: Listener) -> Result[List[Conn], NetError] uses net {
+    let client = connect("127.0.0.1", listener.port)?
+    let server = accept(listener)?
+    set_timeout(client, 300)?
+    set_timeout(server, 300)?
+    Ok([client, server])
+}
+
+fn response_case(listener: Listener, label: Str, raw: Bytes, method: Str) -> Unit uses net, io {
+    match pair(listener) {
+        Err(e) => print("${label}: pair ${describe(e)}"),
+        Ok(ends) => {
+            let sent = write_bytes(ends[1], raw)
+            close(ends[1])
+            match read_response(ends[0], method) {
+                Ok(r) => print("${label}: status=${r.status} headers=${r.headers.len()} body_len=${r.body.len()}"),
+                Err(e) => print("${label}: ${describe(e)}"),
+            }
+            close(ends[0])
+        },
+    }
+}
+
+fn request_case(listener: Listener, label: Str, raw: Bytes) -> Unit uses net, io {
+    match pair(listener) {
+        Err(e) => print("${label}: pair ${describe(e)}"),
+        Ok(ends) => {
+            let sent = write_bytes(ends[0], raw)
+            close(ends[0])
+            match read_request(ends[1]) {
+                Ok(r) => print("${label}: method=${r.method} path=[${r.path}] query=[${r.query}] headers=${r.headers.len()} body_len=${r.body.len()} keep=${r.keep_alive}"),
+                Err(e) => print("${label}: ${describe(e)}"),
+            }
+            close(ends[1])
+        },
+    }
+}
+
+fn stream_case(listener: Listener, label: Str, raw: Bytes) -> Unit uses net, io {
+    match pair(listener) {
+        Err(e) => print("${label}: pair ${describe(e)}"),
+        Ok(ends) => {
+            let sent = write_bytes(ends[0], raw)
+            close(ends[0])
+            match read(ends[1]) {
+                Ok(t) => print("${label}: read ok len=${t.len()}"),
+                Err(e) => print("${label}: read ${describe(e)}"),
+            }
+            close(ends[1])
+        },
+    }
+}
+
+fn main() -> Result[Unit, Str] uses net, io {
+    let listener = match listen("127.0.0.1", 0) {
+        Ok(found) => found,
+        Err(error) => return Err("listen failed: ${describe(error)}"),
+    }
+    response_case(listener, "r1 status only no crlf", b"HTTP/1.1 200", "GET")
+    response_case(listener, "r2 status 12 bytes", b"HTTP/1.1 200\r\n\r\n", "GET")
+    response_case(listener, "r3 short status", b"HTTP/1.1 20\r\n\r\n", "GET")
+    response_case(listener, "r4 ok", b"HTTP/1.1 200 OK\r\n\r\n", "GET")
+    response_case(listener, "r5 bare lf", b"HTTP/1.1 200 OK\n\n", "GET")
+    response_case(listener, "r6 empty lines", b"\n\n", "GET")
+    response_case(listener, "r7 crlf only", b"\r\n", "GET")
+    response_case(listener, "r8 fold w/o last", b"HTTP/1.1 200 OK\r\n x\r\n\r\n", "GET")
+    response_case(listener, "r9 empty value", b"HTTP/1.1 200 OK\r\na:\r\nb: \r\n\r\n", "GET")
+    response_case(listener, "r10 empty name", b"HTTP/1.1 200 OK\r\n: v\r\n\r\n", "GET")
+    response_case(listener, "r11 space name", b"HTTP/1.1 200 OK\r\nA B: v\r\n\r\n", "GET")
+    response_case(listener, "r12 cl 5 body 3", b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabc", "GET")
+    response_case(listener, "r13 cl 0", b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", "GET")
+    response_case(listener, "r14 cl 18 digits", b"HTTP/1.1 200 OK\r\nContent-Length: 999999999999999999\r\n\r\nabc", "GET")
+    response_case(listener, "r15 cl 19 digits", b"HTTP/1.1 200 OK\r\nContent-Length: 9999999999999999999\r\n\r\nabc", "GET")
+    response_case(listener, "r16 cl -1", b"HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\nabc", "GET")
+    response_case(listener, "r17 cl empty", b"HTTP/1.1 200 OK\r\nContent-Length:\r\n\r\nabc", "GET")
+    response_case(listener, "r18 cl padded", b"HTTP/1.1 200 OK\r\nContent-Length:  3 \r\n\r\nabc", "GET")
+    response_case(listener, "r19 chunked ok", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", "GET")
+    response_case(listener, "r21 chunk 15 f", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nfffffffffffffff\r\nabc", "GET")
+    response_case(listener, "r23 chunk ext", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n0\r\n\r\n", "GET")
+    response_case(listener, "r24 chunk empty size", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\r\nhello\r\n0\r\n\r\n", "GET")
+    response_case(listener, "r25 chunk g", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\ng\r\n", "GET")
+    response_case(listener, "r26 chunk too long data", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhello\r\n0\r\n\r\n", "GET")
+    response_case(listener, "r27 chunk lf only", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\nabc\n0\n\n", "GET")
+    response_case(listener, "r28 chunk trailer", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX: y\r\n\r\n", "GET")
+    response_case(listener, "r29 chunk eof mid", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nab", "GET")
+    response_case(listener, "r30 chunk no final", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n", "GET")
+    response_case(listener, "r31 chunk size ws", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3 \r\nabc\r\n0\r\n\r\n", "GET")
+    response_case(listener, "r32 chunk zero first", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n", "GET")
+    response_case(listener, "r33 chunk 0 only crlf", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0", "GET")
+    response_case(listener, "r34 head", b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n", "HEAD")
+    response_case(listener, "r35 100 then 200", b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi", "GET")
+    response_case(listener, "r36 304", b"HTTP/1.1 304 Not Modified\r\nContent-Length: 50\r\n\r\n", "GET")
+    response_case(listener, "r37 utf8 body cut", b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n\xc3\xa9", "GET")
+    response_case(listener, "r38 invalid utf8 header", b"HTTP/1.1 200 OK\r\nX: \xff\r\n\r\n", "GET")
+    response_case(listener, "r39 status letters", b"HTTP/1.1 2x0 OK\r\n\r\n", "GET")
+    response_case(listener, "r40 status 12 then x", b"HTTP/1.1 200x\r\n\r\n", "GET")
+    response_case(listener, "r41 te not chunked", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nabcdef", "GET")
+    response_case(listener, "r42 header then eof", b"HTTP/1.1 200 OK\r\nX: y", "GET")
+    response_case(listener, "r43 header only status", b"HTTP/1.1 200 OK\r\n", "GET")
+    response_case(listener, "r44 cr only status", b"HTTP/1.1 200 OK\r", "GET")
+    response_case(listener, "r45 cl 3 lf lf", b"HTTP/1.1 200 OK\nContent-Length: 3\n\nabc", "GET")
+    request_case(listener, "q1 empty", b"")
+    request_case(listener, "q2 blank lines", b"\r\n\r\n")
+    request_case(listener, "q3 ok", b"GET / HTTP/1.1\r\n\r\n")
+    request_case(listener, "q4 two spaces", b"GET  HTTP/1.1\r\n\r\n")
+    request_case(listener, "q5 leading space", b" / HTTP/1.1\r\n\r\n")
+    request_case(listener, "q6 one space", b"GET HTTP/1.1\r\n\r\n")
+    request_case(listener, "q7 bad target", b"GET a HTTP/1.1\r\n\r\n")
+    request_case(listener, "q8 http://", b"GET http:// HTTP/1.1\r\n\r\n")
+    request_case(listener, "q9 http://a?x", b"GET http://a?x HTTP/1.1\r\n\r\n")
+    request_case(listener, "q10 star", b"OPTIONS * HTTP/1.1\r\n\r\n")
+    request_case(listener, "q11 no crlf", b"GET / HTTP/1.1")
+    request_case(listener, "q12 http 1.9", b"GET / HTTP/1.9\r\n\r\n")
+    request_case(listener, "q13 http 1.x", b"GET / HTTP/1.x\r\n\r\n")
+    request_case(listener, "q14 trailing space", b"GET / HTTP/1.1 \r\n\r\n")
+    request_case(listener, "q15 nul target", b"GET /\x00 HTTP/1.1\r\n\r\n")
+    request_case(listener, "q16 bad utf8 target", b"GET /\xff HTTP/1.1\r\n\r\n")
+    request_case(listener, "q17 post cl", b"POST /p?a=b HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc")
+    request_case(listener, "q18 post cl huge", b"POST / HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\n")
+    request_case(listener, "q19 chunked", b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n")
+    request_case(listener, "q20 expect", b"POST / HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\nabc")
+    request_case(listener, "q21 http://host only", b"GET http://host HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+    request_case(listener, "q22 http://a/b?c", b"GET HTTP://A/b?c HTTP/1.1\r\n\r\n")
+    request_case(listener, "q23 empty target ?", b"GET ? HTTP/1.1\r\n\r\n")
+    request_case(listener, "q24 slash only q", b"GET /? HTTP/1.1\r\n\r\n")
+    request_case(listener, "q25 te gzip", b"POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n")
+    request_case(listener, "q26 header ws first", b"GET / HTTP/1.1\r\n a: b\r\nX: y\r\n z\r\n\r\n")
+    request_case(listener, "q27 bare lf all", b"GET / HTTP/1.1\nX: y\n\n")
+    stream_case(listener, "s1 truncated emoji", b"ab\xf0\x9f\x98")
+    stream_case(listener, "s2 full emoji", b"ab\xf0\x9f\x98\x80")
+    stream_case(listener, "s3 lead ff", b"ab\xff")
+    stream_case(listener, "s4 lone cont", b"ab\x80")
+    stream_case(listener, "s5 c0 lead", b"ab\xc0")
+    stream_case(listener, "s6 e2 lead", b"ab\xe2")
+    stream_case(listener, "s7 f5 lead", b"ab\xf5")
+    stream_case(listener, "s8 only f0", b"\xf0")
+    stream_case(listener, "s9 empty", b"")
+    close_listener(listener)
+    Ok(())
+}

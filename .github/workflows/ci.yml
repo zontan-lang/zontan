@@ -1,0 +1,69 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['docs/**']
+  pull_request:
+    paths-ignore: ['docs/**']
+  workflow_dispatch:
+    inputs:
+      aws_only:
+        description: cancel unless the x86-64 runner is on AWS; skips the full matrix
+        type: boolean
+        default: false
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-x86-64:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: runner cloud
+        run: |
+          vendor=$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || echo unknown)
+          echo "sys_vendor: $vendor"
+          if [ "$AWS_ONLY" = true ] && [ "$vendor" = "Microsoft Corporation" ]; then
+            gh run cancel "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY"
+            sleep 60
+            exit 1
+          fi
+        env:
+          AWS_ONLY: ${{ inputs.aws_only }}
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/zontan-native/vectors
+          key: vectors-${{ hashFiles('tests/tls/vectors.sha256') }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version: 1.26.5
+          cache: false
+      - run: sh tools/verify/test_lock.sh && sh tools/verify/test_bootstrap.sh
+      - run: sh tools/verify.sh --host
+
+  full-matrix:
+    if: github.event_name == 'workflow_dispatch' && !inputs.aws_only
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/zontan-native/vectors
+          key: vectors-${{ hashFiles('tests/tls/vectors.sha256') }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version: 1.26.5
+          cache: false
+      - run: sh tools/verify/test_lock.sh && sh tools/verify/test_bootstrap.sh
+      - run: sh tools/verify.sh --host

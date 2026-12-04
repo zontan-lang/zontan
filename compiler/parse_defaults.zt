@@ -1,0 +1,112 @@
+module parse_defaults
+
+import types (Ty)
+import ir (Op, Inst, Func, IrProgram, term_uses, op_operands)
+
+struct ParseDefault {
+    block: Int,
+    parse: Int,
+    unwrap: Int,
+    parsed: Int,
+}
+
+pub fn fuse_parse_defaults(program: mut IrProgram) -> Unit {
+    program.funcs = program.funcs.map(fuse_all)
+}
+
+fn fuse_all(start: Func) -> Func {
+    let mut func = start
+    let mut fusing = true
+    while fusing {
+        match next_parse_default(func) {
+            Some(found) => func = fuse(func, found),
+            None => fusing = false,
+        }
+    }
+    func
+}
+
+fn parsed_text(func: Func, op: Op) -> Option[Int] {
+    match op {
+        OBuiltin { name, args, .. } if name == "to_int" && func.value_types[args[0]] == TyStr => Some(args[0]),
+        _ => None,
+    }
+}
+
+fn unwraps(op: Op, parsed: Int) -> Bool {
+    match op {
+        OBuiltin { name, args, .. } => name == "unwrap_or" && args[0] == parsed && args[1] != parsed,
+        _ => false,
+    }
+}
+
+fn only_unwrapped_or_dropped(func: Func, parsed: Int) -> Bool {
+    let mut unwrapped = 0
+    for block in func.blocks {
+        if term_uses(block.term).contains(parsed) {
+            return false
+        }
+        for inst in block.insts {
+            match inst.op {
+                ODrop(value) if value == parsed => {}
+                op if unwraps(op, parsed) => unwrapped += 1,
+                op if op_operands(op).contains(parsed) => return false,
+                _ => {}
+            }
+        }
+    }
+    unwrapped == 1
+}
+
+fn next_parse_default(func: Func) -> Option[ParseDefault] {
+    for block in range(0, func.blocks.len()) {
+        let insts = func.blocks[block].insts
+        for parse in range(0, insts.len()) {
+            let text = match parsed_text(func, insts[parse].op) {
+                Some(found) => found,
+                None => continue,
+            }
+            let parsed = insts[parse].results[0]
+            if !only_unwrapped_or_dropped(func, parsed) {
+                continue
+            }
+            let mut unwrap = -1
+            for later in range(parse + 1, insts.len()) {
+                if unwrap < 0 && unwraps(insts[later].op, parsed) {
+                    unwrap = later
+                }
+            }
+            if unwrap < 0 {
+                continue
+            }
+            let text_kept = range(parse + 1, unwrap).all(fn(between) { !op_operands(insts[between].op).contains(text) })
+            if text_kept {
+                return Some(ParseDefault { block: block, parse: parse, unwrap: unwrap, parsed: parsed })
+            }
+        }
+    }
+    None
+}
+
+fn fuse(start: Func, found: ParseDefault) -> Func {
+    let mut func = start
+    let mut insts = func.blocks[found.block].insts
+    let text = match insts[found.parse].op {
+        OBuiltin { args, .. } => args[0],
+        _ => unreachable("found a to_int builtin"),
+    }
+    let site = match insts[found.parse].op {
+        OBuiltin { site, .. } => site,
+        _ => unreachable("found a to_int builtin"),
+    }
+    let fallback = match insts[found.unwrap].op {
+        OBuiltin { args, .. } => args[1],
+        _ => unreachable("found an unwrap_or"),
+    }
+    insts[found.unwrap].op = OBuiltin { name: "to_int_or", args: [text, fallback], site: site }
+    func.blocks[found.block].insts = insts.take(found.parse) + insts.drop(found.parse + 1)
+    for b in range(0, func.blocks.len()) {
+        func.blocks[b].insts = func.blocks[b].insts.filter(fn(inst) { inst.op != ODrop(found.parsed) })
+    }
+    func
+}

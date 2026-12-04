@@ -1,0 +1,317 @@
+module cse
+
+import ast (BinaryOp, binary_symbol)
+import types (Ty)
+import ir (Op, Term, Edge, Inst, IrBlock, Func, IrProgram, term_edges, op_operands, with_operands, map_term_uses, map_operands)
+import layout (reverse_postorder)
+import rc (consumed_operands, is_heap)
+import unroll (predecessors)
+import dominance (Dominators, dominators_of, strict_dominators)
+import words (word_builtins)
+
+const CONSTANT_OPERAND: Int = -1
+
+struct Comparison {
+    op: BinaryOp,
+    lhs: Int,
+    rhs: Int,
+}
+
+pub fn eliminate_common_subexpressions(program: mut IrProgram) -> Unit {
+    program.funcs = program.funcs.map(eliminate_in_func)
+}
+
+fn pure_builtins() -> List[Str] {
+    ["len", "byte_len", "raw_byte_at", "to_float", "to_int", "sqrt", "floor", "ceil", "round", "abs", "max", "min", "band",
+        "bor", "bxor", "shl", "shr", "float_bits", "is_some", "is_ok", "is_none", "is_err", "hash", "is_alpha", "is_digit",
+        "is_space", "ushr", "bnot", "wrapping_add", "wrapping_sub", "wrapping_mul", "count_ones", "leading_zeros", "trailing_zeros", "mul_high", "crc32_word", "crc32_byte"] + word_builtins()
+}
+
+fn compared_by_value(ty: Ty) -> Bool {
+    ty == TyInt || ty == TyBool || ty == TyUnit || ty == TyFloat
+}
+
+fn pure_name(op: Op, types: List[Ty]) -> Option[Str] {
+    match op {
+        OInt(n) => Some("int ${n}"),
+        OFloat(x) => Some("float ${float_bits(x)}"),
+        OBool(flag) => Some("bool ${flag}"),
+        OArith { op, .. } => Some("arith ${binary_symbol(op)}"),
+        ONeg { .. } => Some("neg"),
+        ONot(_) => Some("not"),
+        OCompare { op, lhs, .. } if compared_by_value(types[lhs]) => Some("cmp ${binary_symbol(op)}"),
+        OField { index, .. } => Some("field ${index}"),
+        OVariantField { variant, index, .. } => Some("variant_field ${variant}.${index}"),
+        OTag(_) => Some("tag"),
+        OIndex { .. } => Some("index"),
+        OBuiltin { name, .. } if pure_builtins().contains(name) => Some("builtin ${name}"),
+        _ => None,
+    }
+}
+
+fn key_text(name: Str, operands: List[Int]) -> Str {
+    "${name}#${operands.map(fn(value) { to_str(value) }).join(",")}"
+}
+
+fn consumed_values(func: Func) -> List[Bool] {
+    let mut consumed = func.value_types.map(fn(_) { false })
+    for block in func.blocks {
+        let mut values: List[Int] = []
+        for inst in block.insts {
+            values = values + consumed_operands(inst.op)
+        }
+        for edge in term_edges(block.term) {
+            values = values + edge.args
+        }
+        match block.term {
+            TReturn(returned) => values = values + returned,
+            _ => {}
+        }
+        for value in values {
+            consumed[value] = true
+        }
+    }
+    consumed
+}
+
+fn resolve(replaced: Map[Int, Int], start: Int) -> Int {
+    let mut value = start
+    let mut following = true
+    while following {
+        match replaced.get(value) {
+            Some(earlier) => value = earlier,
+            None => following = false,
+        }
+    }
+    value
+}
+
+fn is_constant(op: Op) -> Bool {
+    match op {
+        OInt(_) => true,
+        OFloat(_) => true,
+        OBool(_) => true,
+        _ => false,
+    }
+}
+
+fn is_scalar_computation(op: Op) -> Bool {
+    match op {
+        OArith { .. } => true,
+        ONeg { .. } => true,
+        ONot(_) => true,
+        OCompare { .. } => true,
+        _ => false,
+    }
+}
+
+fn is_string_length(op: Op) -> Bool {
+    match op {
+        OBuiltin { name, .. } => name == "byte_len",
+        _ => false,
+    }
+}
+
+fn constants_of(func: Func) -> Map[Int, Str] {
+    let mut constants: Map[Int, Str] = empty_map()
+    for block in func.blocks {
+        for inst in block.insts {
+            if is_constant(inst.op) {
+                match pure_name(inst.op, func.value_types) {
+                    Some(name) => constants = constants.insert(inst.results[0], name),
+                    None => {}
+                }
+            }
+        }
+    }
+    constants
+}
+
+fn by_constant_value(name: Str, operands: List[Int], constants: Map[Int, Str]) -> Str {
+    let mut text = name
+    for operand in operands {
+        text = text + constants.get(operand).unwrap_or("|_") + "|"
+    }
+    key_text(text, operands.map(fn(operand) { if constants.has_key(operand) { CONSTANT_OPERAND } else { operand } }))
+}
+
+fn dominating_scalar(doms: Dominators, scalars: List[Map[Str, Int]], block: Int, key: Str) -> Option[Int] {
+    for dominator in strict_dominators(doms, block) {
+        match scalars[dominator].get(key) {
+            Some(found) => return Some(found),
+            None => {}
+        }
+    }
+    None
+}
+
+fn int_comparison(op: Op, types: List[Ty]) -> Option[Comparison] {
+    match op {
+        OCompare { op, lhs, rhs } if types[lhs] == TyInt && types[rhs] == TyInt => Some(Comparison { op: op, lhs: lhs, rhs: rhs }),
+        _ => None,
+    }
+}
+
+fn negated(op: BinaryOp) -> BinaryOp {
+    match op {
+        OpLt => OpGtEq,
+        OpGtEq => OpLt,
+        OpGt => OpLtEq,
+        OpLtEq => OpGt,
+        OpEq => OpNotEq,
+        OpNotEq => OpEq,
+        _ => unreachable("a comparison operator"),
+    }
+}
+
+fn mirrored(op: BinaryOp) -> BinaryOp {
+    match op {
+        OpLt => OpGt,
+        OpGt => OpLt,
+        OpLtEq => OpGtEq,
+        OpGtEq => OpLtEq,
+        _ => op,
+    }
+}
+
+fn comparison_key(op: BinaryOp, lhs: Int, rhs: Int) -> Str {
+    key_text("cmp ${binary_symbol(op)}", [lhs, rhs])
+}
+
+fn facts_of(c: Comparison, holds: Bool) -> Map[Str, Bool] {
+    let mut facts: Map[Str, Bool] = empty_map()
+    facts = facts.insert(comparison_key(c.op, c.lhs, c.rhs), holds)
+    facts = facts.insert(comparison_key(negated(c.op), c.lhs, c.rhs), !holds)
+    facts = facts.insert(comparison_key(mirrored(c.op), c.rhs, c.lhs), holds)
+    facts.insert(comparison_key(negated(mirrored(c.op)), c.rhs, c.lhs), !holds)
+}
+
+fn entry_facts(func: Func, preds: List[List[Int]], comparisons: Map[Int, Comparison], replaced: Map[Int, Int], block: Int) -> Map[Str, Bool] {
+    if preds[block].len() != 1 {
+        return empty_map()
+    }
+    match func.blocks[preds[block][0]].term {
+        TBranch { cond, then_edge, else_edge } if then_edge.target != else_edge.target => match comparisons.get(resolve(replaced, cond)) {
+            Some(c) => facts_of(c, then_edge.target == block),
+            None => empty_map(),
+        },
+        _ => empty_map(),
+    }
+}
+
+fn known_outcome(doms: Dominators, facts: List[Map[Str, Bool]], block: Int, key: Str) -> Option[Bool] {
+    match facts[block].get(key) {
+        Some(holds) => return Some(holds),
+        None => {}
+    }
+    for dominator in strict_dominators(doms, block) {
+        match facts[dominator].get(key) {
+            Some(holds) => return Some(holds),
+            None => {}
+        }
+    }
+    None
+}
+
+fn is_clobber(op: Op) -> Bool {
+    match op {
+        OParallel { .. } => true,
+        OBuiltin { name, .. } => ["poke", "put_str", "put_str_word", "set_byte_len", "hex_encode", "hex_decode", "base64_encode", "base64_decode", "sys_getrandom", "md5_blocks", "sha1_blocks", "sha256_blocks", "sha512_blocks", "md5_final", "sha1_final", "sha256_final", "sha512_final", "put_le64", "put_le16", "put_be64", "put_range", "gcm_kernel_seal", "gcm_kernel_open", "gcm_kernel_check"].contains(name),
+        _ => false,
+    }
+}
+
+fn eliminate_in_func(start: Func) -> Func {
+    let mut func = start
+    let consumed = consumed_values(func)
+    let constants = constants_of(func)
+    let preds = predecessors(func)
+    let doms = dominators_of(func, preds)
+    let order = reverse_postorder(func)
+    let types = func.value_types
+    let writes_in_place = func.blocks.any(fn(block) { block.insts.any(fn(inst) { is_clobber(inst.op) }) })
+    let mut replaced: Map[Int, Int] = empty_map()
+    let mut scalars: List[Map[Str, Int]] = func.blocks.map(fn(_) { empty_map() })
+    let mut facts: List[Map[Str, Bool]] = func.blocks.map(fn(_) { empty_map() })
+    let mut comparisons: Map[Int, Comparison] = empty_map()
+    for id in order {
+        facts[id] = entry_facts(func, preds, comparisons, replaced, id)
+        let mut available: Map[Str, Int] = empty_map()
+        let mut kept: List[Inst] = []
+        for original in func.blocks[id].insts {
+            let mut resolved: List[Int] = []
+            for value in op_operands(original.op) {
+                resolved = resolved.push(resolve(replaced, value))
+            }
+            let mut inst = Inst { results: original.results, op: with_operands(original.op, resolved) }
+            match int_comparison(inst.op, types) {
+                Some(c) => match known_outcome(doms, facts, id, comparison_key(c.op, c.lhs, c.rhs)) {
+                    Some(holds) => inst = Inst { results: inst.results, op: OBool(holds) },
+                    None => comparisons = comparisons.insert(inst.results[0], c),
+                },
+                None => {}
+            }
+            if consumed_operands(inst.op).any(fn(value) { is_heap(types[value]) }) {
+                let mut retained: Map[Str, Int] = empty_map()
+                for entry in available {
+                    if !is_heap(types[entry.value]) {
+                        retained = retained.insert(entry.key, entry.value)
+                    }
+                }
+                available = retained
+            }
+            if is_clobber(inst.op) {
+                available = empty_map()
+            }
+            if inst.results.len() == 1 && !(consumed[inst.results[0]] && is_heap(types[inst.results[0]])) {
+                match pure_name(inst.op, types) {
+                    Some(name) => {
+                        let result = inst.results[0]
+                        let operands = op_operands(inst.op)
+                        let key = key_text(name, operands)
+                        let outer_key = if is_scalar_computation(inst.op) || (!writes_in_place && is_string_length(inst.op)) { Some(by_constant_value(name, operands, constants)) } else { None }
+                        let earlier = match available.get(key) {
+                            Some(found) => Some(found),
+                            None => match outer_key {
+                                Some(outer) => dominating_scalar(doms, scalars, id, outer),
+                                None => None,
+                            },
+                        }
+                        match earlier {
+                            Some(found) => {
+                                replaced = replaced.insert(result, found)
+                                continue
+                            }
+                            None => {}
+                        }
+                        match outer_key {
+                            Some(outer) => scalars[id] = scalars[id].insert(outer, result),
+                            None => {}
+                        }
+                        available = available.insert(key, result)
+                    }
+                    None => {}
+                }
+            }
+            kept = kept.push(inst)
+        }
+        func.blocks[id].insts = kept
+    }
+    let rename = fn(value: Int) -> Int { resolve(replaced, value) }
+    for b in range(0, func.blocks.len()) {
+        let block = func.blocks[b]
+        func.blocks[b].insts = block.insts.map(fn(inst) { Inst { results: inst.results, op: map_operands(inst.op, rename) } })
+        func.blocks[b].term = map_term_uses(block.term, rename)
+    }
+    func
+}
+
+test "a comparison settled by the branch that dominates it becomes a constant" {
+    let entry = IrBlock { params: [0, 1], insts: [Inst { results: [2], op: OCompare { op: OpLt, lhs: 0, rhs: 1 } }], term: TBranch { cond: 2, then_edge: Edge { target: 1, args: [] }, else_edge: Edge { target: 2, args: [] } } }
+    let inside = IrBlock { params: [], insts: [Inst { results: [3], op: OCompare { op: OpGtEq, lhs: 0, rhs: 1 } }, Inst { results: [4], op: OCompare { op: OpGt, lhs: 1, rhs: 0 } }], term: TReturn([3, 4]) }
+    let outside = IrBlock { params: [], insts: [Inst { results: [5], op: OCompare { op: OpGtEq, lhs: 0, rhs: 1 } }], term: TReturn([5]) }
+    let func = Func { name: "f", module_index: 0, results: [TyBool, TyBool], value_types: [TyInt, TyInt, TyBool, TyBool, TyBool, TyBool], blocks: [entry, inside, outside], transparent: false, borrowed_params: [], effects: 0 }
+    let folded = eliminate_in_func(func)
+    assert folded.blocks[1].insts.map(fn(inst) { inst.op }) == [OBool(false), OBool(true)]
+    assert folded.blocks[2].insts.map(fn(inst) { inst.op }) == [OBool(true)]
+}

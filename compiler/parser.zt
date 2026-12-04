@@ -1,0 +1,2087 @@
+module parser
+
+import diag (Span, Diagnostic, Fix, new_span, make_error, with_fix, by_start)
+import lexer (Keyword, StrPart, Tok, Token, lex)
+import ast (Ident, Ast, Module, Import, Item, ItemKind, FnDecl, Param, ContractKind, Contract, StructDecl, FieldDecl, EnumDecl, Variant, VariantPayload, ConstDecl, TestDecl, TypeExprKind, ExprKind, StrSegment, FieldInit, UnaryOp, BinaryOp, Lambda, LambdaParam, MatchArm, Block, Stmt, StmtKind, Place, PlaceStep, AssignOp, PatternKind, FieldPattern, ListRest, QualifiedVariant, EQUALITY_PRECEDENCE, empty_ast, add_expr, add_pattern, add_type, type_text, precedence, is_comparison, binary_symbol)
+
+const SYNTAX: Str = "E0100"
+const PATH_SEPARATOR: Str = "E0101"
+const ANGLE_GENERICS: Str = "E0102"
+const RUST_TYPE: Str = "E0103"
+const REFERENCE: Str = "E0104"
+const IMPL_BLOCK: Str = "E0105"
+const MACRO: Str = "E0106"
+const MISSING_RETURN_TYPE: Str = "E0107"
+const CHAINED_COMPARISON: Str = "E0108"
+const ASSIGN_TARGET: Str = "E0109"
+const NO_TUPLES: Str = "tuples do not exist; declare a struct with named fields (§3). `enumerate` gives `Indexed` values (`.index`, `.item`) and a `Map` loop gives `Entry` values (`.key`, `.value`)"
+const FIELD_SHORTHAND: Str = "E0110"
+const RANGE: Str = "E0111"
+const CLOSURE: Str = "E0112"
+const USE_DECL: Str = "E0113"
+const BITWISE: Str = "E0114"
+const OR_PATTERN: Str = "E0115"
+const CAST: Str = "E0116"
+const STRUCT_LITERAL_IN_HEAD: Str = "E0117"
+const WORD_OPERATOR: Str = "E0118"
+const LOOP_KEYWORD: Str = "E0119"
+const IF_LET: Str = "E0120"
+pub const TOO_DEEP: Str = "E0121"
+const NESTING_LIMIT: Int = 256
+
+pub struct Parsed {
+    tree: Module,
+    ast: Ast,
+    diagnostics: List[Diagnostic],
+}
+
+pub fn parse(source: Str) -> Parsed {
+    let lexed = lex(source)
+    let mut p = Parser {
+        src: source,
+        tokens: lexed.tokens,
+        pos: 0,
+        ast: empty_ast(),
+        diagnostics: lexed.diagnostics,
+        struct_literals_allowed: true,
+        inside_angle_generic: false,
+        qualified_variants: [],
+        nesting: 0,
+        abandoned: false,
+    }
+    let tree = parse_module(mut p)
+    let tree_ast = p.ast
+    let sorted = p.diagnostics.sort_by(by_start)
+    Parsed { tree: tree, ast: tree_ast, diagnostics: keep_only_lexer_errors_after_broken_string(sorted) }
+}
+
+fn breaks_string(diagnostic: Diagnostic) -> Bool {
+    diagnostic.code == "E0002" || diagnostic.code == "E0004"
+}
+
+fn keep_only_lexer_errors_after_broken_string(diagnostics: List[Diagnostic]) -> List[Diagnostic] {
+    if diagnostics.any(breaks_string) {
+        diagnostics.filter(fn(diagnostic) { byte_slice(diagnostic.code, 0, 4) == "E000" })
+    } else {
+        diagnostics
+    }
+}
+
+enum Boundary {
+    AtStatement,
+    AtItem,
+}
+
+struct Parser {
+    src: Str,
+    tokens: List[Token],
+    pos: Int,
+    ast: Ast,
+    diagnostics: List[Diagnostic],
+    struct_literals_allowed: Bool,
+    inside_angle_generic: Bool,
+    qualified_variants: List[QualifiedVariant],
+    nesting: Int,
+    abandoned: Bool,
+}
+
+struct MacroAdvice {
+    advice: Str,
+    fix: Option[Fix],
+}
+
+fn peek_kind(p: Parser) -> Tok {
+    p.tokens[p.pos].kind
+}
+
+fn peek_kind_at(p: Parser, ahead: Int) -> Tok {
+    p.tokens[min(p.pos + ahead, p.tokens.len() - 1)].kind
+}
+
+fn peek_span(p: Parser) -> Span {
+    p.tokens[p.pos].span
+}
+
+fn previous_end(p: Parser) -> Int {
+    if p.pos == 0 { 0 } else { p.tokens[p.pos - 1].span.end }
+}
+
+fn span_from(p: Parser, from: Int) -> Span {
+    new_span(from, previous_end(p))
+}
+
+fn start_of(p: Parser, id: Int) -> Int {
+    p.ast.exprs[id].span.start
+}
+
+fn skip_token(p: mut Parser) -> Unit {
+    if p.pos + 1 < p.tokens.len() {
+        p.pos += 1
+    }
+}
+
+fn bump(p: mut Parser) -> Span {
+    let at = peek_span(p)
+    skip_token(mut p)
+    at
+}
+
+fn at_tok(p: Parser, kind: Tok) -> Bool {
+    peek_kind(p) == kind
+}
+
+fn at_keyword(p: Parser, keyword: Keyword) -> Bool {
+    at_tok(p, TkKeyword(keyword))
+}
+
+fn at_name_text(p: Parser, text: Str) -> Bool {
+    at_tok(p, TkName(text))
+}
+
+fn at_line_end(p: Parser) -> Bool {
+    match peek_kind(p) {
+        TkNewline => true,
+        TkEof => true,
+        _ => false,
+    }
+}
+
+fn at_statement_end(p: Parser) -> Bool {
+    match peek_kind(p) {
+        TkNewline => true,
+        TkRBrace => true,
+        _ => false,
+    }
+}
+
+fn eat_tok(p: mut Parser, kind: Tok) -> Bool {
+    if !at_tok(p, kind) {
+        return false
+    }
+    skip_token(mut p)
+    true
+}
+
+fn eat_keyword(p: mut Parser, keyword: Keyword) -> Bool {
+    eat_tok(mut p, TkKeyword(keyword))
+}
+
+fn expect_tok(p: mut Parser, kind: Tok, expected: Str) -> Result[Unit, Unit] {
+    if !at_tok(p, kind) {
+        return syntax_error(mut p, expected)
+    }
+    skip_token(mut p)
+    Ok(())
+}
+
+fn expect_span(p: mut Parser, kind: Tok, expected: Str) -> Result[Span, Unit] {
+    if !at_tok(p, kind) {
+        return syntax_error(mut p, expected)
+    }
+    Ok(bump(mut p))
+}
+
+fn expect_line_end(p: mut Parser, expected: Str) -> Result[Unit, Unit] {
+    if at_line_end(p) {
+        return Ok(())
+    }
+    syntax_error(mut p, expected)
+}
+
+fn skip_newlines(p: mut Parser) -> Unit {
+    while at_tok(p, TkNewline) {
+        skip_token(mut p)
+    }
+}
+
+fn skip_newline_before(p: mut Parser, continues: fn(Tok) -> Bool) -> Unit {
+    if at_tok(p, TkNewline) && continues(peek_kind_at(p, 1)) {
+        skip_token(mut p)
+    }
+}
+
+fn source_text(p: Parser, at: Span) -> Str {
+    byte_slice(p.src, at.start, at.end)
+}
+
+fn expr_text(p: Parser, id: Int) -> Str {
+    source_text(p, p.ast.exprs[id].span)
+}
+
+fn report(p: mut Parser, code: Str, message: Str, at: Span) -> Unit {
+    if p.abandoned {
+        return
+    }
+    p.diagnostics = p.diagnostics.push(make_error(code, at, message))
+}
+
+fn report_fix(p: mut Parser, code: Str, message: Str, at: Span, fix_at: Span, replacement: Str) -> Unit {
+    if p.abandoned {
+        return
+    }
+    p.diagnostics = p.diagnostics.push(with_fix(make_error(code, at, message), fix_at, replacement))
+}
+
+fn fail_at_current[T](p: mut Parser, code: Str, message: Str) -> Result[T, Unit] {
+    report(mut p, code, message, peek_span(p))
+    Err(())
+}
+
+fn report_expected(p: mut Parser, expected: Str) -> Unit {
+    report(mut p, SYNTAX, "expected ${expected}, found ${describe_current(p)}", peek_span(p))
+}
+
+fn syntax_error[T](p: mut Parser, expected: Str) -> Result[T, Unit] {
+    report_expected(mut p, expected)
+    Err(())
+}
+
+fn no_tuples[T](p: mut Parser, at: Span) -> Result[T, Unit] {
+    report(mut p, SYNTAX, NO_TUPLES, at)
+    Err(())
+}
+
+fn describe_current(p: Parser) -> Str {
+    match peek_kind(p) {
+        TkNewline => "end of line",
+        TkEof => "end of input",
+        TkStr(_) => "a string literal",
+        TkBytes(_) => "a byte literal",
+        _ => "`${source_text(p, peek_span(p))}`",
+    }
+}
+
+fn allow_struct_literals(p: mut Parser, allowed: Bool) -> Bool {
+    let saved = p.struct_literals_allowed
+    p.struct_literals_allowed = allowed
+    saved
+}
+
+fn at_boundary(p: Parser, boundary: Boundary) -> Bool {
+    match boundary {
+        AtStatement => at_statement_end(p),
+        AtItem => at_tok(p, TkNewline) && starts_item(peek_kind_at(p, 1)),
+    }
+}
+
+fn nesting_change(kind: Tok, depth: Int) -> Int {
+    if opens_delimiter(kind) {
+        depth + 1
+    } else if closes_delimiter(kind) {
+        max(depth - 1, 0)
+    } else {
+        depth
+    }
+}
+
+fn sync(p: mut Parser, from: Int, boundary: Boundary) -> Unit {
+    let mut depth = open_delimiters_since(p, from)
+    while !(depth == 0 && at_boundary(p, boundary)) && !at_tok(p, TkEof) {
+        depth = nesting_change(peek_kind(p), depth)
+        skip_token(mut p)
+    }
+}
+
+fn open_delimiters_since(p: Parser, from: Int) -> Int {
+    let mut depth = 0
+    let mut i = from
+    while i < p.pos {
+        depth = nesting_change(p.tokens[i].kind, depth)
+        i += 1
+    }
+    depth
+}
+
+fn list_item_follows(p: mut Parser, close: Tok) -> Bool {
+    skip_newlines(mut p)
+    !at_tok(p, close)
+}
+
+fn list_separator(p: mut Parser, close: Tok, close_text: Str) -> Result[Unit, Unit] {
+    skip_newlines(mut p)
+    if eat_tok(mut p, TkComma) || at_tok(p, close) {
+        return Ok(())
+    }
+    syntax_error(mut p, "`,` or ${close_text}")
+}
+
+fn parse_type_list(p: mut Parser, close: Tok, close_text: Str) -> Result[List[Int], Unit] {
+    let mut items: List[Int] = []
+    while list_item_follows(mut p, close) {
+        items = items.push(parse_type(mut p)?)
+        list_separator(mut p, close, close_text)?
+    }
+    skip_token(mut p)
+    Ok(items)
+}
+
+fn parse_expr_list(p: mut Parser, close: Tok, close_text: Str) -> Result[List[Int], Unit] {
+    let mut items: List[Int] = []
+    while list_item_follows(mut p, close) {
+        items = items.push(parse_expr(mut p)?)
+        list_separator(mut p, close, close_text)?
+    }
+    skip_token(mut p)
+    Ok(items)
+}
+
+fn parse_pattern_list(p: mut Parser, close: Tok, close_text: Str) -> Result[List[Int], Unit] {
+    let mut items: List[Int] = []
+    while list_item_follows(mut p, close) {
+        items = items.push(parse_pattern(mut p)?)
+        list_separator(mut p, close, close_text)?
+    }
+    skip_token(mut p)
+    Ok(items)
+}
+
+fn parse_name(p: mut Parser, expected: Str) -> Result[Ident, Unit] {
+    match peek_kind(p) {
+        TkName(text) => Ok(Ident { text: text, span: bump(mut p) }),
+        _ => syntax_error(mut p, expected),
+    }
+}
+
+fn parse_type_name(p: mut Parser, expected: Str) -> Result[Ident, Unit] {
+    match peek_kind(p) {
+        TkTypeName(text) => Ok(Ident { text: text, span: bump(mut p) }),
+        _ => syntax_error(mut p, expected),
+    }
+}
+
+fn parse_any_name(p: mut Parser, expected: Str) -> Result[Ident, Unit] {
+    match peek_kind(p) {
+        TkName(text) => Ok(Ident { text: text, span: bump(mut p) }),
+        TkTypeName(text) => Ok(Ident { text: text, span: bump(mut p) }),
+        _ => syntax_error(mut p, expected),
+    }
+}
+
+fn is_any_name(kind: Tok) -> Bool {
+    match kind {
+        TkName(_) => true,
+        TkTypeName(_) => true,
+        _ => false,
+    }
+}
+
+fn at_qualified_path(p: Parser) -> Bool {
+    is_any_name(peek_kind(p)) && peek_kind_at(p, 1) == TkColonColon
+}
+
+fn at_qualified_variant(p: Parser) -> Bool {
+    let qualified = match peek_kind(p) {
+        TkTypeName(_) => peek_kind_at(p, 1) == TkDot,
+        _ => false,
+    }
+    qualified && match peek_kind_at(p, 2) {
+        TkTypeName(_) => true,
+        _ => false,
+    }
+}
+
+fn drop_variant_qualifier(p: mut Parser) -> Unit {
+    let qualifier = parse_type_name(mut p, "an enum name").unwrap_or(Ident { text: "", span: peek_span(p) })
+    skip_token(mut p)
+    let variant = Ident { text: source_text(p, peek_span(p)), span: peek_span(p) }
+    p.qualified_variants = p.qualified_variants.push(QualifiedVariant { qualifier: qualifier, variant: variant })
+}
+
+fn drop_path_qualifiers(p: mut Parser) -> Unit {
+    let from = peek_span(p).start
+    while at_qualified_path(p) {
+        skip_token(mut p)
+        skip_token(mut p)
+    }
+    if p.inside_angle_generic {
+        return
+    }
+    let qualifier = new_span(from, peek_span(p).start)
+    let message = "`::` paths do not exist; refer to imported items, types and variants by their bare name"
+    report_fix(mut p, PATH_SEPARATOR, message, qualifier, qualifier, "")
+}
+
+fn parse_module(p: mut Parser) -> Module {
+    skip_newlines(mut p)
+    let module_name = module_header(mut p)
+    let mut imports: List[Import] = []
+    let mut items: List[Item] = []
+    skip_newlines(mut p)
+    while !at_tok(p, TkEof) {
+        let from = p.pos
+        let parsed = if at_keyword(p, KwImport) {
+            if items.len() > 0 {
+                report(mut p, SYNTAX, "imports must come before all declarations", peek_span(p))
+            }
+            match parse_import(mut p) {
+                Ok(found) => {
+                    imports = imports.push(found)
+                    Ok(())
+                }
+                Err(_) => Err(()),
+            }
+        } else {
+            parse_item(mut p, mut items)
+        }
+        let finished = match parsed {
+            Ok(_) => expect_line_end(mut p, "end of line after the declaration"),
+            Err(_) => Err(()),
+        }
+        if finished.is_err() {
+            sync(mut p, from, AtItem)
+        }
+        skip_newlines(mut p)
+    }
+    Module { name: module_name, imports: imports, items: items, qualified_variants: p.qualified_variants }
+}
+
+fn module_header(p: mut Parser) -> Option[Ident] {
+    if !at_keyword(p, KwModule) {
+        report(mut p, SYNTAX, "a file must start with `module <name>`", peek_span(p))
+        return None
+    }
+    let from = p.pos
+    skip_token(mut p)
+    let module_name = parse_name(mut p, "a module name")
+    if module_name.is_err() || expect_line_end(mut p, "end of line after the module name").is_err() {
+        sync(mut p, from, AtItem)
+    }
+    match module_name {
+        Ok(found) => Some(found),
+        Err(_) => None,
+    }
+}
+
+fn import_path_continues(p: mut Parser) -> Bool {
+    if at_tok(p, TkColonColon) {
+        let separator = bump(mut p)
+        report_fix(mut p, PATH_SEPARATOR, "module paths use `.`, not `::`", separator, separator, ".")
+        return true
+    }
+    eat_tok(mut p, TkDot)
+}
+
+fn parse_import(p: mut Parser) -> Result[Import, Unit] {
+    let from = bump(mut p).start
+    let mut path = [parse_name(mut p, "a module name")?]
+    while import_path_continues(mut p) {
+        path = path.push(parse_name(mut p, "a module name")?)
+    }
+    expect_tok(mut p, TkLParen, "`(` and the imported names")?
+    let mut names: List[Ident] = []
+    while list_item_follows(mut p, TkRParen) {
+        names = names.push(parse_any_name(mut p, "an imported name")?)
+        list_separator(mut p, TkRParen, "`)`")?
+    }
+    skip_token(mut p)
+    Ok(Import { path: path, names: names, span: span_from(p, from) })
+}
+
+fn parse_item(p: mut Parser, items: mut List[Item]) -> Result[Unit, Unit] {
+    if at_name_text(p, "impl") {
+        return impl_block(mut p, mut items)
+    }
+    if at_name_text(p, "use") {
+        return fail_at_current(mut p, USE_DECL, "`use` does not exist; import items by name: `import std.fs (read_file, FsError)`")
+    }
+    let from = peek_span(p).start
+    let pub_span: Option[Span] = if at_keyword(p, KwPub) { Some(bump(mut p)) } else { None }
+    let kind = match peek_kind(p) {
+        TkKeyword(KwFn) => IFn(parse_fn_decl(mut p)?),
+        TkKeyword(KwStruct) => IStruct(parse_struct_decl(mut p)?),
+        TkKeyword(KwEnum) => IEnum(parse_enum_decl(mut p)?),
+        TkKeyword(KwConst) => IConst(parse_const_decl(mut p)?),
+        TkName("test") => {
+            match pub_span {
+                Some(at) => report_fix(mut p, SYNTAX, "tests cannot be `pub`", at, new_span(at.start, peek_span(p).start), ""),
+                None => {}
+            }
+            ITest(parse_test_decl(mut p)?)
+        }
+        _ => return syntax_error(mut p, "a declaration (`fn`, `struct`, `enum`, `const` or `test`)"),
+    }
+    items = items.push(Item { is_pub: pub_span.is_some(), kind: kind, span: span_from(p, from) })
+    Ok(())
+}
+
+fn impl_block(p: mut Parser, items: mut List[Item]) -> Result[Unit, Unit] {
+    let impl_span = bump(mut p)
+    let message = "`impl` blocks do not exist; declare methods as top-level functions: `a.f(b)` calls `f(a, b)`"
+    report(mut p, IMPL_BLOCK, message, impl_span)
+    while !at_tok(p, TkLBrace) {
+        if at_line_end(p) {
+            return syntax_error(mut p, "`{`")
+        }
+        skip_token(mut p)
+    }
+    skip_token(mut p)
+    while true {
+        skip_newlines(mut p)
+        if eat_tok(mut p, TkRBrace) {
+            return Ok(())
+        }
+        if at_tok(p, TkEof) {
+            return syntax_error(mut p, "`}` to close the `impl` block")
+        }
+        let from = p.pos
+        if parse_item(mut p, mut items).is_err() {
+            sync(mut p, from, AtStatement)
+        }
+    }
+    Ok(())
+}
+
+fn parse_fn_decl(p: mut Parser) -> Result[FnDecl, Unit] {
+    skip_token(mut p)
+    let fn_name = parse_name(mut p, "a function name")?
+    let type_params = parse_type_params(mut p)?
+    expect_tok(mut p, TkLParen, "`(` and the parameters")?
+    let mut params: List[Param] = []
+    while list_item_follows(mut p, TkRParen) {
+        params = params.push(parse_param(mut p)?)
+        list_separator(mut p, TkRParen, "`)`")?
+    }
+    skip_token(mut p)
+    let ret = return_type(mut p)?
+    skip_newline_before(mut p, continues_signature)
+    let effects = parse_uses(mut p)?
+    let contracts = parse_contracts(mut p)?
+    skip_newline_before(mut p, continues_signature)
+    let body = parse_block(mut p)?
+    Ok(FnDecl {
+        name: fn_name,
+        type_params: type_params,
+        params: params,
+        ret: ret,
+        effects: effects,
+        contracts: contracts,
+        body: body,
+    })
+}
+
+fn parse_param(p: mut Parser) -> Result[Param, Unit] {
+    if at_keyword(p, KwMut) {
+        return fail_at_current(mut p, SYNTAX, "write `name: Type`; a parameter changed through a field or index (`p.x = v`) changes the caller's value, and reassigning it whole (`n -= 1`) changes a local copy")
+    }
+    let param_name = parse_name(mut p, "a parameter name")?
+    expect_tok(mut p, TkColon, "`:` and the parameter type")?
+    mutable_reference_to_mut(mut p, "write `name: Type`; changing a parameter through a field or index changes the caller's value")
+    let mutable = eat_keyword(mut p, KwMut)
+    let ty = parse_type(mut p)?
+    Ok(Param { name: param_name, ty: ty, mutable: mutable })
+}
+
+fn mutable_reference_to_mut(p: mut Parser, advice: Str) -> Unit {
+    if !(at_tok(p, TkAmp) && peek_kind_at(p, 1) == TkKeyword(KwMut)) {
+        return
+    }
+    let amp = bump(mut p)
+    report_fix(mut p, REFERENCE, "references do not exist; ${advice}", amp, amp, "")
+}
+
+fn return_type(p: mut Parser) -> Result[Int, Unit] {
+    if eat_tok(mut p, TkArrow) {
+        return parse_type(mut p)
+    }
+    let signature_continues = continues_signature(peek_kind(p)) || (at_tok(p, TkNewline) && continues_signature(peek_kind_at(p, 1)))
+    if !signature_continues {
+        return syntax_error(mut p, "`->` and the return type")
+    }
+    let end = previous_end(p)
+    let at = new_span(end, end)
+    report_fix(mut p, MISSING_RETURN_TYPE, "the return type is required; write `-> Unit` for a function that returns nothing", at, at, " -> Unit")
+    Ok(named_type_id(mut p, "Unit", at))
+}
+
+fn parse_uses(p: mut Parser) -> Result[List[Ident], Unit] {
+    if !eat_keyword(mut p, KwUses) {
+        return Ok([])
+    }
+    let mut effects = [parse_name(mut p, "an effect name")?]
+    while eat_tok(mut p, TkComma) {
+        effects = effects.push(parse_name(mut p, "an effect name")?)
+    }
+    Ok(effects)
+}
+
+fn eat_contract_kind(p: mut Parser) -> Option[ContractKind] {
+    if eat_keyword(mut p, KwRequires) {
+        Some(CRequires)
+    } else if eat_keyword(mut p, KwEnsures) {
+        Some(CEnsures)
+    } else {
+        None
+    }
+}
+
+fn parse_contracts(p: mut Parser) -> Result[List[Contract], Unit] {
+    let mut contracts: List[Contract] = []
+    while true {
+        skip_newline_before(mut p, continues_signature)
+        match eat_contract_kind(mut p) {
+            Some(kind) => contracts = contracts.push(Contract { kind: kind, expr: head_expr(mut p)? }),
+            None => return Ok(contracts),
+        }
+    }
+    Ok(contracts)
+}
+
+fn type_param_names(p: mut Parser, close: Tok, close_text: Str) -> Result[List[Ident], Unit] {
+    let mut names: List[Ident] = []
+    while list_item_follows(mut p, close) {
+        names = names.push(parse_type_name(mut p, "a type parameter name")?)
+        list_separator(mut p, close, close_text)?
+    }
+    Ok(names)
+}
+
+fn parse_type_params(p: mut Parser) -> Result[List[Ident], Unit] {
+    if at_tok(p, TkLt) {
+        return angle_type_params(mut p)
+    }
+    if !eat_tok(mut p, TkLBracket) {
+        return Ok([])
+    }
+    let names = type_param_names(mut p, TkRBracket, "`]`")?
+    skip_token(mut p)
+    Ok(names)
+}
+
+fn angle_type_params(p: mut Parser) -> Result[List[Ident], Unit] {
+    let from = bump(mut p).start
+    let names = type_param_names(mut p, TkGt, "`>`")?
+    let close = bump(mut p)
+    let at = new_span(from, close.end)
+    let texts = names.map(fn(param) { param.text })
+    let replacement = "[${texts.join(", ")}]"
+    report_fix(mut p, ANGLE_GENERICS, "type parameters use square brackets: `${replacement}`", at, at, replacement)
+    Ok(names)
+}
+
+fn field_decls(p: mut Parser) -> Result[List[FieldDecl], Unit] {
+    let mut fields: List[FieldDecl] = []
+    while list_item_follows(mut p, TkRBrace) {
+        fields = fields.push(parse_field_decl(mut p)?)
+        list_separator(mut p, TkRBrace, "`}`")?
+    }
+    skip_token(mut p)
+    Ok(fields)
+}
+
+fn parse_struct_decl(p: mut Parser) -> Result[StructDecl, Unit] {
+    skip_token(mut p)
+    let struct_name = parse_type_name(mut p, "a struct name")?
+    let type_params = parse_type_params(mut p)?
+    expect_tok(mut p, TkLBrace, "`{`")?
+    let fields = field_decls(mut p)?
+    Ok(StructDecl { name: struct_name, type_params: type_params, fields: fields })
+}
+
+fn parse_field_decl(p: mut Parser) -> Result[FieldDecl, Unit] {
+    let field_name = parse_name(mut p, "a field name")?
+    expect_tok(mut p, TkColon, "`:` and the field type")?
+    let ty = parse_type(mut p)?
+    Ok(FieldDecl { name: field_name, ty: ty })
+}
+
+fn parse_enum_decl(p: mut Parser) -> Result[EnumDecl, Unit] {
+    skip_token(mut p)
+    let enum_name = parse_type_name(mut p, "an enum name")?
+    let type_params = parse_type_params(mut p)?
+    expect_tok(mut p, TkLBrace, "`{`")?
+    let mut variants: List[Variant] = []
+    while list_item_follows(mut p, TkRBrace) {
+        variants = variants.push(parse_variant(mut p)?)
+        list_separator(mut p, TkRBrace, "`}`")?
+    }
+    skip_token(mut p)
+    Ok(EnumDecl { name: enum_name, type_params: type_params, variants: variants })
+}
+
+fn parse_variant(p: mut Parser) -> Result[Variant, Unit] {
+    let variant_name = parse_type_name(mut p, "a variant name")?
+    let payload = if eat_tok(mut p, TkLParen) {
+        PayloadTuple(parse_type_list(mut p, TkRParen, "`)`")?)
+    } else if eat_tok(mut p, TkLBrace) {
+        PayloadRecord(field_decls(mut p)?)
+    } else {
+        PayloadUnit
+    }
+    Ok(Variant { name: variant_name, payload: payload })
+}
+
+fn parse_const_decl(p: mut Parser) -> Result[ConstDecl, Unit] {
+    skip_token(mut p)
+    let const_name = parse_type_name(mut p, "a constant name in SCREAMING_SNAKE_CASE")?
+    expect_tok(mut p, TkColon, "`:` and the constant type")?
+    let ty = parse_type(mut p)?
+    expect_tok(mut p, TkAssign, "`=` and the constant value")?
+    let value = parse_expr(mut p)?
+    Ok(ConstDecl { name: const_name, ty: ty, value: value })
+}
+
+fn parse_test_decl(p: mut Parser) -> Result[TestDecl, Unit] {
+    skip_token(mut p)
+    let test_name = parse_test_name(mut p)?
+    skip_newline_before(mut p, continues_signature)
+    let effects = parse_uses(mut p)?
+    skip_newline_before(mut p, continues_signature)
+    let body = parse_block(mut p)?
+    Ok(TestDecl { name: test_name, effects: effects, body: body })
+}
+
+fn parse_test_name(p: mut Parser) -> Result[Str, Unit] {
+    match peek_kind(p) {
+        TkStr(parts) => {
+            let at = bump(mut p)
+            plain_text(mut p, parts, at, "test names cannot contain interpolation")
+        }
+        _ => syntax_error(mut p, "the test name as a string literal"),
+    }
+}
+
+fn plain_text(p: mut Parser, parts: List[StrPart], at: Span, interpolation_error: Str) -> Result[Str, Unit] {
+    let mut pieces: List[Str] = []
+    for part in parts {
+        match part {
+            PartText(piece) => pieces = pieces.push(piece),
+            PartInterp(_) => {
+                report(mut p, SYNTAX, interpolation_error, at)
+                return Err(())
+            }
+        }
+    }
+    Ok(pieces.join(""))
+}
+
+fn named_type_id(p: mut Parser, text: Str, at: Span) -> Int {
+    add_type(mut p.ast, TNamed { name: Ident { text: text, span: at }, args: [] }, at)
+}
+
+fn parse_type(p: mut Parser) -> Result[Int, Unit] {
+    if at_qualified_path(p) {
+        drop_path_qualifiers(mut p)
+    }
+    match peek_kind(p) {
+        TkTypeName(text) => named_type(mut p, text),
+        TkName(text) => rust_primitive_type(mut p, text),
+        TkKeyword(KwFn) => fn_type(mut p),
+        TkAmp => {
+            skip_reference(mut p)
+            parse_type(mut p)
+        }
+        TkLParen if peek_kind_at(p, 1) == TkRParen => rust_unit_type(mut p),
+        TkLParen => tuple_type(mut p),
+        _ => syntax_error(mut p, "a type"),
+    }
+}
+
+fn tuple_type(p: mut Parser) -> Result[Int, Unit] {
+    let from = bump(mut p).start
+    let _ = parse_type_list(mut p, TkRParen, "`)`")?
+    no_tuples(mut p, span_from(p, from))
+}
+
+fn named_type(p: mut Parser, text: Str) -> Result[Int, Unit] {
+    let name_span = bump(mut p)
+    if at_tok(p, TkLt) {
+        return angle_generic_type(mut p, text, name_span)
+    }
+    if text == "String" {
+        rust_type_name(mut p, "String", "Str", name_span)
+        return Ok(named_type_id(mut p, "Str", name_span))
+    }
+    let args: List[Int] = if eat_tok(mut p, TkLBracket) { parse_type_list(mut p, TkRBracket, "`]`")? } else { [] }
+    let at = span_from(p, name_span.start)
+    Ok(add_type(mut p.ast, TNamed { name: Ident { text: text, span: name_span }, args: args }, at))
+}
+
+fn angle_generic_type(p: mut Parser, text: Str, name_span: Span) -> Result[Int, Unit] {
+    skip_token(mut p)
+    let outermost = !p.inside_angle_generic
+    p.inside_angle_generic = true
+    let parsed = parse_type_list(mut p, TkGt, "`>`")
+    p.inside_angle_generic = !outermost
+    let args = parsed?
+    let name_text = rust_type_equivalent(text).unwrap_or(text)
+    let at = span_from(p, name_span.start)
+    let id = add_type(mut p.ast, TNamed { name: Ident { text: name_text, span: name_span }, args: args }, at)
+    if outermost {
+        let replacement = type_text(p.ast, id)
+        report_fix(mut p, ANGLE_GENERICS, "type arguments use square brackets: `${replacement}`", at, at, replacement)
+    }
+    Ok(id)
+}
+
+fn rust_primitive_type(p: mut Parser, text: Str) -> Result[Int, Unit] {
+    match rust_type_equivalent(text) {
+        None => syntax_error(mut p, "a type (type names are PascalCase)"),
+        Some(equivalent) => {
+            let at = bump(mut p)
+            rust_type_name(mut p, text, equivalent, at)
+            Ok(named_type_id(mut p, equivalent, at))
+        }
+    }
+}
+
+fn rust_unit_type(p: mut Parser) -> Result[Int, Unit] {
+    let from = bump(mut p).start
+    let at = new_span(from, bump(mut p).end)
+    rust_type_name(mut p, "()", "Unit", at)
+    Ok(named_type_id(mut p, "Unit", at))
+}
+
+fn rust_type_name(p: mut Parser, found: Str, equivalent: Str, at: Span) -> Unit {
+    if p.inside_angle_generic {
+        return
+    }
+    report_fix(mut p, RUST_TYPE, "`${found}` is not a type; use `${equivalent}`", at, at, equivalent)
+}
+
+fn fn_type(p: mut Parser) -> Result[Int, Unit] {
+    let from = bump(mut p).start
+    expect_tok(mut p, TkLParen, "`(` and the parameter types")?
+    let params = parse_type_list(mut p, TkRParen, "`)`")?
+    expect_tok(mut p, TkArrow, "`->` and the return type")?
+    let ret = parse_type(mut p)?
+    let at = span_from(p, from)
+    Ok(add_type(mut p.ast, TFn { params: params, ret: ret }, at))
+}
+
+fn skip_reference(p: mut Parser) -> Unit {
+    let from = bump(mut p).start
+    let _ = eat_keyword(mut p, KwMut)
+    if p.inside_angle_generic {
+        return
+    }
+    let at = new_span(from, peek_span(p).start)
+    report_fix(mut p, REFERENCE, "references do not exist: all values have value semantics, so use the value itself", at, at, "")
+}
+
+fn parse_block(p: mut Parser) -> Result[Int, Unit] {
+    let open = expect_span(mut p, TkLBrace, "`{`")?
+    let saved = allow_struct_literals(mut p, true)
+    let parsed = block_statements(mut p, open)
+    p.struct_literals_allowed = saved
+    let stmts = parsed?
+    let last = stmts.len() - 1
+    let tail: Option[Int] = if last < 0 {
+        None
+    } else {
+        match stmts[last].kind {
+            SExpr(id) => Some(id),
+            _ => None,
+        }
+    }
+    let body: List[Stmt] = if tail.is_some() { stmts.take(last) } else { stmts }
+    let at = span_from(p, open.start)
+    Ok(add_expr(mut p.ast, EBlock(Block { stmts: body, tail: tail }), at))
+}
+
+fn block_statements(p: mut Parser, open: Span) -> Result[List[Stmt], Unit] {
+    let mut stmts: List[Stmt] = []
+    while true {
+        skip_newlines(mut p)
+        if eat_tok(mut p, TkRBrace) {
+            return Ok(stmts)
+        }
+        if at_tok(p, TkEof) {
+            report(mut p, SYNTAX, "unclosed `{`; expected `}`", open)
+            return Err(())
+        }
+        let from = p.pos
+        match parse_stmt(mut p) {
+            Ok(stmt) => {
+                if at_statement_end(p) {
+                    stmts = stmts.push(stmt)
+                } else {
+                    report_expected(mut p, "end of line after the statement")
+                    sync(mut p, from, AtStatement)
+                }
+            }
+            Err(_) => sync(mut p, from, AtStatement),
+        }
+    }
+    Ok(stmts)
+}
+
+fn parse_stmt(p: mut Parser) -> Result[Stmt, Unit] {
+    let from = peek_span(p).start
+    let kind = stmt_kind(mut p)?
+    Ok(Stmt { kind: kind, span: span_from(p, from) })
+}
+
+fn stmt_kind(p: mut Parser) -> Result[StmtKind, Unit] {
+    match peek_kind(p) {
+        TkKeyword(KwLet) => {
+            skip_token(mut p)
+            let_binding(mut p)
+        }
+        TkKeyword(KwMut) => {
+            let at = new_span(peek_span(p).start, peek_span(p).start)
+            report_fix(mut p, SYNTAX, "a mutable variable is declared with `let mut name = value`", peek_span(p), at, "let ")
+            let_binding(mut p)
+        }
+        TkKeyword(KwFor) => for_stmt(mut p),
+        TkKeyword(KwWhile) => while_stmt(mut p),
+        TkName(word) if word == "loop" && peek_kind_at(p, 1) == TkLBrace => loop_stmt(mut p),
+        TkKeyword(KwBreak) => {
+            skip_token(mut p)
+            Ok(SBreak)
+        }
+        TkKeyword(KwContinue) => {
+            skip_token(mut p)
+            Ok(SContinue)
+        }
+        TkKeyword(KwReturn) => return_stmt(mut p),
+        TkKeyword(KwAssert) if at_assert_macro(p) => rust_assert_macro(mut p),
+        TkKeyword(KwAssert) => {
+            skip_token(mut p)
+            Ok(SAssert(parse_expr(mut p)?))
+        }
+        _ => expr_or_assign(mut p),
+    }
+}
+
+fn let_binding(p: mut Parser) -> Result[StmtKind, Unit] {
+    let mutable = eat_keyword(mut p, KwMut)
+    if mutable && at_tok(p, TkLParen) {
+        return fail_at_current(mut p, SYNTAX, "write `let (a, b) = e`; to change a destructured name, rebind it with `let a = a`")
+    }
+    let bound = binding_pattern(mut p, "a variable name")?
+    let ty: Option[Int] = if eat_tok(mut p, TkColon) { Some(parse_type(mut p)?) } else { None }
+    expect_tok(mut p, TkAssign, "`=` and a value")?
+    let value = parse_expr(mut p)?
+    Ok(SLet { mutable: mutable, pattern: bound, ty: ty, value: value })
+}
+
+fn for_stmt(p: mut Parser) -> Result[StmtKind, Unit] {
+    skip_token(mut p)
+    let bound = binding_pattern(mut p, "a loop variable name")?
+    expect_tok(mut p, TkKeyword(KwIn), "`in`")?
+    let iterable = head_expr(mut p)?
+    let body = parse_block(mut p)?
+    Ok(SFor { pattern: bound, iterable: iterable, body: body })
+}
+
+fn binding_pattern(p: mut Parser, expected: Str) -> Result[Int, Unit] {
+    if at_tok(p, TkLParen) {
+        return tuple_pattern(mut p)
+    }
+    let bound = parse_name(mut p, expected)?
+    let kind = if bound.text == "_" { PWildcard } else { PBinding(bound.text) }
+    Ok(add_pattern(mut p.ast, kind, bound.span))
+}
+
+fn loop_stmt(p: mut Parser) -> Result[StmtKind, Unit] {
+    let at = bump(mut p)
+    report_fix(mut p, LOOP_KEYWORD, "there is no `loop`; write `while true { ... }` (§5)", at, at, "while true")
+    let cond = add_expr(mut p.ast, EBool(true), at)
+    let body = parse_block(mut p)?
+    Ok(SWhile { cond: cond, body: body })
+}
+
+fn while_stmt(p: mut Parser) -> Result[StmtKind, Unit] {
+    let from = bump(mut p).start
+    if at_keyword(p, KwLet) {
+        return while_let(mut p, from)
+    }
+    let cond = head_expr(mut p)?
+    let body = parse_block(mut p)?
+    Ok(SWhile { cond: cond, body: body })
+}
+
+fn while_let(p: mut Parser, from: Int) -> Result[StmtKind, Unit] {
+    let header = let_header(mut p)?
+    let template = "while true { match ${header.scrutinee_text} { ${header.pattern_text} => { ... }, _ => break } }"
+    report(mut p, IF_LET, "there is no `while let`; write `${template}` (§5)", span_from(p, from))
+    let body = parse_block(mut p)?
+    Ok(SWhile { cond: header.scrutinee, body: body })
+}
+
+struct LetHeader {
+    pattern: Int,
+    scrutinee: Int,
+    pattern_text: Str,
+    scrutinee_text: Str,
+}
+
+fn let_header(p: mut Parser) -> Result[LetHeader, Unit] {
+    skip_token(mut p)
+    let pattern = parse_pattern(mut p)?
+    expect_tok(mut p, TkAssign, "`=` and a value")?
+    let scrutinee = head_expr(mut p)?
+    let pattern_text = source_text(p, p.ast.patterns[pattern].span)
+    Ok(LetHeader { pattern: pattern, scrutinee: scrutinee, pattern_text: pattern_text, scrutinee_text: expr_text(p, scrutinee) })
+}
+
+fn ends_return(kind: Tok) -> Bool {
+    match kind {
+        TkNewline => true,
+        TkRBrace => true,
+        TkComma => true,
+        _ => false,
+    }
+}
+
+fn return_stmt(p: mut Parser) -> Result[StmtKind, Unit] {
+    skip_token(mut p)
+    if ends_return(peek_kind(p)) {
+        return Ok(SReturn(None))
+    }
+    Ok(SReturn(Some(parse_expr(mut p)?)))
+}
+
+fn expr_or_assign(p: mut Parser) -> Result[StmtKind, Unit] {
+    let target = parse_expr(mut p)?
+    match assign_op(peek_kind(p)) {
+        None => Ok(SExpr(target)),
+        Some(op) => {
+            skip_token(mut p)
+            let value = parse_expr(mut p)?
+            let place = parse_place(mut p, target, true, "only a variable, a field or an item can be assigned: `x = e`, `p.field = e` or `xs[i] = e`")?
+            Ok(SAssign { target: place, op: op, value: value })
+        }
+    }
+}
+
+fn parse_place(p: mut Parser, target: Int, indexes_allowed: Bool, error: Str) -> Result[Place, Unit] {
+    let at = p.ast.exprs[target].span
+    let mut path: List[PlaceStep] = []
+    let mut current = target
+    let mut stepping = true
+    while stepping {
+        match p.ast.exprs[current].kind {
+            EField { base, field } => {
+                path = path.push(StepField(field))
+                current = base
+            }
+            EIndex { base, index } if indexes_allowed => {
+                path = path.push(StepIndex(index))
+                current = base
+            }
+            _ => stepping = false,
+        }
+    }
+    match p.ast.exprs[current].kind {
+        EName(text) if is_value_name(text) => {
+            let root = Ident { text: text, span: p.ast.exprs[current].span }
+            Ok(Place { root: root, path: reversed_steps(path), span: at })
+        }
+        _ => {
+            report(mut p, ASSIGN_TARGET, error, at)
+            Err(())
+        }
+    }
+}
+
+fn reversed_steps(steps: List[PlaceStep]) -> List[PlaceStep] {
+    let mut reversed: List[PlaceStep] = []
+    let mut i = steps.len() - 1
+    while i >= 0 {
+        reversed = reversed.push(steps[i])
+        i -= 1
+    }
+    reversed
+}
+
+fn head_expr(p: mut Parser) -> Result[Int, Unit] {
+    let saved = allow_struct_literals(mut p, false)
+    let parsed = parse_expr(mut p)
+    p.struct_literals_allowed = saved
+    parsed
+}
+
+fn parse_expr(p: mut Parser) -> Result[Int, Unit] {
+    if p.abandoned {
+        return Err(())
+    }
+    if p.nesting == NESTING_LIMIT {
+        report(mut p, TOO_DEEP, "expressions nest more than ${NESTING_LIMIT} levels deep here; move the inner part into a `let` or a function (§5)", peek_span(p))
+        p.abandoned = true
+        return Err(())
+    }
+    p.nesting += 1
+    let parsed = parse_operators(mut p)
+    p.nesting -= 1
+    parsed
+}
+
+fn parse_operators(p: mut Parser) -> Result[Int, Unit] {
+    let expr = parse_binary(mut p, 1)?
+    match peek_kind(p) {
+        TkDotDot => rust_range(mut p, expr),
+        TkAmp => fail_at_current(mut p, BITWISE, "there are no bitwise operators; write `band(a, b)`, or `&&` for logical and (§9)"),
+        TkPipe => fail_at_current(mut p, BITWISE, "there are no bitwise operators; write `bor(a, b)`, or `||` for logical or (§9)"),
+        TkCaret => fail_at_current(mut p, BITWISE, "there are no bitwise operators; write `bxor(a, b)` (§9)"),
+        TkShiftLeft => fail_at_current(mut p, BITWISE, "there are no shift operators; write `shl(x, n)` (§9)"),
+        TkShiftRight => fail_at_current(mut p, BITWISE, "there are no shift operators; write `shr(x, n)`, or `ushr(x, n)` to fill with zeros (§9)"),
+        TkName("as") => fail_at_current(mut p, CAST, "there are no `as` casts; convert with `to_int(x)`, `to_float(x)` or `to_str(x)`"),
+        _ => Ok(expr),
+    }
+}
+
+fn parse_binary(p: mut Parser, min_precedence: Int) -> Result[Int, Unit] {
+    let mut lhs = parse_unary(mut p)?
+    let mut going = true
+    while going {
+        let found = match binary_op(peek_kind(p)) {
+            Some(op) => Some(op),
+            None => word_operator(peek_kind(p)),
+        }
+        match found {
+            Some(op) if precedence(op) >= min_precedence => {
+                if word_operator(peek_kind(p)).is_some() {
+                    let word = peek_span(p)
+                    let symbol = binary_symbol(op)
+                    report_fix(mut p, WORD_OPERATOR, "`${source_text(p, word)}` is not an operator; use `${symbol}` (§5)", word, word, symbol)
+                }
+                skip_token(mut p)
+                let rhs = parse_binary(mut p, precedence(op) + 1)?
+                check_chained_comparison(mut p, lhs, op, rhs)
+                let at = new_span(start_of(p, lhs), p.ast.exprs[rhs].span.end)
+                lhs = add_expr(mut p.ast, EBinary { op: op, lhs: lhs, rhs: rhs }, at)
+            }
+            _ => going = false,
+        }
+    }
+    Ok(lhs)
+}
+
+fn check_chained_comparison(p: mut Parser, lhs: Int, op: BinaryOp, rhs: Int) -> Unit {
+    if !is_comparison(op) {
+        return
+    }
+    match p.ast.exprs[lhs].kind {
+        EBinary { op: inner, lhs: first, rhs: middle } if precedence(inner) == precedence(op) => {
+            let first_text = expr_text(p, first)
+            let middle_text = expr_text(p, middle)
+            let last_text = expr_text(p, rhs)
+            let replacement = "${first_text} ${binary_symbol(inner)} ${middle_text} && ${middle_text} ${binary_symbol(op)} ${last_text}"
+            let at = new_span(start_of(p, lhs), p.ast.exprs[rhs].span.end)
+            report_fix(mut p, CHAINED_COMPARISON, "comparisons do not chain; write `${replacement}`", at, at, replacement)
+        }
+        _ => {}
+    }
+}
+
+fn parse_unary(p: mut Parser) -> Result[Int, Unit] {
+    match peek_kind(p) {
+        TkMinus => prefixed(mut p, OpNeg),
+        TkBang => prefixed(mut p, OpNot),
+        TkName("not") if word_not_applies(p) => {
+            let word = peek_span(p)
+            let through_space = new_span(word.start, p.tokens[p.pos + 1].span.start)
+            report_fix(mut p, WORD_OPERATOR, "`not` is not an operator; use `!` (§5)", word, through_space, "!")
+            prefixed(mut p, OpNot)
+        }
+        TkAmp => {
+            skip_reference(mut p)
+            parse_unary(mut p)
+        }
+        TkTilde => fail_at_current(mut p, BITWISE, "there are no bitwise operators; write `bnot(x)` (§9)"),
+        _ => parse_postfix(mut p),
+    }
+}
+
+fn word_not_applies(p: Parser) -> Bool {
+    let word = peek_span(p)
+    let next = p.tokens[min(p.pos + 1, p.tokens.len() - 1)].span
+    match peek_kind_at(p, 1) {
+        TkName(_) => true,
+        TkTypeName(_) => true,
+        TkInt(_) => true,
+        TkFloat(_) => true,
+        TkStr(_) => true,
+        TkBytes(_) => true,
+        TkBang => true,
+        TkKeyword(KwTrue) => true,
+        TkKeyword(KwFalse) => true,
+        TkLParen => next.start > word.end,
+        _ => false,
+    }
+}
+
+fn word_operator(kind: Tok) -> Option[BinaryOp] {
+    match kind {
+        TkName("and") => Some(OpAnd),
+        TkName("or") => Some(OpOr),
+        _ => None,
+    }
+}
+
+fn prefixed(p: mut Parser, op: UnaryOp) -> Result[Int, Unit] {
+    let from = bump(mut p).start
+    let operand = parse_unary(mut p)?
+    let at = span_from(p, from)
+    Ok(add_expr(mut p.ast, EUnary { op: op, operand: operand }, at))
+}
+
+fn is_name_expr(p: Parser, id: Int) -> Bool {
+    match p.ast.exprs[id].kind {
+        EName(_) => true,
+        _ => false,
+    }
+}
+
+fn parse_postfix(p: mut Parser) -> Result[Int, Unit] {
+    let mut expr = parse_primary(mut p)?
+    while true {
+        match peek_kind(p) {
+            TkLParen => expr = parse_call(mut p, expr)?,
+            TkDot => expr = parse_member(mut p, expr)?,
+            TkLBracket => expr = parse_index(mut p, expr)?,
+            TkQuestion => {
+                skip_token(mut p)
+                let at = span_from(p, start_of(p, expr))
+                expr = add_expr(mut p.ast, ETry(expr), at)
+            }
+            TkBang if is_name_expr(p, expr) => expr = rust_macro(mut p, expr)?,
+            _ => return Ok(expr),
+        }
+    }
+    Ok(expr)
+}
+
+fn parse_call(p: mut Parser, callee: Int) -> Result[Int, Unit] {
+    skip_token(mut p)
+    let args = parse_arguments(mut p)?
+    let at = span_from(p, start_of(p, callee))
+    Ok(add_expr(mut p.ast, ECall { callee: callee, args: args }, at))
+}
+
+fn parse_arguments(p: mut Parser) -> Result[List[Int], Unit] {
+    let saved = allow_struct_literals(mut p, true)
+    let parsed = argument_list(mut p)
+    p.struct_literals_allowed = saved
+    parsed
+}
+
+fn argument_list(p: mut Parser) -> Result[List[Int], Unit] {
+    let mut args: List[Int] = []
+    while list_item_follows(mut p, TkRParen) {
+        args = args.push(parse_argument(mut p)?)
+        list_separator(mut p, TkRParen, "`)`")?
+    }
+    skip_token(mut p)
+    Ok(args)
+}
+
+fn parse_argument(p: mut Parser) -> Result[Int, Unit] {
+    mutable_reference_to_mut(mut p, "pass the variable directly: `f(x)`")
+    if !at_keyword(p, KwMut) {
+        return parse_expr(mut p)
+    }
+    let from = bump(mut p).start
+    let target = parse_expr(mut p)?
+    let place = parse_place(mut p, target, false, "only a variable or a field can be passed as `mut`: `mut x` or `mut p.field`")?
+    let at = span_from(p, from)
+    Ok(add_expr(mut p.ast, EMutArg(place), at))
+}
+
+fn is_number(kind: Tok) -> Bool {
+    match kind {
+        TkInt(_) => true,
+        TkFloat(_) => true,
+        _ => false,
+    }
+}
+
+fn parse_member(p: mut Parser, receiver: Int) -> Result[Int, Unit] {
+    skip_token(mut p)
+    if is_number(peek_kind(p)) {
+        return fail_at_current(mut p, SYNTAX, NO_TUPLES)
+    }
+    let member_name = parse_name(mut p, "a field or method name")?
+    let kind = if eat_tok(mut p, TkLParen) {
+        EMethodCall { receiver: receiver, method: member_name, args: parse_arguments(mut p)? }
+    } else {
+        EField { base: receiver, field: member_name }
+    }
+    let at = span_from(p, start_of(p, receiver))
+    Ok(add_expr(mut p.ast, kind, at))
+}
+
+fn parse_index(p: mut Parser, base: Int) -> Result[Int, Unit] {
+    skip_token(mut p)
+    let saved = allow_struct_literals(mut p, true)
+    let parsed = enclosed_index(mut p)
+    p.struct_literals_allowed = saved
+    let index = parsed?
+    let at = span_from(p, start_of(p, base))
+    Ok(add_expr(mut p.ast, EIndex { base: base, index: index }, at))
+}
+
+fn enclosed_index(p: mut Parser) -> Result[Int, Unit] {
+    skip_newlines(mut p)
+    let expr = parse_expr(mut p)?
+    skip_newlines(mut p)
+    expect_tok(mut p, TkRBracket, "`]`")?
+    Ok(expr)
+}
+
+fn literal(p: mut Parser, kind: ExprKind) -> Result[Int, Unit] {
+    let at = bump(mut p)
+    Ok(add_expr(mut p.ast, kind, at))
+}
+
+fn parse_primary(p: mut Parser) -> Result[Int, Unit] {
+    match peek_kind(p) {
+        TkInt(value) => literal(mut p, EInt(value)),
+        TkFloat(value) => literal(mut p, EFloat(value)),
+        TkKeyword(KwTrue) => literal(mut p, EBool(true)),
+        TkKeyword(KwFalse) => literal(mut p, EBool(false)),
+        TkStr(parts) => {
+            let at = bump(mut p)
+            let segments = string_segments(mut p, parts)
+            Ok(add_expr(mut p.ast, EStr(segments), at))
+        }
+        TkBytes(bytes) => literal(mut p, EBytes(bytes)),
+        TkName(_) => name_expr(mut p),
+        TkTypeName(_) => name_expr(mut p),
+        TkLParen => paren_or_unit(mut p),
+        TkLBracket => list_literal(mut p),
+        TkLBrace => parse_block(mut p),
+        TkKeyword(KwIf) => if_expr(mut p),
+        TkKeyword(KwMatch) => match_expr(mut p),
+        TkKeyword(KwFn) => parse_lambda(mut p),
+        TkPipe => fail_at_current(mut p, CLOSURE, "lambdas are written `fn(x) { x + 1 }`"),
+        TkOrOr => fail_at_current(mut p, CLOSURE, "lambdas are written `fn(x) { x + 1 }`"),
+        _ => syntax_error(mut p, "an expression"),
+    }
+}
+
+fn string_segments(p: mut Parser, parts: List[StrPart]) -> List[StrSegment] {
+    let mut segments: List[StrSegment] = []
+    for part in parts {
+        match part {
+            PartText(text) => segments = segments.push(SegText(text)),
+            PartInterp(at) => segments = segments.push(SegExpr(interpolation(mut p, at))),
+        }
+    }
+    segments
+}
+
+fn interpolation(p: mut Parser, at: Span) -> Int {
+    let lexed = lex(source_text(p, at))
+    let offset = at.start
+    for diagnostic in lexed.diagnostics {
+        p.diagnostics = p.diagnostics.push(shift_diagnostic(diagnostic, offset))
+    }
+    let tokens = lexed.tokens.map(fn(token) { Token { kind: shift_interpolations(token.kind, offset), span: shift(token.span, offset) } })
+    let outer_tokens = p.tokens
+    let outer_pos = p.pos
+    p.tokens = tokens
+    p.pos = 0
+    let saved = allow_struct_literals(mut p, true)
+    let parsed = interpolated_expr(mut p)
+    p.struct_literals_allowed = saved
+    p.tokens = outer_tokens
+    p.pos = outer_pos
+    match parsed {
+        Ok(id) => id,
+        Err(_) => add_expr(mut p.ast, EError, at),
+    }
+}
+
+fn interpolated_expr(p: mut Parser) -> Result[Int, Unit] {
+    let expr = parse_expr(mut p)?
+    skip_newlines(mut p)
+    expect_tok(mut p, TkEof, "the end of the interpolation")?
+    Ok(expr)
+}
+
+fn name_expr(p: mut Parser) -> Result[Int, Unit] {
+    if at_qualified_path(p) {
+        drop_path_qualifiers(mut p)
+    }
+    if at_qualified_variant(p) {
+        drop_variant_qualifier(mut p)
+    }
+    let ident = parse_any_name(mut p, "a name")?
+    let is_type_name = match p.tokens[p.pos - 1].kind {
+        TkTypeName(_) => true,
+        _ => false,
+    }
+    if is_type_name && at_tok(p, TkLBrace) {
+        if p.struct_literals_allowed {
+            return struct_literal(mut p, ident)
+        }
+        if looks_like_struct_literal(p) {
+            return struct_literal_in_head(mut p, ident)
+        }
+    }
+    Ok(add_expr(mut p.ast, EName(ident.text), ident.span))
+}
+
+fn looks_like_struct_literal(p: Parser) -> Bool {
+    let name_follows = match peek_kind_at(p, 1) {
+        TkName(_) => true,
+        _ => false,
+    }
+    name_follows && peek_kind_at(p, 2) == TkColon
+}
+
+fn field_inits(p: mut Parser) -> Result[List[FieldInit], Unit] {
+    let mut fields: List[FieldInit] = []
+    while list_item_follows(mut p, TkRBrace) {
+        fields = fields.push(field_init(mut p)?)
+        list_separator(mut p, TkRBrace, "`}`")?
+    }
+    skip_token(mut p)
+    Ok(fields)
+}
+
+fn struct_literal(p: mut Parser, type_name: Ident) -> Result[Int, Unit] {
+    skip_token(mut p)
+    let saved = allow_struct_literals(mut p, true)
+    let parsed = field_inits(mut p)
+    p.struct_literals_allowed = saved
+    let fields = parsed?
+    let at = span_from(p, type_name.span.start)
+    Ok(add_expr(mut p.ast, EStructLit { name: type_name, fields: fields }, at))
+}
+
+fn struct_literal_in_head(p: mut Parser, type_name: Ident) -> Result[Int, Unit] {
+    let id = struct_literal(mut p, type_name)?
+    let at = p.ast.exprs[id].span
+    let replacement = "(${source_text(p, at)})"
+    let message = "a struct literal cannot appear directly before a block (in an `if`, `while`, `for` or `match` head or a contract); wrap it in parentheses"
+    report_fix(mut p, STRUCT_LITERAL_IN_HEAD, message, at, at, replacement)
+    Ok(id)
+}
+
+fn ends_field(kind: Tok) -> Bool {
+    match kind {
+        TkComma => true,
+        TkRBrace => true,
+        TkNewline => true,
+        _ => false,
+    }
+}
+
+fn field_init(p: mut Parser) -> Result[FieldInit, Unit] {
+    let field_name = parse_name(mut p, "a field name")?
+    if eat_tok(mut p, TkColon) {
+        let value = parse_expr(mut p)?
+        return Ok(FieldInit { name: field_name, value: value })
+    }
+    if !ends_field(peek_kind(p)) {
+        return syntax_error(mut p, "`:` and the field value")
+    }
+    let text = field_name.text
+    let at = new_span(field_name.span.end, field_name.span.end)
+    report_fix(mut p, FIELD_SHORTHAND, "field shorthand does not exist; write `${text}: ${text}`", field_name.span, at, ": ${text}")
+    let value = add_expr(mut p.ast, EName(text), field_name.span)
+    Ok(FieldInit { name: field_name, value: value })
+}
+
+fn paren_first(p: mut Parser) -> Result[Int, Unit] {
+    skip_newlines(mut p)
+    let expr = parse_expr(mut p)?
+    skip_newlines(mut p)
+    Ok(expr)
+}
+
+fn paren_or_unit(p: mut Parser) -> Result[Int, Unit] {
+    let from = bump(mut p).start
+    if eat_tok(mut p, TkRParen) {
+        let unit_at = span_from(p, from)
+        return Ok(add_expr(mut p.ast, EUnit, unit_at))
+    }
+    let saved = allow_struct_literals(mut p, true)
+    let parsed = paren_first(mut p)
+    p.struct_literals_allowed = saved
+    let first = parsed?
+    if eat_tok(mut p, TkComma) {
+        let saved_for_rest = allow_struct_literals(mut p, true)
+        let rest = parse_expr_list(mut p, TkRParen, "`)`")
+        p.struct_literals_allowed = saved_for_rest
+        let _ = rest?
+        return no_tuples(mut p, span_from(p, from))
+    }
+    expect_tok(mut p, TkRParen, "`)`")?
+    let at = span_from(p, from)
+    Ok(add_expr(mut p.ast, EParen(first), at))
+}
+
+fn list_literal(p: mut Parser) -> Result[Int, Unit] {
+    let from = bump(mut p).start
+    let saved = allow_struct_literals(mut p, true)
+    let parsed = parse_expr_list(mut p, TkRBracket, "`]`")
+    p.struct_literals_allowed = saved
+    let items = parsed?
+    let at = span_from(p, from)
+    Ok(add_expr(mut p.ast, EList(items), at))
+}
+
+fn continues_else(kind: Tok) -> Bool {
+    kind == TkKeyword(KwElse)
+}
+
+fn if_expr(p: mut Parser) -> Result[Int, Unit] {
+    let from = bump(mut p).start
+    if at_keyword(p, KwLet) {
+        return if_let(mut p, from)
+    }
+    let cond = head_expr(mut p)?
+    let then_block = parse_block(mut p)?
+    skip_newline_before(mut p, continues_else)
+    let else_branch: Option[Int] = if !eat_keyword(mut p, KwElse) {
+        None
+    } else if at_keyword(p, KwIf) {
+        Some(if_expr(mut p)?)
+    } else {
+        Some(parse_block(mut p)?)
+    }
+    let at = span_from(p, from)
+    Ok(add_expr(mut p.ast, EIf { cond: cond, then_block: then_block, else_branch: else_branch }, at))
+}
+
+fn if_let(p: mut Parser, from: Int) -> Result[Int, Unit] {
+    let header = let_header(mut p)?
+    let template = "match ${header.scrutinee_text} { ${header.pattern_text} => { ... }, _ => {} }"
+    report(mut p, IF_LET, "there is no `if let`; write `${template}` (§5)", span_from(p, from))
+    let then_block = parse_block(mut p)?
+    skip_newline_before(mut p, continues_else)
+    let fallback_from = peek_span(p).start
+    let fallback = if eat_keyword(mut p, KwElse) {
+        if at_keyword(p, KwIf) { if_expr(mut p)? } else { parse_block(mut p)? }
+    } else {
+        add_expr(mut p.ast, EUnit, new_span(fallback_from, fallback_from))
+    }
+    let at = span_from(p, from)
+    let wildcard = add_pattern(mut p.ast, PWildcard, new_span(fallback_from, fallback_from))
+    let arms = [
+        MatchArm { pattern: header.pattern, guard: None, body: then_block, span: at },
+        MatchArm { pattern: wildcard, guard: None, body: fallback, span: at },
+    ]
+    Ok(add_expr(mut p.ast, EMatch { scrutinee: header.scrutinee, arms: arms }, at))
+}
+
+fn match_expr(p: mut Parser) -> Result[Int, Unit] {
+    let from = bump(mut p).start
+    let scrutinee = head_expr(mut p)?
+    expect_tok(mut p, TkLBrace, "`{`")?
+    let saved = allow_struct_literals(mut p, true)
+    let parsed = match_arms(mut p)
+    p.struct_literals_allowed = saved
+    let arms = parsed?
+    let at = span_from(p, from)
+    Ok(add_expr(mut p.ast, EMatch { scrutinee: scrutinee, arms: arms }, at))
+}
+
+fn is_block_expr(p: Parser, id: Int) -> Bool {
+    match p.ast.exprs[id].kind {
+        EBlock(_) => true,
+        _ => false,
+    }
+}
+
+fn match_arms(p: mut Parser) -> Result[List[MatchArm], Unit] {
+    let mut arms: List[MatchArm] = []
+    while true {
+        skip_newlines(mut p)
+        if eat_tok(mut p, TkRBrace) {
+            return Ok(arms)
+        }
+        let arm = parse_match_arm(mut p)?
+        let arm_end = arm.span.end
+        let body_is_block = is_block_expr(p, arm.body)
+        arms = arms.push(arm)
+        skip_newlines(mut p)
+        let separated = eat_tok(mut p, TkComma) || at_tok(p, TkRBrace) || body_is_block
+        if !separated {
+            if !starts_pattern(peek_kind(p)) {
+                return syntax_error(mut p, "`,` or `}`")
+            }
+            let at = new_span(arm_end, arm_end)
+            report_fix(mut p, SYNTAX, "expected `,` between match arms", peek_span(p), at, ",")
+        }
+    }
+    Ok(arms)
+}
+
+fn parse_match_arm(p: mut Parser) -> Result[MatchArm, Unit] {
+    let from = peek_span(p).start
+    let arm_pattern = parse_pattern(mut p)?
+    if at_tok(p, TkPipe) {
+        return fail_at_current(mut p, OR_PATTERN, "or-patterns do not exist; write one arm per pattern")
+    }
+    let guard: Option[Int] = if eat_keyword(mut p, KwIf) { Some(parse_expr(mut p)?) } else { None }
+    expect_tok(mut p, TkFatArrow, "`=>`")?
+    let body = arm_body(mut p)?
+    Ok(MatchArm { pattern: arm_pattern, guard: guard, body: body, span: span_from(p, from) })
+}
+
+fn arm_body(p: mut Parser) -> Result[Int, Unit] {
+    let stmt = parse_stmt(mut p)?
+    match stmt.kind {
+        SExpr(id) => Ok(id),
+        _ => Ok(add_expr(mut p.ast, EBlock(Block { stmts: [stmt], tail: None }), stmt.span)),
+    }
+}
+
+fn parse_lambda(p: mut Parser) -> Result[Int, Unit] {
+    let from = bump(mut p).start
+    expect_tok(mut p, TkLParen, "`(` and the lambda parameters")?
+    let mut params: List[LambdaParam] = []
+    while list_item_follows(mut p, TkRParen) {
+        params = params.push(lambda_param(mut p)?)
+        list_separator(mut p, TkRParen, "`)`")?
+    }
+    skip_token(mut p)
+    let ret: Option[Int] = if eat_tok(mut p, TkArrow) { Some(parse_type(mut p)?) } else { None }
+    let body = parse_block(mut p)?
+    let at = span_from(p, from)
+    Ok(add_expr(mut p.ast, ELambda(Lambda { params: params, ret: ret, body: body }), at))
+}
+
+fn lambda_param(p: mut Parser) -> Result[LambdaParam, Unit] {
+    let param_name = parse_name(mut p, "a parameter name")?
+    let ty: Option[Int] = if eat_tok(mut p, TkColon) { Some(parse_type(mut p)?) } else { None }
+    Ok(LambdaParam { name: param_name, ty: ty })
+}
+
+fn finish_pattern(p: mut Parser, kind: PatternKind, from: Int) -> Result[Int, Unit] {
+    let at = span_from(p, from)
+    Ok(add_pattern(mut p.ast, kind, at))
+}
+
+fn parse_pattern(p: mut Parser) -> Result[Int, Unit] {
+    if at_qualified_path(p) {
+        drop_path_qualifiers(mut p)
+    }
+    if at_qualified_variant(p) {
+        drop_variant_qualifier(mut p)
+    }
+    let from = peek_span(p).start
+    match peek_kind(p) {
+        TkName(text) => {
+            skip_token(mut p)
+            let kind = if text == "_" { PWildcard } else { PBinding(text) }
+            finish_pattern(mut p, kind, from)
+        }
+        TkTypeName(_) => constructor_pattern(mut p),
+        TkLBracket => list_pattern(mut p),
+        TkLParen => tuple_pattern(mut p),
+        TkMinus => {
+            skip_token(mut p)
+            let kind = negative_number_pattern(mut p)?
+            finish_pattern(mut p, kind, from)
+        }
+        TkInt(value) => {
+            skip_token(mut p)
+            finish_pattern(mut p, PInt(value), from)
+        }
+        TkFloat(value) => {
+            skip_token(mut p)
+            finish_pattern(mut p, PFloat(value), from)
+        }
+        TkKeyword(KwTrue) => {
+            skip_token(mut p)
+            finish_pattern(mut p, PBool(true), from)
+        }
+        TkKeyword(KwFalse) => {
+            skip_token(mut p)
+            finish_pattern(mut p, PBool(false), from)
+        }
+        TkStr(parts) => {
+            let at = bump(mut p)
+            let text = plain_text(mut p, parts, at, "string patterns cannot contain interpolation")?
+            finish_pattern(mut p, PStr(text), from)
+        }
+        TkBytes(bytes) => {
+            skip_token(mut p)
+            finish_pattern(mut p, PBytes(bytes), from)
+        }
+        _ => syntax_error(mut p, "a pattern"),
+    }
+}
+
+fn negative_number_pattern(p: mut Parser) -> Result[PatternKind, Unit] {
+    match peek_kind(p) {
+        TkInt(value) => {
+            skip_token(mut p)
+            Ok(PInt(-value))
+        }
+        TkFloat(value) => {
+            skip_token(mut p)
+            Ok(PFloat(-value))
+        }
+        _ => syntax_error(mut p, "a number after `-`"),
+    }
+}
+
+fn constructor_pattern(p: mut Parser) -> Result[Int, Unit] {
+    let ctor_name = parse_type_name(mut p, "a variant name")?
+    let from = ctor_name.span.start
+    let kind = if eat_tok(mut p, TkLParen) {
+        PVariant { name: ctor_name, args: parse_pattern_list(mut p, TkRParen, "`)`")? }
+    } else if eat_tok(mut p, TkLBrace) {
+        record_pattern(mut p, ctor_name)?
+    } else {
+        PVariant { name: ctor_name, args: [] }
+    }
+    finish_pattern(mut p, kind, from)
+}
+
+fn record_pattern(p: mut Parser, ctor_name: Ident) -> Result[PatternKind, Unit] {
+    let mut fields: List[FieldPattern] = []
+    while true {
+        skip_newlines(mut p)
+        if eat_tok(mut p, TkRBrace) {
+            return Ok(PRecord { name: ctor_name, fields: fields, has_rest: false })
+        }
+        if eat_tok(mut p, TkDotDot) {
+            skip_newlines(mut p)
+            expect_tok(mut p, TkRBrace, "`}` (`..` must come last)")?
+            return Ok(PRecord { name: ctor_name, fields: fields, has_rest: true })
+        }
+        let field_name = parse_name(mut p, "a field name")?
+        let field_pattern: Option[Int] = if eat_tok(mut p, TkColon) { Some(parse_pattern(mut p)?) } else { None }
+        fields = fields.push(FieldPattern { name: field_name, pattern: field_pattern })
+        skip_newlines(mut p)
+        if !eat_tok(mut p, TkComma) && !at_tok(p, TkRBrace) {
+            return syntax_error(mut p, "`,` or `}`")
+        }
+    }
+    Ok(PRecord { name: ctor_name, fields: fields, has_rest: false })
+}
+
+fn list_pattern(p: mut Parser) -> Result[Int, Unit] {
+    let from = bump(mut p).start
+    let mut items: List[Int] = []
+    let mut rest: Option[ListRest] = None
+    let mut open = true
+    while open {
+        skip_newlines(mut p)
+        if eat_tok(mut p, TkRBracket) {
+            open = false
+        } else if at_tok(p, TkDotDot) {
+            rest = Some(list_rest(mut p))
+            skip_newlines(mut p)
+            expect_tok(mut p, TkRBracket, "`]` (`..rest` must come last)")?
+            open = false
+        } else {
+            items = items.push(parse_pattern(mut p)?)
+            skip_newlines(mut p)
+            if !eat_tok(mut p, TkComma) && !at_tok(p, TkRBracket) {
+                return syntax_error(mut p, "`,` or `]`")
+            }
+        }
+    }
+    finish_pattern(mut p, PList { items: items, rest: rest }, from)
+}
+
+fn tuple_pattern(p: mut Parser) -> Result[Int, Unit] {
+    let from = bump(mut p).start
+    let _ = parse_pattern_list(mut p, TkRParen, "`)`")?
+    no_tuples(mut p, span_from(p, from))
+}
+
+fn list_rest(p: mut Parser) -> ListRest {
+    let from = bump(mut p).start
+    let binding: Option[Ident] = match peek_kind(p) {
+        TkName(text) => Some(Ident { text: text, span: peek_span(p) }),
+        _ => None,
+    }
+    if binding.is_some() {
+        skip_token(mut p)
+    }
+    ListRest { binding: binding, span: span_from(p, from) }
+}
+
+fn rust_range(p: mut Parser, start_expr: Int) -> Result[Int, Unit] {
+    skip_token(mut p)
+    let end_expr = parse_binary(mut p, 1)?
+    let at = new_span(start_of(p, start_expr), p.ast.exprs[end_expr].span.end)
+    let replacement = "range(${expr_text(p, start_expr)}, ${expr_text(p, end_expr)})"
+    report_fix(mut p, RANGE, "range expressions do not exist; write `${replacement}` (end-exclusive)", at, at, replacement)
+    let callee = add_expr(mut p.ast, EName("range"), new_span(at.start, at.start))
+    Ok(add_expr(mut p.ast, ECall { callee: callee, args: [start_expr, end_expr] }, at))
+}
+
+fn at_assert_macro(p: Parser) -> Bool {
+    let bang = p.tokens[min(p.pos + 1, p.tokens.len() - 1)].span
+    peek_kind_at(p, 1) == TkBang && bang.start == peek_span(p).end && peek_kind_at(p, 2) == TkLParen
+}
+
+fn rust_assert_macro(p: mut Parser) -> Result[StmtKind, Unit] {
+    let from = bump(mut p).start
+    let macro_span = new_span(from, bump(mut p).end)
+    skip_token(mut p)
+    let args = parse_arguments(mut p)?
+    let call_span = span_from(p, from)
+    let message = "`assert!` does not exist; write `assert condition`"
+    if args.len() != 1 {
+        report(mut p, MACRO, message, macro_span)
+        return Err(())
+    }
+    let condition = args[0]
+    report_fix(mut p, MACRO, message, macro_span, call_span, "assert ${expr_text(p, condition)}")
+    Ok(SAssert(condition))
+}
+
+fn expr_name(p: Parser, id: Int) -> Str {
+    match p.ast.exprs[id].kind {
+        EName(text) => text,
+        _ => unreachable("rust_macro is only called on a name"),
+    }
+}
+
+fn call_args(p: Parser, id: Int) -> List[Int] {
+    match p.ast.exprs[id].kind {
+        ECall { args, .. } => args,
+        _ => unreachable("a call always produces a call expression"),
+    }
+}
+
+fn rust_macro(p: mut Parser, callee: Int) -> Result[Int, Unit] {
+    let macro_name = expr_name(p, callee)
+    let bang = bump(mut p)
+    let macro_span = new_span(start_of(p, callee), bang.end)
+    if macro_name == "vec" && at_tok(p, TkLBracket) {
+        report_fix(mut p, MACRO, "`vec!` does not exist; write a list literal `[a, b]`", macro_span, macro_span, "")
+        return list_literal(mut p)
+    }
+    if !at_tok(p, TkLParen) {
+        report(mut p, MACRO, "`${macro_name}!` does not exist: there are no macros", macro_span)
+        return Err(())
+    }
+    let call = parse_call(mut p, callee)?
+    let suggestion = macro_replacement(p, macro_name, macro_span, p.ast.exprs[call].span, call_args(p, call))
+    let message = "`${macro_name}!` does not exist: ${suggestion.advice}"
+    p.diagnostics = p.diagnostics.push(Diagnostic { code: MACRO, message: message, span: macro_span, fix: suggestion.fix })
+    Ok(call)
+}
+
+fn advice_only(advice: Str) -> MacroAdvice {
+    MacroAdvice { advice: advice, fix: None }
+}
+
+fn advice_with_fix(advice: Str, at: Span, replacement: Str) -> MacroAdvice {
+    MacroAdvice { advice: advice, fix: Some(Fix { span: at, replacement: replacement }) }
+}
+
+fn is_print_macro(text: Str) -> Bool {
+    text == "println" || text == "print" || text == "eprintln"
+}
+
+fn is_abort_macro(text: Str) -> Bool {
+    text == "panic" || text == "todo" || text == "unimplemented" || text == "unreachable"
+}
+
+fn macro_replacement(p: Parser, macro_name: Str, macro_span: Span, call_span: Span, args: List[Int]) -> MacroAdvice {
+    let single = args.len() == 1
+    if is_print_macro(macro_name) && single {
+        return advice_with_fix("call `print(s)` from `std.io`", macro_span, "print")
+    }
+    if is_print_macro(macro_name) {
+        return advice_only("build the text with interpolation and call `print(s)` from `std.io`: `print(\"total: {x}\")`")
+    }
+    if is_abort_macro(macro_name) && single {
+        return advice_with_fix("call `unreachable(reason)`", macro_span, "unreachable")
+    }
+    if is_abort_macro(macro_name) {
+        return advice_only("call `unreachable(\"reason\")`")
+    }
+    if macro_name == "assert_eq" && args.len() == 2 {
+        return advice_with_fix("write `assert a == b`", call_span, "assert ${operand_text(p, args[0])} == ${operand_text(p, args[1])}")
+    }
+    if macro_name == "assert_ne" && args.len() == 2 {
+        return advice_with_fix("write `assert a != b`", call_span, "assert ${operand_text(p, args[0])} != ${operand_text(p, args[1])}")
+    }
+    if macro_name == "format" {
+        return advice_only("use string interpolation: `\"total: \${x}\"`")
+    }
+    advice_only("there are no macros; call a function instead")
+}
+
+fn operand_text(p: Parser, id: Int) -> Str {
+    let text = expr_text(p, id)
+    match p.ast.exprs[id].kind {
+        EBinary { op, .. } if precedence(op) <= EQUALITY_PRECEDENCE => "(${text})",
+        _ => text,
+    }
+}
+
+fn binary_op(kind: Tok) -> Option[BinaryOp] {
+    match kind {
+        TkOrOr => Some(OpOr),
+        TkAndAnd => Some(OpAnd),
+        TkEq => Some(OpEq),
+        TkNotEq => Some(OpNotEq),
+        TkLt => Some(OpLt),
+        TkLtEq => Some(OpLtEq),
+        TkGt => Some(OpGt),
+        TkGtEq => Some(OpGtEq),
+        TkPlus => Some(OpAdd),
+        TkMinus => Some(OpSub),
+        TkStar => Some(OpMul),
+        TkSlash => Some(OpDiv),
+        TkPercent => Some(OpRem),
+        _ => None,
+    }
+}
+
+fn assign_op(kind: Tok) -> Option[AssignOp] {
+    match kind {
+        TkAssign => Some(AssignSet),
+        TkPlusAssign => Some(AssignAdd),
+        TkMinusAssign => Some(AssignSub),
+        TkStarAssign => Some(AssignMul),
+        TkSlashAssign => Some(AssignDiv),
+        TkPercentAssign => Some(AssignRem),
+        _ => None,
+    }
+}
+
+fn continues_signature(kind: Tok) -> Bool {
+    match kind {
+        TkLBrace => true,
+        TkKeyword(KwUses) => true,
+        TkKeyword(KwRequires) => true,
+        TkKeyword(KwEnsures) => true,
+        _ => false,
+    }
+}
+
+fn starts_item(kind: Tok) -> Bool {
+    match kind {
+        TkKeyword(KwPub) => true,
+        TkKeyword(KwFn) => true,
+        TkKeyword(KwStruct) => true,
+        TkKeyword(KwEnum) => true,
+        TkKeyword(KwConst) => true,
+        TkKeyword(KwImport) => true,
+        TkName("impl") => true,
+        TkName("use") => true,
+        TkName("test") => true,
+        _ => false,
+    }
+}
+
+fn starts_pattern(kind: Tok) -> Bool {
+    match kind {
+        TkName(_) => true,
+        TkTypeName(_) => true,
+        TkInt(_) => true,
+        TkFloat(_) => true,
+        TkStr(_) => true,
+        TkBytes(_) => true,
+        TkMinus => true,
+        TkLBracket => true,
+        TkLParen => true,
+        TkKeyword(KwTrue) => true,
+        TkKeyword(KwFalse) => true,
+        _ => false,
+    }
+}
+
+fn opens_delimiter(kind: Tok) -> Bool {
+    match kind {
+        TkLParen => true,
+        TkLBracket => true,
+        TkLBrace => true,
+        _ => false,
+    }
+}
+
+fn closes_delimiter(kind: Tok) -> Bool {
+    match kind {
+        TkRParen => true,
+        TkRBracket => true,
+        TkRBrace => true,
+        _ => false,
+    }
+}
+
+fn is_value_name(text: Str) -> Bool {
+    if byte_len(text) == 0 {
+        return false
+    }
+    let first = byte_at(text, 0)
+    (first >= 97 && first <= 122) || first == 95
+}
+
+fn rust_type_equivalent(text: Str) -> Option[Str] {
+    match text {
+        "i8" => Some("Int"),
+        "i16" => Some("Int"),
+        "i32" => Some("Int"),
+        "i64" => Some("Int"),
+        "i128" => Some("Int"),
+        "isize" => Some("Int"),
+        "u8" => Some("Int"),
+        "u16" => Some("Int"),
+        "u32" => Some("Int"),
+        "u64" => Some("Int"),
+        "u128" => Some("Int"),
+        "usize" => Some("Int"),
+        "f32" => Some("Float"),
+        "f64" => Some("Float"),
+        "bool" => Some("Bool"),
+        "str" => Some("Str"),
+        "char" => Some("Str"),
+        "String" => Some("Str"),
+        "Vec" => Some("List"),
+        "VecDeque" => Some("List"),
+        "HashMap" => Some("Map"),
+        "BTreeMap" => Some("Map"),
+        _ => None,
+    }
+}
+
+fn shift(at: Span, offset: Int) -> Span {
+    new_span(at.start + offset, at.end + offset)
+}
+
+fn shift_part(part: StrPart, offset: Int) -> StrPart {
+    match part {
+        PartInterp(at) => PartInterp(shift(at, offset)),
+        _ => part,
+    }
+}
+
+fn shift_interpolations(kind: Tok, offset: Int) -> Tok {
+    match kind {
+        TkStr(parts) => TkStr(parts.map(fn(part) { shift_part(part, offset) })),
+        _ => kind,
+    }
+}
+
+fn shift_diagnostic(diagnostic: Diagnostic, offset: Int) -> Diagnostic {
+    let shifted_fix = match diagnostic.fix {
+        Some(fix) => Some(Fix { span: shift(fix.span, offset), replacement: fix.replacement }),
+        None => None,
+    }
+    Diagnostic { code: diagnostic.code, message: diagnostic.message, span: shift(diagnostic.span, offset), fix: shifted_fix }
+}
+
+fn codes(source: Str) -> List[Str] {
+    parse(source).diagnostics.map(fn(diagnostic) { diagnostic.code })
+}
+
+test "a clean module parses without diagnostics" {
+    let parsed = parse("module m\n\nfn add(a: Int, b: Int) -> Int {\n    a + b\n}\n")
+    assert parsed.diagnostics.len() == 0
+    assert parsed.tree.items.len() == 1
+}
+
+test "rust habits report their codes" {
+    assert codes("module m\nfn f() {\n    let x = 0..3\n}\n") == ["E0107", "E0111"]
+    assert codes("module m\nfn f(x: Vec<i32>) -> Unit {\n}\n") == ["E0102"]
+    assert codes("module m\nfn f() -> Unit {\n    println!(\"hi\")\n}\n") == ["E0106"]
+}
+
+test "bitwise operators point to the functions" {
+    for body in ["a & 1", "a | 1", "a ^ 1", "~a", "a << 1", "a >> 1", "f(a ^ 1)"] {
+        assert codes("module m\nfn f(a: Int) -> Int {\n    ${body}\n}\n") == ["E0114"]
+    }
+}
+
+test "interpolations are parsed in place" {
+    let parsed = parse("module m\nfn f(x: Int) -> Str {\n    \"a \${x + 1} b\"\n}\n")
+    assert parsed.diagnostics.len() == 0
+}

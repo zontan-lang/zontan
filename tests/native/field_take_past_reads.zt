@@ -1,0 +1,271 @@
+module field_take_past_reads
+
+import std.io (print)
+
+struct Table {
+    ids: Map[Str, Int],
+    names: List[Str],
+    counts: List[Int],
+    label: Str,
+    pad0: Int,
+    pad1: Int,
+    pad2: Int,
+    pad3: Int,
+    pad4: Int,
+    pad5: Int,
+}
+
+struct Reloc {
+    at: Int,
+    target: Int,
+}
+
+struct Asm {
+    code: List[Int],
+    relocs: List[Reloc],
+    p0: Int,
+    p1: Int,
+    p2: Int,
+    p3: Int,
+    p4: Int,
+    p5: Int,
+    p6: Int,
+    ids: Map[Str, Int],
+}
+
+struct Gen {
+    asm: Asm,
+    names: List[Str],
+    q0: Int,
+    q1: Int,
+    q2: Int,
+    q3: Int,
+    q4: Int,
+    q5: Int,
+    q6: Int,
+    q7: Int,
+}
+
+struct Block {
+    pad: Int,
+    insts: List[Int],
+}
+
+struct Body {
+    name: Str,
+    cur: Int,
+    blocks: List[Block],
+}
+
+struct Acc {
+    errors: Int,
+    times: List[Int],
+}
+
+struct Stats {
+    total: Int,
+    stats: Map[Str, Acc],
+}
+
+fn new_table(shared: List[Int]) -> Table {
+    Table { ids: empty_map(), names: [], counts: shared, label: "t", pad0: 0, pad1: 0, pad2: 0, pad3: 0, pad4: 0, pad5: 0 }
+}
+
+fn intern(t: mut Table, text: Str) -> Int {
+    match t.ids.get(text) {
+        Some(id) => return id,
+        None => {}
+    }
+    t.names = t.names.push(text)
+    t.ids = t.ids.insert(text, t.names.len() - 1)
+    t.names.len() - 1
+}
+
+fn count(t: mut Table, extra: Int) -> Unit {
+    t.counts = t.counts.push(t.counts.len() + t.names.len() + extra)
+}
+
+fn relabel(t: mut Table) -> Unit {
+    t.label = t.label + "${t.names.len()}:${t.label.len()}"
+}
+
+fn table(g: mut Gen, targets: List[Int]) -> Int {
+    let base = g.asm.code.len()
+    for index in range(0, targets.len()) {
+        g.asm.relocs = g.asm.relocs.push(Reloc { at: base + 8 * index + g.asm.code.len(), target: targets[index] })
+    }
+    base
+}
+
+fn grow(g: mut Gen, word: Int) -> Unit {
+    g.asm.code = g.asm.code.push(word + g.asm.relocs.len())
+    g.names = g.names.push("w${g.asm.code.len()}")
+}
+
+fn index_word(g: mut Gen, key: Str) -> Unit {
+    g.asm.ids = g.asm.ids.insert(key, g.asm.code.len())
+}
+
+fn index_unless_seen(g: mut Gen, key: Str) -> Bool {
+    let seen = g.asm.ids.has_key(key)
+    if seen {
+        g.names = g.names.push(key)
+        return false
+    }
+    g.asm.ids = g.asm.ids.insert(key, g.asm.code.len() + g.names.len())
+    true
+}
+
+fn note_word(names: List[Str], asm: mut Asm, depth: Int) -> Unit {
+    if depth > 0 {
+        note_word(names, mut asm, depth - 1)
+    }
+    asm.code = asm.code.push(names.len())
+    asm.relocs = asm.relocs.push(Reloc { at: asm.code.len(), target: depth })
+}
+
+fn emit_beside(g: mut Gen, depth: Int) -> Unit {
+    note_word(g.names, mut g.asm, depth)
+}
+
+fn add_inst(f: mut Body, at: Int, x: Int) -> Unit {
+    f.blocks[at].insts = f.blocks[at].insts.push(x)
+}
+
+fn add_current(f: mut Body, x: Int) -> Unit {
+    f.blocks[f.cur].insts = f.blocks[f.cur].insts.push(x)
+    f.cur = (f.cur + 1) % f.blocks.len()
+}
+
+fn add_time(st: mut Stats, key: Str, millis: Int) -> Unit {
+    let err = if millis % 7 == 0 { 1 } else { 0 }
+    let acc = match st.stats.get(key) {
+        Some(a) => Acc { errors: a.errors + err, times: a.times.push(millis) },
+        None => Acc { errors: err, times: [millis] },
+    }
+    st.stats[key] = acc
+    st.total += 1
+}
+
+fn show_body(f: Body) -> Str {
+    "${f.cur} ${f.blocks.map(fn(block) { block.insts })}"
+}
+
+fn show_stats(st: Stats) -> Str {
+    let keys = st.stats.keys().sort_by(fn(a, b) { a < b })
+    let rows = keys.map(fn(key) { match st.stats.get(key) { Some(acc) => "${key}:${acc.errors}:${acc.times}", None => key } })
+    "${st.total} ${rows}"
+}
+
+fn show_ids(g: Gen) -> Str {
+    let keys = g.asm.ids.keys().sort_by(fn(a, b) { a < b })
+    let pairs = keys.map(fn(key) { "${key}=${g.asm.ids.get(key).unwrap_or(-1)}" })
+    "${pairs} ${g.names}"
+}
+
+fn show_table(t: Table) -> Str {
+    "${t.ids.len()} ${t.names} ${t.counts} ${t.label}"
+}
+
+fn show_gen(g: Gen) -> Str {
+    let pairs = g.asm.relocs.map(fn(reloc) { "${reloc.at}>${reloc.target}" })
+    "${g.asm.code} ${pairs} ${g.names}"
+}
+
+fn main() -> Result[Unit, Str] uses io {
+    let shared = [7, 8]
+    let mut t = new_table(shared)
+    let words = ["a", "b", "a", "c", "b", "d"]
+    let mut ids: List[Int] = []
+    let mut snapshot = t
+    for at in range(0, words.len()) {
+        if at == 3 {
+            snapshot = t
+        }
+        ids = ids.push(intern(mut t, words[at]))
+        count(mut t, at)
+    }
+    relabel(mut t)
+    print("${ids}")
+    print(show_table(t))
+    print(show_table(snapshot))
+    print("${shared}")
+    let mut aliased = new_table(shared)
+    aliased.names = ["x"]
+    let before = aliased
+    count(mut aliased, 1)
+    count(mut aliased, 2)
+    print(show_table(aliased))
+    print(show_table(before))
+    let asm = Asm { code: [1, 2], relocs: [], p0: 0, p1: 0, p2: 0, p3: 0, p4: 0, p5: 0, p6: 0, ids: empty_map() }
+    let mut g = Gen { asm: asm, names: [], q0: 0, q1: 0, q2: 0, q3: 0, q4: 0, q5: 0, q6: 0, q7: 0 }
+    let start = g
+    let at = table(mut g, [5, 6, 7])
+    let middle = g
+    grow(mut g, 40)
+    grow(mut g, 50)
+    let again = table(mut g, [9])
+    print("${at} ${again}")
+    print(show_gen(start))
+    print(show_gen(middle))
+    print(show_gen(g))
+    let unindexed = g
+    index_word(mut g, "x")
+    let one = g
+    index_word(mut g, "y")
+    index_word(mut g, "x")
+    let fresh = index_unless_seen(mut g, "z")
+    let repeat = index_unless_seen(mut g, "y")
+    print("${fresh} ${repeat}")
+    print(show_ids(unindexed))
+    print(show_ids(one))
+    print(show_ids(g))
+    let before_emit = g
+    emit_beside(mut g, 1)
+    print(show_gen(before_emit))
+    print(show_gen(g))
+    let mut wide = Gen { asm: Asm { code: [], relocs: [], p0: 0, p1: 0, p2: 0, p3: 0, p4: 0, p5: 0, p6: 0, ids: empty_map() }, names: ["n"], q0: 0, q1: 0, q2: 0, q3: 0, q4: 0, q5: 0, q6: 0, q7: 0 }
+    for i in range(0, 3000) {
+        emit_beside(mut wide, i % 2)
+    }
+    print("${wide.asm.code.len()} ${wide.asm.relocs.len()} ${wide.asm.relocs[4499].at}")
+    let mut many = new_table([])
+    let mut total = 0
+    for i in range(0, 3000) {
+        total += intern(mut many, "k${i % 2500}")
+    }
+    print("${total} ${many.names.len()} ${many.ids.len()}")
+    let mut body = Body { name: "f", cur: 0, blocks: [Block { pad: 0, insts: [] }, Block { pad: 1, insts: [9] }, Block { pad: 2, insts: [] }] }
+    add_inst(mut body, 1, 4)
+    let before_body = body
+    for i in range(0, 5) {
+        add_inst(mut body, i % 2, i)
+        add_current(mut body, 10 + i)
+    }
+    print(show_body(before_body))
+    print(show_body(body))
+    let mut big = Body { name: "g", cur: 0, blocks: [Block { pad: 0, insts: [] }, Block { pad: 1, insts: [] }] }
+    for i in range(0, 3000) {
+        add_inst(mut big, i % 2, i)
+        add_current(mut big, i)
+    }
+    print("${big.blocks[0].insts.len()} ${big.blocks[1].insts.len()} ${big.blocks[1].insts[1499]}")
+    let mut st = Stats { total: 0, stats: empty_map() }
+    add_time(mut st, "a", 7)
+    let before_stats = st
+    for i in range(0, 6) {
+        add_time(mut st, if i % 2 == 0 { "a" } else { "b" }, i)
+    }
+    print(show_stats(before_stats))
+    print(show_stats(st))
+    let mut busy = Stats { total: 0, stats: empty_map() }
+    for i in range(0, 3000) {
+        add_time(mut busy, "k${i % 10}", i)
+    }
+    let mut sum = 0
+    for entry in busy.stats {
+        sum += entry.value.errors + entry.value.times.len()
+    }
+    print("${busy.total} ${sum}")
+    Ok(())
+}

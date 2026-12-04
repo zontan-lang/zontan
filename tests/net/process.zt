@@ -1,0 +1,233 @@
+module process
+
+import std.io (print)
+import std.fs (write_file, write_executable, make_dir, list_dir, create, write, close, FsError)
+import std.net (listen, close_listener, NetError)
+import std.time (monotonic_nanos)
+import std.task (spawn, wait)
+import std.process (run, command, Command, Output)
+
+fn shown(out: Output) -> Str {
+    "status ${out.status} stdout ${out.stdout.len()} ${show(out.stdout)} stderr ${show(out.stderr)} timed_out ${out.timed_out}"
+}
+
+fn show(text: Str) -> Str {
+    if text.len() > 40 { "\"${text.slice(0, 20)}...\"" } else { "\"${text}\"" }
+}
+
+fn report(label: Str, result: Result[Output, Str], tmp: Str) -> Unit uses io {
+    match result {
+        Ok(out) => print("${label}: ${shown(out)}"),
+        Err(message) => print("${label}: Err ${message.replace(tmp, "<tmp>")}"),
+    }
+}
+
+fn fs_text(error: FsError) -> Str {
+    "${error}"
+}
+
+fn net_text(error: NetError) -> Str {
+    "${error}"
+}
+
+fn bytes_of(text: Str) -> List[Int] {
+    range(0, byte_len(text)).map(fn(i) { byte_at(text, i) })
+}
+
+fn scratch_dir() -> Result[Str, Str] uses process {
+    let made = run("mktemp", ["-d"])?
+    if made.status != 0 {
+        return Err("mktemp failed: ${made.stderr}")
+    }
+    Ok(made.stdout.trim())
+}
+
+fn in_dir(program: Str, args: List[Str], dir: Str) -> Command {
+    let mut cmd = command(program, args)
+    cmd.dir = dir
+    cmd
+}
+
+fn with_input(program: Str, args: List[Str], input: Str) -> Command {
+    let mut cmd = command(program, args)
+    cmd.stdin = input
+    cmd
+}
+
+fn with_timeout(program: Str, args: List[Str], millis: Int) -> Command {
+    let mut cmd = command(program, args)
+    cmd.timeout_millis = millis
+    cmd
+}
+
+fn with_env(program: Str, args: List[Str], env: List[Str]) -> Command {
+    let mut cmd = command(program, args)
+    cmd.env = env
+    cmd
+}
+
+fn capture(tmp: Str) -> Unit uses io, process {
+    report("capture", run("sh", ["-c", "printf out; printf err >&2"]), tmp)
+    report("empty", run("true", []), tmp)
+    match run("sh", ["-c", "head -c 5000000 /dev/zero | tr '\\0' a"]) {
+        Ok(out) => print("big: ${byte_len(out.stdout)} all a ${out.stdout.replace("a", "") == ""}"),
+        Err(message) => print("big: Err ${message}"),
+    }
+}
+
+fn statuses(tmp: Str) -> Unit uses io, process {
+    report("true", run("true", []), tmp)
+    report("false", run("false", []), tmp)
+    report("exit 7", run("sh", ["-c", "exit 7"]), tmp)
+    report("kill -9", run("sh", ["-c", "kill -9 $$"]), tmp)
+}
+
+fn not_started(tmp: Str) -> Result[Unit, Str] uses io, fs, process {
+    write_file("${tmp}/plain.txt", "text\n").map_err(fs_text)?
+    write_executable("${tmp}/noshebang", bytes_of("echo hi\n")).map_err(fs_text)?
+    write_executable("${tmp}/local_tool", bytes_of("#!/bin/sh\necho local\n")).map_err(fs_text)?
+    make_dir("${tmp}/sub").map_err(fs_text)?
+    let nul = match to_text(b"a\x00b") {
+        Some(text) => text,
+        None => "",
+    }
+    report("missing", run("zontan-missing-program", []), tmp)
+    report("space", run("ls -la", []), tmp)
+    report("space and slash", run("/bin/ls -la", []), tmp)
+    report("only here", run(in_dir("local_tool", [], tmp)), tmp)
+    report("./missing", run(in_dir("./missing", [], tmp)), tmp)
+    report("not executable", run(in_dir("./plain.txt", [], tmp)), tmp)
+    report("no #!", run(in_dir("./noshebang", [], tmp)), tmp)
+    report("directory", run(in_dir("./sub", [], tmp)), tmp)
+    report("empty name", run("", []), tmp)
+    report("nul arg", run("echo", ["ok", nul]), tmp)
+    report("nul env", run(with_env("echo", [], [nul])), tmp)
+    report("nul dir", run(in_dir("echo", [], nul)), tmp)
+    report("nul program", run(nul, []), tmp)
+    report("bad env", run(with_env("echo", [], ["LC_ALL"])), tmp)
+    report("bad env =", run(with_env("echo", [], ["=x"])), tmp)
+    report("negative timeout", run(with_timeout("echo", [], -1)), tmp)
+    report("dir missing", run(in_dir("echo", [], "/zontan-missing-dir")), tmp)
+    report("dir is a file", run(in_dir("echo", [], "${tmp}/plain.txt")), tmp)
+    Ok(())
+}
+
+fn directories(tmp: Str) -> Result[Unit, Str] uses io, fs, process {
+    write_executable("${tmp}/hello.sh", bytes_of("#!/bin/sh\necho hello from $0\n")).map_err(fs_text)?
+    let last = tmp.split("/")[tmp.split("/").len() - 1]
+    let here = run(in_dir("pwd", [], tmp))?
+    print("pwd in tmp: ${here.stdout.trim().ends_with(last)}")
+    report("./hello.sh", run(in_dir("./hello.sh", [], tmp)), tmp)
+    Ok(())
+}
+
+fn environment(tmp: Str) -> Unit uses io, process {
+    report("two entries", run(with_env("sh", ["-c", "echo \"$ZT_A|$ZT_B\""], ["ZT_A=1", "ZT_B=x=y"])), tmp)
+    report("override", run(with_env("sh", ["-c", "echo $HOME"], ["HOME=/override"])), tmp)
+    report("later wins", run(with_env("sh", ["-c", "echo $ZT_A"], ["ZT_A=1", "ZT_A=2"])), tmp)
+    report("no PATH", run(with_env("sh", ["-c", "true"], ["PATH=/nonexistent"])), tmp)
+}
+
+fn standard_input(tmp: Str) -> Unit uses io, process {
+    let megabyte = range(0, 20_000).map(fn(i) { "line ${i % 10} of the input text 0123456789abcdef0123456789\n" }).join("").slice(0, 1_000_000)
+    match run(with_input("cat", [], megabyte)) {
+        Ok(out) => print("cat 1 MB: ${byte_len(out.stdout)} same ${out.stdout == megabyte}"),
+        Err(message) => print("cat: Err ${message}"),
+    }
+    report("sort", run(with_input("sort", [], "pear\napple\nfig\n")), tmp)
+    report("true ignores input", run(with_input("true", [], megabyte)), tmp)
+    report("head -c 5", run(with_input("head", ["-c", "5"], megabyte)), tmp)
+    match run(with_input("sh", ["-c", "cat; head -c 300000 /dev/zero | tr '\\0' e >&2"], megabyte)) {
+        Ok(out) => print("both full: ${out.status} ${byte_len(out.stdout)} ${byte_len(out.stderr)}"),
+        Err(message) => print("both full: Err ${message}"),
+    }
+    report("invalid UTF-8", run("sh", ["-c", "printf 'a\\377b'"]), tmp)
+}
+
+fn timeouts(tmp: Str) -> Unit uses io, time, process {
+    let t0 = monotonic_nanos()
+    report("sleep 5 / 200 ms", run(with_timeout("sleep", ["5"], 200)), tmp)
+    print("  under 3 s: ${monotonic_nanos() - t0 < 3_000_000_000}")
+    report("partial", run(with_timeout("sh", ["-c", "printf partial; sleep 5"], 300)), tmp)
+    let t1 = monotonic_nanos()
+    match run(with_timeout("sh", ["-c", "sleep 5 & echo started"], 500)) {
+        Ok(out) => print("background: ${show(out.stdout)} timed_out ${out.timed_out} under 3 s ${monotonic_nanos() - t1 < 3_000_000_000}"),
+        Err(message) => print("background: Err ${message}"),
+    }
+    report("fast with timeout", run(with_timeout("true", [], 5_000)), tmp)
+}
+
+fn inherited() -> Result[Str, Str] uses process {
+    let probe = "fd=3; while [ $fd -le 20 ]; do (: >&$fd) 2>/dev/null && echo $fd; fd=$((fd + 1)); done; true"
+    Ok(run("sh", ["-c", probe])?.stdout)
+}
+
+fn descriptors(tmp: Str) -> Result[Unit, Str] uses io, fs, net, process {
+    let baseline = inherited()?
+    let file = create("${tmp}/open.txt").map_err(fs_text)?
+    let listener = listen("127.0.0.1", 0).map_err(net_text)?
+    print("child sees no new descriptors: ${inherited()? == baseline}")
+    let before = list_dir("/dev/fd").map_err(fs_text)?.len()
+    for _ in range(0, 50) {
+        let out = run("true", [])?
+    }
+    let after = list_dir("/dev/fd").map_err(fs_text)?.len()
+    print("descriptors kept: ${before == after}")
+    close_listener(listener)
+    close(file).map_err(fs_text)
+}
+
+fn flushed(tmp: Str) -> Result[Unit, Str] uses io, fs, process {
+    let path = "${tmp}/flush.txt"
+    let file = create(path).map_err(fs_text)?
+    write(file, "written before run\n").map_err(fs_text)?
+    report("flush", run("cat", [path]), tmp)
+    close(file).map_err(fs_text)
+}
+
+fn in_task(tmp: Str) -> Unit uses io, task, process {
+    let task = spawn(fn() { run("sh", ["-c", "echo from a task"]) })
+    match wait(task) {
+        Ok(result) => report("task", result, tmp),
+        Err(reason) => print("task: failed ${reason}"),
+    }
+}
+
+fn large_starts(tmp: Str) -> Unit uses io, process {
+    let many = range(0, 20000).map(fn(i) { "argument-${i}" })
+    report("20000 args", run("sh", ["-c", "echo $# $1 \${20000}", "sh"] + many), tmp)
+    let long_value = range(0, 100000).map(fn(_) { "x" }).join("")
+    report("100 KB env", run(with_env("sh", ["-c", "echo \${#BIG}"], ["BIG=${long_value}"])), tmp)
+}
+
+fn live_heap(tmp: Str) -> Result[Unit, Str] uses io, process {
+    let heap = range(0, 160000).map(fn(i) { "record-${i}-................................................................................" })
+    let mut started = 0
+    for _ in range(0, 5) {
+        let out = run("sh", ["-c", "echo alive"])?
+        if out.stdout == "alive\n" {
+            started += 1
+        }
+    }
+    let intact = heap.len() == 160000 && heap[159999] == "record-159999-................................................................................"
+    print("with a 20 MB heap: ${started} started, heap intact ${intact}")
+    Ok(())
+}
+
+fn main() -> Result[Unit, Str] uses io, fs, net, time, task, process {
+    let tmp = scratch_dir()?
+    capture(tmp)
+    statuses(tmp)
+    not_started(tmp)?
+    directories(tmp)?
+    environment(tmp)
+    standard_input(tmp)
+    timeouts(tmp)
+    descriptors(tmp)?
+    flushed(tmp)?
+    in_task(tmp)
+    large_starts(tmp)
+    live_heap(tmp)?
+    report("cleanup", run("rm", ["-rf", tmp]), tmp)
+    Ok(())
+}

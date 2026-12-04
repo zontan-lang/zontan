@@ -1,0 +1,2843 @@
+module regex
+
+import std.native (raw_byte_at, scan_byte, fail)
+import std.unicode (code_point_at, from_code_point)
+
+pub struct Regex {
+    pattern: Str,
+    code: List[Int],
+    sets: List[Int],
+    group_count: Int,
+    names: List[Str],
+    required: Str,
+    anchored: Bool,
+    literal: Bool,
+    prefix: Str,
+    classes: List[Int],
+    first: List[Int],
+    forward: Dfa,
+    reverse: Dfa,
+}
+
+struct Dfa {
+    table: List[Int],
+    starts: List[Int],
+    stride: Int,
+}
+
+pub struct Match {
+    text: Str,
+    byte_start: Int,
+    byte_end: Int,
+    groups: List[Str],
+    named: Map[Str, Str],
+}
+
+enum Node {
+    Empty,
+    Literal(Int),
+    Chars(List[Int]),
+    ByteRun(List[Int]),
+    ByteSet(List[Int]),
+    Sequence(List[Node]),
+    Choice(List[Node]),
+    Repeat { node: Node, min: Int, max: Int, greedy: Bool, at: Int },
+    Capture { node: Node, index: Int },
+    Assertion(Int),
+}
+
+enum Piece {
+    Text(Str),
+    Group(Int),
+}
+
+struct Parser {
+    pattern: Str,
+    at: Int,
+    end: Int,
+    flags: Int,
+    group_count: Int,
+    names: List[Str],
+    depth: Int,
+    kind: Int,
+    first_code: Int,
+}
+
+struct Parsed {
+    node: Node,
+    group_count: Int,
+    names: List[Str],
+}
+
+struct Bounds {
+    min: Int,
+    max: Int,
+}
+
+struct Counted {
+    min: Int,
+    max: Int,
+    end: Int,
+}
+
+struct Digits {
+    value: Int,
+    end: Int,
+}
+
+struct Builder {
+    code: List[Int],
+    sets: List[Int],
+}
+
+struct Literals {
+    exact: Bool,
+    text: Str,
+    required: Str,
+}
+
+struct Subsets {
+    code: List[Int],
+    sets: List[Int],
+    columns: List[Int],
+    stride: Int,
+    longest: Bool,
+    needs: Int,
+    marks_starts: Bool,
+    marks: List[Int],
+    stamp: Int,
+    stack: List[Int],
+    ids: Map[Str, Int],
+    lists: List[List[Int]],
+    contexts: List[Int],
+    injects: List[Bool],
+    table: List[Int],
+    steps: Int,
+    over: Bool,
+}
+
+struct Closure {
+    pcs: List[Int],
+    matched: Bool,
+}
+
+struct Vm {
+    code: List[Int],
+    first: List[Int],
+    slots: Int,
+    pcs: List[Int],
+    caps: List[Int],
+    count: List[Int],
+    marks: List[Int],
+    stack: List[Int],
+    work: List[Int],
+    best: List[Int],
+    matched: Bool,
+    stamp: Int,
+}
+
+const FOLD: Int = 1
+const MULTILINE: Int = 2
+const DOT_NEWLINE: Int = 4
+const UNGREEDY: Int = 8
+
+const START_TEXT: Int = 1
+const END_TEXT: Int = 2
+const START_LINE: Int = 3
+const END_LINE: Int = 4
+const WORD_BOUNDARY: Int = 5
+const NOT_WORD_BOUNDARY: Int = 6
+
+const OTHER_ATOM: Int = 0
+const LITERAL_ATOM: Int = 1
+const DOLLAR_ATOM: Int = 2
+
+const CTX_OTHER: Int = 0
+const CTX_START: Int = 1
+const CTX_NEWLINE: Int = 2
+const CTX_WORD: Int = 3
+const CONTEXTS: Int = 4
+
+const NEEDS_START: Int = 1
+const NEEDS_LINE: Int = 2
+const NEEDS_WORD: Int = 4
+
+const MATCH_BEFORE: Int = 1
+const TO_START: Int = 2
+const DEAD: Int = 0
+const DFA_STATES: Int = 4096
+const DFA_ENTRIES: Int = 262144
+const DFA_STEPS: Int = 2000000
+
+const MAX_COUNT: Int = 1000
+const MAX_NESTING: Int = 1000
+const MAX_PROGRAM: Int = 50000
+const UNBOUNDED: Int = -1
+const LAST_CODE_POINT: Int = 0x10FFFF
+
+const OP_BYTE: Int = 1
+const OP_SET: Int = 2
+const OP_SPLIT: Int = 3
+const OP_JUMP: Int = 4
+const OP_SAVE: Int = 5
+const OP_ASSERT: Int = 6
+const OP_MATCH: Int = 7
+const OP_FAIL: Int = 8
+const WIDTH: Int = 3
+const SET_WORDS: Int = 4
+const FIRST_WORDS: Int = 5
+
+const BACKSLASH: Int = 0x5C
+const DOLLAR: Int = 0x24
+const NEWLINE: Int = 0x0A
+
+const BACKREFERENCE_HINT: Str = "backreferences need backtracking, which std.regex never does (linear time); capture the group and compare in code"
+const LOOKAROUND_HINT: Str = "not supported (linear time); match more and check the group in code, or use a second regex"
+const POSSESSIVE_HINT: Str = "not supported; a plain repetition never backtracks here anyway"
+const UNICODE_CLASS_HINT: Str = "Unicode classes need tables std does not carry; write code point ranges, `[\\x{0400}-\\x{04FF}]`"
+const FOLD_HINT: Str = "case-insensitive matching covers ASCII letters only; write both cases (`[éÉ]`) or end the flag before it (`(?i:abc)é`)"
+const GROUP_HINT: Str = "the groups are `(re)`, `(?:re)`, `(?P<name>re)`, `(?<name>re)`, `(?flags)` and `(?flags:re)` with the flags `i`, `m`, `s` and `U`"
+const DOLLAR_HINT: Str = "`$` matches only at the end of the text (or of a line under `m`), so this never matches; a literal dollar sign is `\\$`, written `\"\\\\$\"` in a Zontan string"
+const DUPLICATE_HINT: Str = "each group needs a name of its own (Go accepts a repeated name); name them apart, as `y1` and `y2`, and read the one that took part"
+const POSIX_HINT: Str = "the classes are `alnum`, `alpha`, `ascii`, `blank`, `cntrl`, `digit`, `graph`, `lower`, `print`, `punct`, `space`, `upper`, `word` and `xdigit`"
+
+pub fn regex(pattern: Str) -> Regex {
+    match compile_regex(pattern) {
+        Ok(re) => re,
+        Err(reason) => fail("regex `${pattern}`: ${reason}"),
+    }
+}
+
+pub fn compile_regex(pattern: Str) -> Result[Regex, Str] {
+    let parsed = parse(pattern)?
+    let size = program_size(parsed.node)? + 3
+    if size > MAX_PROGRAM {
+        return too_large(0)
+    }
+    let mut b = Builder { code: [], sets: [] }
+    let opened = emit(mut b, OP_SAVE, 0, 0)
+    compile(mut b, parsed.node)
+    let closed = emit(mut b, OP_SAVE, 1, 0)
+    let finished = emit(mut b, OP_MATCH, 0, 0)
+    let found = literals(parsed.node)
+    let literal = found.required != "" && is_plain_literal(parsed.node)
+    let anchored = starts_at_text_start(parsed.node)
+    let prefix = if anchored { "" } else { literal_prefix(parsed.node) }
+    let classes = byte_classes(b.code, b.sets)
+    let forward = if literal { no_dfa() } else { subset_dfa(b.code, b.sets, classes, false, !anchored, prefix != "") }
+    let reverse = if forward.stride == 0 || anchored { no_dfa() } else { reverse_dfa(parsed.node, classes) }
+    Ok(Regex {
+        pattern: pattern,
+        code: b.code,
+        sets: b.sets,
+        group_count: parsed.group_count,
+        names: parsed.names,
+        required: found.required,
+        anchored: anchored,
+        literal: literal,
+        prefix: prefix,
+        classes: classes,
+        first: first_bytes(b.code, b.sets),
+        forward: forward,
+        reverse: reverse,
+    })
+}
+
+fn reverse_dfa(node: Node, classes: List[Int]) -> Dfa {
+    let mut back = Builder { code: [], sets: [] }
+    compile(mut back, reversed(node))
+    let finished = emit(mut back, OP_MATCH, 0, 0)
+    subset_dfa(back.code, back.sets, classes, true, false, false)
+}
+
+pub fn is_match(re: Regex, text: Str) -> Bool {
+    if !may_match(re, text) {
+        return false
+    }
+    if re.literal {
+        return true
+    }
+    if has_dfa(re) {
+        return forward_end(re, text, 0, true) >= 0
+    }
+    let mut vm = new_vm(re, 2)
+    pike(mut vm, text, 0, true, re.anchored, byte_len(text), false).is_some()
+}
+
+pub fn find_first(re: Regex, text: Str) -> Option[Match] {
+    if !may_match(re, text) {
+        return None
+    }
+    let mut vm = new_vm(re, slot_count(re))
+    let caps = search(re, mut vm, text, 0)?
+    Some(match_of(re, text, caps))
+}
+
+pub fn find_all(re: Regex, text: Str) -> List[Match] {
+    all_spans(re, text).map(fn(caps) { match_of(re, text, caps) })
+}
+
+pub fn replace_first(re: Regex, text: Str, template: Str) -> Str {
+    if !may_match(re, text) {
+        return text
+    }
+    let mut vm = new_vm(re, slot_count(re))
+    match search(re, mut vm, text, 0) {
+        Some(caps) => replaced(text, [caps], template_pieces(re, template)),
+        None => text,
+    }
+}
+
+pub fn replace_all(re: Regex, text: Str, template: Str) -> Str {
+    let spans = all_spans(re, text)
+    if spans.len() == 0 {
+        return text
+    }
+    replaced(text, spans, template_pieces(re, template))
+}
+
+pub fn replace_all_with(re: Regex, text: Str, replacement: fn(Match) -> Str) -> Str {
+    let spans = all_spans(re, text)
+    if spans.len() == 0 {
+        return text
+    }
+    let mut out: List[Str] = []
+    let mut last = 0
+    for caps in spans {
+        out = out.push(byte_slice(text, last, caps[0]))
+        out = out.push(replacement(match_of(re, text, caps)))
+        last = caps[1]
+    }
+    out = out.push(byte_slice(text, last, byte_len(text)))
+    out.join("")
+}
+
+pub fn split_text(re: Regex, text: Str) -> List[Str] {
+    let n = byte_len(text)
+    if n == 0 {
+        return [""]
+    }
+    let mut pieces: List[Str] = []
+    let mut last = 0
+    let mut last_start = 0
+    for caps in all_spans(re, text) {
+        last_start = caps[0]
+        if caps[1] > 0 {
+            pieces = pieces.push(byte_slice(text, last, caps[0]))
+        }
+        last = caps[1]
+    }
+    if last_start == n {
+        return pieces
+    }
+    pieces.push(byte_slice(text, last, n))
+}
+
+pub fn escape_regex(text: Str) -> Str {
+    text.chars().map(fn(c) { if "\\.+*?()|[]{}^$".contains(c) { "\\" + c } else { c } }).join("")
+}
+
+fn may_match(re: Regex, text: Str) -> Bool {
+    re.required == "" || text.contains(re.required)
+}
+
+fn slot_count(re: Regex) -> Int {
+    2 * (re.group_count + 1)
+}
+
+fn match_of(re: Regex, text: Str, caps: List[Int]) -> Match {
+    let mut groups: List[Str] = []
+    for group in range(0, re.group_count + 1) {
+        groups = groups.push(group_text(text, caps, group))
+    }
+    let mut named: Map[Str, Str] = empty_map()
+    for group in range(1, re.group_count + 1) {
+        if re.names[group] != "" {
+            named[re.names[group]] = groups[group]
+        }
+    }
+    Match { text: groups[0], byte_start: caps[0], byte_end: caps[1], groups: groups, named: named }
+}
+
+fn group_text(text: Str, caps: List[Int], group: Int) -> Str {
+    let start = caps[2 * group]
+    let end = caps[2 * group + 1]
+    if start < 0 || end < 0 {
+        return ""
+    }
+    byte_slice(text, start, end)
+}
+
+fn all_spans(re: Regex, text: Str) -> List[List[Int]] {
+    let mut found: List[List[Int]] = []
+    if !may_match(re, text) {
+        return found
+    }
+    let n = byte_len(text)
+    let mut vm = new_vm(re, slot_count(re))
+    let mut pos = 0
+    let mut previous_end = -1
+    while pos <= n {
+        let caps = match search(re, mut vm, text, pos) {
+            Some(spans) => spans,
+            None => break,
+        }
+        let start = caps[0]
+        let end = caps[1]
+        if end > start || start != previous_end {
+            found = found.push(caps)
+            previous_end = end
+        }
+        pos = if end > start { end } else { end + width_at(text, end, n) }
+    }
+    found
+}
+
+fn width_at(text: Str, at: Int, n: Int) -> Int {
+    if at >= n {
+        return 1
+    }
+    char_width(raw_byte_at(text, at))
+}
+
+fn replaced(text: Str, spans: List[List[Int]], pieces: List[Piece]) -> Str {
+    let mut out: List[Str] = []
+    let mut last = 0
+    for caps in spans {
+        out = out.push(byte_slice(text, last, caps[0]))
+        for piece in pieces {
+            match piece {
+                Text(t) => out = out.push(t),
+                Group(group) => out = out.push(group_text(text, caps, group)),
+            }
+        }
+        last = caps[1]
+    }
+    out = out.push(byte_slice(text, last, byte_len(text)))
+    out.join("")
+}
+
+fn template_pieces(re: Regex, template: Str) -> List[Piece] {
+    let n = byte_len(template)
+    let mut pieces: List[Piece] = []
+    let mut literal_start = 0
+    let mut i = 0
+    while i < n {
+        if raw_byte_at(template, i) != DOLLAR {
+            i += 1
+            continue
+        }
+        let next = if i + 1 < n { raw_byte_at(template, i + 1) } else { -1 }
+        if next == DOLLAR {
+            pieces = pieces.push(Text(byte_slice(template, literal_start, i + 1)))
+            i += 2
+            literal_start = i
+            continue
+        }
+        let reference = if is_digit_byte(next) { numbered_reference(re, template, i + 1, n) } else if next == 0x3C { named_reference(re, template, i + 2, n) } else { Counted { min: -1, max: 0, end: 0 } }
+        if reference.min < 0 {
+            i += 1
+            continue
+        }
+        if i > literal_start {
+            pieces = pieces.push(Text(byte_slice(template, literal_start, i)))
+        }
+        pieces = pieces.push(Group(reference.min))
+        i = reference.end
+        literal_start = i
+    }
+    if n > literal_start {
+        pieces = pieces.push(Text(byte_slice(template, literal_start, n)))
+    }
+    pieces
+}
+
+fn numbered_reference(re: Regex, template: Str, from: Int, n: Int) -> Counted {
+    let mut found = Counted { min: -1, max: 0, end: 0 }
+    let mut value = 0
+    let mut i = from
+    while i < n && is_digit_byte(raw_byte_at(template, i)) && value <= re.group_count {
+        value = value * 10 + raw_byte_at(template, i) - 0x30
+        i += 1
+        if value <= re.group_count {
+            found = Counted { min: value, max: 0, end: i }
+        }
+    }
+    found
+}
+
+fn named_reference(re: Regex, template: Str, from: Int, n: Int) -> Counted {
+    let missing = Counted { min: -1, max: 0, end: 0 }
+    let mut i = from
+    while i < n && raw_byte_at(template, i) != 0x3E {
+        i += 1
+    }
+    if i >= n || i == from {
+        return missing
+    }
+    let name = byte_slice(template, from, i)
+    match to_int(name) {
+        Some(number) => {
+            if number >= 0 && number <= re.group_count && is_digit_byte(raw_byte_at(name, 0)) {
+                return Counted { min: number, max: 0, end: i + 1 }
+            }
+            return missing
+        }
+        None => {}
+    }
+    for group in range(1, re.group_count + 1) {
+        if re.names[group] == name {
+            return Counted { min: group, max: 0, end: i + 1 }
+        }
+    }
+    missing
+}
+
+fn problem[T](text: Str, at: Int) -> Result[T, Str] {
+    Err("${text} at byte ${at}")
+}
+
+fn problem_with_hint[T](text: Str, at: Int, hint: Str) -> Result[T, Str] {
+    Err("${text} at byte ${at}; ${hint}")
+}
+
+fn too_large[T](at: Int) -> Result[T, Str] {
+    problem("pattern too large (over ${MAX_PROGRAM} instructions once counted repetitions are expanded)", at)
+}
+
+fn parse(pattern: Str) -> Result[Parsed, Str] {
+    let mut p = Parser { pattern: pattern, at: 0, end: byte_len(pattern), flags: 0, group_count: 0, names: [""], depth: 0, kind: OTHER_ATOM, first_code: -1 }
+    let node = parse_choice(mut p)?
+    if p.at < p.end {
+        return problem("unexpected `)`", p.at)
+    }
+    Ok(Parsed { node: node, group_count: p.group_count, names: p.names })
+}
+
+fn peek(p: Parser) -> Int {
+    if p.at < p.end { raw_byte_at(p.pattern, p.at) } else { -1 }
+}
+
+fn peek_at(p: Parser, offset: Int) -> Int {
+    let i = p.at + offset
+    if i < p.end { raw_byte_at(p.pattern, i) } else { -1 }
+}
+
+fn char_width(lead: Int) -> Int {
+    if lead < 0x80 { 1 } else if lead < 0xE0 { 2 } else if lead < 0xF0 { 3 } else { 4 }
+}
+
+fn next_code_point(p: mut Parser) -> Int {
+    let code = code_point_at(p.pattern, p.at)
+    p.at += char_width(raw_byte_at(p.pattern, p.at))
+    code
+}
+
+fn shown(code: Int) -> Str {
+    from_code_point(code).unwrap_or("?")
+}
+
+fn text_between(p: Parser, start: Int, end: Int) -> Str {
+    let mut stop = min(end, p.end)
+    while stop < p.end && band(raw_byte_at(p.pattern, stop), 0xC0) == 0x80 {
+        stop += 1
+    }
+    byte_slice(p.pattern, start, stop)
+}
+
+fn is_digit_byte(c: Int) -> Bool {
+    c >= 0x30 && c <= 0x39
+}
+
+fn is_ascii_letter(c: Int) -> Bool {
+    (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+}
+
+fn is_word_byte(c: Int) -> Bool {
+    is_ascii_letter(c) || is_digit_byte(c) || c == 0x5F
+}
+
+fn parse_choice(p: mut Parser) -> Result[Node, Str] {
+    let mut branches = [parse_sequence(mut p)?]
+    while peek(p) == 0x7C {
+        p.at += 1
+        branches = branches.push(parse_sequence(mut p)?)
+    }
+    if branches.len() == 1 {
+        return Ok(branches[0])
+    }
+    Ok(Choice(branches))
+}
+
+fn parse_sequence(p: mut Parser) -> Result[Node, Str] {
+    let mut items: List[Node] = []
+    let mut dollar_at = -1
+    while p.at < p.end {
+        let c = peek(p)
+        if c == 0x7C || c == 0x29 {
+            break
+        }
+        let start = p.at
+        let atoms = parse_atom(mut p)?
+        if atoms.len() == 0 {
+            if items.len() > 0 {
+                let before_repeat = p.at
+                let repeated = parse_repeats(mut p, items[items.len() - 1])?
+                if p.at > before_repeat {
+                    items[items.len() - 1] = repeated
+                    dollar_at = -1
+                }
+            }
+            continue
+        }
+        let kind = p.kind
+        let first_code = p.first_code
+        for atom in atoms.take(atoms.len() - 1) {
+            items = items.push(atom)
+        }
+        let before_repeat = p.at
+        let last = parse_repeats(mut p, atoms[atoms.len() - 1])?
+        let repeated = p.at > before_repeat
+        if dollar_at >= 0 && kind == LITERAL_ATOM && first_code != NEWLINE && (atoms.len() > 1 || !repeated) {
+            return problem_with_hint("`$` before the literal `${shown(first_code)}`", dollar_at, DOLLAR_HINT)
+        }
+        dollar_at = if kind == DOLLAR_ATOM && !repeated { start } else { -1 }
+        items = items.push(last)
+    }
+    if items.len() == 1 {
+        return Ok(items[0])
+    }
+    if items.len() == 0 {
+        return Ok(Empty)
+    }
+    Ok(Sequence(items))
+}
+
+fn parse_atom(p: mut Parser) -> Result[List[Node], Str] {
+    let start = p.at
+    let c = peek(p)
+    p.kind = OTHER_ATOM
+    if c == 0x28 {
+        let nodes = parse_group(mut p)?
+        p.kind = OTHER_ATOM
+        return Ok(nodes)
+    }
+    if c == 0x5B {
+        return Ok([parse_class(mut p)?])
+    }
+    if c == 0x2E {
+        p.at += 1
+        return Ok([Chars(dot(p.flags))])
+    }
+    if c == 0x5E {
+        p.at += 1
+        return Ok([Assertion(if band(p.flags, MULTILINE) != 0 { START_LINE } else { START_TEXT })])
+    }
+    if c == DOLLAR {
+        p.at += 1
+        p.kind = DOLLAR_ATOM
+        return Ok([Assertion(if band(p.flags, MULTILINE) != 0 { END_LINE } else { END_TEXT })])
+    }
+    if c == BACKSLASH {
+        return parse_escape(mut p)
+    }
+    if c == 0x2A || c == 0x2B || c == 0x3F {
+        return problem("missing argument to repetition operator `${text_between(p, start, start + 1)}`", start)
+    }
+    if c == 0x7B {
+        match counted(p) {
+            Some(found) => return problem("missing argument to repetition operator `${text_between(p, start, found.end)}`", start),
+            None => {}
+        }
+    }
+    let code = next_code_point(mut p)
+    p.kind = LITERAL_ATOM
+    p.first_code = code
+    Ok([literal(p, code, start)?])
+}
+
+fn literal(p: Parser, code: Int, at: Int) -> Result[Node, Str] {
+    if band(p.flags, FOLD) == 0 {
+        return Ok(Literal(code))
+    }
+    if code >= 0x80 {
+        return problem_with_hint("non-ASCII character `${shown(code)}` under `(?i)`", at, FOLD_HINT)
+    }
+    if is_ascii_letter(code) {
+        return Ok(Chars(folded([code, code])))
+    }
+    Ok(Literal(code))
+}
+
+fn dot(flags: Int) -> List[Int] {
+    if band(flags, DOT_NEWLINE) != 0 {
+        return [0, LAST_CODE_POINT]
+    }
+    [0, NEWLINE - 1, NEWLINE + 1, LAST_CODE_POINT]
+}
+
+fn parse_repeats(p: mut Parser, atom: Node) -> Result[Node, Str] {
+    let op_at = p.at
+    let bounds = match repeat_bounds(mut p)? {
+        Some(found) => found,
+        None => return Ok(atom),
+    }
+    let mut greedy = true
+    let mut lazy = false
+    if peek(p) == 0x3F {
+        p.at += 1
+        lazy = true
+        greedy = false
+    }
+    if band(p.flags, UNGREEDY) != 0 {
+        greedy = !greedy
+    }
+    if !lazy && peek(p) == 0x2B {
+        return problem_with_hint("possessive repetition `${text_between(p, op_at, p.at + 1)}`", op_at, POSSESSIVE_HINT)
+    }
+    match repeat_bounds(mut p)? {
+        Some(_) => return problem("nested repetition operator `${text_between(p, op_at, p.at)}`", op_at),
+        None => {}
+    }
+    Ok(Repeat { node: atom, min: bounds.min, max: bounds.max, greedy: greedy, at: op_at })
+}
+
+fn repeat_bounds(p: mut Parser) -> Result[Option[Bounds], Str] {
+    let at = p.at
+    let c = peek(p)
+    if c == 0x2A {
+        p.at += 1
+        return Ok(Some(Bounds { min: 0, max: UNBOUNDED }))
+    }
+    if c == 0x2B {
+        p.at += 1
+        return Ok(Some(Bounds { min: 1, max: UNBOUNDED }))
+    }
+    if c == 0x3F {
+        p.at += 1
+        return Ok(Some(Bounds { min: 0, max: 1 }))
+    }
+    if c != 0x7B {
+        return Ok(None)
+    }
+    let found = match counted(p) {
+        Some(count) => count,
+        None => return Ok(None),
+    }
+    p.at = found.end
+    let written = text_between(p, at, found.end)
+    if found.min > MAX_COUNT || found.max > MAX_COUNT {
+        return problem("repeat count above ${MAX_COUNT} in `${written}`", at)
+    }
+    if found.max != UNBOUNDED && found.max < found.min {
+        return problem("invalid repeat count `${written}`: the minimum is above the maximum", at)
+    }
+    Ok(Some(Bounds { min: found.min, max: found.max }))
+}
+
+fn counted(p: Parser) -> Option[Counted] {
+    let low = digits(p.pattern, p.at + 1, p.end)
+    if low.end == p.at + 1 || low.end >= p.end {
+        return None
+    }
+    let c = raw_byte_at(p.pattern, low.end)
+    if c == 0x7D {
+        return Some(Counted { min: low.value, max: low.value, end: low.end + 1 })
+    }
+    if c != 0x2C {
+        return None
+    }
+    let after_comma = low.end + 1
+    if after_comma < p.end && raw_byte_at(p.pattern, after_comma) == 0x7D {
+        return Some(Counted { min: low.value, max: UNBOUNDED, end: after_comma + 1 })
+    }
+    let high = digits(p.pattern, after_comma, p.end)
+    if high.end == after_comma || high.end >= p.end || raw_byte_at(p.pattern, high.end) != 0x7D {
+        return None
+    }
+    Some(Counted { min: low.value, max: high.value, end: high.end + 1 })
+}
+
+fn digits(text: Str, from: Int, end: Int) -> Digits {
+    let mut value = 0
+    let mut i = from
+    while i < end && is_digit_byte(raw_byte_at(text, i)) {
+        value = min(value * 10 + raw_byte_at(text, i) - 0x30, MAX_COUNT + 1)
+        i += 1
+    }
+    Digits { value: value, end: i }
+}
+
+fn parse_group(p: mut Parser) -> Result[List[Node], Str] {
+    let open = p.at
+    p.at += 1
+    if peek(p) != 0x3F {
+        return capture_group(mut p, open, "")
+    }
+    let next = peek_at(p, 1)
+    if next == 0x3A {
+        p.at += 2
+        return Ok([group_body(mut p, open, p.flags)?])
+    }
+    if next == 0x3D || next == 0x21 {
+        return problem_with_hint("lookaround `${text_between(p, open, open + 3)}`", open, LOOKAROUND_HINT)
+    }
+    if next == 0x3E {
+        return problem_with_hint("atomic group `(?>`", open, POSSESSIVE_HINT)
+    }
+    if next == 0x3C {
+        let third = peek_at(p, 2)
+        if third == 0x3D || third == 0x21 {
+            return problem_with_hint("lookaround `${text_between(p, open, open + 4)}`", open, LOOKAROUND_HINT)
+        }
+        p.at += 2
+        let name = group_name(mut p, open)?
+        return capture_group(mut p, open, name)
+    }
+    if next == 0x50 {
+        let third = peek_at(p, 2)
+        if third == 0x3C {
+            p.at += 3
+            let name = group_name(mut p, open)?
+            return capture_group(mut p, open, name)
+        }
+        if third == 0x3D {
+            return problem_with_hint("backreference `(?P=`", open, BACKREFERENCE_HINT)
+        }
+        return problem_with_hint("invalid group `${text_between(p, open, open + 3)}`", open, GROUP_HINT)
+    }
+    flag_group(mut p, open)
+}
+
+fn group_name(p: mut Parser, open: Int) -> Result[Str, Str] {
+    let start = p.at
+    while p.at < p.end && is_word_byte(peek(p)) {
+        p.at += 1
+    }
+    if p.at >= p.end {
+        return problem("missing `>` after the group name", open)
+    }
+    if peek(p) != 0x3E {
+        let bad = code_point_at(p.pattern, p.at)
+        return problem("invalid character `${shown(bad)}` in a group name (letters, digits and `_`)", p.at)
+    }
+    if p.at == start {
+        return problem("missing group name", open)
+    }
+    let name = text_between(p, start, p.at)
+    p.at += 1
+    if p.names.contains(name) {
+        return problem_with_hint("duplicate group name `${name}`", open, DUPLICATE_HINT)
+    }
+    Ok(name)
+}
+
+fn capture_group(p: mut Parser, open: Int, name: Str) -> Result[List[Node], Str] {
+    p.group_count += 1
+    let index = p.group_count
+    p.names = p.names.push(name)
+    let inner = group_body(mut p, open, p.flags)?
+    Ok([Capture { node: inner, index: index }])
+}
+
+fn group_body(p: mut Parser, open: Int, inside: Int) -> Result[Node, Str] {
+    p.depth += 1
+    if p.depth > MAX_NESTING {
+        return problem("nesting deeper than ${MAX_NESTING}", open)
+    }
+    let outer = p.flags
+    p.flags = inside
+    let inner = parse_choice(mut p)?
+    if peek(p) != 0x29 {
+        return problem("missing `)` for the `(`", open)
+    }
+    p.at += 1
+    p.flags = outer
+    p.depth -= 1
+    Ok(inner)
+}
+
+fn flag_bit(c: Int) -> Int {
+    if c == 0x69 {
+        FOLD
+    } else if c == 0x6D {
+        MULTILINE
+    } else if c == 0x73 {
+        DOT_NEWLINE
+    } else if c == 0x55 {
+        UNGREEDY
+    } else {
+        0
+    }
+}
+
+fn flag_group(p: mut Parser, open: Int) -> Result[List[Node], Str] {
+    let mut i = p.at + 1
+    let mut flags = p.flags
+    let mut clearing = false
+    let mut letters = 0
+    let mut letters_after_dash = 0
+    while i < p.end {
+        let c = raw_byte_at(p.pattern, i)
+        if c == 0x29 || c == 0x3A {
+            if letters == 0 || (clearing && letters_after_dash == 0) {
+                return problem_with_hint("invalid group `${text_between(p, open, i + 1)}`", open, GROUP_HINT)
+            }
+            p.at = i + 1
+            if c == 0x29 {
+                p.flags = flags
+                return Ok([])
+            }
+            return Ok([group_body(mut p, open, flags)?])
+        }
+        if c == 0x2D && !clearing {
+            clearing = true
+        } else {
+            let bit = flag_bit(c)
+            if bit == 0 {
+                return problem_with_hint("invalid group `${text_between(p, open, i + char_width(c))}`", open, GROUP_HINT)
+            }
+            flags = if clearing { band(flags, bnot(bit)) } else { bor(flags, bit) }
+            letters += 1
+            if clearing {
+                letters_after_dash += 1
+            }
+        }
+        i += 1
+    }
+    problem("missing `)` for the `(`", open)
+}
+
+fn parse_escape(p: mut Parser) -> Result[List[Node], Str] {
+    let start = p.at
+    let c = peek_at(p, 1)
+    let assertion = if c == 0x62 { WORD_BOUNDARY } else if c == 0x42 { NOT_WORD_BOUNDARY } else if c == 0x41 { START_TEXT } else if c == 0x7A { END_TEXT } else { 0 }
+    if assertion != 0 {
+        p.at += 2
+        return Ok([Assertion(assertion)])
+    }
+    if c == 0x51 {
+        return quoted(mut p)
+    }
+    if is_class_escape(c) {
+        p.at += 2
+        return Ok([Chars(class_escape(c))])
+    }
+    let code = escaped_code_point(mut p)?
+    p.kind = LITERAL_ATOM
+    p.first_code = code
+    Ok([literal(p, code, start)?])
+}
+
+fn quoted(p: mut Parser) -> Result[List[Node], Str] {
+    p.at += 2
+    let mut nodes: List[Node] = []
+    while p.at < p.end {
+        if peek(p) == BACKSLASH && peek_at(p, 1) == 0x45 {
+            p.at += 2
+            break
+        }
+        let at = p.at
+        let code = next_code_point(mut p)
+        if nodes.len() == 0 {
+            p.first_code = code
+        }
+        nodes = nodes.push(literal(p, code, at)?)
+    }
+    p.kind = if nodes.len() > 0 { LITERAL_ATOM } else { OTHER_ATOM }
+    Ok(nodes)
+}
+
+fn simple_escape(c: Int) -> Int {
+    if c == 0x61 {
+        7
+    } else if c == 0x66 {
+        12
+    } else if c == 0x74 {
+        9
+    } else if c == 0x6E {
+        10
+    } else if c == 0x72 {
+        13
+    } else if c == 0x76 {
+        11
+    } else {
+        -1
+    }
+}
+
+fn escaped_code_point(p: mut Parser) -> Result[Int, Str] {
+    let start = p.at
+    if p.at + 1 >= p.end {
+        return problem("trailing `\\` at the end of the pattern", start)
+    }
+    let c = peek_at(p, 1)
+    if c >= 0x80 {
+        p.at += 1
+        let code = next_code_point(mut p)
+        return problem("unknown escape `\\${shown(code)}`", start)
+    }
+    let simple = simple_escape(c)
+    if simple >= 0 {
+        p.at += 2
+        return Ok(simple)
+    }
+    if c >= 0x30 && c <= 0x37 {
+        return octal(mut p)
+    }
+    if c == 0x38 || c == 0x39 {
+        return problem_with_hint("backreference `${text_between(p, start, start + 2)}`", start, BACKREFERENCE_HINT)
+    }
+    if c == 0x78 {
+        return hex_escape(mut p)
+    }
+    if c == 0x70 || c == 0x50 {
+        return unicode_class(p)
+    }
+    if c == 0x6B {
+        return problem_with_hint("backreference `\\k`", start, BACKREFERENCE_HINT)
+    }
+    if !is_word_byte(c) || c == 0x5F {
+        p.at += 2
+        return Ok(c)
+    }
+    unknown_escape(p, start, c)
+}
+
+fn unknown_escape[T](p: Parser, start: Int, c: Int) -> Result[T, Str] {
+    let written = text_between(p, start, start + 2)
+    if c == 0x5A {
+        return problem_with_hint("unknown escape `${written}`", start, "the end of the text is `\\z`")
+    }
+    if c == 0x68 {
+        return problem_with_hint("unknown escape `${written}`", start, "a space or tab is `[ \\t]`")
+    }
+    if c == 0x52 {
+        return problem_with_hint("unknown escape `${written}`", start, "a line break is `\\r?\\n`")
+    }
+    if c == 0x45 {
+        return problem_with_hint("unknown escape `${written}`", start, "`\\E` only ends a `\\Q...\\E` quote")
+    }
+    problem("unknown escape `${written}`", start)
+}
+
+fn octal(p: mut Parser) -> Result[Int, Str] {
+    let start = p.at
+    let first = peek_at(p, 1)
+    let second = peek_at(p, 2)
+    if first != 0x30 && !(second >= 0x30 && second <= 0x37) {
+        return problem_with_hint("backreference `${text_between(p, start, start + 2)}`", start, BACKREFERENCE_HINT)
+    }
+    p.at += 1
+    let mut value = 0
+    let mut taken = 0
+    while taken < 3 && peek(p) >= 0x30 && peek(p) <= 0x37 {
+        value = value * 8 + peek(p) - 0x30
+        p.at += 1
+        taken += 1
+    }
+    Ok(value)
+}
+
+fn hex_value(c: Int) -> Int {
+    if is_digit_byte(c) {
+        c - 0x30
+    } else if c >= 0x61 && c <= 0x66 {
+        c - 0x61 + 10
+    } else if c >= 0x41 && c <= 0x46 {
+        c - 0x41 + 10
+    } else {
+        -1
+    }
+}
+
+fn hex_escape(p: mut Parser) -> Result[Int, Str] {
+    let start = p.at
+    if peek_at(p, 2) == 0x7B {
+        let mut i = start + 3
+        let mut value = 0
+        while i < p.end && hex_value(raw_byte_at(p.pattern, i)) >= 0 {
+            value = min(value * 16 + hex_value(raw_byte_at(p.pattern, i)), LAST_CODE_POINT + 1)
+            i += 1
+        }
+        if i == start + 3 || i >= p.end || raw_byte_at(p.pattern, i) != 0x7D {
+            return problem_with_hint("invalid escape `${text_between(p, start, i + 1)}`", start, "write `\\x{` hex digits `}`, as `\\x{1F600}`")
+        }
+        if value > LAST_CODE_POINT {
+            return problem("invalid escape `${text_between(p, start, i + 1)}`: above U+10FFFF", start)
+        }
+        p.at = i + 1
+        return Ok(value)
+    }
+    let high = hex_value(peek_at(p, 2))
+    let low = hex_value(peek_at(p, 3))
+    if high < 0 || low < 0 {
+        return problem_with_hint("invalid escape `${text_between(p, start, start + 4)}`", start, "write two hex digits, as `\\x41`, or `\\x{41}`")
+    }
+    p.at += 4
+    Ok(high * 16 + low)
+}
+
+fn unicode_class[T](p: Parser) -> Result[T, Str] {
+    let start = p.at
+    let mut end = start + 3
+    if peek_at(p, 2) == 0x7B {
+        while end < p.end && raw_byte_at(p.pattern, end - 1) != 0x7D {
+            end += 1
+        }
+    }
+    problem_with_hint("Unicode class `${text_between(p, start, end)}`", start, UNICODE_CLASS_HINT)
+}
+
+fn is_class_escape(c: Int) -> Bool {
+    c == 0x64 || c == 0x44 || c == 0x73 || c == 0x53 || c == 0x77 || c == 0x57
+}
+
+fn class_escape(c: Int) -> List[Int] {
+    if c == 0x64 {
+        [0x30, 0x39]
+    } else if c == 0x44 {
+        complement([0x30, 0x39])
+    } else if c == 0x73 {
+        space_class()
+    } else if c == 0x53 {
+        complement(space_class())
+    } else if c == 0x77 {
+        word_class()
+    } else {
+        complement(word_class())
+    }
+}
+
+fn space_class() -> List[Int] {
+    [0x09, 0x0A, 0x0C, 0x0D, 0x20, 0x20]
+}
+
+fn word_class() -> List[Int] {
+    [0x30, 0x39, 0x41, 0x5A, 0x5F, 0x5F, 0x61, 0x7A]
+}
+
+fn parse_class(p: mut Parser) -> Result[Node, Str] {
+    let open = p.at
+    p.at += 1
+    let mut negated = false
+    if peek(p) == 0x5E {
+        negated = true
+        p.at += 1
+    }
+    let mut ranges: List[Int] = []
+    let mut first = true
+    while true {
+        if p.at >= p.end {
+            return problem("missing `]` for the `[`", open)
+        }
+        let c = peek(p)
+        if c == 0x5D && !first {
+            p.at += 1
+            break
+        }
+        first = false
+        if c == 0x5B && peek_at(p, 1) == 0x3A {
+            match posix_class(mut p)? {
+                Some(found) => {
+                    ranges = ranges + found
+                    continue
+                }
+                None => {}
+            }
+        }
+        if c == BACKSLASH && is_class_escape(peek_at(p, 1)) {
+            ranges = ranges + class_escape(peek_at(p, 1))
+            p.at += 2
+            continue
+        }
+        let low_at = p.at
+        let low = class_char(mut p)?
+        let mut high = low
+        if peek(p) == 0x2D && peek_at(p, 1) != 0x5D && peek_at(p, 1) != -1 {
+            p.at += 1
+            if peek(p) == BACKSLASH && is_class_escape(peek_at(p, 1)) {
+                return problem("invalid character class range `${text_between(p, low_at, p.at + 2)}`", low_at)
+            }
+            high = class_char(mut p)?
+            if high < low {
+                return problem("invalid character class range `${text_between(p, low_at, p.at)}`", low_at)
+            }
+        }
+        if band(p.flags, FOLD) != 0 && high >= 0x80 {
+            let what = if high == low { "character" } else { "range" }
+            return problem_with_hint("non-ASCII ${what} `${text_between(p, low_at, p.at)}` under `(?i)`", low_at, FOLD_HINT)
+        }
+        ranges = ranges + [low, high]
+    }
+    let mut set = normalized(ranges)
+    if band(p.flags, FOLD) != 0 {
+        set = folded(set)
+    }
+    if negated {
+        set = complement(set)
+    }
+    Ok(Chars(set))
+}
+
+fn class_char(p: mut Parser) -> Result[Int, Str] {
+    if peek(p) == BACKSLASH {
+        return escaped_code_point(mut p)
+    }
+    Ok(next_code_point(mut p))
+}
+
+fn posix_class(p: mut Parser) -> Result[Option[List[Int]], Str] {
+    let start = p.at
+    let mut i = start + 2
+    let negated = i < p.end && raw_byte_at(p.pattern, i) == 0x5E
+    if negated {
+        i += 1
+    }
+    let name_start = i
+    while i < p.end && raw_byte_at(p.pattern, i) >= 0x61 && raw_byte_at(p.pattern, i) <= 0x7A {
+        i += 1
+    }
+    if i + 1 >= p.end || raw_byte_at(p.pattern, i) != 0x3A || raw_byte_at(p.pattern, i + 1) != 0x5D {
+        return Ok(None)
+    }
+    let name = text_between(p, name_start, i)
+    let set = posix_set(name)
+    if set.len() == 0 {
+        return problem_with_hint("unknown class `${text_between(p, start, i + 2)}`", start, POSIX_HINT)
+    }
+    p.at = i + 2
+    Ok(Some(if negated { complement(set) } else { set }))
+}
+
+fn posix_set(name: Str) -> List[Int] {
+    match name {
+        "alnum" => [0x30, 0x39, 0x41, 0x5A, 0x61, 0x7A],
+        "alpha" => [0x41, 0x5A, 0x61, 0x7A],
+        "ascii" => [0x00, 0x7F],
+        "blank" => [0x09, 0x09, 0x20, 0x20],
+        "cntrl" => [0x00, 0x1F, 0x7F, 0x7F],
+        "digit" => [0x30, 0x39],
+        "graph" => [0x21, 0x7E],
+        "lower" => [0x61, 0x7A],
+        "print" => [0x20, 0x7E],
+        "punct" => [0x21, 0x2F, 0x3A, 0x40, 0x5B, 0x60, 0x7B, 0x7E],
+        "space" => [0x09, 0x0D, 0x20, 0x20],
+        "upper" => [0x41, 0x5A],
+        "word" => word_class(),
+        "xdigit" => [0x30, 0x39, 0x41, 0x46, 0x61, 0x66],
+        _ => [],
+    }
+}
+
+const RANGE_KEY: Int = 0x200000
+
+fn normalized(ranges: List[Int]) -> List[Int] {
+    let mut keys: List[Int] = []
+    let mut i = 0
+    while i < ranges.len() {
+        keys = keys.push(ranges[i] * RANGE_KEY + ranges[i + 1])
+        i += 2
+    }
+    let mut merged: List[Int] = []
+    for key in keys.sort() {
+        let low = key / RANGE_KEY
+        let high = key % RANGE_KEY
+        let n = merged.len()
+        if n > 0 && low <= merged[n - 1] + 1 {
+            merged[n - 1] = max(merged[n - 1], high)
+        } else {
+            merged = merged.push(low).push(high)
+        }
+    }
+    merged
+}
+
+fn complement(set: List[Int]) -> List[Int] {
+    let sorted = normalized(set)
+    let mut out: List[Int] = []
+    let mut next = 0
+    let mut i = 0
+    while i < sorted.len() {
+        if sorted[i] > next {
+            out = out.push(next).push(sorted[i] - 1)
+        }
+        next = sorted[i + 1] + 1
+        i += 2
+    }
+    if next <= LAST_CODE_POINT {
+        out = out.push(next).push(LAST_CODE_POINT)
+    }
+    out
+}
+
+fn folded(set: List[Int]) -> List[Int] {
+    let mut out = set
+    let mut i = 0
+    while i < set.len() {
+        let low = set[i]
+        let high = set[i + 1]
+        let lower_low = max(low, 0x61)
+        let lower_high = min(high, 0x7A)
+        if lower_low <= lower_high {
+            out = out.push(lower_low - 0x20).push(lower_high - 0x20)
+        }
+        let upper_low = max(low, 0x41)
+        let upper_high = min(high, 0x5A)
+        if upper_low <= upper_high {
+            out = out.push(upper_low + 0x20).push(upper_high + 0x20)
+        }
+        i += 2
+    }
+    normalized(out)
+}
+
+fn utf8_bytes(code: Int) -> List[Int] {
+    if code < 0x80 {
+        [code]
+    } else if code < 0x800 {
+        [bor(0xC0, shr(code, 6)), continuation(code, 0)]
+    } else if code < 0x10000 {
+        [bor(0xE0, shr(code, 12)), continuation(code, 6), continuation(code, 0)]
+    } else {
+        [bor(0xF0, shr(code, 18)), continuation(code, 12), continuation(code, 6), continuation(code, 0)]
+    }
+}
+
+fn continuation(code: Int, shift: Int) -> Int {
+    bor(0x80, band(shr(code, shift), 0x3F))
+}
+
+fn utf8_width(code: Int) -> Int {
+    if code < 0x80 { 1 } else if code < 0x800 { 2 } else if code < 0x10000 { 3 } else { 4 }
+}
+
+fn width_first(width: Int) -> Int {
+    if width == 1 { 0 } else if width == 2 { 0x80 } else if width == 3 { 0x800 } else { 0x10000 }
+}
+
+fn width_last(width: Int) -> Int {
+    if width == 1 { 0x7F } else if width == 2 { 0x7FF } else if width == 3 { 0xFFFF } else { LAST_CODE_POINT }
+}
+
+fn byte_sequences(set: List[Int]) -> List[List[Int]] {
+    let mut out: List[List[Int]] = []
+    let mut i = 0
+    while i < set.len() {
+        add_sequences(set[i], set[i + 1], mut out)
+        i += 2
+    }
+    out
+}
+
+fn add_sequences(low: Int, high: Int, out: mut List[List[Int]]) -> Unit {
+    if low > high {
+        return
+    }
+    let width = utf8_width(low)
+    let last = width_last(width)
+    if high > last {
+        add_sequences(low, last, mut out)
+        add_sequences(last + 1, high, mut out)
+        return
+    }
+    if width == 1 {
+        out = out.push([low, high])
+        return
+    }
+    if low == width_first(width) && high == last {
+        out = out.push(whole_width(width))
+        return
+    }
+    for level in range(1, width) {
+        let mask = shl(1, 6 * level) - 1
+        if band(low, bnot(mask)) != band(high, bnot(mask)) {
+            if band(low, mask) != 0 {
+                add_sequences(low, bor(low, mask), mut out)
+                add_sequences(bor(low, mask) + 1, high, mut out)
+                return
+            }
+            if band(high, mask) != mask {
+                add_sequences(low, band(high, bnot(mask)) - 1, mut out)
+                add_sequences(band(high, bnot(mask)), high, mut out)
+                return
+            }
+        }
+    }
+    let low_bytes = utf8_bytes(low)
+    let high_bytes = utf8_bytes(high)
+    let mut pairs: List[Int] = []
+    for k in range(0, width) {
+        pairs = pairs.push(low_bytes[k]).push(high_bytes[k])
+    }
+    out = out.push(pairs)
+}
+
+fn whole_width(width: Int) -> List[Int] {
+    let lead = if width == 2 { [0xC2, 0xDF] } else if width == 3 { [0xE0, 0xEF] } else { [0xF0, 0xF4] }
+    let mut pairs = lead
+    for _ in range(1, width) {
+        pairs = pairs.push(0x80).push(0xBF)
+    }
+    pairs
+}
+
+fn chars_alternatives(set: List[Int]) -> List[Node] {
+    let mut singles: List[Int] = []
+    let mut runs: List[Node] = []
+    for sequence in byte_sequences(set) {
+        if sequence.len() == 2 {
+            singles = singles + sequence
+        } else {
+            runs = runs.push(ByteRun(sequence))
+        }
+    }
+    if singles.len() == 2 {
+        return [ByteRun(singles)] + runs
+    }
+    if singles.len() > 2 {
+        return [ByteSet(singles)] + runs
+    }
+    runs
+}
+
+fn choice_size(sizes: List[Int]) -> Int {
+    if sizes.len() == 0 {
+        return 1
+    }
+    sizes.sum() + 2 * (sizes.len() - 1)
+}
+
+fn program_size(node: Node) -> Result[Int, Str] {
+    match node {
+        Empty => Ok(0),
+        Literal(code) => Ok(utf8_width(code)),
+        Chars(set) => {
+            let mut sizes: List[Int] = []
+            for alternative in chars_alternatives(set) {
+                sizes = sizes.push(program_size(alternative)?)
+            }
+            Ok(choice_size(sizes))
+        }
+        ByteRun(pairs) => Ok(pairs.len() / 2),
+        ByteSet(_) => Ok(1),
+        Sequence(items) => {
+            let mut total = 0
+            for item in items {
+                total += program_size(item)?
+                if total > MAX_PROGRAM {
+                    return too_large(0)
+                }
+            }
+            Ok(total)
+        }
+        Choice(items) => {
+            let mut sizes: List[Int] = []
+            for item in items {
+                sizes = sizes.push(program_size(item)?)
+            }
+            let total = choice_size(sizes)
+            if total > MAX_PROGRAM {
+                return too_large(0)
+            }
+            Ok(total)
+        }
+        Repeat { node, min, max, at, .. } => {
+            let one = program_size(node)?
+            let total = if max == UNBOUNDED {
+                if min == 0 { one + 2 } else { min * one + 1 }
+            } else {
+                min * one + (max - min) * (one + 1)
+            }
+            if total > MAX_PROGRAM {
+                return too_large(at)
+            }
+            Ok(total)
+        }
+        Capture { node, .. } => Ok(program_size(node)? + 2),
+        Assertion(_) => Ok(1),
+    }
+}
+
+fn pc_of(b: Builder) -> Int {
+    b.code.len() / WIDTH
+}
+
+fn emit(b: mut Builder, op: Int, x: Int, y: Int) -> Int {
+    let at = pc_of(b)
+    b.code = b.code.push(op).push(x).push(y)
+    at
+}
+
+fn aim_split(b: mut Builder, at: Int, greedy: Bool, body: Int, out: Int) -> Unit {
+    b.code[at * WIDTH + 1] = if greedy { body } else { out }
+    b.code[at * WIDTH + 2] = if greedy { out } else { body }
+}
+
+fn compile(b: mut Builder, node: Node) -> Unit {
+    match node {
+        Empty => {}
+        Literal(code) => {
+            for byte in utf8_bytes(code) {
+                let at = emit(mut b, OP_BYTE, byte, byte)
+            }
+        }
+        Chars(set) => compile_choice(mut b, chars_alternatives(set)),
+        ByteRun(pairs) => {
+            let mut i = 0
+            while i < pairs.len() {
+                let at = emit(mut b, OP_BYTE, pairs[i], pairs[i + 1])
+                i += 2
+            }
+        }
+        ByteSet(pairs) => {
+            let index = b.sets.len() / SET_WORDS
+            b.sets = b.sets + byte_set_words(pairs)
+            let at = emit(mut b, OP_SET, index, 0)
+        }
+        Sequence(items) => {
+            for item in items {
+                compile(mut b, item)
+            }
+        }
+        Choice(items) => compile_choice(mut b, items),
+        Repeat { node, min, max, greedy, .. } => compile_repeat(mut b, node, min, max, greedy),
+        Capture { node, index } => {
+            let opened = emit(mut b, OP_SAVE, 2 * index, 0)
+            compile(mut b, node)
+            let closed = emit(mut b, OP_SAVE, 2 * index + 1, 0)
+        }
+        Assertion(kind) => {
+            let at = emit(mut b, OP_ASSERT, kind, 0)
+        }
+    }
+}
+
+fn can_be_empty(node: Node) -> Bool {
+    match node {
+        Empty => true,
+        Assertion(_) => true,
+        Sequence(items) => items.all(can_be_empty),
+        Choice(items) => items.any(can_be_empty),
+        Repeat { node, min, .. } => min == 0 || can_be_empty(node),
+        Capture { node, .. } => can_be_empty(node),
+        _ => false,
+    }
+}
+
+fn byte_set_words(pairs: List[Int]) -> List[Int] {
+    let mut words = [0, 0, 0, 0]
+    let mut i = 0
+    while i < pairs.len() {
+        for byte in range(pairs[i], pairs[i + 1] + 1) {
+            words[byte / 64] = bor(words[byte / 64], shl(1, byte % 64))
+        }
+        i += 2
+    }
+    words
+}
+
+fn compile_choice(b: mut Builder, items: List[Node]) -> Unit {
+    let n = items.len()
+    if n == 0 {
+        let at = emit(mut b, OP_FAIL, 0, 0)
+        return
+    }
+    let mut jumps: List[Int] = []
+    for k in range(0, n - 1) {
+        let split = emit(mut b, OP_SPLIT, 0, 0)
+        compile(mut b, items[k])
+        jumps = jumps.push(emit(mut b, OP_JUMP, 0, 0))
+        aim_split(mut b, split, true, split + 1, pc_of(b))
+    }
+    compile(mut b, items[n - 1])
+    let end = pc_of(b)
+    for jump in jumps {
+        b.code[jump * WIDTH + 1] = end
+    }
+}
+
+fn compile_repeat(b: mut Builder, node: Node, min: Int, max: Int, greedy: Bool) -> Unit {
+    if max == UNBOUNDED && min == 0 && !can_be_empty(node) {
+        let top = emit(mut b, OP_SPLIT, 0, 0)
+        compile(mut b, node)
+        let back = emit(mut b, OP_JUMP, top, 0)
+        aim_split(mut b, top, greedy, top + 1, pc_of(b))
+        return
+    }
+    if max == UNBOUNDED {
+        let optional = if min == 0 { emit(mut b, OP_SPLIT, 0, 0) } else { -1 }
+        for _ in range(0, if min == 0 { 0 } else { min - 1 }) {
+            compile(mut b, node)
+        }
+        let top = pc_of(b)
+        compile(mut b, node)
+        let split = emit(mut b, OP_SPLIT, 0, 0)
+        aim_split(mut b, split, greedy, top, split + 1)
+        if optional >= 0 {
+            aim_split(mut b, optional, greedy, optional + 1, split + 1)
+        }
+        return
+    }
+    for _ in range(0, min) {
+        compile(mut b, node)
+    }
+    let mut holes: List[Int] = []
+    for _ in range(0, max - min) {
+        holes = holes.push(emit(mut b, OP_SPLIT, 0, 0))
+        compile(mut b, node)
+    }
+    let end = pc_of(b)
+    for hole in holes {
+        aim_split(mut b, hole, greedy, hole + 1, end)
+    }
+}
+
+fn literals(node: Node) -> Literals {
+    match node {
+        Empty => exact_text(""),
+        Assertion(_) => exact_text(""),
+        Literal(code) => match from_code_point(code) {
+            Some(text) => exact_text(text),
+            None => no_literal(),
+        },
+        Sequence(items) => sequence_literals(items),
+        Capture { node, .. } => literals(node),
+        Repeat { node, min, max, .. } => repeat_literals(literals(node), min, max),
+        _ => no_literal(),
+    }
+}
+
+fn exact_text(text: Str) -> Literals {
+    Literals { exact: true, text: text, required: text }
+}
+
+fn no_literal() -> Literals {
+    Literals { exact: false, text: "", required: "" }
+}
+
+fn longer(a: Str, b: Str) -> Str {
+    if byte_len(b) > byte_len(a) { b } else { a }
+}
+
+fn sequence_literals(items: List[Node]) -> Literals {
+    let mut run = ""
+    let mut best = ""
+    let mut all_exact = true
+    for item in items {
+        let found = literals(item)
+        if found.exact {
+            run = run + found.text
+        } else {
+            best = longer(longer(best, run), found.required)
+            run = ""
+            all_exact = false
+        }
+    }
+    if all_exact {
+        return exact_text(run)
+    }
+    Literals { exact: false, text: "", required: longer(best, run) }
+}
+
+fn repeat_literals(inner: Literals, min: Int, max: Int) -> Literals {
+    if max == 0 {
+        return exact_text("")
+    }
+    if min == 0 {
+        return no_literal()
+    }
+    if inner.exact && min == max {
+        return exact_text(range(0, min).map(fn(_) { inner.text }).join(""))
+    }
+    Literals { exact: false, text: "", required: inner.required }
+}
+
+fn starts_at_text_start(node: Node) -> Bool {
+    match node {
+        Assertion(kind) => kind == START_TEXT,
+        Sequence(items) => items.len() > 0 && starts_at_text_start(items[0]),
+        Capture { node, .. } => starts_at_text_start(node),
+        Choice(items) => items.all(starts_at_text_start),
+        _ => false,
+    }
+}
+
+fn filled(n: Int, value: Int) -> List[Int] {
+    let mut out: List[Int] = []
+    for _ in range(0, n) {
+        out = out.push(value)
+    }
+    out
+}
+
+fn new_vm(re: Regex, slots: Int) -> Vm {
+    let size = if !re.literal && (slots > 2 || !has_reverse(re)) { re.code.len() / WIDTH } else { 0 }
+    Vm {
+        code: re.code,
+        first: re.first,
+        slots: slots,
+        pcs: [],
+        caps: [],
+        count: [0, 0],
+        marks: filled(size, 0),
+        stack: filled(3 * size + 4, 0),
+        work: filled(slots, -1),
+        best: filled(slots, -1),
+        matched: false,
+        stamp: 0,
+    }
+}
+
+fn is_boundary(text: Str, pos: Int, n: Int) -> Bool {
+    pos >= n || band(raw_byte_at(text, pos), 0xC0) != 0x80
+}
+
+fn holds(kind: Int, text: Str, pos: Int, n: Int) -> Bool {
+    if kind == START_TEXT {
+        pos == 0
+    } else if kind == END_TEXT {
+        pos == n
+    } else if kind == START_LINE {
+        pos == 0 || raw_byte_at(text, pos - 1) == NEWLINE
+    } else if kind == END_LINE {
+        pos == n || raw_byte_at(text, pos) == NEWLINE
+    } else {
+        let before = pos > 0 && is_word_byte(raw_byte_at(text, pos - 1))
+        let after = pos < n && is_word_byte(raw_byte_at(text, pos))
+        if kind == WORD_BOUNDARY { before != after } else { before == after }
+    }
+}
+
+fn add_thread(vm: mut Vm, side: Int, first: Int, pos: Int, stamp: Int, text: Str, n: Int, byte: Int, can_end: Bool) -> Unit {
+    vm.stack[0] = first
+    let mut sp = 1
+    while sp > 0 {
+        sp -= 1
+        let top = vm.stack[sp]
+        if top < 0 {
+            sp -= 1
+            vm.work[-top - 1] = vm.stack[sp]
+            continue
+        }
+        if vm.marks[top] == stamp || !may_start(vm.first, top, byte, can_end) {
+            continue
+        }
+        vm.marks[top] = stamp
+        let base = top * WIDTH
+        let op = vm.code[base]
+        if op == OP_JUMP {
+            vm.stack[sp] = vm.code[base + 1]
+            sp += 1
+        } else if op == OP_SPLIT {
+            vm.stack[sp] = vm.code[base + 2]
+            vm.stack[sp + 1] = vm.code[base + 1]
+            sp += 2
+        } else if op == OP_SAVE {
+            let slot = vm.code[base + 1]
+            if slot < vm.slots {
+                vm.stack[sp] = vm.work[slot]
+                vm.stack[sp + 1] = -slot - 1
+                sp += 2
+                vm.work[slot] = pos
+            }
+            vm.stack[sp] = top + 1
+            sp += 1
+        } else if op == OP_ASSERT {
+            if holds(vm.code[base + 1], text, pos, n) {
+                vm.stack[sp] = top + 1
+                sp += 1
+            }
+        } else {
+            let k = vm.count[side]
+            let at = 2 * k + side
+            if at >= vm.pcs.len() {
+                grow_threads(mut vm)
+            }
+            vm.pcs[at] = top
+            let caps_at = at * vm.slots
+            for slot in range(0, vm.slots) {
+                vm.caps[caps_at + slot] = vm.work[slot]
+            }
+            vm.count[side] = k + 1
+        }
+    }
+}
+
+fn grow_threads(vm: mut Vm) -> Unit {
+    vm.pcs = vm.pcs.push(0).push(0)
+    for _ in range(0, 2 * vm.slots) {
+        vm.caps = vm.caps.push(-1)
+    }
+}
+
+fn may_start(first: List[Int], pc: Int, byte: Int, can_end: Bool) -> Bool {
+    let base = pc * FIRST_WORDS
+    if can_end && first[base + SET_WORDS] != 0 {
+        return true
+    }
+    byte >= 0 && band(ushr(first[base + byte / 64], byte % 64), 1) == 1
+}
+
+fn first_bytes(code: List[Int], sets: List[Int]) -> List[Int] {
+    let size = code.len() / WIDTH
+    let mut first = filled(size * FIRST_WORDS, 0)
+    for pc in range(0, size) {
+        let base = pc * WIDTH
+        let op = code[base]
+        let at = pc * FIRST_WORDS
+        if op == OP_BYTE {
+            for byte in range(code[base + 1], code[base + 2] + 1) {
+                first[at + byte / 64] = bor(first[at + byte / 64], shl(1, byte % 64))
+            }
+        } else if op == OP_SET {
+            for word in range(0, SET_WORDS) {
+                first[at + word] = sets[code[base + 1] * SET_WORDS + word]
+            }
+        } else if op == OP_MATCH {
+            first[at + SET_WORDS] = 1
+        }
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        let mut pc = size - 1
+        while pc >= 0 {
+            let base = pc * WIDTH
+            let op = code[base]
+            let targets = if op == OP_SPLIT {
+                [code[base + 1], code[base + 2]]
+            } else if op == OP_JUMP {
+                [code[base + 1]]
+            } else if op == OP_SAVE || op == OP_ASSERT {
+                [pc + 1]
+            } else {
+                []
+            }
+            let at = pc * FIRST_WORDS
+            for target in targets {
+                for word in range(0, FIRST_WORDS) {
+                    let merged = bor(first[at + word], first[target * FIRST_WORDS + word])
+                    if merged != first[at + word] {
+                        first[at + word] = merged
+                        changed = true
+                    }
+                }
+            }
+            pc -= 1
+        }
+    }
+    first
+}
+
+fn pike(vm: mut Vm, text: Str, start: Int, first_only: Bool, anchored: Bool, stop: Int, exact_end: Bool) -> Option[List[Int]] {
+    let n = byte_len(text)
+    let slots = vm.slots
+    let first_stamp = vm.stamp - start + 1
+    vm.stamp += stop - start + 3
+    vm.count[0] = 0
+    vm.count[1] = 0
+    vm.matched = false
+    let mut side = 0
+    let mut pos = start
+    let mut byte = if pos < n { raw_byte_at(text, pos) } else { -1 }
+    while true {
+        let stamp = first_stamp + pos
+        if !vm.matched && (pos == start || !anchored) && is_boundary(text, pos, n) {
+            for slot in range(0, slots) {
+                vm.work[slot] = -1
+            }
+            add_thread(mut vm, side, 0, pos, stamp, text, n, byte, !exact_end || pos == stop)
+        }
+        let count = vm.count[side]
+        if count == 0 && (vm.matched || anchored || pos >= n) {
+            break
+        }
+        let other = 1 - side
+        vm.count[other] = 0
+        let next = if pos + 1 < n { raw_byte_at(text, pos + 1) } else { -1 }
+        let mut i = 0
+        while i < count {
+            let at = 2 * i + side
+            let pc = vm.pcs[at]
+            let base = pc * WIDTH
+            let op = vm.code[base]
+            if op == OP_MATCH {
+                for slot in range(0, slots) {
+                    vm.best[slot] = vm.caps[at * slots + slot]
+                }
+                vm.matched = true
+                if first_only {
+                    return Some(vm.best)
+                }
+                break
+            }
+            for slot in range(0, slots) {
+                vm.work[slot] = vm.caps[at * slots + slot]
+            }
+            add_thread(mut vm, other, pc + 1, pos + 1, stamp + 1, text, n, next, !exact_end || pos + 1 == stop)
+            i += 1
+        }
+        vm.count[side] = 0
+        if pos >= stop {
+            break
+        }
+        side = other
+        pos += 1
+        byte = next
+    }
+    if vm.matched {
+        return Some(vm.best)
+    }
+    None
+}
+
+fn search(re: Regex, vm: mut Vm, text: Str, pos: Int) -> Option[List[Int]] {
+    if re.anchored && pos > 0 {
+        return None
+    }
+    let n = byte_len(text)
+    if re.literal {
+        let at = find_literal(text, re.required, pos)
+        if at < 0 {
+            return None
+        }
+        return Some([at, at + byte_len(re.required)])
+    }
+    if !has_reverse(re) {
+        return pike(mut vm, text, pos, false, re.anchored, n, false)
+    }
+    let end = forward_end(re, text, pos, false)
+    if end < 0 {
+        return None
+    }
+    let start = if re.anchored { pos } else { reverse_start(re, text, pos, end) }
+    if start < 0 {
+        return unreachable("the reverse DFA of `${re.pattern}` finds a start for the match ending at byte ${end}")
+    }
+    if vm.slots == 2 {
+        return Some([start, end])
+    }
+    pike(mut vm, text, start, false, true, end, true)
+}
+
+fn has_dfa(re: Regex) -> Bool {
+    re.forward.stride > 0
+}
+
+fn has_reverse(re: Regex) -> Bool {
+    has_dfa(re) && (re.anchored || re.reverse.stride > 0)
+}
+
+fn no_dfa() -> Dfa {
+    Dfa { table: [], starts: [], stride: 0 }
+}
+
+fn without_dfa(re: Regex) -> Regex {
+    Regex {
+        pattern: re.pattern,
+        code: re.code,
+        sets: re.sets,
+        group_count: re.group_count,
+        names: re.names,
+        required: re.required,
+        anchored: re.anchored,
+        literal: false,
+        prefix: "",
+        classes: re.classes,
+        first: re.first,
+        forward: no_dfa(),
+        reverse: no_dfa(),
+    }
+}
+
+fn context_at(text: Str, pos: Int) -> Int {
+    if pos == 0 {
+        return CTX_START
+    }
+    context_after(raw_byte_at(text, pos - 1))
+}
+
+fn context_after(byte: Int) -> Int {
+    if byte == NEWLINE {
+        CTX_NEWLINE
+    } else if is_word_byte(byte) {
+        CTX_WORD
+    } else {
+        CTX_OTHER
+    }
+}
+
+fn forward_end(re: Regex, text: Str, pos: Int, first_only: Bool) -> Int {
+    let n = byte_len(text)
+    let table = re.forward.table
+    let classes = re.classes
+    let starts = re.forward.starts
+    let mut at = pos
+    if re.prefix != "" {
+        at = find_literal(text, re.prefix, pos)
+        if at < 0 {
+            return -1
+        }
+    }
+    let mut state = starts[context_at(text, at)]
+    let mut last = -1
+    while at < n {
+        let entry = table[state + classes[raw_byte_at(text, at)]]
+        if band(entry, MATCH_BEFORE + TO_START) != 0 {
+            if band(entry, MATCH_BEFORE) != 0 {
+                if first_only {
+                    return at
+                }
+                last = at
+            }
+            if band(entry, TO_START) != 0 {
+                let next = find_literal(text, re.prefix, at + 1)
+                if next < 0 {
+                    return last
+                }
+                state = starts[context_at(text, next)]
+                at = next
+                continue
+            }
+        }
+        state = shr(entry, 2)
+        if state == DEAD {
+            return last
+        }
+        at += 1
+    }
+    if band(table[state + re.forward.stride - 1], MATCH_BEFORE) != 0 {
+        return n
+    }
+    last
+}
+
+fn reverse_start(re: Regex, text: Str, pos: Int, end: Int) -> Int {
+    let table = re.reverse.table
+    let classes = re.classes
+    let end_column = re.reverse.stride - 1
+    let context = if end == byte_len(text) { CTX_START } else { context_after(raw_byte_at(text, end)) }
+    let mut state = re.reverse.starts[context]
+    let mut best = -1
+    let mut at = end
+    while true {
+        let column = if at == 0 { end_column } else { classes[raw_byte_at(text, at - 1)] }
+        let entry = table[state + column]
+        if band(entry, MATCH_BEFORE) != 0 {
+            best = at
+        }
+        if at == pos {
+            return best
+        }
+        state = shr(entry, 2)
+        if state == DEAD {
+            return best
+        }
+        at -= 1
+    }
+    best
+}
+
+fn find_literal(text: Str, part: Str, from: Int) -> Int {
+    let m = byte_len(part)
+    let past_last = byte_len(text) - m + 1
+    let first = raw_byte_at(part, 0)
+    let mut at = scan_byte(text, first, from, past_last)
+    while at < past_last {
+        if same_bytes_at(text, at, part, m) {
+            return at
+        }
+        at = scan_byte(text, first, at + 1, past_last)
+    }
+    -1
+}
+
+fn same_bytes_at(text: Str, at: Int, part: Str, m: Int) -> Bool {
+    let mut i = 1
+    while i < m {
+        if raw_byte_at(text, at + i) != raw_byte_at(part, i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn is_plain_literal(node: Node) -> Bool {
+    match node {
+        Literal(_) => true,
+        Sequence(items) => items.len() > 0 && items.all(is_plain_literal),
+        _ => false,
+    }
+}
+
+fn is_exact_text(node: Node) -> Bool {
+    match node {
+        Assertion(_) => true,
+        Capture { node, .. } => is_exact_text(node),
+        Sequence(items) => items.all(is_exact_text),
+        _ => is_plain_literal(node),
+    }
+}
+
+fn literal_prefix(node: Node) -> Str {
+    match node {
+        Literal(code) => from_code_point(code).unwrap_or(""),
+        Capture { node, .. } => literal_prefix(node),
+        Repeat { node, min, .. } => if min > 0 { literal_prefix(node) } else { "" },
+        Sequence(items) => {
+            let mut prefix = ""
+            for item in items {
+                prefix = prefix + literal_prefix(item)
+                if !is_exact_text(item) {
+                    break
+                }
+            }
+            prefix
+        }
+        _ => "",
+    }
+}
+
+fn mirrored(kind: Int) -> Int {
+    if kind == START_TEXT {
+        END_TEXT
+    } else if kind == END_TEXT {
+        START_TEXT
+    } else if kind == START_LINE {
+        END_LINE
+    } else if kind == END_LINE {
+        START_LINE
+    } else {
+        kind
+    }
+}
+
+fn reversed_pairs(pairs: List[Int]) -> List[Int] {
+    let mut out: List[Int] = []
+    let mut i = pairs.len() - 2
+    while i >= 0 {
+        out = out.push(pairs[i]).push(pairs[i + 1])
+        i -= 2
+    }
+    out
+}
+
+fn reversed(node: Node) -> Node {
+    match node {
+        Literal(code) => {
+            let bytes = utf8_bytes(code).reverse()
+            ByteRun(bytes.map(fn(b) { [b, b] }).fold([], fn(all, pair) { all + pair }))
+        }
+        Chars(set) => Choice(chars_alternatives(set).map(reversed)),
+        ByteRun(pairs) => ByteRun(reversed_pairs(pairs)),
+        Sequence(items) => Sequence(items.reverse().map(reversed)),
+        Choice(items) => Choice(items.map(reversed)),
+        Repeat { node, min, max, greedy, at } => Repeat { node: reversed(node), min: min, max: max, greedy: greedy, at: at },
+        Capture { node, .. } => reversed(node),
+        Assertion(kind) => Assertion(mirrored(kind)),
+        _ => node,
+    }
+}
+
+fn set_has(sets: List[Int], index: Int, byte: Int) -> Bool {
+    band(ushr(sets[index * SET_WORDS + byte / 64], byte % 64), 1) == 1
+}
+
+fn byte_classes(code: List[Int], sets: List[Int]) -> List[Int] {
+    let mut cuts = filled(257, 0)
+    cuts[0x80] = 1
+    cuts[0xC0] = 1
+    let mut base = 0
+    while base < code.len() {
+        let op = code[base]
+        if op == OP_BYTE {
+            cuts[code[base + 1]] = 1
+            cuts[code[base + 2] + 1] = 1
+        } else if op == OP_SET {
+            for byte in range(1, 256) {
+                if set_has(sets, code[base + 1], byte) != set_has(sets, code[base + 1], byte - 1) {
+                    cuts[byte] = 1
+                }
+            }
+        } else if op == OP_ASSERT {
+            let kind = code[base + 1]
+            if kind == START_LINE || kind == END_LINE {
+                cuts[NEWLINE] = 1
+                cuts[NEWLINE + 1] = 1
+            } else if kind == WORD_BOUNDARY || kind == NOT_WORD_BOUNDARY {
+                for cut in [0x30, 0x3A, 0x41, 0x5B, 0x5F, 0x60, 0x61, 0x7B] {
+                    cuts[cut] = 1
+                }
+            }
+        }
+        base += WIDTH
+    }
+    let mut classes = filled(256, 0)
+    let mut class = 0
+    for byte in range(1, 256) {
+        if cuts[byte] == 1 {
+            class += 1
+        }
+        classes[byte] = class
+    }
+    classes
+}
+
+fn context_needs(code: List[Int]) -> Int {
+    let mut needs = 0
+    let mut base = 0
+    while base < code.len() {
+        if code[base] == OP_ASSERT {
+            let kind = code[base + 1]
+            if kind == START_TEXT {
+                needs = bor(needs, NEEDS_START)
+            } else if kind == START_LINE {
+                needs = bor(needs, NEEDS_START + NEEDS_LINE)
+            } else if kind == WORD_BOUNDARY || kind == NOT_WORD_BOUNDARY {
+                needs = bor(needs, NEEDS_WORD)
+            }
+        }
+        base += WIDTH
+    }
+    needs
+}
+
+fn normalized_context(context: Int, needs: Int) -> Int {
+    if context == CTX_START && band(needs, NEEDS_START) != 0 {
+        CTX_START
+    } else if context == CTX_NEWLINE && band(needs, NEEDS_LINE) != 0 {
+        CTX_NEWLINE
+    } else if context == CTX_WORD && band(needs, NEEDS_WORD) != 0 {
+        CTX_WORD
+    } else {
+        CTX_OTHER
+    }
+}
+
+fn class_bytes(classes: List[Int]) -> List[Int] {
+    let mut columns: List[Int] = []
+    for byte in range(0, 256) {
+        if classes[byte] == columns.len() {
+            columns = columns.push(byte)
+        }
+    }
+    columns.push(-1)
+}
+
+fn subset_dfa(code: List[Int], sets: List[Int], classes: List[Int], longest: Bool, unanchored: Bool, marks_starts: Bool) -> Dfa {
+    let columns = class_bytes(classes)
+    let size = code.len() / WIDTH
+    let mut d = Subsets {
+        code: code,
+        sets: sets,
+        columns: columns,
+        stride: columns.len(),
+        longest: longest,
+        needs: context_needs(code),
+        marks_starts: marks_starts,
+        marks: filled(size, 0),
+        stamp: 0,
+        stack: filled(2 * size + 2, 0),
+        ids: empty_map(),
+        lists: [[]],
+        contexts: [CTX_OTHER],
+        injects: [false],
+        table: [],
+        steps: 0,
+        over: false,
+    }
+    let mut starts: List[Int] = []
+    for context in range(0, CONTEXTS) {
+        let first = if unanchored { [] } else { [0] }
+        starts = starts.push(interned(mut d, first, normalized_context(context, d.needs), unanchored) * d.stride)
+    }
+    let mut state = 0
+    while state < d.lists.len() && !d.over {
+        add_row(mut d, state)
+        state += 1
+    }
+    if d.over {
+        return no_dfa()
+    }
+    Dfa { table: d.table, starts: starts, stride: d.stride }
+}
+
+fn state_key(pcs: List[Int], context: Int, inject: Bool) -> Str {
+    let head = if inject { "+" } else { "-" }
+    "${context}${head}${pcs.map(to_str).join(",")}"
+}
+
+fn interned(d: mut Subsets, pcs: List[Int], context: Int, inject: Bool) -> Int {
+    if pcs.len() == 0 && !inject {
+        return DEAD
+    }
+    let key = state_key(pcs, context, inject)
+    match d.ids.get(key) {
+        Some(index) => return index,
+        None => {}
+    }
+    let index = d.lists.len()
+    if index >= DFA_STATES || (index + 1) * d.stride > DFA_ENTRIES {
+        d.over = true
+        return DEAD
+    }
+    d.ids[key] = index
+    d.lists = d.lists.push(pcs)
+    d.contexts = d.contexts.push(context)
+    d.injects = d.injects.push(inject)
+    index
+}
+
+fn next_kind(byte: Int) -> Int {
+    if byte < 0 {
+        0
+    } else if byte == NEWLINE {
+        1
+    } else if is_word_byte(byte) {
+        2
+    } else if band(byte, 0xC0) == 0x80 {
+        3
+    } else {
+        4
+    }
+}
+
+fn add_row(d: mut Subsets, state: Int) -> Unit {
+    let pcs = d.lists[state]
+    let context = d.contexts[state]
+    let inject = d.injects[state]
+    let mut kinds = [-1, -1, -1, -1, -1]
+    let mut closures: List[Closure] = []
+    for byte in d.columns {
+        let kind = next_kind(byte)
+        if kinds[kind] < 0 {
+            kinds[kind] = closures.len()
+            closures = closures.push(closure(mut d, pcs, context, inject, byte))
+        }
+        let found = closures[kinds[kind]]
+        let matched = if found.matched { MATCH_BEFORE } else { 0 }
+        if byte < 0 {
+            d.table = d.table.push(matched)
+            continue
+        }
+        let next_pcs = stepped(d, found.pcs, byte)
+        let next_inject = inject && !found.matched
+        let next = interned(mut d, next_pcs, normalized_context(context_after(byte), d.needs), next_inject)
+        let to_start = if d.marks_starts && next_inject && next_pcs.len() == 0 { TO_START } else { 0 }
+        d.table = d.table.push(shl(next * d.stride, 2) + matched + to_start)
+    }
+}
+
+fn dfa_holds(kind: Int, context: Int, next: Int) -> Bool {
+    if kind == START_TEXT {
+        context == CTX_START
+    } else if kind == END_TEXT {
+        next < 0
+    } else if kind == START_LINE {
+        context == CTX_START || context == CTX_NEWLINE
+    } else if kind == END_LINE {
+        next < 0 || next == NEWLINE
+    } else {
+        let before = context == CTX_WORD
+        let after = next >= 0 && is_word_byte(next)
+        if kind == WORD_BOUNDARY { before != after } else { before == after }
+    }
+}
+
+fn closure(d: mut Subsets, pcs: List[Int], context: Int, inject: Bool, next: Int) -> Closure {
+    d.stamp += 1
+    let stamp = d.stamp
+    let mut out: List[Int] = []
+    let mut matched = false
+    let extra = if inject && (next < 0 || band(next, 0xC0) != 0x80) { 1 } else { 0 }
+    for i in range(0, pcs.len() + extra) {
+        d.stack[0] = if i < pcs.len() { pcs[i] } else { 0 }
+        let mut sp = 1
+        while sp > 0 {
+            sp -= 1
+            let pc = d.stack[sp]
+            if d.marks[pc] == stamp {
+                continue
+            }
+            d.marks[pc] = stamp
+            d.steps += 1
+            let base = pc * WIDTH
+            let op = d.code[base]
+            if op == OP_JUMP {
+                d.stack[sp] = d.code[base + 1]
+                sp += 1
+            } else if op == OP_SPLIT {
+                d.stack[sp] = d.code[base + 2]
+                d.stack[sp + 1] = d.code[base + 1]
+                sp += 2
+            } else if op == OP_SAVE {
+                d.stack[sp] = pc + 1
+                sp += 1
+            } else if op == OP_ASSERT {
+                if dfa_holds(d.code[base + 1], context, next) {
+                    d.stack[sp] = pc + 1
+                    sp += 1
+                }
+            } else if op == OP_MATCH {
+                matched = true
+                if !d.longest {
+                    return Closure { pcs: out, matched: true }
+                }
+            } else if op != OP_FAIL {
+                out = out.push(pc)
+            }
+        }
+    }
+    if d.steps > DFA_STEPS {
+        d.over = true
+    }
+    Closure { pcs: out, matched: matched }
+}
+
+fn takes(code: List[Int], sets: List[Int], base: Int, byte: Int) -> Bool {
+    if code[base] == OP_BYTE {
+        return byte >= code[base + 1] && byte <= code[base + 2]
+    }
+    set_has(sets, code[base + 1], byte)
+}
+
+fn stepped(d: Subsets, pcs: List[Int], byte: Int) -> List[Int] {
+    let mut next: List[Int] = []
+    for pc in pcs {
+        if takes(d.code, d.sets, pc * WIDTH, byte) {
+            next = next.push(pc + 1)
+        }
+    }
+    if d.longest { next.sort() } else { next }
+}
+
+struct Draw {
+    seed: Int,
+}
+
+fn pick(d: mut Draw, n: Int) -> Int {
+    d.seed = (d.seed * 1103515245 + 12345) % 2147483648
+    (d.seed / 65536) % n
+}
+
+fn drawn_pattern(d: mut Draw, depth: Int) -> Str {
+    let atoms = ["a", "b", "x", "ab", ".", "[a-c]", "[^a]", "\\w", "\\W", "\\d", "\\s", "é", "€", "😀", "[é-😀]", "(?i:a)", "\\b", "\\B", "^", "$", "(?m:^)", "(?m:$)", "(?s:.)", "a?", ""]
+    if depth == 0 || pick(mut d, 3) == 0 {
+        return atoms[pick(mut d, atoms.len())]
+    }
+    let inner = drawn_pattern(mut d, depth - 1)
+    let shape = pick(mut d, 10)
+    if shape <= 1 {
+        inner + drawn_pattern(mut d, depth - 1)
+    } else if shape == 2 {
+        inner + "|" + drawn_pattern(mut d, depth - 1)
+    } else if shape == 3 {
+        "(${inner})*"
+    } else if shape == 4 {
+        "(${inner})+"
+    } else if shape == 5 {
+        "(?:${inner})?"
+    } else if shape == 6 {
+        "(${inner}){1,3}"
+    } else if shape == 7 {
+        "(${inner})*?"
+    } else if shape == 8 {
+        "(?:${inner})+?"
+    } else {
+        "(${inner})"
+    }
+}
+
+fn drawn_text(d: mut Draw) -> Str {
+    let pieces = ["a", "b", "c", "x", "1", "_", " ", "\n", "é", "€", "😀", "-", "ab"]
+    let mut text = ""
+    for _ in range(0, pick(mut d, 12)) {
+        text = text + pieces[pick(mut d, pieces.len())]
+    }
+    text
+}
+
+fn outcomes(re: Regex, text: Str) -> Str {
+    let all = find_all(re, text).map(fn(m) { "${m.byte_start}-${m.byte_end}:${m.groups.join("|")}" }).join(" ")
+    "${is_match(re, text)} [${all}] ${replace_all(re, text, "<$1>")} ${split_text(re, text).join("/")}"
+}
+
+fn dfa_disagreements(seed: Int, count: Int) -> List[Str] {
+    let mut d = Draw { seed: seed }
+    let mut wrong: List[Str] = []
+    for _ in range(0, count) {
+        let pattern = drawn_pattern(mut d, 3)
+        match compile_regex(pattern) {
+            Ok(re) => {
+                for _ in range(0, 4) {
+                    let text = drawn_text(mut d)
+                    let fast = outcomes(re, text)
+                    let slow = outcomes(without_dfa(re), text)
+                    if fast != slow {
+                        wrong = wrong.push("`${pattern}` on `${text}`: ${fast} against ${slow}")
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    wrong
+}
+
+fn rejection(pattern: Str) -> Str {
+    match compile_regex(pattern) {
+        Ok(_) => "accepted",
+        Err(reason) => reason,
+    }
+}
+
+fn found(pattern: Str, text: Str) -> Str {
+    match find_first(regex(pattern), text) {
+        Some(m) => m.text,
+        None => "<none>",
+    }
+}
+
+fn groups_of(pattern: Str, text: Str) -> List[Str] {
+    match find_first(regex(pattern), text) {
+        Some(m) => m.groups,
+        None => [],
+    }
+}
+
+fn spans_of(pattern: Str, text: Str) -> List[Str] {
+    find_all(regex(pattern), text).map(fn(m) { "${m.byte_start}-${m.byte_end}:${m.text}" })
+}
+
+fn repeated_text(part: Str, count: Int) -> Str {
+    range(0, count).map(fn(_) { part }).join("")
+}
+
+fn hex(code: Int) -> Str {
+    let digit = "0123456789ABCDEF".chars()[code % 16]
+    if code < 16 { digit } else { hex(code / 16) + digit }
+}
+
+fn character(code: Int) -> Str {
+    from_code_point(code).unwrap_or("")
+}
+
+test "literals, dot and classes" {
+    assert found("abc", "xxabcx") == "abc"
+    assert found("a.c", "a\nc abc") == "abc"
+    assert found("a.c", "aéc") == "aéc"
+    assert found("(?s)a.c", "a\nc") == "a\nc"
+    assert found("[xyz]+", "axzyb") == "xzy"
+    assert found("[^xyz]+", "xyabz") == "ab"
+    assert found("[a-c]+", "xabcd") == "abc"
+    assert found("[]a]+", "x]a]y") == "]a]"
+    assert found("[^]a]+", "]a]bc") == "bc"
+    assert found("[a-]+", "x-a-y") == "-a-"
+    assert found("\\d+", "ab123c") == "123"
+    assert found("\\D+", "12ab3") == "ab"
+    assert found("\\s+", "a \t\nb") == " \t\n"
+    assert found("\\S+", "  ab ") == "ab"
+    assert found("\\w+", "..a_1.") == "a_1"
+    assert found("\\W+", "ab.-c") == ".-"
+    assert found("[\\d,]+", "x1,2y") == "1,2"
+    assert found("[[:alpha:]]+", "12abC3") == "abC"
+    assert found("[[:^alpha:]]+", "ab12c") == "12"
+    assert found("[[:digit:][:upper:]]+", "aB1Cd") == "B1C"
+}
+
+test "every POSIX class compiles" {
+    for name in ["alnum", "alpha", "ascii", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space", "upper", "word", "xdigit"] {
+        assert rejection("[[:${name}:]]") == "accepted"
+        assert rejection("[[:^${name}:]]") == "accepted"
+    }
+    assert found("[[:xdigit:]]+", "xx0aFgx") == "0aF"
+    assert found("[[:punct:]]+", "a!/:@[`{~b") == "!/:@[`{~"
+}
+
+test "composites and repetitions" {
+    assert found("ab|cd", "xcd") == "cd"
+    assert found("a{2}", "aaaa") == "aa"
+    assert found("a{2,}", "aaaa") == "aaaa"
+    assert found("a{2,3}", "aaaa") == "aaa"
+    assert found("a{0}b", "ab") == "b"
+    assert found("a*?b", "aab") == "aab"
+    assert found("a+?", "aaa") == "a"
+    assert found("a??", "a") == ""
+    assert found("a{2,3}?", "aaaa") == "aa"
+    assert found("a{2,}?", "aaaa") == "aa"
+    assert found("a{2}?", "aaaa") == "aa"
+    assert found("<.+?>", "<a><b>") == "<a>"
+    assert found("<.+>", "<a><b>") == "<a><b>"
+    assert found("a{,3}", "a{,3}") == "a{,3}"
+    assert found("a{x}", "a{x}") == "a{x}"
+    assert found("a{2", "a{2") == "a{2"
+    assert found("x{1,2}{", "xx{") == "xx{"
+}
+
+test "leftmost-first" {
+    assert found("a|ab", "ab") == "a"
+    assert found("ab|a", "ab") == "ab"
+    assert found("b|ab", "xab") == "ab"
+    assert found("(a|ab)(c|bcd)", "abcd") == "abcd"
+    assert found("a*", "baaa") == ""
+}
+
+test "groups, names and captures" {
+    assert groups_of("(\\w+)@(\\w+)", "mail ann@example now") == ["ann@example", "ann", "example"]
+    assert groups_of("(?:a)(b)", "ab") == ["ab", "b"]
+    assert groups_of("(a|b)+", "ab") == ["ab", "b"]
+    assert groups_of("(?:(a)|b)+", "ab") == ["ab", "a"]
+    assert groups_of("(a)|(b)", "b") == ["b", "", "b"]
+    assert groups_of("(a)?b", "b") == ["b", ""]
+    let m = find_first(regex("(?P<year>\\d{4})-(?<month>\\d\\d)"), "on 2026-11")?
+    assert m.named["year"] == "2026" && m.named["month"] == "11"
+    assert m.groups == ["2026-11", "2026", "11"]
+    assert m.byte_start == 3 && m.byte_end == 10
+    let wide = find_first(regex("é+"), "aéé")?
+    assert wide.byte_start == 1 && wide.byte_end == 5 && wide.text == "éé"
+}
+
+test "flags" {
+    assert found("(?i)abc", "xAbC") == "AbC"
+    assert found("(?i)[a-c]+", "ABCd") == "ABC"
+    assert found("(?i)[^a]+", "aAbB") == "bB"
+    assert found("(?i:a)b", "AB") == "<none>"
+    assert found("(?i:a)b", "Ab") == "Ab"
+    assert found("a(?i)b|c", "C") == "C"
+    assert found("(?i)a(?-i)b", "AB") == "<none>"
+    assert found("(?i)a(?-i)b", "Ab") == "Ab"
+    assert found("(?i)1+", "11") == "11"
+    assert found("(?m)^b$", "a\nb\nc") == "b"
+    assert found("^b$", "a\nb\nc") == "<none>"
+    assert found("(?m)a$", "a\nb") == "a"
+    assert found("(?s).+", "a\nb") == "a\nb"
+    assert found(".+", "a\nb") == "a"
+    assert found("(?s:.)(.)", "\n\n") == "<none>"
+    assert found("(?U)a+", "aaa") == "a"
+    assert found("(?U)a+?", "aaa") == "aaa"
+    assert found("(?ms)^a.b$", "x\na\nb") == "a\nb"
+}
+
+test "empty-string assertions" {
+    assert found("^a", "ba") == "<none>"
+    assert found("a$", "a\n") == "<none>"
+    assert found("a$", "ba") == "a"
+    assert found("\\Aa", "ab") == "a"
+    assert found("a\\z", "aa") == "a"
+    assert found("a\\b", "ba") == "a"
+    assert found("\\bfoo\\b", "afoo foo") == "foo"
+    assert spans_of("\\bfoo\\b", "afoo foo") == ["5-8:foo"]
+    assert spans_of("\\Bo\\B", "foo oo") == ["1-2:o"]
+    assert spans_of("^a", "aaa") == ["0-1:a"]
+    assert spans_of("(?m)^a", "a\na") == ["0-1:a", "2-3:a"]
+    assert spans_of("$", "ab") == ["2-2:"]
+}
+
+test "escapes" {
+    assert found("\\a\\f\\t\\n\\r\\v", "x${character(7)}${character(12)}\t\n\r${character(11)}") == "${character(7)}${character(12)}\t\n\r${character(11)}"
+    assert found("\\101\\x42\\x{43}", "ABC") == "ABC"
+    assert found("\\0", "a${character(0)}") == character(0)
+    assert found("\\x{1F600}", "a${character(0x1F600)}") == character(0x1F600)
+    assert found("\\Qa.b*\\E+", "a.b**") == "a.b**"
+    assert found("\\Qa.b", "xa.b") == "a.b"
+    assert found("\\.\\*\\+\\?\\(\\)\\[\\]\\{\\}\\|\\^\\$\\\\", ".*+?()[]{}|^$\\") == ".*+?()[]{}|^$\\"
+    assert found("[\\]\\-]+", "a]-b") == "]-"
+}
+
+test "rejected constructs name their reason" {
+    assert rejection("(a)\\1") == "backreference `\\1` at byte 3; ${BACKREFERENCE_HINT}"
+    assert rejection("\\9") == "backreference `\\9` at byte 0; ${BACKREFERENCE_HINT}"
+    assert rejection("\\k<a>") == "backreference `\\k` at byte 0; ${BACKREFERENCE_HINT}"
+    assert rejection("(?P=a)") == "backreference `(?P=` at byte 0; ${BACKREFERENCE_HINT}"
+    assert rejection("a(?=b)") == "lookaround `(?=` at byte 1; ${LOOKAROUND_HINT}"
+    assert rejection("(?!b)") == "lookaround `(?!` at byte 0; ${LOOKAROUND_HINT}"
+    assert rejection("(?<=b)") == "lookaround `(?<=` at byte 0; ${LOOKAROUND_HINT}"
+    assert rejection("(?<!b)") == "lookaround `(?<!` at byte 0; ${LOOKAROUND_HINT}"
+    assert rejection("a*+") == "possessive repetition `*+` at byte 1; ${POSSESSIVE_HINT}"
+    assert rejection("a{2}+") == "possessive repetition `{2}+` at byte 1; ${POSSESSIVE_HINT}"
+    assert rejection("(?>a)") == "atomic group `(?>` at byte 0; ${POSSESSIVE_HINT}"
+    assert rejection("abc\\Z") == "unknown escape `\\Z` at byte 3; the end of the text is `\\z`"
+    assert rejection("\\G") == "unknown escape `\\G` at byte 0"
+    assert rejection("\\K") == "unknown escape `\\K` at byte 0"
+    assert rejection("\\R") == "unknown escape `\\R` at byte 0; a line break is `\\r?\\n`"
+    assert rejection("\\h") == "unknown escape `\\h` at byte 0; a space or tab is `[ \\t]`"
+    assert rejection("a\\E") == "unknown escape `\\E` at byte 1; `\\E` only ends a `\\Q...\\E` quote"
+    assert rejection("\\é") == "unknown escape `\\é` at byte 0"
+    assert rejection("\\pL") == "Unicode class `\\pL` at byte 0; ${UNICODE_CLASS_HINT}"
+    assert rejection("x\\p{Greek}") == "Unicode class `\\p{Greek}` at byte 1; ${UNICODE_CLASS_HINT}"
+    assert rejection("\\PL") == "Unicode class `\\PL` at byte 0; ${UNICODE_CLASS_HINT}"
+    assert rejection("[\\p{L}]") == "Unicode class `\\p{L}` at byte 1; ${UNICODE_CLASS_HINT}"
+    assert rejection("(?i)é") == "non-ASCII character `é` under `(?i)` at byte 4; ${FOLD_HINT}"
+    assert rejection("(?i)\\x{e9}") == "non-ASCII character `é` under `(?i)` at byte 4; ${FOLD_HINT}"
+    assert rejection("(?i)[à-ÿ]") == "non-ASCII range `à-ÿ` under `(?i)` at byte 5; ${FOLD_HINT}"
+    assert rejection("(?i)[é]") == "non-ASCII character `é` under `(?i)` at byte 5; ${FOLD_HINT}"
+    assert rejection("(?i:a)é") == "accepted"
+    assert rejection("$a") == "`$` before the literal `a` at byte 0; ${DOLLAR_HINT}"
+    assert rejection("x$\\.") == "`$` before the literal `.` at byte 1; ${DOLLAR_HINT}"
+    assert rejection("$\\Qab\\E*") == "`$` before the literal `a` at byte 0; ${DOLLAR_HINT}"
+    assert rejection("a$\\n") == "accepted"
+    assert rejection("$a*") == "accepted"
+    assert rejection("(a|b$)c") == "accepted"
+    assert rejection("$(?:a)") == "accepted"
+    assert rejection("$|a") == "accepted"
+}
+
+test "malformed patterns" {
+    assert rejection("(ab") == "missing `)` for the `(` at byte 0"
+    assert rejection("a(?i") == "missing `)` for the `(` at byte 1"
+    assert rejection("ab)") == "unexpected `)` at byte 2"
+    assert rejection("[ab") == "missing `]` for the `[` at byte 0"
+    assert rejection("[]") == "missing `]` for the `[` at byte 0"
+    assert rejection("*a") == "missing argument to repetition operator `*` at byte 0"
+    assert rejection("a|+") == "missing argument to repetition operator `+` at byte 2"
+    assert rejection("{2}") == "missing argument to repetition operator `{2}` at byte 0"
+    assert rejection("(?i)?") == "missing argument to repetition operator `?` at byte 4"
+    assert rejection("a**") == "nested repetition operator `**` at byte 1"
+    assert rejection("a{2}{3}") == "nested repetition operator `{2}{3}` at byte 1"
+    assert rejection("a{3,2}") == "invalid repeat count `{3,2}`: the minimum is above the maximum at byte 1"
+    assert rejection("[z-a]") == "invalid character class range `z-a` at byte 1"
+    assert rejection("[a-\\d]") == "invalid character class range `a-\\d` at byte 1"
+    assert rejection("[[:foo:]]") == "unknown class `[:foo:]` at byte 1; ${POSIX_HINT}"
+    assert rejection("(?x)") == "invalid group `(?x` at byte 0; ${GROUP_HINT}"
+    assert rejection("(?)") == "invalid group `(?)` at byte 0; ${GROUP_HINT}"
+    assert rejection("(?i-)") == "invalid group `(?i-)` at byte 0; ${GROUP_HINT}"
+    assert rejection("(?Px)") == "invalid group `(?P` at byte 0; ${GROUP_HINT}"
+    assert rejection("(?P<a>x)(?P<a>y)") == "duplicate group name `a` at byte 8; ${DUPLICATE_HINT}"
+    assert rejection("(?<>x)") == "missing group name at byte 0"
+    assert rejection("(?<a-b>x)") == "invalid character `-` in a group name (letters, digits and `_`) at byte 4"
+    assert rejection("(?<ab") == "missing `>` after the group name at byte 0"
+    assert rejection("\\x4") == "invalid escape `\\x4` at byte 0; write two hex digits, as `\\x41`, or `\\x{41}`"
+    assert rejection("\\x{}") == "invalid escape `\\x{}` at byte 0; write `\\x{` hex digits `}`, as `\\x{1F600}`"
+    assert rejection("\\x{110000}") == "invalid escape `\\x{110000}`: above U+10FFFF at byte 0"
+    assert rejection("a\\") == "trailing `\\` at the end of the pattern at byte 1"
+}
+
+test "limits" {
+    assert rejection("a{1000}") == "accepted"
+    assert rejection("a{1001}") == "repeat count above 1000 in `{1001}` at byte 1"
+    assert rejection("a{2,1001}") == "repeat count above 1000 in `{2,1001}` at byte 1"
+    assert rejection("(a{1000}){100}") == "pattern too large (over 50000 instructions once counted repetitions are expanded) at byte 9"
+    assert rejection("${repeated_text("(", 1000)}a${repeated_text(")", 1000)}") == "accepted"
+    assert rejection("${repeated_text("(", 1001)}a${repeated_text(")", 1001)}") == "nesting deeper than 1000 at byte 1000"
+    assert rejection("${repeated_text("(?:", 1001)}a${repeated_text(")", 1001)}") == "nesting deeper than 1000 at byte 3000"
+}
+
+test "code point classes at UTF-8 width boundaries" {
+    let samples = [0x00, 0x41, 0x7E, 0x7F, 0x80, 0x81, 0xBF, 0xC0, 0x7FE, 0x7FF, 0x800, 0x801, 0xFFF, 0x1000, 0xD7FF, 0xE000, 0xFFFE, 0xFFFF, 0x10000, 0x10001, 0x3FFFF, 0x40000, 0x10FFFE, 0x10FFFF]
+    let ranges = [[0x7F, 0x80], [0x7E, 0x81], [0x80, 0x7FF], [0x7FF, 0x800], [0x81, 0x800], [0xFFFF, 0x10000], [0x800, 0xFFFF], [0x801, 0xFFFE], [0x10000, 0x10FFFF], [0x41, 0x10FFFF], [0x7F, 0x10001], [0xC0, 0x1000], [0x40000, 0x40000]]
+    for r in ranges {
+        let set = regex("^[\\x{${hex(r[0])}}-\\x{${hex(r[1])}}]$")
+        let negated = regex("^[^\\x{${hex(r[0])}}-\\x{${hex(r[1])}}]$")
+        for code in samples {
+            let inside = code >= r[0] && code <= r[1]
+            assert is_match(set, character(code)) == inside
+            assert is_match(negated, character(code)) == !inside
+        }
+    }
+    let any = regex("^.$")
+    for code in samples {
+        assert is_match(any, character(code)) == (code != 0x0A)
+    }
+    assert !is_match(any, "ab")
+}
+
+test "iteration and its empty-match rule" {
+    assert spans_of("a*", "baaac") == ["0-0:", "1-4:aaa", "5-5:"]
+    assert spans_of("", "aé") == ["0-0:", "1-1:", "3-3:"]
+    assert spans_of("a|", "ab") == ["0-1:a", "2-2:"]
+    assert spans_of("\\d+", "a1b22c333") == ["1-2:1", "3-5:22", "6-9:333"]
+    assert spans_of("x", "abc") == []
+    assert find_all(regex("é"), "ééa").len() == 2
+}
+
+test "replace and split" {
+    let mail = regex("(\\w+)@(\\w+)")
+    assert replace_all(mail, "ann@example", "$2 at $1") == "example at ann"
+    assert replace_all(mail, "ann@example", "$1_x") == "ann_x"
+    assert replace_all(mail, "ann@example", "US$$") == "US$"
+    assert replace_all(mail, "ann@example", "$9 $x $") == "$9 $x $"
+    assert replace_all(mail, "ann@example", "$<2>/$<1>/$<0>") == "example/ann/ann@example"
+    assert replace_all(mail, "ann@example", "$<user>") == "$<user>"
+    assert replace_all(mail, "ann@example", "$12") == "ann2"
+    assert replace_all(mail, "a@b c@d", "[$0]") == "[a@b] [c@d]"
+    assert replace_first(mail, "a@b c@d", "[$0]") == "[a@b] c@d"
+    assert replace_first(mail, "none", "x") == "none"
+    let named = regex("(?P<user>\\w+)@(?P<host>\\w+)")
+    assert replace_all(named, "ann@example", "$<host>:$<user>") == "example:ann"
+    assert replace_all(regex("a*"), "baaac", "-") == "-b-c-"
+    assert replace_all_with(regex("\\w+"), "ab cd", fn(m) { m.text.upper() }) == "AB CD"
+    assert replace_all_with(regex("(\\d)(\\d)"), "12 34", fn(m) { m.groups[2] + m.groups[1] }) == "21 43"
+    assert split_text(regex(","), "a,b,,c") == ["a", "b", "", "c"]
+    assert split_text(regex("a"), "banana") == ["b", "n", "n", ""]
+    assert split_text(regex("z+"), "pizza") == ["pi", "a"]
+    assert split_text(regex(","), "abc") == ["abc"]
+}
+
+test "cases the Go oracle settled" {
+    assert spans_of("(?:|a)*", "aa") == ["0-0:", "1-1:", "2-2:"]
+    assert groups_of("(.*?)*$", "ab") == ["ab", "ab"]
+    assert groups_of("(a|)+b", "aab") == ["aab", "a"]
+    assert found("a\\Q\\E*", "aaab") == "aaa"
+    assert found("a(?i)(?m)+", "aaab") == "aaa"
+    assert found("a{2}(?s){2}", "aaaaa") == "aaaa"
+    assert rejection("\\Q\\E*") == "missing argument to repetition operator `*` at byte 4"
+    assert rejection("\\x1é") == "invalid escape `\\x1é` at byte 0; write two hex digits, as `\\x41`, or `\\x{41}`"
+    assert found("\\_\\ ", "a_ b") == "_ "
+    assert found("[\\d-z]+", "a-z9b") == "-z9"
+    assert split_text(regex("b?"), "a") == ["a"]
+    assert split_text(regex("x*"), "ab") == ["a", "b"]
+    assert split_text(regex(","), "") == [""]
+    assert split_text(regex("a*"), "") == [""]
+    assert split_text(regex(","), "a,") == ["a", ""]
+    assert split_text(regex("a*"), "baaac") == ["b", "c"]
+}
+
+test "escape_regex quotes every metacharacter" {
+    assert escape_regex("1.5+(x)") == "1\\.5\\+\\(x\\)"
+    let text = "\\.+*?()|[]{}^$ é-#"
+    assert escape_regex(text) == "\\\\\\.\\+\\*\\?\\(\\)\\|\\[\\]\\{\\}\\^\\$ é-#"
+    assert found(escape_regex(text), "x${text}y") == text
+}
+
+test "the required literal only skips texts that cannot match" {
+    assert regex("ab+c").required == "a"
+    assert regex("x(ab)yz").required == "xabyz"
+    assert regex("a|b").required == ""
+    assert regex("(?i)abc").required == ""
+    assert regex("\\d+foo\\d").required == "foo"
+    assert regex("a{3}b").required == "aaab"
+    assert is_match(regex("\\d+foo"), "12foo")
+    assert !is_match(regex("\\d+foo"), "12fo")
+}
+
+test "search time stays linear" {
+    let text = "y" + repeated_text("x", 20000)
+    assert !is_match(regex("(x+x+)+y"), text)
+    assert find_first(regex("(x+x+)+y"), text).is_none()
+    assert find_all(regex("(x+x+)+z|y"), text).len() == 1
+    assert is_match(regex("(a*)*$"), repeated_text("a", 5000) + "b")
+}
+
+test "a pattern past the DFA budget still matches, on the Pike VM" {
+    assert has_reverse(regex("(a|b)*a(a|b){5}"))
+    assert has_reverse(regex("\\w{30}")) && has_reverse(regex("(a|b){20}")) && has_reverse(regex("[a-z]+@[a-z]+\\.com"))
+    assert !has_dfa(regex(".*x.{15}"))
+    let loop_after = regex("[ab]{12}a[ab]*")
+    assert has_dfa(loop_after) && !has_reverse(loop_after)
+    assert is_match(loop_after, "x" + repeated_text("b", 12) + "a")
+    assert !is_match(loop_after, repeated_text("b", 12) + "x")
+    assert find_first(loop_after, "xx" + repeated_text("ab", 7)).map(fn(m) { m.byte_start }) == Some(2)
+    assert !has_dfa(regex("abc")) && !has_dfa(regex("the quick brown fox"))
+    let wide = regex("(a|b)*a(a|b){20}")
+    assert !has_dfa(wide)
+    assert is_match(wide, "ba" + repeated_text("b", 20))
+    assert !is_match(wide, "ba" + repeated_text("b", 19))
+    assert find_first(wide, "xx" + repeated_text("ab", 12)).map(fn(m) { m.byte_start }) == Some(2)
+}
+
+test "the DFAs agree with the Pike VM" {
+    assert dfa_disagreements(7, 1500) == []
+    assert dfa_disagreements(1234567, 1500).take(3) == []
+}

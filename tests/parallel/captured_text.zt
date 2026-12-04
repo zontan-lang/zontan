@@ -1,0 +1,186 @@
+module captured_text
+
+import std.io (print)
+import std.task (spawn, wait)
+
+struct Doc {
+    title: Str,
+    body: Str,
+}
+
+fn repeated(piece: Str, times: Int) -> Str {
+    let mut text = ""
+    for _ in range(0, times) {
+        text = text + piece
+    }
+    text
+}
+
+fn hits_by_len(text: Str, wanted: Str) -> Int {
+    let mut hits = 0
+    let mut i = 0
+    while i < text.len() {
+        if text.slice(i, i + 1) == wanted {
+            hits += 1
+        }
+        i += 1
+    }
+    hits
+}
+
+fn hits_in_lines(lines: List[Str], wanted: Str) -> Int {
+    lines.map(fn(line) { hits_by_len(line, wanted) }).sum()
+}
+
+fn same_size_text(i: Int) -> Str {
+    match i % 3 {
+        0 => repeated("é", 40),
+        1 => repeated("€", 26) + "é",
+        _ => repeated("a", 78) + "é",
+    }
+}
+
+fn count_of_same_size_text(i: Int) -> Int {
+    match i % 3 {
+        0 => 40,
+        1 => 27,
+        _ => 79,
+    }
+}
+
+fn last_of_same_size_text(i: Int) -> Str {
+    match i % 3 {
+        0 => "éé",
+        1 => "€é",
+        _ => "aé",
+    }
+}
+
+fn spawned_over_same_size_texts(rounds: Int) -> Int uses task {
+    let mut wrong = 0
+    for i in range(0, rounds) {
+        let text = same_size_text(i)
+        let count = count_of_same_size_text(i)
+        let task = spawn(fn() { text.len() * 1000 + text.slice(count - 2, count).byte_len() })
+        if text.len() != count || text.slice(count - 2, count) != last_of_same_size_text(i) {
+            wrong += 1
+        }
+        let answer = match wait(task) {
+            Ok(n) => n,
+            Err(_) => -1,
+        }
+        if answer != count * 1000 + last_of_same_size_text(i).byte_len() {
+            wrong += 1
+        }
+    }
+    wrong
+}
+
+fn regions_over_same_size_texts(rounds: Int) -> Int {
+    let mut wrong = 0
+    for i in range(0, rounds) {
+        let text = same_size_text(i)
+        let count = count_of_same_size_text(i)
+        if i % 2 == 0 && text.len() != count {
+            wrong += 1
+        }
+        let lengths = range(0, 16).map(fn(k) { text.len() + k })
+        let tails = range(0, 16).map(fn(k) { "${text.len()}${text.slice(count - 2, count)}" })
+        if lengths[0] != count || lengths[15] != count + 15 {
+            wrong += 1
+        }
+        if tails[0] != "${count}${last_of_same_size_text(i)}" || tails[15] != tails[0] {
+            wrong += 1
+        }
+        if text.len() != count || text.slice(count - 2, count) != last_of_same_size_text(i) {
+            wrong += 1
+        }
+    }
+    wrong
+}
+
+fn doubled(piece: Str, times: Int) -> Str {
+    let mut text = piece
+    for _ in range(0, times) {
+        text = text + text
+    }
+    text
+}
+
+fn count_of_twice(half: Str) -> Int {
+    "${half}${half}".len()
+}
+
+fn spun(steps: Int) -> Int {
+    let mut sum = 0
+    for i in range(0, steps) {
+        sum = (sum * 31 + i) % 1_000_003
+    }
+    sum
+}
+
+fn dropped_or_kept_later(k: Int, kept_half: Str, dropped_half: Str) -> Str {
+    if k % 2 == 0 {
+        return "${count_of_twice(dropped_half)}"
+    }
+    if spun(300_000) < 0 {
+        return "spun"
+    }
+    let kept = "${kept_half}${kept_half}"
+    if kept.len() < 0 {
+        return "negative"
+    }
+    kept
+}
+
+fn regions_where_a_later_unit_reuses_a_dropped_megabyte(rounds: Int) -> Int {
+    let kept_half = doubled("é", 18)
+    let dropped_half = doubled("aaé", 17)
+    let mut wrong = 0
+    for round in range(0, rounds) {
+        let texts = range(0, 2).map(fn(k) { dropped_or_kept_later(k + round, kept_half, dropped_half) })
+        for k in range(0, 2) {
+            if (k + round) % 2 == 0 && texts[k] != "786432" {
+                wrong += 1
+            }
+            if (k + round) % 2 == 1 && texts[k].len() != 524_288 {
+                wrong += 1
+            }
+        }
+    }
+    wrong
+}
+
+fn main() -> Result[Unit, Str] uses io, task {
+    let ascii = repeated("abc", 100_000)
+    let wide = repeated("é", 2_000) + repeated("xyz", 1_000)
+    let doc = Doc { title: repeated("t", 50_000), body: repeated("ba", 50_000) }
+    let lines = range(0, 40).map(fn(i) { repeated("q", 5_000 + i) })
+
+    let direct = spawn(fn() { hits_by_len(ascii, "b") })
+    let in_struct = spawn(fn() { hits_by_len(doc.body, "a") + hits_by_len(doc.title, "t") })
+    let in_list = spawn(fn() { hits_in_lines(lines, "q") })
+    let not_ascii = spawn(fn() { hits_by_len(wide, "é") + hits_by_len(wide, "y") })
+    print("task, direct capture: ${wait(direct)}")
+    print("task, struct fields: ${wait(in_struct)}")
+    print("task, list of texts: ${wait(in_list)}")
+    print("task, not ascii: ${wait(not_ascii)}")
+
+    let fresh = repeated("xy", 100_000)
+    let lengths = range(0, 64).map(fn(k) { fresh.len() + k })
+    print("pipeline, level A len: ${lengths[0]} ${lengths[63]}")
+    let other = repeated("mn", 50_000)
+    let counted = range(0, 8).map(fn(k) { "${hits_by_len(other, if k % 2 == 0 { "m" } else { "n" })}" })
+    print("pipeline, level B slice: ${counted[0]} ${counted[7]} ${counted.len()}")
+    let wide_fresh = repeated("éx", 50_000)
+    let wide_lengths = range(0, 64).map(fn(k) { wide_fresh.len() + k })
+    print("pipeline, level A len, not ascii: ${wide_lengths[0]} ${wide_lengths[63]}")
+    let wide_other = repeated("én", 25_000)
+    let wide_counted = range(0, 8).map(fn(k) { "${hits_by_len(wide_other, if k % 2 == 0 { "é" } else { "n" })}" })
+    print("pipeline, level B slice, not ascii: ${wide_counted[0]} ${wide_counted[7]} ${wide_counted.len()}")
+    print("tasks over same-size texts, wrong: ${spawned_over_same_size_texts(300)}")
+    print("regions over same-size texts, wrong: ${regions_over_same_size_texts(300)}")
+    print("regions where a later unit reuses a dropped megabyte, wrong: ${regions_where_a_later_unit_reuses_a_dropped_megabyte(60)}")
+    print("parent after sharing: ${ascii.len()} ${doc.body.slice(1, 4)} ${wide.len()} ${wide.slice(1_999, 2_002)} ${wide_fresh.slice(99_997, 100_000)} ${wide_other.slice(1, 3)}")
+    Ok(())
+}

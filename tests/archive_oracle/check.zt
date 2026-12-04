@@ -1,0 +1,163 @@
+module check
+
+import std.io (print)
+import std.time (monotonic_nanos)
+import std.env (args)
+import std.fs (read_file, write_file, write_bytes, FsError)
+import std.crypto (hex, from_hex, sha256)
+import std.archive (extract_archive, ArchiveEntry, file_entry, dir_entry, link_entry, zip, unzip, tar, untar)
+
+const ZIP_FIRST_SECOND: Int = 315532800
+const NANOS: Int = 1_000_000_000
+
+fn shown(error: FsError) -> Str {
+    "${error}"
+}
+
+fn kind_of(entry: ArchiveEntry) -> Str {
+    if entry.is_dir {
+        return "d"
+    }
+    if entry.link_target != "" {
+        return "l"
+    }
+    "f"
+}
+
+fn entry_line(entry: ArchiveEntry, mode_mask: Int) -> Str {
+    let kind = kind_of(entry)
+    let content = if kind == "f" { entry.data } else { to_bytes("") }
+    let fields = [kind, hex(entry.name), to_str(content.len()), to_str(entry.mode % mode_mask), to_str(entry.modified_nanos), hex(entry.link_target), hex(sha256(content))]
+    fields.join(",")
+}
+
+fn listing(entries: List[ArchiveEntry], mode_mask: Int) -> Str {
+    let mut parts = ["OK"]
+    for entry in entries {
+        parts = parts.push(entry_line(entry, mode_mask))
+    }
+    parts.join(" ")
+}
+
+fn read_verdict(format: Str, data: Bytes) -> Str {
+    if format == "zip" {
+        return match unzip(data) {
+            Ok(entries) => listing(entries, 512),
+            Err(message) => "ERR ${message}",
+        }
+    }
+    match untar(data) {
+        Ok(entries) => listing(entries, 4096),
+        Err(message) => "ERR ${message}",
+    }
+}
+
+fn read_corpus(corpus_path: Str, result_path: Str) -> Result[Unit, Str] uses fs {
+    let mut results: List[Str] = []
+    for line in read_file(corpus_path).map_err(shown)?.split("\n") {
+        if line == "" {
+            continue
+        }
+        let parts = line.split(" ")
+        let data = from_hex(parts[1])?
+        results = results.push(read_verdict(parts[0], data).replace("\n", " "))
+    }
+    write_file(result_path, results.join("\n") + "\n").map_err(shown)?
+    Ok(())
+}
+
+fn words() -> List[Str] {
+    ["a", "b", "src", "é", "日本", "x y", "a.b", "...", "-", "~tmp", "data", "Z"]
+}
+
+fn draw(seed: Int, index: Int, slot: Int, bound: Int) -> Int {
+    let mut x = (seed * 7919 + index * 104729 + slot * 1299709 + 12345) % 2147483647
+    for round in range(0, 4) {
+        x = (x * 48271 + round + 1) % 2147483647
+    }
+    x % bound
+}
+
+fn filler(letter: Int, size: Int) -> Str {
+    let mut out = ""
+    for _ in range(0, size) {
+        out = out + to_str(letter)
+    }
+    out
+}
+
+fn plan_entries(seed: Int, for_tar: Bool) -> List[ArchiveEntry] {
+    let mut entries: List[ArchiveEntry] = []
+    let count = 1 + draw(seed, 0, 0, 7)
+    for index in range(0, count) {
+        let which = draw(seed, index, 1, 6)
+        let word = words()[draw(seed, index, 2, words().len())]
+        let modes = [420, 384, 493, 511, 292, 0]
+        let mut mode = modes[draw(seed, index, 3, 6)]
+        if for_tar && index % 3 == 1 {
+            mode = mode + 2048
+        }
+        let second = draw(seed, index, 4, 1800000000)
+        let seconds = if for_tar { second } else { ZIP_FIRST_SECOND + second }
+        let sizes = [0, 1, 5, 100, 511, 512, 2000]
+        let text = filler(draw(seed, index, 6, 4), sizes[draw(seed, index, 5, 7)])
+        let base = "n${index}${word}"
+        let name = if index % 2 == 0 { "dir/${base}" } else { base }
+        let template = if which == 0 {
+            dir_entry("${name}.d")
+        } else if which == 1 {
+            link_entry(name, "${word}/target")
+        } else {
+            file_entry(name, to_bytes(text))
+        }
+        entries = entries.push(ArchiveEntry { name: template.name, data: template.data, mode: mode, modified_nanos: seconds * NANOS, is_dir: template.is_dir, link_target: template.link_target })
+    }
+    entries
+}
+
+fn write_case(dir: Str, number: Int) -> Result[Unit, Str] uses fs {
+    let zip_entries = plan_entries(number * 2 + 1, false)
+    let tar_entries = plan_entries(number * 2 + 2, true)
+    let zip_bytes = zip(zip_entries)?
+    let tar_bytes = tar(tar_entries)?
+    write_bytes("${dir}/w_${number}.zip", zip_bytes).map_err(shown)?
+    write_bytes("${dir}/w_${number}.tar", tar_bytes).map_err(shown)?
+    write_file("${dir}/w_${number}.zip.want", listing(zip_entries, 512)).map_err(shown)?
+    write_file("${dir}/w_${number}.tar.want", listing(tar_entries, 4096)).map_err(shown)?
+    Ok(())
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs, time {
+    let given = args()
+    if given.len() == 3 && given[0] == "read" {
+        read_corpus(given[1], given[2])?
+        return Ok(())
+    }
+    if given.len() == 3 && given[0] == "write" {
+        let count = to_int(given[2]).unwrap_or(0)
+        for number in range(0, count) {
+            write_case(given[1], number)?
+        }
+        print("wrote ${count} archive pairs")
+        return Ok(())
+    }
+    if given.len() == 3 && given[0] == "hostile" {
+        let mut verdicts: List[Str] = []
+        for line in read_file("${given[1]}/cases.txt").map_err(shown)?.split("\n") {
+            if line == "" {
+                continue
+            }
+            let parts = line.split(" ")
+            let started = monotonic_nanos()
+            let verdict = match extract_archive(parts[1], parts[2]) {
+                Ok(_) => "OK",
+                Err(message) => "ERR ${message}",
+            }
+            let millis = (monotonic_nanos() - started) / 1_000_000
+            verdicts = verdicts.push("${parts[0]} ${millis} ${verdict}")
+        }
+        write_file(given[2], verdicts.join("\n") + "\n").map_err(shown)?
+        return Ok(())
+    }
+    Err("usage: check read <corpus> <result> | check write <dir> <count>")
+}

@@ -1,0 +1,150 @@
+module shared
+
+import std.io (print)
+import std.task (Task, Shared, Change, spawn, wait, stop, share, inspect, change)
+import std.time (sleep_millis)
+
+struct Board {
+    posts: Map[Str, List[Str]],
+    total: Int,
+    last: Option[Str],
+}
+
+fn post(board: Board, topic: Str, text: Str) -> Change[Board, Int] {
+    let replies = board.posts.get(topic).unwrap_or([]).push(text)
+    let count = replies.len()
+    Change { state: Board { posts: board.posts.insert(topic, replies), total: board.total + 1, last: Some(text) }, reply: count }
+}
+
+fn withdraw(balance: Int, amount: Int) -> Change[Int, Result[Int, Str]] {
+    if amount > balance {
+        return Change { state: balance, reply: Err("only ${balance} left, asked for ${amount}") }
+    }
+    Change { state: balance - amount, reply: Ok(balance - amount) }
+}
+
+fn total_of(board: Board) -> Int {
+    board.total
+}
+
+fn bump_many(counter: Shared[Int], times: Int) -> Int uses task {
+    let mut last = 0
+    for _ in range(0, times) {
+        last = change(counter, fn(n) { Change { state: n + 1, reply: n } })
+    }
+    last
+}
+
+fn count_in_tasks() -> Unit uses io, task {
+    let counter = share(0)
+    let tasks = range(0, 8).map(fn(_) { spawn(fn() { bump_many(counter, 2000) }) })
+    for t in tasks {
+        match wait(t) {
+            Ok(_) => {},
+            Err(text) => print("counter task failed: ${text}"),
+        }
+    }
+    print("counter: ${inspect(counter, fn(n) { n })}")
+}
+
+fn post_in_tasks() -> Unit uses io, task {
+    let board = share(Board { posts: empty_map(), total: 0, last: None })
+    let topics = ["news", "help", "news", "misc"]
+    let writers = range(0, topics.len()).map(fn(i) { spawn(fn() {
+        let topic = topics[i]
+        let mut seen = 0
+        for n in range(0, 50) {
+            let text = "${topic} ${i}.${n}"
+            seen = change(board, fn(b) { post(b, topic, text) })
+        }
+        seen
+    }) })
+    for w in writers {
+        match wait(w) {
+            Ok(_) => {},
+            Err(text) => print("writer failed: ${text}"),
+        }
+    }
+    let sizes = inspect(board, fn(b) { ["help", "misc", "news"].map(fn(topic) { b.posts.get(topic).unwrap_or([]).len() }) })
+    print("board total: ${inspect(board, total_of)}, sizes: ${sizes}")
+    let first_news = inspect(board, fn(b) { b.posts.get("news").unwrap_or([]).len() > 0 })
+    print("news posted: ${first_news}")
+}
+
+fn refuse_bad_input() -> Unit uses io, task {
+    let account = share(100)
+    print("withdraw 30: ${change(account, fn(b) { withdraw(b, 30) })}")
+    print("withdraw 500: ${change(account, fn(b) { withdraw(b, 500) })}")
+    print("balance: ${inspect(account, fn(b) { b })}")
+}
+
+fn owner_round(round: Int) -> Int uses task {
+    let words = share(range(0, 20).map(fn(i) { "word ${i}" }))
+    let helper = spawn(fn() { change(words, fn(list) { Change { state: list.push("helper"), reply: list.len() + 1 } }) })
+    let from_helper = wait(helper).unwrap_or(-1000)
+    from_helper + change(words, fn(list) { Change { state: list.push("round ${round}"), reply: list.len() + 1 } })
+}
+
+fn busy_owner() -> Int uses task, time {
+    let counter = share(0)
+    let pokers = range(0, 3).map(fn(_) { spawn(fn() {
+        let mut n = 0
+        while true {
+            n = change(counter, fn(c) { Change { state: c + 1, reply: c } })
+        }
+        n
+    }) })
+    sleep_millis(2)
+    inspect(counter, fn(c) { c })
+}
+
+fn owners_end() -> Unit uses io, task, time {
+    let mut sum = 0
+    for round in range(0, 50) {
+        sum += wait(spawn(fn() { owner_round(round) })).unwrap_or(-1)
+    }
+    print("owners ended: ${sum}")
+    let mut ended = 0
+    for _ in range(0, 10) {
+        if wait(spawn(fn() { busy_owner() })).unwrap_or(-1) >= 0 {
+            ended += 1
+        }
+    }
+    for _ in range(0, 10) {
+        let t = spawn(fn() { busy_owner() })
+        sleep_millis(1)
+        stop(t)
+    }
+    print("busy owners ended: ${ended}, stopped: 10")
+}
+
+fn pick(list: List[Int], at: Int) -> Change[List[Int], Int] {
+    Change { state: list, reply: list[at] }
+}
+
+fn ask(numbers: Shared[List[Int]], at: Int) -> Int uses task {
+    change(numbers, fn(list) { pick(list, at) })
+}
+
+fn abort_in_step() -> Unit uses io, task {
+    let numbers = share([1, 2, 3])
+    print("asked 1: ${ask(numbers, 1)}")
+    let worker = spawn(fn() {
+        print("worker asks for 7")
+        ask(numbers, 7)
+    })
+    match wait(worker) {
+        Ok(n) => print("not reached: ${n}"),
+        Err(text) => print("not reached: ${text}"),
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io, task, time {
+    count_in_tasks()
+    post_in_tasks()
+    refuse_bad_input()
+    owners_end()
+    abort_in_step()
+    print("not reached")
+    Ok(())
+}

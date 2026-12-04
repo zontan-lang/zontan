@@ -1,0 +1,51 @@
+module kv_server
+
+import std.io (read_line)
+import std.net (listen, serve, read_request, write_response, Conn, NetError)
+import std.task (Shared, Change, share, inspect, change)
+
+const MAX_WORKERS: Int = 1024
+const GET_PREFIX: Str = "/get/"
+
+fn read_number() -> Int uses io {
+    read_line().unwrap_or("0").trim().to_int().unwrap_or(0)
+}
+
+fn count_of(table: Map[Str, Int], key: Str) -> Int {
+    table.get(key).unwrap_or(0)
+}
+
+fn increment(table: Map[Str, Int], key: Str) -> Change[Map[Str, Int], Int] {
+    let mut next = table
+    next[key] = count_of(table, key) + 1
+    Change { state: next, reply: next[key] }
+}
+
+fn value_for(table: Shared[Map[Str, Int]], path: Str) -> Int uses task {
+    if path.starts_with(GET_PREFIX) {
+        let key = path.slice(GET_PREFIX.len(), path.len())
+        return table.inspect(fn(t) { count_of(t, key) })
+    }
+    table.change(fn(t) { increment(t, path) })
+}
+
+fn answer(conn: Conn, table: Shared[Map[Str, Int]]) -> Result[Bool, NetError] uses net, task {
+    let request = read_request(conn)?
+    let value = value_for(table, request.path)
+    write_response(conn, 200, ["Content-Type: application/json"], "{\"ok\": true, \"value\": ${value}}")?
+    Ok(request.keep_alive)
+}
+
+fn handle(conn: Conn, table: Shared[Map[Str, Int]]) -> Unit uses net, task {
+    while answer(conn, table).unwrap_or(false) {}
+}
+
+fn main() -> Result[Unit, Str] uses io, net, task {
+    let port = read_number()
+    let connections = read_number()
+    let listener = listen("127.0.0.1", port).map_err(fn(error) { "${error}" })?
+    let empty: Map[Str, Int] = empty_map()
+    let table = share(empty)
+    serve(listener, min(connections, MAX_WORKERS), fn(conn) { handle(conn, table) })
+    Ok(())
+}

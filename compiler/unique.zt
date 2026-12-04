@@ -1,0 +1,216 @@
+module unique
+
+import types (Ty)
+import ir (Edge, Func, Op, Term, term_edges)
+import regalloc (liveness)
+
+pub struct Uniqueness {
+    at_entry: List[Map[Int, Bool]],
+    unshared_before_jump: List[List[Int]],
+}
+
+struct Excluded {
+    block: Int,
+    param: Int,
+}
+
+struct EntryJump {
+    source: Int,
+    arg: Int,
+}
+
+fn after_block(func: Func, block: Int, entry: Map[Int, Bool], unshared: List[Int]) -> Map[Int, Bool] {
+    let mut known = entry
+    for inst in func.blocks[block].insts {
+        match inst.op {
+            ODup(value) => known = known.remove(value),
+            ODropKeeping { kept, .. } => {
+                for field in kept {
+                    known = known.remove(field)
+                }
+            }
+            OSetIndex { .. } => known = known.insert(inst.results[0], true),
+            OSetItemFields { .. } => known = known.insert(inst.results[0], true),
+            OCopyItem(_) => known = known.insert(inst.results[0], true),
+            OSetField { .. } => known = known.insert(inst.results[0], true),
+            OTake { base, .. } => known = known.insert(base, true),
+            OTakeField { base, .. } => known = known.insert(base, true),
+            _ => {}
+        }
+    }
+    for value in unshared {
+        known = known.insert(value, true)
+    }
+    known
+}
+
+fn across_edge(func: Func, target: Int, args: List[Int], out: Map[Int, Bool], excluded: Option[Excluded]) -> Map[Int, Bool] {
+    let params = func.blocks[target].params
+    let mut carried: Map[Int, Bool] = empty_map()
+    for entry in out {
+        if !params.contains(entry.key) {
+            carried = carried.insert(entry.key, true)
+        }
+    }
+    for i in range(0, min(params.len(), args.len())) {
+        if out.has_key(args[i]) {
+            carried = carried.insert(params[i], true)
+        }
+    }
+    match excluded {
+        Some(skipped) if skipped.block == target => carried = carried.remove(skipped.param),
+        _ => {}
+    }
+    carried
+}
+
+fn intersection(old: Map[Int, Bool], carried: Map[Int, Bool]) -> Map[Int, Bool] {
+    let mut kept: Map[Int, Bool] = empty_map()
+    for entry in old {
+        if carried.has_key(entry.key) {
+            kept = kept.insert(entry.key, true)
+        }
+    }
+    kept
+}
+
+fn exits(func: Func, unshared: List[List[Int]], excluded: Option[Excluded]) -> List[Option[Map[Int, Bool]]] {
+    let blocks = func.blocks.len()
+    let mut entry: List[Option[Map[Int, Bool]]] = range(0, blocks).map(fn(_) { None })
+    entry[0] = Some(empty_map())
+    let mut exit: List[Option[Map[Int, Bool]]] = range(0, blocks).map(fn(_) { None })
+    let mut changed = true
+    while changed {
+        changed = false
+        for block in range(0, blocks) {
+            let known = match entry[block] {
+                Some(found) => found,
+                None => continue,
+            }
+            let out = after_block(func, block, known, unshared[block])
+            for edge in term_edges(func.blocks[block].term) {
+                let carried = across_edge(func, edge.target, edge.args, out, excluded)
+                let merged = match entry[edge.target] {
+                    Some(old) => intersection(old, carried),
+                    None => carried,
+                }
+                if entry[edge.target] != Some(merged) {
+                    entry[edge.target] = Some(merged)
+                    changed = true
+                }
+            }
+            exit[block] = Some(out)
+        }
+    }
+    exit
+}
+
+fn entry_sets(func: Func, exit: List[Option[Map[Int, Bool]]]) -> List[Map[Int, Bool]] {
+    let mut entry: List[Option[Map[Int, Bool]]] = func.blocks.map(fn(_) { None })
+    entry[0] = Some(empty_map())
+    for block in range(0, exit.len()) {
+        let out = match exit[block] {
+            Some(found) => found,
+            None => continue,
+        }
+        for edge in term_edges(func.blocks[block].term) {
+            let carried = across_edge(func, edge.target, edge.args, out, None)
+            entry[edge.target] = match entry[edge.target] {
+                Some(old) => Some(intersection(old, carried)),
+                None => Some(carried),
+            }
+        }
+    }
+    entry.map(fn(found) { found.unwrap_or(empty_map()) })
+}
+
+fn dies_at_jump(edge: Edge, index: Int, live_into_header: Map[Int, Bool]) -> Bool {
+    let arg = edge.args[index]
+    !live_into_header.has_key(arg) && edge.args.filter(fn(other) { other == arg }).len() == 1
+}
+
+fn entry_jumps(func: Func, header: Int, index: Int, live_in: List[Map[Int, Bool]]) -> Option[List[EntryJump]] {
+    let mut jumps: List[EntryJump] = []
+    for source in range(0, min(header, func.blocks.len())) {
+        let term = func.blocks[source].term
+        match term {
+            TJump(edge) if edge.target == header && dies_at_jump(edge, index, live_in[header]) => {
+                jumps = jumps.push(EntryJump { source: source, arg: edge.args[index] })
+                continue
+            }
+            _ => {}
+        }
+        if term_edges(term).any(fn(edge) { edge.target == header }) {
+            return None
+        }
+    }
+    Some(jumps)
+}
+
+fn always_unique_on_back_edges(func: Func, header: Int, index: Int, unshared: List[List[Int]]) -> Bool {
+    let param = func.blocks[header].params[index]
+    let exit = exits(func, unshared, Some(Excluded { block: header, param: param }))
+    let mut back_edges = 0
+    for source in range(header, func.blocks.len()) {
+        for edge in term_edges(func.blocks[source].term) {
+            if edge.target != header {
+                continue
+            }
+            back_edges += 1
+            let unique_there = match exit[source] {
+                Some(out) => out.has_key(edge.args[index]),
+                None => false,
+            }
+            if !unique_there {
+                return false
+            }
+        }
+    }
+    back_edges > 0
+}
+
+fn is_list(ty: Ty) -> Bool {
+    match ty {
+        TyList(_) => true,
+        _ => false,
+    }
+}
+
+fn next_unshare(func: Func, unshared: List[List[Int]], live_in: List[Map[Int, Bool]]) -> Option[List[EntryJump]] {
+    let entry = entry_sets(func, exits(func, unshared, None))
+    for header in range(1, func.blocks.len()) {
+        let params = func.blocks[header].params
+        for index in range(0, params.len()) {
+            let param = params[index]
+            if !is_list(func.value_types[param]) || entry[header].has_key(param) {
+                continue
+            }
+            match entry_jumps(func, header, index, live_in) {
+                Some(jumps) => {
+                    if jumps.len() > 0 && always_unique_on_back_edges(func, header, index, unshared) {
+                        return Some(jumps)
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    None
+}
+
+pub fn uniqueness(func: Func) -> Uniqueness {
+    let live_in = liveness(func).live_in
+    let mut unshared: List[List[Int]] = func.blocks.map(fn(_) { [] })
+    let mut searching = true
+    while searching {
+        match next_unshare(func, unshared, live_in) {
+            Some(jumps) => {
+                for jump in jumps {
+                    unshared[jump.source] = unshared[jump.source].push(jump.arg)
+                }
+            }
+            None => searching = false,
+        }
+    }
+    Uniqueness { at_entry: entry_sets(func, exits(func, unshared, None)), unshared_before_jump: unshared }
+}

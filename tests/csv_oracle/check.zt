@@ -1,0 +1,108 @@
+module check
+
+import std.io (print)
+import std.env (args)
+import std.fs (read_file, write_file, FsError)
+import std.csv (parse_csv, csv_text)
+import std.unicode (from_code_point)
+
+fn shown(error: FsError) -> Str {
+    "${error}"
+}
+
+fn bom() -> Str {
+    from_code_point(65279).unwrap_or("")
+}
+
+fn alphabet() -> List[Str] {
+    ["a", "é", ",", "\"", "\n", "\r", " ", bom()]
+}
+
+fn symbol_of(character: Str) -> Str {
+    let letters = alphabet()
+    for i in range(0, letters.len()) {
+        if letters[i] == character {
+            return to_str(i)
+        }
+    }
+    "?"
+}
+
+fn encode(text: Str) -> Str {
+    text.chars().map(symbol_of).join("")
+}
+
+fn decode(symbols: Str) -> Str {
+    let letters = alphabet()
+    symbols.chars().map(fn(digit) { letters[to_int(digit).unwrap_or(0)] }).join("")
+}
+
+fn records_token(rows: List[List[Str]]) -> Str {
+    rows.map(fn(row) { "_" + row.map(fn(field) { encode(field.replace("\r\n", "\n")) }).join(",") }).join(" ")
+}
+
+fn rows_of_token(token: Str) -> List[List[Str]] {
+    if token == "" {
+        return []
+    }
+    token.split(" ").map(fn(record) { record.slice(1, record.len()).split(",").map(decode) })
+}
+
+fn error_kind(message: Str) -> Str {
+    if message.contains("quote inside an unquoted field") {
+        return "bare"
+    }
+    "err"
+}
+
+fn error_line(message: Str) -> Str {
+    let after = message.split("at line ")[1]
+    after.split(",")[0]
+}
+
+fn text_problem(symbols: Str, expected: List[Str]) -> Option[Str] {
+    let want = expected.join(" ")
+    let got = match parse_csv(decode(symbols)) {
+        Ok(rows) => "ok " + records_token(rows),
+        Err(message) => if error_kind(message) == "bare" { "bare " + error_line(message) } else { "err 0" },
+    }
+    if got == want {
+        return None
+    }
+    Some("text ${symbols}: go `${want}`, zontan `${got}`")
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs {
+    let given = args()
+    if given.len() != 2 {
+        return Err("usage: check <go oracle output> <written rows output>")
+    }
+    let mut texts = 0
+    let mut written: List[Str] = []
+    let mut failures: List[Str] = []
+    for line in read_file(given[0]).map_err(shown)?.split("\n") {
+        if line == "" {
+            continue
+        }
+        let parts = line.split(" ")
+        if parts[0] == "t" {
+            texts += 1
+            match text_problem(parts[1], parts.drop(2)) {
+                Some(problem) => failures = failures.push(problem),
+                None => {}
+            }
+        } else {
+            let rows = rows_of_token(parts.drop(1).join(" "))
+            written = written.push("w ${encode(csv_text(rows))} ${records_token(rows)}")
+        }
+    }
+    write_file(given[1], written.join("\n") + "\n").map_err(shown)?
+    for problem in failures.take(20) {
+        print(problem)
+    }
+    print("csv oracle (text -> rows vs Go): ${texts} texts, ${failures.len()} mismatches")
+    if failures.len() > 0 {
+        return Err("std.csv disagrees with Go's encoding/csv")
+    }
+    Ok(())
+}

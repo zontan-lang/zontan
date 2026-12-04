@@ -1,0 +1,135 @@
+module layout
+
+import ir (Op, Edge, Term, Func, IrProgram, term_edges, with_edges)
+
+struct Frame {
+    block: Int,
+    pending: List[Int],
+}
+
+pub fn order_blocks(program: mut IrProgram) -> Unit {
+    program.funcs = program.funcs.map(fn(func) { permute_blocks(func, layout_order(func)) })
+}
+
+fn is_cold(term: Term) -> Bool {
+    match term {
+        TAbort { .. } => true,
+        TUnreachable => true,
+        _ => false,
+    }
+}
+
+fn successors(term: Term) -> List[Int] {
+    term_edges(term).map(fn(edge) { edge.target })
+}
+
+pub fn reverse_postorder(func: Func) -> List[Int] {
+    let mut visited = func.blocks.map(fn(_) { false })
+    let mut finished: List[Int] = []
+    let mut stack = [Frame { block: 0, pending: successors(func.blocks[0].term) }]
+    visited[0] = true
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        let pending = stack[top].pending
+        if pending.len() == 0 {
+            finished = finished.push(stack[top].block)
+            stack = stack.take(top)
+            continue
+        }
+        let next = pending[pending.len() - 1]
+        stack[top].pending = pending.take(pending.len() - 1)
+        if !visited[next] {
+            visited[next] = true
+            stack = stack.push(Frame { block: next, pending: successors(func.blocks[next].term) })
+        }
+    }
+    let count = finished.len()
+    range(0, count).map(fn(at) { finished[count - 1 - at] }) + range(0, func.blocks.len()).filter(fn(block) { !visited[block] })
+}
+
+fn jump_target(func: Func, block: Int) -> Option[Int] {
+    match func.blocks[block].term {
+        TJump(edge) => Some(edge.target),
+        _ => None,
+    }
+}
+
+fn reaches_join(func: Func, block: Int, join: Int) -> Bool {
+    block == join || jump_target(func, block) == Some(join)
+}
+
+fn is_guard_fallback(func: Func, preds: List[List[Int]], block: Int) -> Bool {
+    let insts = func.blocks[block].insts
+    if preds[block].len() != 1 || insts.len() > 2 {
+        return false
+    }
+    let compares_only = range(0, insts.len()).all(fn(at) {
+        match insts[at].op {
+            OCompare { .. } => at == insts.len() - 1,
+            OBuiltin { name, .. } => name == "band" && at == 0,
+            _ => false,
+        }
+    })
+    let arms = match func.blocks[block].term {
+        TBranch { then_edge, else_edge, .. } => [then_edge.target, else_edge.target],
+        _ => return false,
+    }
+    let fast = match func.blocks[preds[block][0]].term {
+        TBranch { then_edge, else_edge, .. } if else_edge.target == block && then_edge.target != block => then_edge.target,
+        _ => return false,
+    }
+    match jump_target(func, fast) {
+        Some(join) => compares_only && arms.all(fn(arm) { reaches_join(func, arm, join) }),
+        None => false,
+    }
+}
+
+fn predecessor_lists(func: Func) -> List[List[Int]] {
+    let mut preds: List[List[Int]] = func.blocks.map(fn(_) { [] })
+    for source in range(0, func.blocks.len()) {
+        for target in successors(func.blocks[source].term) {
+            preds[target] = preds[target].push(source)
+        }
+    }
+    preds
+}
+
+fn guard_fallbacks(func: Func) -> List[Bool] {
+    let preds = predecessor_lists(func)
+    let mut slow = func.blocks.map(fn(_) { false })
+    for block in range(0, func.blocks.len()) {
+        if !is_guard_fallback(func, preds, block) {
+            continue
+        }
+        slow[block] = true
+        for edge in term_edges(func.blocks[block].term) {
+            if preds[edge.target] == [block] {
+                slow[edge.target] = true
+            }
+        }
+    }
+    slow
+}
+
+fn layout_order(func: Func) -> List[Int] {
+    let order = reverse_postorder(func)
+    let cold = fn(block: Int) -> Bool { block != 0 && is_cold(func.blocks[block].term) }
+    let slow = guard_fallbacks(func)
+    let rare = fn(block: Int) -> Bool { slow[block] && !cold(block) }
+    order.filter(fn(block) { !cold(block) && !slow[block] }) + order.filter(rare) + order.filter(cold)
+}
+
+pub fn permute_blocks(start: Func, order: List[Int]) -> Func {
+    let mut func = start
+    let mut renamed = range(0, func.blocks.len()).map(fn(_) { 0 })
+    for position in range(0, order.len()) {
+        renamed[order[position]] = position
+    }
+    let blocks = func.blocks
+    func.blocks = order.map(fn(block) { blocks[block] })
+    for b in range(0, func.blocks.len()) {
+        let term = func.blocks[b].term
+        func.blocks[b].term = with_edges(term, term_edges(term).map(fn(edge) { Edge { target: renamed[edge.target], args: edge.args } }))
+    }
+    func
+}

@@ -1,0 +1,51 @@
+module order
+
+import std.io (print)
+import std.fs (read_file, exists)
+import std.env (getenv)
+import std.net (connect_tls, set_ca_certs, close, NetError)
+
+const NO_ROOTS_TEXT: Str = "no trusted root certificates: none were embedded at build time and no system CA bundle was found; install the ca-certificates package, set SSL_CERT_FILE to a PEM bundle, or call set_ca_certs(pem)"
+fn system_bundles() -> List[Str] {
+    ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/cert.pem"]
+}
+
+fn has_system_bundle() -> Bool uses fs {
+    system_bundles().any(fn(path) { exists(path) })
+}
+
+fn untrusted(message: Str, endpoint: Str) -> Bool uses fs {
+    if has_system_bundle() {
+        message.contains("is not a trusted root")
+    } else {
+        message == "${endpoint}: ${NO_ROOTS_TEXT}"
+    }
+}
+
+fn handshake(port: Int) -> Str uses net, fs {
+    let endpoint = "good.localhost:${port}"
+    match connect_tls("good.localhost", port) {
+        Ok(conn) => {
+            close(conn)
+            "ok"
+        }
+        Err(BadCertificate(message)) if untrusted(message, endpoint) => "untrusted",
+        Err(BadCertificate(message)) => "BadCertificate(${message.replace(":${port}", ":PORT")})",
+        Err(_) => "another error",
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs, net {
+    let port = getenv("FIXTURE_PORT").unwrap_or("").to_int().unwrap_or(0)
+    let ca = read_file(getenv("FIXTURE_CA").unwrap_or("")).unwrap_or("")
+    print("default: ${handshake(port)}")
+    match set_ca_certs(ca) {
+        Ok(_) => print("set_ca_certs: ${handshake(port)}"),
+        Err(_) => print("set_ca_certs: failed"),
+    }
+    match set_ca_certs("") {
+        Ok(_) => print("reset: ${handshake(port)}"),
+        Err(_) => print("reset: failed"),
+    }
+    Ok(())
+}

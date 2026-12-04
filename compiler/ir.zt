@@ -1,0 +1,789 @@
+module ir
+
+import diag (Span)
+import ast (BinaryOp, binary_symbol)
+import types (Ty, AdtDef, AdtKind, show, variants_of, substitution, substitute)
+import program (Builtins)
+import text (bytes_literal)
+
+pub struct InlineSite {
+    module_index: Int,
+    at: Span,
+}
+
+pub struct Site {
+    module_index: Int,
+    at: Span,
+    inlined_at: List[InlineSite],
+}
+
+pub enum Target {
+    TargetFunc(Int),
+    TargetBuiltin(Str),
+    TargetVariant { adt: Int, variant: Int },
+}
+
+pub struct Released {
+    index: Int,
+    offset: Int,
+    ty: Ty,
+}
+
+pub enum Op {
+    OInt(Int),
+    OFloat(Float),
+    OBool(Bool),
+    OStr(Str),
+    OBytes(List[Int]),
+    OUnit,
+    OUndef,
+    OArith { op: BinaryOp, lhs: Int, rhs: Int, site: Site },
+    ONeg { value: Int, site: Site },
+    ONot(Int),
+    OCompare { op: BinaryOp, lhs: Int, rhs: Int },
+    OConcat { lhs: Int, rhs: Int },
+    OMake { adt: Int, variant: Int, fields: List[Int] },
+    OTuple(List[Int]),
+    OList(List[Int]),
+    OConstList { element: Ty, words: List[Int] },
+    OField { base: Int, index: Int },
+    OSetField { base: Int, index: Int, value: Int },
+    OTag(Int),
+    OVariantField { base: Int, variant: Int, index: Int },
+    OIndex { base: Int, index: Int, site: Site },
+    OSetIndex { base: Int, index: Int, value: Int, site: Site },
+    OCall { func: Int, args: List[Int], site: Site },
+    OClosure { target: Target, captures: List[Int] },
+    OCallClosure { callee: Int, args: List[Int], site: Site },
+    OBuiltin { name: Str, args: List[Int], site: Site },
+    OShow { value: Int, limit: Int },
+    ODup(Int),
+    ODrop(Int),
+    ODropKeeping { value: Int, kept: List[Int], released: List[Released] },
+    OTake { value: Int, base: Int, index: Int },
+    OTakeField { value: Int, base: Int, index: Int },
+    OInlined(Site),
+    OPack(Int, Int),
+    OLane { value: Int, lane: Int },
+    OPairSum(Int),
+    OSelect { cond: Int, then_value: Int, else_value: Int },
+    OAddOverflows { lhs: Int, rhs: Int },
+    OCopyItem(Int),
+    OSetItemFields { base: Int, index: Int, fields: List[Int], values: List[Int], site: Site },
+    OParallel { unit: Int, args: List[Int], site: Site },
+}
+
+pub struct Edge {
+    target: Int,
+    args: List[Int],
+}
+
+pub enum Term {
+    TJump(Edge),
+    TBranch { cond: Int, then_edge: Edge, else_edge: Edge },
+    TReturn(List[Int]),
+    TAbort { site: Site, message: Int },
+    TUnreachable,
+}
+
+pub struct Inst {
+    results: List[Int],
+    op: Op,
+}
+
+pub struct IrBlock {
+    params: List[Int],
+    insts: List[Inst],
+    term: Term,
+}
+
+pub struct Func {
+    name: Str,
+    module_index: Int,
+    results: List[Ty],
+    value_types: List[Ty],
+    blocks: List[IrBlock],
+    transparent: Bool,
+    borrowed_params: List[Int],
+    effects: Int,
+}
+
+pub struct SourceFile {
+    name: Str,
+    source: Str,
+}
+
+pub struct IrProgram {
+    funcs: List[Func],
+    adts: List[AdtDef],
+    builtins: Builtins,
+    files: List[SourceFile],
+    main: Option[Int],
+    tests: List[Int],
+    test_names: List[Str],
+    hooks: List[Int],
+    called_from_outside: List[Int],
+    threads: Bool,
+    shares: Bool,
+    waits: Bool,
+    parallel: Int,
+    web_entries: List[Int],
+    guard_heap: Bool,
+    trim_always: Bool,
+    level_b_units: List[Bool],
+    all_shared: Bool,
+    check_text: Bool,
+    report_charged: Bool,
+}
+
+pub const NO_HOOK_ENTRY: Int = -1
+
+pub fn web_entry_names() -> List[Str] {
+    ["web_text_entry", "web_event_entry", "web_frame_entry", "web_timer_entry", "web_response_entry"]
+}
+
+pub fn web_export_names() -> List[Str] {
+    ["web_text", "web_event", "web_frame", "web_timer_done", "web_response"]
+}
+
+pub fn tls_hooks() -> List[List[Str]] {
+    [
+        ["tls_handshake_hook", "hook_handshake"], ["tls_read_hook", "hook_read"], ["tls_failure_hook", "hook_failure"],
+        ["tls_write_hook", "hook_write"], ["tls_close_hook", "hook_close"], ["tls_parse_roots_hook", "hook_parse_roots"],
+        ["tls_embedded_roots_hook", "hook_embedded_roots"],
+    ]
+}
+
+pub fn tls_capable() -> List[Str] {
+    ["connect_tls", "set_ca_certs", "start_tls", "http_get", "http_post", "http_request", "http_get_bytes", "http_post_bytes", "http_request_bytes"]
+}
+
+pub fn hook_entry(program: IrProgram, hook: Str) -> Int {
+    let hooks = tls_hooks()
+    for index in range(0, program.hooks.len()) {
+        if hooks[index][0] == hook {
+            return program.hooks[index]
+        }
+    }
+    NO_HOOK_ENTRY
+}
+
+pub fn hook_entries(program: IrProgram) -> List[Int] {
+    program.hooks.filter(fn(entry) { entry != NO_HOOK_ENTRY })
+}
+
+pub fn is_tls_hook(name: Str) -> Bool {
+    tls_hooks().any(fn(pair) { pair[0] == name })
+}
+
+pub fn is_entry_point(program: IrProgram, f: Int) -> Bool {
+    Some(f) == program.main || hook_entries(program).contains(f) || program.called_from_outside.contains(f)
+}
+
+pub fn entry_funcs(program: IrProgram) -> List[Int] {
+    let main = match program.main {
+        Some(found) => [found],
+        None => [],
+    }
+    main.concat(hook_entries(program)).concat(program.called_from_outside).concat(program.web_entries).concat(program.tests).filter(fn(entry) { entry >= 0 })
+}
+
+pub fn test_manifest_text(program: IrProgram) -> Str {
+    program.test_names.map(fn(name) { "${byte_len(name)}:${name}" }).join("")
+}
+
+pub fn runtime_routines() -> List[Str] {
+    ["starts_with_text", "ends_with_text", "contains_text", "replace_text", "lower_text", "upper_text", "slice_chars", "parse_float",
+        "pow_float", "join_wrapped", "bytes_get", "bytes_to_text", "bytes_text", "text_of_bytes", "exp_float", "log_float", "sin_float",
+        "cos_float", "atan2_float", "index_of_text", "to_fixed_text", "to_fixed_problem", "pad_left_text", "pad_right_text", "pad_problem",
+        "str_slot_order", "int_slot_order"]
+}
+
+pub fn fs_env_routines() -> List[List[Str]] {
+    [
+        ["read_bytes", "read_bytes_result"], ["read_executable", "read_executable_result"], ["exists", "path_exists"], ["is_dir", "path_is_dir"], ["list_dir", "list_dir_result"],
+        ["make_dir", "make_dir_result"], ["remove_file", "remove_file_result"], ["remove_dir", "remove_dir_result"],
+        ["stat", "stat_result"], ["lstat", "lstat_result"], ["rename", "rename_result"],
+        ["set_mode", "set_mode_result"], ["set_modified", "set_modified_result"], ["symlink", "symlink_result"], ["read_link", "read_link_result"],
+        ["archive_open", "archive_open_result"], ["archive_read", "archive_read_result"], ["archive_root", "archive_root_result"], ["archive_dir", "archive_dir_result"],
+        ["archive_link", "archive_link_result"], ["archive_file", "archive_file_result"], ["archive_write", "archive_write_result"], ["archive_file_done", "archive_file_done_result"],
+        ["archive_same_file", "archive_same_file_result"],
+        ["getenv", "getenv_result"],
+    ]
+}
+
+pub fn policy_wrappers() -> List[List[Str]] {
+    [
+        ["read_file", "read_file_result", "checked_read_file"], ["read_bytes", "read_bytes_result", "checked_read_bytes"],
+        ["read_executable", "read_executable_result", "checked_read_executable"],
+        ["read_lines", "read_lines_file", "checked_read_lines"], ["read_chunks", "read_chunks_file", "checked_read_chunks"],
+        ["list_dir", "list_dir_result", "checked_list_dir"], ["exists", "path_exists", "checked_exists"],
+        ["is_dir", "path_is_dir", "checked_is_dir"], ["write_file", "write_file_result", "checked_write_file"],
+        ["write_bytes", "write_bytes_result", "checked_write_bytes"],
+        ["write_executable", "write_executable_result", "checked_write_executable"], ["create", "create_file_result", "checked_create"],
+        ["append_file", "append_file_result", "checked_append_file"], ["make_dir", "make_dir_result", "checked_make_dir"],
+        ["remove_file", "remove_file_result", "checked_remove_file"], ["remove_dir", "remove_dir_result", "checked_remove_dir"],
+        ["stat", "stat_result", "checked_stat"], ["lstat", "lstat_result", "checked_lstat"], ["rename", "rename_result", "checked_rename"],
+        ["set_mode", "set_mode_result", "checked_set_mode"], ["set_modified", "set_modified_result", "checked_set_modified"], ["symlink", "symlink_result", "checked_symlink"], ["read_link", "read_link_result", "checked_read_link"],
+        ["archive_open", "archive_open_result", "checked_archive_open"], ["archive_root", "archive_root_result", "checked_archive_root"], ["archive_dir", "archive_dir_result", "checked_archive_dir"],
+        ["archive_link", "archive_link_result", "checked_archive_link"], ["archive_file", "archive_file_result", "checked_archive_file"],
+        ["getenv", "getenv_result", "checked_getenv"], ["exec", "exec_problem", "checked_exec"],
+        ["run", "run_program_result", "checked_run_program"], ["run_command", "run_command_result", "checked_run_command"],
+        ["connect", "connect_result", "checked_connect"], ["connect_tls", "connect_tls_result", "checked_connect_tls"], ["listen", "listen_result", "checked_listen"],
+        ["http_get", "http_get_result", "checked_http_get"], ["http_post", "http_post_result", "checked_http_post"],
+        ["http_request", "http_request_result", "checked_http_request"],
+        ["http_get_bytes", "http_get_bytes_result", "checked_http_get_bytes"], ["http_post_bytes", "http_post_bytes_result", "checked_http_post_bytes"],
+        ["http_request_bytes", "http_request_bytes_result", "checked_http_request_bytes"],
+    ]
+}
+
+pub fn fs_env_routine(name: Str) -> Str {
+    for pair in fs_env_routines() {
+        if pair[0] == name {
+            return pair[1]
+        }
+    }
+    ""
+}
+
+pub fn runtime_routine(name: Str, first: Ty) -> Option[Str] {
+    if first == TyStr && ["starts_with", "ends_with", "contains", "replace", "lower", "upper"].contains(name) {
+        return Some("${name}_text")
+    }
+    if name == "to_float" && first == TyStr {
+        return Some("parse_float")
+    }
+    if name == "pow" {
+        return Some("pow_float")
+    }
+    if first == TyFloat && ["exp", "log", "sin", "cos", "atan2"].contains(name) {
+        return Some("${name}_float")
+    }
+    if name == "index_of" && first == TyStr {
+        return Some("index_of_text")
+    }
+    None
+}
+
+pub fn is_list_helper(name: Str) -> Bool {
+    ["filter", "fold", "any", "all", "find", "sort_by", "sum"].contains(name)
+}
+
+pub fn is_variant_helper(name: Str) -> Bool {
+    ["map", "and_then", "map_err"].contains(name)
+}
+
+pub fn aborts_or_calls_back(name: Str, params: List[Ty]) -> Bool {
+    let first = params.take(1)
+    is_list_helper(name) || is_variant_helper(name) || ["slice", "split", "shl", "shr", "ushr", "unreachable", "fail", "to_fixed", "pad_left", "pad_right"].contains(name) ||
+        (name == "to_int" && first == [TyFloat]) || (name == "abs" && first == [TyInt])
+}
+
+pub fn called_builtins(program: IrProgram) -> List[Str] {
+    let mut names: List[Str] = []
+    for func in program.funcs {
+        for block in func.blocks {
+            for inst in block.insts {
+                match inst.op {
+                    OBuiltin { name, .. } => if !names.contains(name) {
+                        names = names.push(name)
+                    },
+                    _ => {}
+                }
+            }
+        }
+    }
+    names
+}
+
+pub fn scalar_constant_words(func: Func) -> Map[Int, Int] {
+    let mut words: Map[Int, Int] = empty_map()
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OInt(n) => words = words.insert(inst.results[0], n),
+                OBool(flag) => words = words.insert(inst.results[0], if flag { 1 } else { 0 }),
+                OUnit => words = words.insert(inst.results[0], 0),
+                _ => {}
+            }
+        }
+    }
+    words
+}
+
+pub fn product_field(index: Int) -> Int {
+    8 + 8 * index
+}
+
+const MAX_INLINE_FIELDS: Int = 8
+
+pub fn inline_words(adts: List[AdtDef], ty: Ty) -> Int {
+    match ty {
+        TyAdt(adt, args) => inline_struct_words(adts[adt], args),
+        _ => 0,
+    }
+}
+
+fn inline_struct_words(def: AdtDef, args: List[Ty]) -> Int {
+    let fields = match def.kind {
+        AdtStruct(fields) => fields,
+        AdtEnum(_) => return 0,
+    }
+    if fields.len() == 0 || fields.len() > MAX_INLINE_FIELDS {
+        return 0
+    }
+    let bindings = substitution(def, args)
+    let scalar = fields.all(fn(field) {
+        match substitute(field.ty, bindings) {
+            TyInt => true,
+            TyFloat => true,
+            TyBool => true,
+            TyUnit => true,
+            _ => false,
+        }
+    })
+    if scalar { fields.len() } else { 0 }
+}
+
+pub fn inline_item_words(adts: List[AdtDef], ty: Ty) -> Int {
+    match ty {
+        TyList(element) => inline_words(adts, element),
+        _ => 0,
+    }
+}
+
+pub fn variant_field(index: Int) -> Int {
+    16 + 8 * index
+}
+
+pub fn product_words(fields: Int) -> Int {
+    1 + fields
+}
+
+pub fn is_struct(program: IrProgram, adt: Int) -> Bool {
+    match program.adts[adt].kind {
+        AdtStruct(_) => true,
+        AdtEnum(_) => false,
+    }
+}
+
+pub fn static_enum_words(program: IrProgram, words: Map[Int, Int], adt: Int, fields: List[Int]) -> Option[List[Int]] {
+    if is_struct(program, adt) {
+        return None
+    }
+    let mut found: List[Int] = []
+    for field in fields {
+        found = found.push(words.get(field)?)
+    }
+    Some(found)
+}
+
+pub fn new_value(func: mut Func, ty: Ty) -> Int {
+    func.value_types = func.value_types.push(ty)
+    func.value_types.len() - 1
+}
+
+pub fn func_params(func: Func) -> List[Int] {
+    func.blocks[0].params
+}
+
+pub fn term_edges(term: Term) -> List[Edge] {
+    match term {
+        TJump(edge) => [edge],
+        TBranch { then_edge, else_edge, .. } => [then_edge, else_edge],
+        _ => [],
+    }
+}
+
+pub fn with_edges(term: Term, edges: List[Edge]) -> Term {
+    match term {
+        TJump(_) => TJump(edges[0]),
+        TBranch { cond, .. } => TBranch { cond: cond, then_edge: edges[0], else_edge: edges[1] },
+        _ => term,
+    }
+}
+
+pub fn map_term_uses(term: Term, f: fn(Int) -> Int) -> Term {
+    match term {
+        TJump(edge) => TJump(map_edge_args(edge, f)),
+        TBranch { cond, then_edge, else_edge } => TBranch { cond: f(cond), then_edge: map_edge_args(then_edge, f), else_edge: map_edge_args(else_edge, f) },
+        TReturn(values) => TReturn(values.map(f)),
+        TAbort { site, message } => TAbort { site: site, message: f(message) },
+        TUnreachable => TUnreachable,
+    }
+}
+
+fn map_edge_args(edge: Edge, f: fn(Int) -> Int) -> Edge {
+    Edge { target: edge.target, args: edge.args.map(f) }
+}
+
+pub fn term_own_uses(term: Term) -> List[Int] {
+    match term {
+        TBranch { cond, .. } => [cond],
+        TReturn(values) => values,
+        TAbort { message, .. } => [message],
+        _ => [],
+    }
+}
+
+pub fn value_use_counts(func: Func) -> List[Int] {
+    let mut counts = func.value_types.map(fn(_) { 0 })
+    for block in func.blocks {
+        for inst in block.insts {
+            for value in op_operands(inst.op) {
+                counts[value] += 1
+            }
+        }
+        for value in term_uses(block.term) {
+            counts[value] += 1
+        }
+    }
+    counts
+}
+
+pub fn term_uses(term: Term) -> List[Int] {
+    term_edges(term).fold(term_own_uses(term), fn(found, edge) { found + edge.args })
+}
+
+pub fn static_constant_lists(func: Func) -> Map[Int, Bool] {
+    let mut lists: Map[Int, Bool] = empty_map()
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OConstList { .. } => lists = lists.insert(inst.results[0], true),
+                _ => {}
+            }
+        }
+    }
+    for block in func.blocks {
+        for inst in block.insts {
+            let escaping = match inst.op {
+                OIndex { index, .. } => [index],
+                ODup(_) => [],
+                ODrop(_) => [],
+                OBuiltin { name, .. } if name == "len" => [],
+                other => op_operands(other),
+            }
+            for value in escaping {
+                lists = lists.remove(value)
+            }
+        }
+        for value in term_uses(block.term) {
+            lists = lists.remove(value)
+        }
+    }
+    lists
+}
+
+pub fn op_operands(op: Op) -> List[Int] {
+    match op {
+        OArith { lhs, rhs, .. } => [lhs, rhs],
+        ONeg { value, .. } => [value],
+        ONot(value) => [value],
+        OCompare { lhs, rhs, .. } => [lhs, rhs],
+        OConcat { lhs, rhs } => [lhs, rhs],
+        OMake { fields, .. } => fields,
+        OTuple(items) => items,
+        OList(items) => items,
+        OField { base, .. } => [base],
+        OSetField { base, value, .. } => [base, value],
+        OTag(value) => [value],
+        OVariantField { base, .. } => [base],
+        OIndex { base, index, .. } => [base, index],
+        OSetIndex { base, index, value, .. } => [base, index, value],
+        OCall { args, .. } => args,
+        OClosure { captures, .. } => captures,
+        OCallClosure { callee, args, .. } => [callee] + args,
+        OBuiltin { args, .. } => args,
+        OShow { value, .. } => [value],
+        ODup(value) => [value],
+        ODrop(value) => [value],
+        ODropKeeping { value, kept, .. } => [value] + kept,
+        OTake { value, base, index } => [value, base, index],
+        OTakeField { value, base, .. } => [value, base],
+        OPack(first, second) => [first, second],
+        OLane { value, .. } => [value],
+        OPairSum(value) => [value],
+        OSelect { cond, then_value, else_value } => [cond, then_value, else_value],
+        OAddOverflows { lhs, rhs } => [lhs, rhs],
+        OCopyItem(value) => [value],
+        OSetItemFields { base, index, values, .. } => [base, index] + values,
+        OParallel { args, .. } => args,
+        _ => [],
+    }
+}
+
+pub fn with_operands(op: Op, values: List[Int]) -> Op {
+    match op {
+        OArith { op, site, .. } => OArith { op: op, lhs: values[0], rhs: values[1], site: site },
+        ONeg { site, .. } => ONeg { value: values[0], site: site },
+        ONot(_) => ONot(values[0]),
+        OCompare { op, .. } => OCompare { op: op, lhs: values[0], rhs: values[1] },
+        OConcat { .. } => OConcat { lhs: values[0], rhs: values[1] },
+        OMake { adt, variant, .. } => OMake { adt: adt, variant: variant, fields: values },
+        OTuple(_) => OTuple(values),
+        OList(_) => OList(values),
+        OField { index, .. } => OField { base: values[0], index: index },
+        OSetField { index, .. } => OSetField { base: values[0], index: index, value: values[1] },
+        OTag(_) => OTag(values[0]),
+        OVariantField { variant, index, .. } => OVariantField { base: values[0], variant: variant, index: index },
+        OIndex { site, .. } => OIndex { base: values[0], index: values[1], site: site },
+        OSetIndex { site, .. } => OSetIndex { base: values[0], index: values[1], value: values[2], site: site },
+        OCall { func, site, .. } => OCall { func: func, args: values, site: site },
+        OClosure { target, .. } => OClosure { target: target, captures: values },
+        OCallClosure { site, .. } => OCallClosure { callee: values[0], args: values.drop(1), site: site },
+        OBuiltin { name, site, .. } => OBuiltin { name: name, args: values, site: site },
+        OShow { limit, .. } => OShow { value: values[0], limit: limit },
+        ODup(_) => ODup(values[0]),
+        ODrop(_) => ODrop(values[0]),
+        ODropKeeping { released, .. } => ODropKeeping { value: values[0], kept: values.drop(1), released: released },
+        OTake { .. } => OTake { value: values[0], base: values[1], index: values[2] },
+        OTakeField { index, .. } => OTakeField { value: values[0], base: values[1], index: index },
+        OPack(_, _) => OPack(values[0], values[1]),
+        OLane { lane, .. } => OLane { value: values[0], lane: lane },
+        OPairSum(_) => OPairSum(values[0]),
+        OSelect { .. } => OSelect { cond: values[0], then_value: values[1], else_value: values[2] },
+        OAddOverflows { .. } => OAddOverflows { lhs: values[0], rhs: values[1] },
+        OCopyItem(_) => OCopyItem(values[0]),
+        OSetItemFields { fields, site, .. } => OSetItemFields { base: values[0], index: values[1], fields: fields, values: values.drop(2), site: site },
+        OParallel { unit, site, .. } => OParallel { unit: unit, args: values, site: site },
+        _ => op,
+    }
+}
+
+pub fn map_operands(op: Op, f: fn(Int) -> Int) -> Op {
+    match op {
+        OArith { op, lhs, rhs, site } => OArith { op: op, lhs: f(lhs), rhs: f(rhs), site: site },
+        ONeg { value, site } => ONeg { value: f(value), site: site },
+        ONot(value) => ONot(f(value)),
+        OCompare { op, lhs, rhs } => OCompare { op: op, lhs: f(lhs), rhs: f(rhs) },
+        OConcat { lhs, rhs } => OConcat { lhs: f(lhs), rhs: f(rhs) },
+        OMake { adt, variant, fields } => OMake { adt: adt, variant: variant, fields: fields.map(f) },
+        OTuple(items) => OTuple(items.map(f)),
+        OList(items) => OList(items.map(f)),
+        OField { base, index } => OField { base: f(base), index: index },
+        OSetField { base, index, value } => OSetField { base: f(base), index: index, value: f(value) },
+        OTag(value) => OTag(f(value)),
+        OVariantField { base, variant, index } => OVariantField { base: f(base), variant: variant, index: index },
+        OIndex { base, index, site } => OIndex { base: f(base), index: f(index), site: site },
+        OSetIndex { base, index, value, site } => OSetIndex { base: f(base), index: f(index), value: f(value), site: site },
+        OCall { func, args, site } => OCall { func: func, args: args.map(f), site: site },
+        OClosure { target, captures } => OClosure { target: target, captures: captures.map(f) },
+        OCallClosure { callee, args, site } => OCallClosure { callee: f(callee), args: args.map(f), site: site },
+        OBuiltin { name, args, site } => OBuiltin { name: name, args: args.map(f), site: site },
+        OShow { value, limit } => OShow { value: f(value), limit: limit },
+        ODup(value) => ODup(f(value)),
+        ODrop(value) => ODrop(f(value)),
+        ODropKeeping { value, kept, released } => ODropKeeping { value: f(value), kept: kept.map(f), released: released },
+        OTake { value, base, index } => OTake { value: f(value), base: f(base), index: f(index) },
+        OTakeField { value, base, index } => OTakeField { value: f(value), base: f(base), index: index },
+        OPack(first, second) => OPack(f(first), f(second)),
+        OLane { value, lane } => OLane { value: f(value), lane: lane },
+        OPairSum(value) => OPairSum(f(value)),
+        OSelect { cond, then_value, else_value } => OSelect { cond: f(cond), then_value: f(then_value), else_value: f(else_value) },
+        OAddOverflows { lhs, rhs } => OAddOverflows { lhs: f(lhs), rhs: f(rhs) },
+        OCopyItem(value) => OCopyItem(f(value)),
+        OSetItemFields { base, index, fields, values, site } => OSetItemFields { base: f(base), index: f(index), fields: fields, values: values.map(f), site: site },
+        OParallel { unit, args, site } => OParallel { unit: unit, args: args.map(f), site: site },
+        _ => op,
+    }
+}
+
+pub fn print_program(program: IrProgram) -> Str {
+    let mut lines: List[Str] = []
+    for id in range(0, program.funcs.len()) {
+        print_func(program, id, mut lines)
+    }
+    lines.map(fn(line) { "${line}\n" }).join("")
+}
+
+fn typed_vals(program: IrProgram, func: Func, values: List[Int]) -> Str {
+    values.map(fn(value) { "v${value}: ${show(func.value_types[value], program.adts)}" }).join(", ")
+}
+
+fn print_func(program: IrProgram, id: Int, lines: mut List[Str]) -> Unit {
+    let func = program.funcs[id]
+    let shown_results = func.results.map(fn(result) { show(result, program.adts) }).join(", ")
+    lines = lines.push("fn f${id} ${func.name}(${typed_vals(program, func, func_params(func))}) -> (${shown_results})")
+    for index in range(0, func.blocks.len()) {
+        let block = func.blocks[index]
+        lines = lines.push("  b${index}(${typed_vals(program, func, block.params)}):")
+        for inst in block.insts {
+            if inst.results.len() == 0 {
+                lines = lines.push("    ${op_text(program, inst.op)}")
+            } else {
+                lines = lines.push("    ${vals_text(inst.results)} = ${op_text(program, inst.op)}")
+            }
+        }
+        lines = lines.push("    ${term_text(block.term)}")
+    }
+}
+
+fn vals_text(values: List[Int]) -> Str {
+    values.map(fn(value) { "v${value}" }).join(", ")
+}
+
+fn edge_text(edge: Edge) -> Str {
+    "b${edge.target}(${vals_text(edge.args)})"
+}
+
+fn term_text(term: Term) -> Str {
+    match term {
+        TJump(edge) => "jump ${edge_text(edge)}",
+        TBranch { cond, then_edge, else_edge } => "branch v${cond}, ${edge_text(then_edge)}, ${edge_text(else_edge)}",
+        TReturn(values) => "return ${vals_text(values)}",
+        TAbort { message, .. } => "abort v${message}",
+        TUnreachable => "unreachable",
+    }
+}
+
+fn variant_name(program: IrProgram, adt: Int, variant: Int) -> Str {
+    let def = program.adts[adt]
+    let variants = variants_of(def)
+    if variant < variants.len() { "${def.name}.${variants[variant].name}" } else { def.name }
+}
+
+fn op_text(program: IrProgram, op: Op) -> Str {
+    match op {
+        OInt(n) => "int ${n}",
+        OFloat(x) => "float ${float_text(x)}",
+        OBool(flag) => "bool ${flag}",
+        OStr(text) => "str ${debug_quoted(text)}",
+        OBytes(bytes) => "bytes ${bytes_literal(bytes)}",
+        OUnit => "unit",
+        OUndef => "undef",
+        OArith { op, lhs, rhs, .. } => "arith ${binary_symbol(op)} v${lhs}, v${rhs}",
+        ONeg { value, .. } => "neg v${value}",
+        ONot(value) => "not v${value}",
+        OCompare { op, lhs, rhs } => "cmp ${binary_symbol(op)} v${lhs}, v${rhs}",
+        OConcat { lhs, rhs } => "concat v${lhs}, v${rhs}",
+        OMake { adt, variant, fields } => "make ${variant_name(program, adt, variant)}(${vals_text(fields)})",
+        OTuple(items) => "tuple(${vals_text(items)})",
+        OList(items) => "list[${vals_text(items)}]",
+        OConstList { element, words } => "const_list ${show(element, program.adts)}[${words.map(fn(word) { "${word}" }).join(", ")}]",
+        OField { base, index } => "field v${base}.${index}",
+        OSetField { base, index, value } => "set_field v${base}.${index} = v${value}",
+        OTag(value) => "tag v${value}",
+        OVariantField { base, variant, index } => "variant_field v${base} as ${variant}.${index}",
+        OIndex { base, index, .. } => "index v${base}[v${index}]",
+        OSetIndex { base, index, value, .. } => "set_index v${base}[v${index}] = v${value}",
+        OCall { func, args, .. } => "call f${func} ${program.funcs[func].name}(${vals_text(args)})",
+        OClosure { target, captures } => "closure ${target_text(program, target)}(${vals_text(captures)})",
+        OCallClosure { callee, args, .. } => "call_closure v${callee}(${vals_text(args)})",
+        OBuiltin { name, args, .. } => "builtin ${name}(${vals_text(args)})",
+        OShow { value, limit } => "show v${value}, ${limit}",
+        ODup(value) => "dup v${value}",
+        ODrop(value) => "drop v${value}",
+        ODropKeeping { value, kept, .. } => "drop v${value} keeping ${vals_text(kept)}",
+        OTake { value, base, index } => "take v${value} from v${base}[v${index}]",
+        OTakeField { value, base, index } => "take v${value} from v${base}.${index}",
+        OInlined(_) => "inlined",
+        OPack(first, second) => "pack v${first}, v${second}",
+        OLane { value, lane } => "lane v${value}.${lane}",
+        OPairSum(value) => "pair_sum v${value}",
+        OSelect { cond, then_value, else_value } => "select v${cond}, v${then_value}, v${else_value}",
+        OAddOverflows { lhs, rhs } => "add_overflows v${lhs}, v${rhs}",
+        OCopyItem(value) => "copy_item v${value}",
+        OSetItemFields { base, index, fields, values, .. } => "set_item_fields v${base}[v${index}] ${fields.map(fn(field) { ".${field}" }).join(",")} = ${vals_text(values)}",
+        OParallel { unit, args, .. } => "parallel f${unit} ${program.funcs[unit].name}(${vals_text(args)})",
+    }
+}
+
+fn target_text(program: IrProgram, target: Target) -> Str {
+    match target {
+        TargetFunc(func) => "f${func} ${program.funcs[func].name}",
+        TargetBuiltin(name) => "builtin ${name}",
+        TargetVariant { adt, variant } => variant_name(program, adt, variant),
+    }
+}
+
+pub fn float_text(value: Float) -> Str {
+    to_str(value)
+}
+
+const HEX_DIGITS: Str = "0123456789abcdef"
+
+fn hex_text(value: Int) -> Str {
+    if value < 16 {
+        return byte_slice(HEX_DIGITS, value, value + 1)
+    }
+    "${hex_text(value / 16)}${byte_slice(HEX_DIGITS, value % 16, value % 16 + 1)}"
+}
+
+fn escaped_byte(byte: Int) -> Option[Str] {
+    if byte == 34 {
+        Some("\\\"")
+    } else if byte == 92 {
+        Some("\\\\")
+    } else if byte == 10 {
+        Some("\\n")
+    } else if byte == 13 {
+        Some("\\r")
+    } else if byte == 9 {
+        Some("\\t")
+    } else if byte == 0 {
+        Some("\\0")
+    } else if byte < 32 || byte == 127 {
+        Some("\\u\{${hex_text(byte)}\}")
+    } else {
+        None
+    }
+}
+
+struct CodePoint {
+    value: Int,
+    size: Int,
+}
+
+fn decode_at(text: Str, at: Int) -> CodePoint {
+    let lead = byte_at(text, at)
+    let size = if lead < 224 { 2 } else if lead < 240 { 3 } else { 4 }
+    let mut value = band(lead, shr(127, size))
+    for i in range(1, size) {
+        value = bor(shl(value, 6), band(byte_at(text, at + i), 63))
+    }
+    CodePoint { value: value, size: size }
+}
+
+fn is_unprintable(code: Int) -> Bool {
+    (code >= 128 && code <= 160) || code == 173 || (code >= 768 && code <= 879) || code == 5760 || code == 6158 ||
+        (code >= 8192 && code <= 8207) || (code >= 8232 && code <= 8239) || (code >= 8287 && code <= 8292) ||
+        (code >= 8294 && code <= 8303) || code == 12288 || (code >= 57344 && code <= 63743) || code == 65279 ||
+        (code >= 65529 && code <= 65531)
+}
+
+pub fn debug_quoted(text: Str) -> Str {
+    let mut pieces: List[Str] = ["\""]
+    let size = byte_len(text)
+    let mut run_start = 0
+    let mut i = 0
+    while i < size {
+        let byte = byte_at(text, i)
+        if byte >= 128 {
+            let point = decode_at(text, i)
+            if is_unprintable(point.value) {
+                pieces = pieces.push(byte_slice(text, run_start, i)).push("\\u\{${hex_text(point.value)}\}")
+                run_start = i + point.size
+            }
+            i += point.size
+            continue
+        }
+        match escaped_byte(byte) {
+            Some(escape) => {
+                pieces = pieces.push(byte_slice(text, run_start, i)).push(escape)
+                run_start = i + 1
+            }
+            None => {}
+        }
+        i += 1
+    }
+    pieces = pieces.push(byte_slice(text, run_start, size)).push("\"")
+    pieces.join("")
+}
+
+test "debug quoting escapes quotes, backslashes and control characters" {
+    assert debug_quoted("a\"b\\c\nd\te") == "\"a\\\"b\\\\c\\nd\\te\""
+    assert hex_text(27) == "1b"
+    assert escaped_byte(27) == Some("\\u\{1b\}")
+    assert debug_quoted("a　b") == "\"a\\u\{3000\}b\""
+}

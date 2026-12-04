@@ -1,0 +1,587 @@
+module legalize
+
+import diag (new_span)
+import ast (BinaryOp)
+import types (Ty, AdtDef, AdtKind, Payload, FieldDef, Binding, substitute, substitution, type_key)
+import ir (Site, Op, Edge, Term, Inst, IrBlock, Func, IrProgram, new_value)
+
+pub const SHOW_TEXT: Str = "show_text"
+pub const TRUNCATE_TEXT: Str = "truncate_text"
+pub const DEEP_EQUAL: Str = "deep_equal"
+pub const DEEP_NOT_EQUAL: Str = "deep_not_equal"
+
+const DISPLAY: Str = "display"
+const EQUAL: Str = "equal"
+const CONTAINS: Str = "contains"
+
+struct Generator {
+    adts: List[AdtDef],
+    first_new: Int,
+    made: Map[Str, Int],
+    funcs: List[Option[Func]],
+}
+
+pub struct NamedTy {
+    name: Str,
+    ty: Ty,
+}
+
+pub struct VariantShape {
+    name: Str,
+    fields: List[NamedTy],
+    record: Bool,
+}
+
+pub enum Shape {
+    ShapeScalar,
+    ShapeList(Ty),
+    ShapeMap(Ty, Ty),
+    ShapeStruct { name: Str, fields: List[NamedTy] },
+    ShapeEnum(List[VariantShape]),
+}
+
+pub enum Projection {
+    ByField,
+    ByVariant(Int),
+}
+
+enum Render {
+    RenderList { list: Int, element: Ty },
+    RenderMap { keys: Int, values: Int, key: Ty, value: Ty },
+}
+
+pub struct Builder {
+    func: Func,
+    current: Int,
+}
+
+pub fn expand_composites(program: mut IrProgram) -> Unit {
+    let mut g = Generator { adts: program.adts, first_new: program.funcs.len(), made: empty_map(), funcs: [] }
+    for f in range(0, program.funcs.len()) {
+        program.funcs[f] = rewrite(mut g, program.funcs[f])
+    }
+    program.funcs = program.funcs + g.funcs.map(reserved_body)
+}
+
+pub fn reserved_body(slot: Option[Func]) -> Func {
+    match slot {
+        Some(func) => func,
+        None => unreachable("every reserved helper gets a body"),
+    }
+}
+
+pub fn no_site() -> Site {
+    Site { module_index: 0, at: new_span(0, 0), inlined_at: [] }
+}
+
+pub fn is_scalar(ty: Ty) -> Bool {
+    match ty {
+        TyInt => true,
+        TyFloat => true,
+        TyBool => true,
+        TyStr => true,
+        TyBytes => true,
+        TyUnit => true,
+        _ => false,
+    }
+}
+
+fn named_fields(fields: List[FieldDef], bindings: List[Binding]) -> List[NamedTy] {
+    fields.map(fn(field) { NamedTy { name: field.name, ty: substitute(field.ty, bindings) } })
+}
+
+fn shape(g: Generator, ty: Ty) -> Option[Shape] {
+    shape_of(g.adts, ty)
+}
+
+pub fn shape_of(adts: List[AdtDef], ty: Ty) -> Option[Shape] {
+    if is_scalar(ty) {
+        return Some(ShapeScalar)
+    }
+    match ty {
+        TyList(element) => Some(ShapeList(element)),
+        TyMap(key, value) => Some(ShapeMap(key, value)),
+        TyAdt(id, args) => {
+            let def = adts[id]
+            let bindings = substitution(def, args)
+            match def.kind {
+                AdtStruct(fields) => Some(ShapeStruct { name: def.name, fields: named_fields(fields, bindings) }),
+                AdtEnum(variants) => Some(ShapeEnum(variants.map(fn(variant) {
+                    match variant.payload {
+                        DefUnit => VariantShape { name: variant.name, fields: [], record: false },
+                        DefTuple(types) => VariantShape { name: variant.name, fields: types.map(fn(item) { NamedTy { name: "", ty: substitute(item, bindings) } }), record: false },
+                        DefRecord(fields) => VariantShape { name: variant.name, fields: named_fields(fields, bindings), record: true },
+                    }
+                }))),
+            }
+        }
+        _ => None,
+    }
+}
+
+fn expandable(g: Generator, ty: Ty) -> Bool {
+    let mut seen: List[Ty] = []
+    expandable_within(g, ty, mut seen)
+}
+
+fn expandable_within(g: Generator, ty: Ty, seen: mut List[Ty]) -> Bool {
+    if seen.contains(ty) {
+        return true
+    }
+    seen = seen.push(ty)
+    match shape(g, ty) {
+        None => false,
+        Some(ShapeScalar) => true,
+        Some(ShapeList(element)) => expandable_within(g, element, mut seen),
+        Some(ShapeMap(key, value)) => expandable_within(g, key, mut seen) && expandable_within(g, value, mut seen),
+        Some(ShapeStruct { fields, .. }) => all_expandable(g, fields, mut seen),
+        Some(ShapeEnum(variants)) => {
+            for variant in variants {
+                if !all_expandable(g, variant.fields, mut seen) {
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+fn all_expandable(g: Generator, fields: List[NamedTy], seen: mut List[Ty]) -> Bool {
+    for field in fields {
+        if !expandable_within(g, field.ty, mut seen) {
+            return false
+        }
+    }
+    true
+}
+
+fn composite(g: Generator, ty: Ty) -> Bool {
+    !is_scalar(ty) && expandable(g, ty)
+}
+
+fn rewrite(g: mut Generator, start: Func) -> Func {
+    let mut func = start
+    for b in range(0, func.blocks.len()) {
+        let insts = func.blocks[b].insts
+        let mut out: List[Inst] = []
+        for inst in insts {
+            rewrite_inst(mut g, mut func, inst, mut out)
+        }
+        func.blocks[b].insts = out
+    }
+    func
+}
+
+fn lists_expandable(g: Generator, ty: Ty) -> Bool {
+    match ty {
+        TyList(element) => expandable(g, element),
+        _ => false,
+    }
+}
+
+fn rewrite_inst(g: mut Generator, func: mut Func, inst: Inst, out: mut List[Inst]) -> Unit {
+    match inst.op {
+        OBuiltin { name, args, site } if name == "to_str" && composite(g, func.value_types[args[0]]) => {
+            let callee = helper(mut g, DISPLAY, func.value_types[args[0]])
+            out = out.push(Inst { results: inst.results, op: OCall { func: callee, args: args, site: site } })
+        }
+        OBuiltin { name, args, site } if name == "contains" && lists_expandable(g, func.value_types[args[0]]) => {
+            let callee = helper(mut g, CONTAINS, func.value_types[args[0]])
+            out = out.push(Inst { results: inst.results, op: OCall { func: callee, args: args, site: site } })
+        }
+        OShow { value, limit } if composite(g, func.value_types[value]) => {
+            let callee = helper(mut g, DISPLAY, func.value_types[value])
+            let text = new_value(mut func, TyStr)
+            let limit_value = new_value(mut func, TyInt)
+            out = out.push(Inst { results: [text], op: OCall { func: callee, args: [value], site: no_site() } })
+            out = out.push(Inst { results: [limit_value], op: OInt(limit) })
+            out = out.push(Inst { results: inst.results, op: OBuiltin { name: TRUNCATE_TEXT, args: [text, limit_value], site: no_site() } })
+        }
+        OBuiltin { name, args, site } if deep_comparisons().contains(name) => {
+            let op = if name == DEEP_EQUAL { OpEq } else { OpNotEq }
+            let compare = Inst { results: inst.results, op: OCompare { op: op, lhs: args[0], rhs: args[1] } }
+            rewrite_comparison(mut g, mut func, compare, site, mut out)
+        }
+        OCompare { .. } => rewrite_comparison(mut g, mut func, inst, no_site(), mut out),
+        _ => out = out.push(inst),
+    }
+}
+
+pub fn deep_comparisons() -> List[Str] {
+    [DEEP_EQUAL, DEEP_NOT_EQUAL]
+}
+
+fn rewrite_comparison(g: mut Generator, func: mut Func, inst: Inst, site: Site, out: mut List[Inst]) -> Unit {
+    match inst.op {
+        OCompare { op, lhs, rhs } if (op == OpEq || op == OpNotEq) && composite(g, func.value_types[lhs]) => {
+            let callee = helper(mut g, EQUAL, func.value_types[lhs])
+            let call = OCall { func: callee, args: [lhs, rhs], site: site }
+            if op == OpEq {
+                out = out.push(Inst { results: inst.results, op: call })
+            } else {
+                let equal = new_value(mut func, TyBool)
+                out = out.push(Inst { results: [equal], op: call })
+                out = out.push(Inst { results: [inst.results[0]], op: ONot(equal) })
+            }
+        }
+        _ => out = out.push(inst),
+    }
+}
+
+fn helper(g: mut Generator, kind: Str, ty: Ty) -> Int {
+    let key = "${kind}:${type_key(ty)}"
+    match g.made.get(key) {
+        Some(id) => return id,
+        None => {}
+    }
+    let id = g.first_new + g.funcs.len()
+    g.made = g.made.insert(key, id)
+    g.funcs = g.funcs.push(None)
+    let func = if kind == DISPLAY {
+        display_func(mut g, ty)
+    } else if kind == EQUAL {
+        equal_func(mut g, ty)
+    } else {
+        contains_func(mut g, ty)
+    }
+    g.funcs[id - g.first_new] = Some(func)
+    id
+}
+
+fn piece(g: mut Generator, b: mut Builder, ty: Ty, value: Int) -> Int {
+    if ty == TyStr {
+        return b.add_builtin(SHOW_TEXT, [value], TyStr)
+    }
+    if ty == TyBytes {
+        return b.add_builtin("bytes_text", [value], TyStr)
+    }
+    if is_scalar(ty) {
+        return b.add_builtin("to_str", [value], TyStr)
+    }
+    let callee = helper(mut g, DISPLAY, ty)
+    b.add_inst(OCall { func: callee, args: [value], site: no_site() }, TyStr)
+}
+
+fn equal(g: mut Generator, b: mut Builder, ty: Ty, lhs: Int, rhs: Int) -> Int {
+    if is_scalar(ty) {
+        return b.add_inst(OCompare { op: OpEq, lhs: lhs, rhs: rhs }, TyBool)
+    }
+    let callee = helper(mut g, EQUAL, ty)
+    b.add_inst(OCall { func: callee, args: [lhs, rhs], site: no_site() }, TyBool)
+}
+
+fn expected_shape(g: Generator, ty: Ty) -> Shape {
+    match shape(g, ty) {
+        Some(found) => found,
+        None => unreachable("only expandable types get helpers"),
+    }
+}
+
+fn display_func(g: mut Generator, ty: Ty) -> Func {
+    let mut b = new_builder("display", [ty], TyStr)
+    let value = b.func.blocks[0].params[0]
+    match expected_shape(g, ty) {
+        ShapeScalar => unreachable("scalars are shown inline"),
+        ShapeList(element) => {
+            let count = b.add_builtin("len", [value], TyInt)
+            display_items(mut g, mut b, count, "[", "]", RenderList { list: value, element: element })
+        }
+        ShapeMap(key, item) => {
+            let keys = b.add_builtin("keys", [value], TyList(key))
+            let values = b.add_builtin("values", [value], TyList(item))
+            let count = b.add_builtin("len", [keys], TyInt)
+            display_items(mut g, mut b, count, "{", "}", RenderMap { keys: keys, values: values, key: key, value: item })
+        }
+        ShapeStruct { name, fields } => {
+            let text = join_fields(mut g, mut b, value, fields, ByField, "${name} \{ ", " \}")
+            b.finish(TReturn([text]))
+        }
+        ShapeEnum(variants) => {
+            let arms = b.dispatch(value, variants.len())
+            for variant in range(0, variants.len()) {
+                let arm_shape = variants[variant]
+                b.switch_to(arms[variant])
+                let projection = ByVariant(variant)
+                let text = if arm_shape.record {
+                    join_fields(mut g, mut b, value, arm_shape.fields, projection, "${arm_shape.name} \{ ", " \}")
+                } else if arm_shape.fields.len() == 0 {
+                    b.add_inst(OStr(arm_shape.name), TyStr)
+                } else {
+                    join_fields(mut g, mut b, value, arm_shape.fields, projection, "${arm_shape.name}(", ")")
+                }
+                b.finish(TReturn([text]))
+            }
+        }
+    }
+    b.func
+}
+
+pub fn project(b: mut Builder, projection: Projection, base: Int, index: Int, ty: Ty) -> Int {
+    let value = match projection {
+        ByField => b.add_inst(OField { base: base, index: index }, TyUnit),
+        ByVariant(variant) => b.add_inst(OVariantField { base: base, variant: variant, index: index }, TyUnit),
+    }
+    b.func.value_types[value] = ty
+    value
+}
+
+fn join_fields(g: mut Generator, b: mut Builder, base: Int, fields: List[NamedTy], projection: Projection, open: Str, close: Str) -> Int {
+    let mut text: Option[Int] = None
+    let mut pending = open
+    for index in range(0, fields.len()) {
+        let field = fields[index]
+        if index > 0 {
+            pending = pending + ", "
+        }
+        if field.name != "" {
+            pending = pending + "${field.name}: "
+        }
+        text = Some(b.append_text(text, pending))
+        pending = ""
+        let value = project(mut b, projection, base, index, field.ty)
+        let shown = piece(mut g, mut b, field.ty, value)
+        let so_far = match text {
+            Some(found) => found,
+            None => unreachable("a literal was appended"),
+        }
+        text = Some(b.add_inst(OConcat { lhs: so_far, rhs: shown }, TyStr))
+    }
+    pending = pending + close
+    b.append_text(text, pending)
+}
+
+fn render_item(g: mut Generator, b: mut Builder, render: Render, index: Int) -> Int {
+    match render {
+        RenderList { list, element } => {
+            let value = b.add_inst(OIndex { base: list, index: index, site: no_site() }, element)
+            piece(mut g, mut b, element, value)
+        }
+        RenderMap { keys, values, key, value } => {
+            let key_value = b.add_inst(OIndex { base: keys, index: index, site: no_site() }, key)
+            let key_text = piece(mut g, mut b, key, key_value)
+            let labeled = b.append_text(Some(key_text), ": ")
+            let item = b.add_inst(OIndex { base: values, index: index, site: no_site() }, value)
+            let item_text = piece(mut g, mut b, value, item)
+            b.add_inst(OConcat { lhs: labeled, rhs: item_text }, TyStr)
+        }
+    }
+}
+
+fn display_items(g: mut Generator, b: mut Builder, count: Int, open: Str, close: Str, render: Render) -> Unit {
+    let zero = b.add_inst(OInt(0), TyInt)
+    let open_value = b.add_inst(OStr(open), TyStr)
+    let head = b.add_block([TyInt, TyStr])
+    b.finish(TJump(Edge { target: head, args: [zero, open_value] }))
+    let index = b.func.blocks[head].params[0]
+    let text = b.func.blocks[head].params[1]
+    b.switch_to(head)
+    let more = b.add_inst(OCompare { op: OpLt, lhs: index, rhs: count }, TyBool)
+    let separate = b.add_block([])
+    let item = b.add_block([TyStr])
+    let done = b.add_block([])
+    b.finish(TBranch { cond: more, then_edge: Edge { target: separate, args: [] }, else_edge: Edge { target: done, args: [] } })
+    b.switch_to(separate)
+    let later = b.add_inst(OCompare { op: OpGt, lhs: index, rhs: zero }, TyBool)
+    let comma = b.add_block([])
+    b.finish(TBranch { cond: later, then_edge: Edge { target: comma, args: [] }, else_edge: Edge { target: item, args: [text] } })
+    b.switch_to(comma)
+    let separated = b.append_text(Some(text), ", ")
+    b.finish(TJump(Edge { target: item, args: [separated] }))
+    b.switch_to(item)
+    let shown = render_item(mut g, mut b, render, index)
+    let so_far = b.func.blocks[item].params[0]
+    let joined = b.add_inst(OConcat { lhs: so_far, rhs: shown }, TyStr)
+    let next = b.increment(index)
+    b.finish(TJump(Edge { target: head, args: [next, joined] }))
+    b.switch_to(done)
+    let closed = b.append_text(Some(text), close)
+    b.finish(TReturn([closed]))
+}
+
+fn equal_func(g: mut Generator, ty: Ty) -> Func {
+    let mut b = new_builder("equal", [ty, ty], TyBool)
+    let lhs = b.func.blocks[0].params[0]
+    let rhs = b.func.blocks[0].params[1]
+    let no = b.constant_return(false)
+    let yes = b.constant_return(true)
+    match expected_shape(g, ty) {
+        ShapeScalar => unreachable("scalars are compared inline"),
+        ShapeList(element) => {
+            let lhs_count = b.add_builtin("len", [lhs], TyInt)
+            let rhs_count = b.add_builtin("len", [rhs], TyInt)
+            let same = b.add_inst(OCompare { op: OpEq, lhs: lhs_count, rhs: rhs_count }, TyBool)
+            let zero = b.add_inst(OInt(0), TyInt)
+            let head = b.add_block([TyInt])
+            b.branch_to(same, head, [zero], no)
+            let index = b.func.blocks[head].params[0]
+            b.switch_to(head)
+            let more = b.add_inst(OCompare { op: OpLt, lhs: index, rhs: lhs_count }, TyBool)
+            let item = b.add_block([])
+            b.branch_to(more, item, [], yes)
+            b.switch_to(item)
+            let left = b.add_inst(OIndex { base: lhs, index: index, site: no_site() }, element)
+            let right = b.add_inst(OIndex { base: rhs, index: index, site: no_site() }, element)
+            let same_items = equal(mut g, mut b, element, left, right)
+            let step = b.add_block([])
+            b.branch_to(same_items, step, [], no)
+            b.switch_to(step)
+            let next = b.increment(index)
+            b.finish(TJump(Edge { target: head, args: [next] }))
+        }
+        ShapeMap(key, value) => {
+            for part in [NamedTy { name: "keys", ty: TyList(key) }, NamedTy { name: "values", ty: TyList(value) }] {
+                let left = b.add_builtin(part.name, [lhs], part.ty)
+                let right = b.add_builtin(part.name, [rhs], part.ty)
+                let same_parts = equal(mut g, mut b, part.ty, left, right)
+                let next = b.add_block([])
+                b.branch_to(same_parts, next, [], no)
+                b.switch_to(next)
+            }
+            b.finish(TJump(Edge { target: yes, args: [] }))
+        }
+        ShapeStruct { fields, .. } => equal_fields(mut g, mut b, lhs, rhs, fields, ByField, no, yes),
+        ShapeEnum(variants) => {
+            let lhs_tag = b.add_inst(OTag(lhs), TyInt)
+            let rhs_tag = b.add_inst(OTag(rhs), TyInt)
+            let same = b.add_inst(OCompare { op: OpEq, lhs: lhs_tag, rhs: rhs_tag }, TyBool)
+            let inspect = b.add_block([])
+            b.branch_to(same, inspect, [], no)
+            b.switch_to(inspect)
+            let arms = b.dispatch(lhs, variants.len())
+            for variant in range(0, variants.len()) {
+                b.switch_to(arms[variant])
+                equal_fields(mut g, mut b, lhs, rhs, variants[variant].fields, ByVariant(variant), no, yes)
+            }
+        }
+    }
+    b.func
+}
+
+fn equal_fields(g: mut Generator, b: mut Builder, lhs: Int, rhs: Int, fields: List[NamedTy], projection: Projection, no: Int, yes: Int) -> Unit {
+    for index in range(0, fields.len()) {
+        let ty = fields[index].ty
+        let left = project(mut b, projection, lhs, index, ty)
+        let right = project(mut b, projection, rhs, index, ty)
+        let same = equal(mut g, mut b, ty, left, right)
+        let next = b.add_block([])
+        b.branch_to(same, next, [], no)
+        b.switch_to(next)
+    }
+    b.finish(TJump(Edge { target: yes, args: [] }))
+}
+
+fn contains_func(g: mut Generator, ty: Ty) -> Func {
+    let element = match ty {
+        TyList(element) => element,
+        _ => unreachable("contains helpers are made for lists"),
+    }
+    let mut b = new_builder("contains", [ty, element], TyBool)
+    let list = b.func.blocks[0].params[0]
+    let wanted = b.func.blocks[0].params[1]
+    let no = b.constant_return(false)
+    let yes = b.constant_return(true)
+    let count = b.add_builtin("len", [list], TyInt)
+    let zero = b.add_inst(OInt(0), TyInt)
+    let head = b.add_block([TyInt])
+    b.finish(TJump(Edge { target: head, args: [zero] }))
+    let index = b.func.blocks[head].params[0]
+    b.switch_to(head)
+    let more = b.add_inst(OCompare { op: OpLt, lhs: index, rhs: count }, TyBool)
+    let item = b.add_block([])
+    b.branch_to(more, item, [], no)
+    b.switch_to(item)
+    let value = b.add_inst(OIndex { base: list, index: index, site: no_site() }, element)
+    let found = equal(mut g, mut b, element, value, wanted)
+    let step = b.add_block([])
+    b.branch_to(found, yes, [], step)
+    b.switch_to(step)
+    let next = b.increment(index)
+    b.finish(TJump(Edge { target: head, args: [next] }))
+    b.func
+}
+
+pub fn new_builder(name: Str, params: List[Ty], result: Ty) -> Builder {
+    let func = Func { name: name, module_index: 0, results: [result], value_types: [], blocks: [], transparent: false, borrowed_params: [], effects: 0 }
+    let mut b = Builder { func: func, current: 0 }
+    let entry = b.add_block(params)
+    b.current = entry
+    b
+}
+
+pub fn add_block(b: mut Builder, params: List[Ty]) -> Int {
+    let mut values: List[Int] = []
+    for ty in params {
+        values = values.push(new_value(mut b.func, ty))
+    }
+    b.func.blocks = b.func.blocks.push(IrBlock { params: values, insts: [], term: TUnreachable })
+    b.func.blocks.len() - 1
+}
+
+pub fn switch_to(b: mut Builder, block: Int) -> Unit {
+    b.current = block
+}
+
+pub fn add_inst(b: mut Builder, op: Op, ty: Ty) -> Int {
+    let result = new_value(mut b.func, ty)
+    b.func.blocks[b.current].insts = b.func.blocks[b.current].insts.push(Inst { results: [result], op: op })
+    result
+}
+
+pub fn add_builtin(b: mut Builder, name: Str, args: List[Int], ty: Ty) -> Int {
+    b.add_inst(OBuiltin { name: name, args: args, site: no_site() }, ty)
+}
+
+pub fn append_text(b: mut Builder, text: Option[Int], literal: Str) -> Int {
+    let literal_value = b.add_inst(OStr(literal), TyStr)
+    match text {
+        None => literal_value,
+        Some(lhs) => b.add_inst(OConcat { lhs: lhs, rhs: literal_value }, TyStr),
+    }
+}
+
+pub fn increment(b: mut Builder, index: Int) -> Int {
+    let one = b.add_inst(OInt(1), TyInt)
+    b.add_inst(OArith { op: OpAdd, lhs: index, rhs: one, site: no_site() }, TyInt)
+}
+
+pub fn finish(b: mut Builder, term: Term) -> Unit {
+    b.func.blocks[b.current].term = term
+}
+
+pub fn branch_to(b: mut Builder, cond: Int, then_block: Int, then_args: List[Int], else_block: Int) -> Unit {
+    b.finish(TBranch { cond: cond, then_edge: Edge { target: then_block, args: then_args }, else_edge: Edge { target: else_block, args: [] } })
+}
+
+pub fn constant_return(b: mut Builder, value: Bool) -> Int {
+    let back = b.current
+    let block = b.add_block([])
+    b.switch_to(block)
+    let result = b.add_inst(OBool(value), TyBool)
+    b.finish(TReturn([result]))
+    b.switch_to(back)
+    block
+}
+
+pub fn dispatch(b: mut Builder, value: Int, variants: Int) -> List[Int] {
+    let mut arms: List[Int] = []
+    for _ in range(0, variants) {
+        arms = arms.push(b.add_block([]))
+    }
+    if variants == 1 {
+        b.finish(TJump(Edge { target: arms[0], args: [] }))
+        return arms
+    }
+    let tag = b.add_inst(OTag(value), TyInt)
+    for variant in range(0, variants - 1) {
+        let expected = b.add_inst(OInt(variant), TyInt)
+        let matches = b.add_inst(OCompare { op: OpEq, lhs: tag, rhs: expected }, TyBool)
+        if variant + 2 == variants {
+            b.branch_to(matches, arms[variant], [], arms[variant + 1])
+        } else {
+            let next = b.add_block([])
+            b.branch_to(matches, arms[variant], [], next)
+            b.switch_to(next)
+        }
+    }
+    arms
+}

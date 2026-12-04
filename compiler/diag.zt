@@ -1,0 +1,270 @@
+module diag
+
+pub struct Span {
+    start: Int,
+    end: Int,
+}
+
+pub struct Fix {
+    span: Span,
+    replacement: Str,
+}
+
+pub struct Diagnostic {
+    code: Str,
+    message: Str,
+    span: Span,
+    fix: Option[Fix],
+}
+
+pub struct Position {
+    line: Int,
+    col: Int,
+}
+
+pub struct LineIndex {
+    source: Str,
+    line_starts: List[Int],
+}
+
+pub fn new_span(start: Int, end: Int) -> Span {
+    Span { start: start, end: end }
+}
+
+pub fn make_error(code: Str, at: Span, message: Str) -> Diagnostic {
+    Diagnostic { code: code, message: message, span: at, fix: None }
+}
+
+pub fn with_fix(diagnostic: Diagnostic, at: Span, replacement: Str) -> Diagnostic {
+    Diagnostic {
+        code: diagnostic.code,
+        message: diagnostic.message,
+        span: diagnostic.span,
+        fix: Some(Fix { span: at, replacement: replacement }),
+    }
+}
+
+pub fn line_index(source: Str) -> LineIndex {
+    let mut starts = [0]
+    let size = byte_len(source)
+    let mut i = 0
+    while i < size {
+        if byte_at(source, i) == 10 {
+            starts = starts.push(i + 1)
+        }
+        i += 1
+    }
+    LineIndex { source: source, line_starts: starts }
+}
+
+pub fn position(lines: LineIndex, offset: Int) -> Position {
+    let mut low = 0
+    let mut high = lines.line_starts.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if lines.line_starts[middle] <= offset {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    let line_start = lines.line_starts[low - 1]
+    Position { line: low, col: byte_slice(lines.source, line_start, offset).len() + 1 }
+}
+
+pub fn by_start(a: Diagnostic, b: Diagnostic) -> Bool {
+    a.span.start < b.span.start
+}
+
+const HEX_DIGITS: Str = "0123456789abcdef"
+
+fn json_escape(byte: Int) -> Str {
+    if byte == 34 {
+        "\\\""
+    } else if byte == 92 {
+        "\\\\"
+    } else if byte == 10 {
+        "\\n"
+    } else if byte == 13 {
+        "\\r"
+    } else if byte == 9 {
+        "\\t"
+    } else if byte == 8 {
+        "\\b"
+    } else if byte == 12 {
+        "\\f"
+    } else if byte < 32 {
+        "\\u00" + byte_slice(HEX_DIGITS, byte / 16, byte / 16 + 1) + byte_slice(HEX_DIGITS, byte % 16, byte % 16 + 1)
+    } else {
+        ""
+    }
+}
+
+pub fn json_string(text: Str) -> Str {
+    let mut parts: List[Str] = ["\""]
+    let size = byte_len(text)
+    let mut run_start = 0
+    let mut i = 0
+    while i < size {
+        let escaped = json_escape(byte_at(text, i))
+        if escaped != "" {
+            parts = parts.push(byte_slice(text, run_start, i))
+            parts = parts.push(escaped)
+            run_start = i + 1
+        }
+        i += 1
+    }
+    parts = parts.push(byte_slice(text, run_start, size))
+    parts = parts.push("\"")
+    parts.join("")
+}
+
+fn json_position(at: Position) -> Str {
+    "{\"line\":${at.line},\"col\":${at.col}}"
+}
+
+fn json_diagnostic(lines: LineIndex, diagnostic: Diagnostic) -> Str {
+    let start = json_position(position(lines, diagnostic.span.start))
+    let end = json_position(position(lines, diagnostic.span.end))
+    let head = "{\"code\":${json_string(diagnostic.code)},\"message\":${json_string(diagnostic.message)},\"start\":${start},\"end\":${end}"
+    match diagnostic.fix {
+        None => head + "}",
+        Some(fix) => {
+            let fix_start = json_position(position(lines, fix.span.start))
+            let fix_end = json_position(position(lines, fix.span.end))
+            head + ",\"fix\":{\"start\":${fix_start},\"end\":${fix_end},\"replacement\":${json_string(fix.replacement)}}}"
+        }
+    }
+}
+
+fn json_fields(file: Str, source: Str, diagnostics: List[Diagnostic]) -> Str {
+    let items = json_items(source, diagnostics)
+    let ok = diagnostics.len() == 0
+    "\"file\":${json_string(file)},\"ok\":${ok},\"diagnostics\":[${items.join(",")}]"
+}
+
+pub fn json_items(source: Str, diagnostics: List[Diagnostic]) -> List[Str] {
+    let lines = line_index(source)
+    diagnostics.map(fn(diagnostic) { json_diagnostic(lines, diagnostic) })
+}
+
+pub fn render_json(file: Str, source: Str, diagnostics: List[Diagnostic]) -> Str {
+    "{${json_fields(file, source, diagnostics)}}"
+}
+
+pub fn render_fixed_json(file: Str, source: Str, diagnostics: List[Diagnostic], fixed_items: List[Str]) -> Str {
+    "{${json_fields(file, source, diagnostics)},\"fixed\":[${fixed_items.join(",")}]}"
+}
+
+pub fn render_fixed_human(file: Str, source: Str, fixed: List[Diagnostic]) -> Str {
+    let lines = line_index(source)
+    let mut out: List[Str] = []
+    for diagnostic in fixed {
+        match diagnostic.fix {
+            Some(fix) => {
+                let at = position(lines, fix.span.start)
+                out = out.push("${file}:${at.line}:${at.col}: fixed[${diagnostic.code}]: ${describe_fix(lines, fix)}\n")
+            }
+            None => {}
+        }
+    }
+    out.join("")
+}
+
+pub struct Applied {
+    source: Str,
+    fixed: List[Diagnostic],
+}
+
+fn fix_start(diagnostic: Diagnostic) -> Int {
+    match diagnostic.fix {
+        Some(fix) => fix.span.start,
+        None => -1,
+    }
+}
+
+pub fn apply_fixes(source: Str, diagnostics: List[Diagnostic]) -> Applied {
+    let fixable = diagnostics
+        .filter(fn(d: Diagnostic) -> Bool { d.fix.is_some() })
+        .sort_by(fn(a: Diagnostic, b: Diagnostic) -> Bool { fix_start(a) < fix_start(b) })
+    let mut pieces: List[Str] = []
+    let mut fixed: List[Diagnostic] = []
+    let mut copied_up_to = 0
+    let mut last_start = -1
+    for diagnostic in fixable {
+        let fix = match diagnostic.fix {
+            Some(fix) => fix,
+            None => continue,
+        }
+        let overlaps_previous = fix.span.start < copied_up_to || fix.span.start == last_start
+        if overlaps_previous {
+            continue
+        }
+        pieces = pieces.push(byte_slice(source, copied_up_to, fix.span.start))
+        pieces = pieces.push(fix.replacement)
+        copied_up_to = fix.span.end
+        last_start = fix.span.start
+        fixed = fixed.push(diagnostic)
+    }
+    pieces = pieces.push(byte_slice(source, copied_up_to, byte_len(source)))
+    Applied { source: pieces.join(""), fixed: fixed }
+}
+
+fn describe_fix(lines: LineIndex, fix: Fix) -> Str {
+    let start = position(lines, fix.span.start)
+    let end = position(lines, fix.span.end)
+    if fix.span.start == fix.span.end {
+        "insert `${fix.replacement}` at ${start.line}:${start.col}"
+    } else if fix.replacement == "" {
+        "delete ${start.line}:${start.col}-${end.line}:${end.col}"
+    } else {
+        "replace ${start.line}:${start.col}-${end.line}:${end.col} with `${fix.replacement}`"
+    }
+}
+
+pub fn render_human(file: Str, source: Str, diagnostics: List[Diagnostic]) -> Str {
+    if diagnostics.len() == 0 {
+        return "${file}: ok\n"
+    }
+    let lines = line_index(source)
+    let mut out: List[Str] = []
+    for diagnostic in diagnostics {
+        let at = position(lines, diagnostic.span.start)
+        out = out.push("${file}:${at.line}:${at.col}: error[${diagnostic.code}]: ${diagnostic.message}\n")
+        match diagnostic.fix {
+            Some(fix) => out = out.push("  fix: ${describe_fix(lines, fix)}\n"),
+            None => {}
+        }
+    }
+    out.join("")
+}
+
+test "positions are one-based and count characters" {
+    let lines = line_index("ab\nçd\n")
+    assert position(lines, 0) == Position { line: 1, col: 1 }
+    assert position(lines, 3) == Position { line: 2, col: 1 }
+    assert position(lines, 5) == Position { line: 2, col: 2 }
+    assert position(lines, 7) == Position { line: 3, col: 1 }
+}
+
+fn fixing(start: Int, end: Int, replacement: Str) -> Diagnostic {
+    with_fix(make_error("E0000", new_span(start, end), "m"), new_span(start, end), replacement)
+}
+
+test "apply_fixes applies every fix in source order and skips overlapping ones" {
+    let diagnostics = [
+        fixing(6, 7, "Z"),
+        make_error("E0001", new_span(0, 1), "no fix"),
+        fixing(0, 1, "A"),
+        fixing(6, 6, "twice"),
+        fixing(3, 3, "+"),
+        fixing(0, 2, "overlap"),
+    ]
+    let applied = apply_fixes("abcdefg", diagnostics)
+    assert applied.source == "Abc+defZ"
+    assert applied.fixed.map(fn(d: Diagnostic) -> Str { d.fix.map(fn(f: Fix) -> Str { f.replacement }).unwrap_or("") }) == ["A", "+", "Z"]
+}
+
+test "json strings escape quotes, backslashes and control characters" {
+    assert json_string("a\"b\\c\nd") == "\"a\\\"b\\\\c\\nd\""
+}

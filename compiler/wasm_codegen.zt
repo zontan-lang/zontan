@@ -1,0 +1,2158 @@
+module wasm_codegen
+
+import ast (BinaryOp, binary_symbol)
+import tasks (task_builtins)
+import types (Ty, AdtKind, show, substitute, substitution, struct_fields, payload_types)
+import ir (web_export_names, fs_env_routine, tls_hooks, Site, Target, Released, Op, Term, Inst, Func, IrProgram, func_params, term_edges, test_manifest_text, runtime_routines, scalar_constant_words, static_enum_words, static_constant_lists, product_field, variant_field, product_words, is_struct, inline_words, inline_item_words)
+import legalize (SHOW_TEXT, TRUNCATE_TEXT)
+import rc (is_heap)
+import sort_keys (SortKey, KeyKind, closure_sort_keys)
+import unique (Uniqueness, uniqueness)
+import bounds (IndexCheck, IndexChecks, new_index_checks, index_checks_enter, index_checks_learn, index_checks_check, ranges_unchecked)
+import codegen (pair_key, known_list_lengths, borrows_args, field_takes)
+import rt (HASH_FOLD, HASH_MULTIPLIER)
+import words (WORD_ADD, WORD_SUB, WORD_ROTR, FUNNEL_SHR, ADD_CARRY, CARRY_OUT, SUB_BORROW, word_builtins, carry_builtins)
+import wasm_structure (Node, structure)
+import wasm_encode (I32, I64, F64, I64_CLZ, I64_CTZ, I64_POPCNT, ELSE, END, DROP, SELECT, UNREACHABLE, RETURN, I32_EQZ, I32_ADD, I32_AND, I32_OR, I64_EQZ, I64_EQ, I64_NE, I64_LT_S, I64_LT_U, I64_GT_S, I64_GT_U, I64_LE_S, I64_LE_U, I64_GE_S, I64_GE_U, F64_EQ, F64_NE, F64_LT, F64_GT, F64_LE, F64_GE, I64_ADD, I64_SUB, I64_MUL, I64_DIV_S, I64_REM_S, I64_AND, I64_OR, I64_XOR, I64_SHL, I64_SHR_S, I64_SHR_U, F64_ABS, F64_NEG, F64_CEIL, F64_FLOOR, F64_TRUNC, F64_SQRT, F64_ADD, F64_SUB, F64_MUL, F64_DIV, F64_COPYSIGN, I32_EQ, I32_WRAP_I64, I64_EXTEND_I32_S, I64_EXTEND_I32_U, I64_TRUNC_F64_S, F64_CONVERT_I64_S, I64_REINTERPRET_F64, F64_REINTERPRET_I64, FuncType, Body, FuncName, custom_section, text_bytes, func_type, type_of, reserve, define, export_func, local_get, local_set, local_tee, global_get, global_set, call, call_indirect, i32_const, i64_const, f64_const, load, store, load8, store8, load_as, store_as, addr, begin_block, begin_loop, begin_if, begin_if_result, br, br_if, new_body, new_local, emit, next_call_at, map_bodies)
+import wasm_compact (compact_body)
+import wasm_rt (NO_WEB, WEB_SLOT_COUNT, web_import_list, alloc_fixed, count_to_bytes, USER, RUNTIME, DEPTH, RANDOM_STATE, RANDOM_SEEDED, CLOCK, ENTROPY, EXIT, ARG_COUNT, ARG_LEN, ARG_COPY, OPEN, READ_FD, WRITE_FD, CLOSE, FCHMOD, EXEC, ACCESS, MKDIR, UNLINK, RMDIR, GETDENTS, SLEEP, SPAWN_TEST, WAIT_TEST, NO_CALLER, Routine, SortOrder, Key, Codegen, Generated, new_codegen, func_of, slot_of, rt_func, runtime_func, str_const, static_object, site_id, caller_chain, finish_module, inc_rc, dec_rc, shared, release, item_address, room_to_push, room_for_item, counted_start, counted_end, depth_exceeded, routine, map_routine, sort_routine, keyed_sort_routine)
+
+const ENOSYS_RESULT: Int = -38
+
+const DEPTH_PARAM: Int = 0
+const STDERR: Int = 2
+const MAX_EXIT_CODE: Int = 255
+const WASM_TARGET: Str = "wasm"
+const MIN_INT: Int = -9_223_372_036_854_775_807 - 1
+const ASCII_SPACES: Int = 4_294_981_120
+const TWO_POW_63: Float = 9_223_372_036_854_775_808.0
+const CLOCK_REALTIME: Int = 0
+const CLOCK_MONOTONIC: Int = 1
+const SPLITMIX_GAMMA: Int = -7_046_029_254_386_353_131
+const SPLITMIX_FIRST: Int = -4_658_895_280_553_007_687
+const SPLITMIX_SECOND: Int = -7_723_592_293_110_705_685
+
+const TEMP_RC: Int = 0
+const TEMP_OLD: Int = 1
+const TEMP_ITEM: Int = 2
+const TEMP_OBJ: Int = 3
+const TEMP_KEY: Int = 4
+const TEMP_FLOAT: Int = 5
+const TEMP_WIDE_A: Int = 6
+const TEMP_WIDE_B: Int = 7
+const TEMP_WIDE_T: Int = 8
+const TEMP_END: Int = 9
+
+enum Arg {
+    ArgVal(Int),
+    ArgStr(Str),
+    ArgListLen(Int),
+}
+
+struct SiteIds {
+    site: Int,
+    caller: Int,
+}
+
+struct Made {
+    cg: Codegen,
+    ty: FuncType,
+    body: Body,
+}
+
+struct FuncGen {
+    cg: Codegen,
+    p: Int,
+    program: IrProgram,
+    func: Func,
+    b: Body,
+    locals: List[Int],
+    temps: Map[Int, Int],
+    checks: IndexChecks,
+    uniqueness: Uniqueness,
+    unique: Map[Int, Bool],
+    scalar_words: Map[Int, Int],
+    taken_fields: Map[Int, Bool],
+    field_takes: Map[Int, Bool],
+    block: Int,
+    at: Int,
+    static_lists: Map[Int, Bool],
+}
+
+pub const WASM_MANIFEST_SECTION: Str = "zontan.manifest"
+
+pub fn build_module(user: IrProgram, runtime: IrProgram, roots: List[Int], manifest: Str) -> Result[List[Int], Str] {
+    let mut cg = new_codegen(user, runtime, roots, known_list_lengths(user))
+    let start = reserve(mut cg.wasm)
+    cg.wasm.names = cg.wasm.names.push(FuncName { index: start, name: "start" })
+    match user.main {
+        Some(main) => {
+            let body = start_body(mut cg, main)
+            define(mut cg.wasm, start, func_type([], []), body)
+        }
+        None => {
+            let body = test_start_body(mut cg)
+            define(mut cg.wasm, start, func_type([], []), body)
+            let run_test = reserve(mut cg.wasm)
+            cg.wasm.names = cg.wasm.names.push(FuncName { index: run_test, name: "run_test" })
+            let dispatch = run_test_body(mut cg, user.tests)
+            define(mut cg.wasm, run_test, func_type([I32], []), dispatch)
+            export_func(mut cg.wasm, "run_test", run_test)
+        }
+    }
+    web_exports(mut cg, user.web_entries)
+    while cg.queue.len() > 0 {
+        let last = cg.queue.len() - 1
+        let next = cg.queue[last]
+        cg.queue = cg.queue.take(last)
+        let made = generate(cg, next.key)?
+        cg = made.cg
+        define(mut cg.wasm, next.index, made.ty, made.body)
+    }
+    if user.web_entries.len() > 0 {
+        map_bodies(mut cg.wasm, compact_body)
+    }
+    let mut out = finish_module(mut cg, start)
+    custom_section(mut out, WASM_MANIFEST_SECTION, text_bytes(manifest))
+    Ok(out)
+}
+
+fn generate(start: Codegen, key: Key) -> Result[Made, Str] {
+    let mut cg = start
+    let generated = match key {
+        KeyFunc { p, f } => return gen_func(cg, p, f),
+        KeyDrop { p, ty } => gen_drop(mut cg, p, ty)?,
+        KeyThunk { p, f, captures } => gen_thunk(mut cg, p, f, captures)?,
+        KeyThunkDrop { p, f, captures } => gen_thunk_drop(mut cg, p, f, captures)?,
+        KeyMap { element, result } => map_routine(mut cg, element, result),
+        KeySort(order) => sort_routine(mut cg, order),
+        KeyKeyedSort(sort_keys) => keyed_sort_routine(mut cg, sort_keys),
+        KeyRt(r) => routine(mut cg, r),
+    }
+    Ok(Made { cg: cg, ty: generated.ty, body: generated.body })
+}
+
+fn vt(ty: Ty) -> Result[Int, Str] {
+    match ty {
+        TyFloat => Ok(F64),
+        TyFloat2 => Err("float pairs"),
+        _ => Ok(I64),
+    }
+}
+
+fn vts(types: List[Ty]) -> Result[List[Int], Str] {
+    let mut out: List[Int] = []
+    for ty in types {
+        out = out.push(vt(ty)?)
+    }
+    Ok(out)
+}
+
+fn param_types(func: Func) -> List[Ty] {
+    func_params(func).map(fn(param) { func.value_types[param] })
+}
+
+fn signature(func: Func) -> Result[FuncType, Str] {
+    Ok(func_type([I32] + vts(param_types(func))?, vts(func.results)?))
+}
+
+fn fn_result(ty: Ty) -> Result[Int, Str] {
+    match ty {
+        TyFn(_, ret) => vt(ret),
+        _ => Ok(I64),
+    }
+}
+
+fn drop_of(cg: mut Codegen, p: Int, ty: Ty) -> Result[Int, Str] {
+    match ty {
+        TyStr => Ok(rt_func(mut cg, RFree)),
+        TyMap(_, _) => Err("reference counting of ${show(ty, cg.programs[p].adts)}"),
+        TyParam(_) => Err("reference counting of ${show(ty, cg.programs[p].adts)}"),
+        _ => Ok(func_of(mut cg, KeyDrop { p: p, ty: ty })),
+    }
+}
+
+fn field_types(cg: Codegen, p: Int, ty: Ty) -> Option[List[Ty]] {
+    match ty {
+        TyTuple(items) => Some(items),
+        TyAdt(adt, args) => {
+            let def = cg.programs[p].adts[adt]
+            let bindings = substitution(def, args)
+            match struct_fields(def) {
+                Some(fields) => Some(fields.map(fn(field) { substitute(field.ty, bindings) })),
+                None => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn in_func(name: Str, thing: Str) -> Str {
+    "${thing} (in `${name}`)"
+}
+
+fn gen_func(start: Codegen, p: Int, f: Int) -> Result[Made, Str] {
+    let mut cg = start
+    let program = cg.programs[p]
+    let func = program.funcs[f]
+    let ty = match signature(func) {
+        Ok(found) => found,
+        Err(thing) => return Err(in_func(func.name, thing)),
+    }
+    let mut b = new_body(ty.params)
+    let params = func_params(func)
+    let mut locals = func.value_types.map(fn(_) { -1 })
+    for index in range(0, params.len()) {
+        locals[params[index]] = DEPTH_PARAM + 1 + index
+    }
+    for value in range(0, locals.len()) {
+        if locals[value] == -1 {
+            let local_ty = match vt(func.value_types[value]) {
+                Ok(found) => found,
+                Err(thing) => return Err(in_func(func.name, thing)),
+            }
+            locals[value] = new_local(mut b, local_ty)
+        }
+    }
+    let succs = func.blocks.map(fn(block) { term_edges(block.term).map(fn(edge) { edge.target }) })
+    let nodes = match structure(succs) {
+        Ok(found) => found,
+        Err(thing) => return Err(in_func(func.name, thing)),
+    }
+    let checks = new_index_checks(func, cg.known_lengths[p][f])
+    let mut fg = FuncGen {
+        cg: cg,
+        p: p,
+        program: program,
+        func: func,
+        b: b,
+        locals: locals,
+        temps: empty_map(),
+        checks: checks,
+        uniqueness: uniqueness(func),
+        unique: empty_map(),
+        scalar_words: scalar_constant_words(func),
+        taken_fields: empty_map(),
+        field_takes: field_takes(func),
+        block: 0,
+        at: 0,
+        static_lists: static_constant_lists(func),
+    }
+    match gen_nodes(mut fg, nodes) {
+        Ok(_) => {}
+        Err(thing) => return Err(in_func(func.name, thing)),
+    }
+    emit(mut fg.b, [UNREACHABLE])
+    Ok(Made { cg: fg.cg, ty: ty, body: fg.b })
+}
+
+fn release_slots(cg: mut Codegen, p: Int, b: mut Body, object: Int, first: Int, types: List[Ty]) -> Result[Unit, Str] {
+    let item = new_local(mut b, I64)
+    let scratch = new_local(mut b, I64)
+    for index in range(0, types.len()) {
+        if is_heap(types[index]) {
+            let drop_func = drop_of(mut cg, p, types[index])?
+            emit(mut b, addr(object) + load(first + 8 * index) + local_set(item) + release(item, scratch, drop_func))
+        }
+    }
+    Ok(())
+}
+
+fn gen_drop(cg: mut Codegen, p: Int, ty: Ty) -> Result[Generated, Str] {
+    let object = 0
+    let mut b = new_body([I64])
+    let sig = func_type([I64], [])
+    match ty {
+        TyFn(_, _) => {
+            let drop_type = type_of(mut cg.wasm, sig)
+            emit(mut b, local_get(object) + addr(object) + load(16) + [I32_WRAP_I64] + call_indirect(drop_type))
+            return Ok(Generated { ty: sig, body: b })
+        }
+        TyList(element) => if is_heap(element) && inline_words(cg.programs[p].adts, element) == 0 {
+            let drop_func = drop_of(mut cg, p, element)?
+            let count = new_local(mut b, I64)
+            let index = new_local(mut b, I64)
+            let item = new_local(mut b, I64)
+            let scratch = new_local(mut b, I64)
+            emit(mut b, addr(object) + load(8) + local_set(count))
+            emit(mut b, counted_start(index, count) + item_address(object, index) + load(16) + local_set(item) + release(item, scratch, drop_func) + counted_end(index))
+        },
+        TyAdt(adt, args) => {
+            let def = cg.programs[p].adts[adt]
+            match def.kind {
+                AdtStruct(_) => {
+                    let types = match field_types(cg, p, ty) {
+                        Some(found) => found,
+                        None => [],
+                    }
+                    release_slots(mut cg, p, mut b, object, product_field(0), types)?
+                }
+                AdtEnum(variants) => {
+                    let bindings = substitution(def, args)
+                    for tag in range(0, variants.len()) {
+                        let types = payload_types(variants[tag].payload).map(fn(field) { substitute(field, bindings) })
+                        if !types.any(is_heap) {
+                            continue
+                        }
+                        emit(mut b, addr(object) + load(8) + i64_const(tag) + [I64_EQ] + begin_if())
+                        release_slots(mut cg, p, mut b, object, variant_field(0), types)?
+                        emit(mut b, [END])
+                    }
+                }
+            }
+        }
+        TyTuple(items) => release_slots(mut cg, p, mut b, object, product_field(0), items)?,
+        _ => {}
+    }
+    let free_func = rt_func(mut cg, RFree)
+    emit(mut b, local_get(object) + call(free_func))
+    Ok(Generated { ty: sig, body: b })
+}
+
+fn thunk_type(func: Func, captures: Int) -> Result[FuncType, Str] {
+    if func.results.len() != 1 {
+        return Err("closures over functions with several results")
+    }
+    let args = vts(param_types(func).drop(captures))?
+    Ok(func_type([I64, I64, I32] + args, vts(func.results)?))
+}
+
+fn gen_thunk(cg: mut Codegen, p: Int, f: Int, captures: Int) -> Result[Generated, Str] {
+    let closure = 0
+    let site = 1
+    let depth = 2
+    let func = cg.programs[p].funcs[f]
+    let ty = thunk_type(func, captures)?
+    let mut b = new_body(ty.params)
+    let item = new_local(mut b, I64)
+    let abort = rt_func(mut cg, RAbort)
+    emit(mut b, depth_exceeded(depth) + begin_if() + local_get(site) + i64_const(cg.statics.overflow) + i64_const(NO_CALLER) + local_get(depth) + call(abort) + [UNREACHABLE, END])
+    emit(mut b, local_get(depth) + i32_const(1) + [I32_ADD])
+    let params = func_params(func)
+    for index in range(0, params.len()) {
+        let param_ty = func.value_types[params[index]]
+        if index >= captures {
+            emit(mut b, local_get(3 + index - captures))
+            continue
+        }
+        emit(mut b, addr(closure) + load_as(vt(param_ty)?, 24 + 8 * index))
+        if is_heap(param_ty) {
+            emit(mut b, local_set(item) + inc_rc(item) + local_get(item))
+        }
+    }
+    let target = func_of(mut cg, KeyFunc { p: p, f: f })
+    emit(mut b, call(target))
+    Ok(Generated { ty: ty, body: b })
+}
+
+fn gen_thunk_drop(cg: mut Codegen, p: Int, f: Int, captures: Int) -> Result[Generated, Str] {
+    let closure = 0
+    let func = cg.programs[p].funcs[f]
+    let types = param_types(func).take(captures)
+    let mut b = new_body([I64])
+    release_slots(mut cg, p, mut b, closure, 24, types)?
+    let free_func = rt_func(mut cg, RFree)
+    emit(mut b, local_get(closure) + call(free_func))
+    Ok(Generated { ty: func_type([I64], []), body: b })
+}
+
+fn start_body(cg: mut Codegen, main: Int) -> Body {
+    let mut b = new_body([])
+    let result = new_local(mut b, I64)
+    let _ = new_local(mut b, I64)
+    let code = new_local(mut b, I32)
+    let main_func = func_of(mut cg, KeyFunc { p: USER, f: main })
+    let flush = rt_func(mut cg, RFlush)
+    let write = rt_func(mut cg, RWriteStr)
+    let line_end = cg.statics.newline
+    emit(mut b, i32_const(0) + call(main_func) + local_set(result) + call(flush))
+    emit(mut b, addr(result) + load(8) + i64_const(0) + [I64_NE] + begin_if())
+    emit(mut b, i64_const(2) + i64_const(cg.statics.error_prefix) + call(write))
+    emit(mut b, i64_const(2) + addr(result) + load(16) + call(write))
+    emit(mut b, i64_const(2) + i64_const(line_end) + call(write))
+    emit(mut b, i32_const(1) + local_set(code) + [END])
+    emit(mut b, local_get(code) + call(EXIT))
+    b
+}
+
+const WEB_HANDLER_PARAM: Int = 1
+
+fn web_export_params(name: Str) -> List[Int] {
+    if name == "web_event" {
+        [I32, I32, I32, I32, I32, F64, F64]
+    } else if name == "web_response" {
+        [I32, I32, I32, I32, I32]
+    } else if name == "web_frame" {
+        []
+    } else {
+        [I32]
+    }
+}
+
+fn web_exports(cg: mut Codegen, entries: List[Int]) -> Unit {
+    let names = web_export_names()
+    for index in range(0, entries.len()) {
+        if entries[index] < 0 {
+            continue
+        }
+        let params = web_export_params(names[index])
+        let mut b = new_body(params)
+        let result = new_local(mut b, I64)
+        let entry = func_of(mut cg, KeyFunc { p: USER, f: entries[index] })
+        emit(mut b, i32_const(0))
+        for at in range(0, params.len()) {
+            let widen = if params[at] == F64 { [] } else if names[index] == "web_event" && at == WEB_HANDLER_PARAM { [I64_EXTEND_I32_S] } else { [I64_EXTEND_I32_U] }
+            emit(mut b, local_get(at) + widen)
+        }
+        emit(mut b, call(entry) + local_set(result) + call(rt_func(mut cg, RFlush)) + local_get(result) + [I32_WRAP_I64])
+        let func = reserve(mut cg.wasm)
+        cg.wasm.names = cg.wasm.names.push(FuncName { index: func, name: names[index] })
+        define(mut cg.wasm, func, func_type(params, [I32]), b)
+        export_func(mut cg.wasm, names[index], func)
+    }
+}
+
+fn test_start_body(cg: mut Codegen) -> Body {
+    let mut b = new_body([])
+    let code = new_local(mut b, I64)
+    let run_tests = runtime_func(mut cg, "run_tests")
+    let flush = rt_func(mut cg, RFlush)
+    emit(mut b, i32_const(0) + call(run_tests) + local_set(code) + call(flush))
+    emit(mut b, local_get(code) + [I32_WRAP_I64] + call(EXIT))
+    b
+}
+
+fn run_test_body(cg: mut Codegen, tests: List[Int]) -> Body {
+    let mut b = new_body([I32])
+    for index in range(0, tests.len()) {
+        let test_func = func_of(mut cg, KeyFunc { p: USER, f: tests[index] })
+        emit(mut b, local_get(0) + i32_const(index) + [I32_EQ] + begin_if() + i32_const(0) + call(test_func) + [DROP, END])
+    }
+    emit(mut b, call(rt_func(mut cg, RFlush)))
+    b
+}
+
+fn int_compare(op: BinaryOp) -> Option[Int] {
+    match op {
+        OpEq => Some(I64_EQ),
+        OpNotEq => Some(I64_NE),
+        OpLt => Some(I64_LT_S),
+        OpLtEq => Some(I64_LE_S),
+        OpGt => Some(I64_GT_S),
+        OpGtEq => Some(I64_GE_S),
+        _ => None,
+    }
+}
+
+fn float_compare(op: BinaryOp) -> Option[Int] {
+    match op {
+        OpEq => Some(F64_EQ),
+        OpNotEq => Some(F64_NE),
+        OpLt => Some(F64_LT),
+        OpLtEq => Some(F64_LE),
+        OpGt => Some(F64_GT),
+        OpGtEq => Some(F64_GE),
+        _ => None,
+    }
+}
+
+fn is_pure(op: Op) -> Bool {
+    match op {
+        OInt(_) => true,
+        OFloat(_) => true,
+        OBool(_) => true,
+        OStr(_) => true,
+        OConstList { .. } => true,
+        OUnit => true,
+        OUndef => true,
+        OCompare { .. } => true,
+        ONot(_) => true,
+        OField { .. } => true,
+        OVariantField { .. } => true,
+        OTag(_) => true,
+        OSelect { .. } => true,
+        OAddOverflows { .. } => true,
+        _ => false,
+    }
+}
+
+fn ty_of(fg: FuncGen, value: Int) -> Ty {
+    fg.func.value_types[value]
+}
+
+fn shown(fg: FuncGen, value: Int) -> Str {
+    show(ty_of(fg, value), fg.program.adts)
+}
+
+fn heap(fg: FuncGen, value: Int) -> Bool {
+    is_heap(ty_of(fg, value))
+}
+
+fn element_of(fg: FuncGen, list: Int) -> Option[Ty] {
+    match ty_of(fg, list) {
+        TyList(element) => Some(element),
+        _ => None,
+    }
+}
+
+fn flag_of(fg: FuncGen, list: Int) -> Int {
+    match element_of(fg, list) {
+        Some(element) => if is_heap(element) && inline_words(fg.program.adts, element) == 0 { 1 } else { 0 },
+        None => 0,
+    }
+}
+
+fn item_words(fg: FuncGen, list: Int) -> Int {
+    inline_item_words(fg.program.adts, ty_of(fg, list))
+}
+
+fn list_words(fg: FuncGen, list: Int) -> Int {
+    max(item_words(fg, list), 1)
+}
+
+fn item_slot(list: Int, index: List[Int], words: Int) -> List[Int] {
+    local_get(list) + index + i64_const(8 * words) + [I64_MUL, I64_ADD, I32_WRAP_I64]
+}
+
+fn copy_item_into(fg: FuncGen, list: Int, index: List[Int], value: Int, words: Int, first: Int) -> List[Int] {
+    let mut code: List[Int] = []
+    for k in range(0, words) {
+        code = code + item_slot(list, index, words) + vaddr(fg, value) + load(product_field(k)) + store(first + 8 * k)
+    }
+    code
+}
+
+fn inline_list(fg: mut FuncGen, items: List[Int], result: Option[Int]) -> Unit {
+    let words = match result {
+        Some(value) => item_words(fg, value),
+        None => 0,
+    }
+    mark_result(mut fg, result)
+    let obj = temp(mut fg, TEMP_OBJ)
+    put(mut fg, i64_const(16 + 8 * words * items.len()) + call(rt_func(mut fg.cg, RAlloc)) + local_set(obj))
+    put(mut fg, addr(obj) + i64_const(items.len()) + store(8))
+    for at in range(0, items.len()) {
+        put(mut fg, copy_item_into(fg, obj, i64_const(at), items[at], words, 16))
+    }
+    put(mut fg, local_get(obj))
+}
+
+fn item_fields_into(fg: FuncGen, list: Int, index: Int, fields: List[Int], values: List[Int], words: Int) -> Result[List[Int], Str] {
+    let mut code: List[Int] = []
+    for j in range(0, fields.len()) {
+        let ty = vt(ty_of(fg, values[j]))?
+        code = code + item_slot(list, vget(fg, index), words) + vget(fg, values[j]) + store_as(ty, 16 + 8 * fields[j])
+    }
+    Ok(code)
+}
+
+fn set_item_fields(fg: mut FuncGen, base: Int, index: Int, fields: List[Int], values: List[Int], site: Site, result: Option[Int]) -> Result[Unit, Str] {
+    let words = item_words(fg, base)
+    checked_index(mut fg, base, index, site)
+    let obj = temp(mut fg, TEMP_OBJ)
+    let list = fg.locals[base]
+    let is_unique = fg.unique.has_key(base)
+    mark_result(mut fg, result)
+    if !is_unique {
+        put(mut fg, shared(list) + begin_if())
+        let _ = unshare(mut fg, base)
+        put(mut fg, item_fields_into(fg, obj, index, fields, values, words)? + [ELSE])
+    }
+    put(mut fg, item_fields_into(fg, list, index, fields, values, words)?)
+    if is_unique {
+        put(mut fg, local_get(list))
+    } else {
+        put(mut fg, local_get(list) + local_set(obj) + [END] + local_get(obj))
+    }
+    Ok(())
+}
+
+fn set_inline_item(fg: mut FuncGen, base: Int, index: Int, value: Int, site: Site, result: Option[Int]) -> Unit {
+    let words = item_words(fg, base)
+    checked_index(mut fg, base, index, site)
+    let obj = temp(mut fg, TEMP_OBJ)
+    let list = fg.locals[base]
+    let is_unique = fg.unique.has_key(base)
+    mark_result(mut fg, result)
+    if !is_unique {
+        put(mut fg, shared(list) + begin_if())
+        let _ = unshare(mut fg, base)
+        put(mut fg, copy_item_into(fg, obj, vget(fg, index), value, words, 16) + [ELSE])
+    }
+    put(mut fg, copy_item_into(fg, list, vget(fg, index), value, words, 16))
+    if is_unique {
+        put(mut fg, local_get(list))
+    } else {
+        put(mut fg, local_get(list) + local_set(obj) + [END] + local_get(obj))
+    }
+}
+
+fn push_items(fg: mut FuncGen, list_arg: Int, item: Option[Int], fields: List[Int]) -> Result[Unit, Str] {
+    let words = item_words(fg, list_arg)
+    let reserve = rt_func(mut fg.cg, RListReserve)
+    let list = fg.locals[list_arg]
+    let count = temp(mut fg, TEMP_KEY)
+    let obj = temp(mut fg, TEMP_OBJ)
+    put(mut fg, addr(list) + load(8) + local_set(count))
+    put(mut fg, room_for_item(list, count, words) + begin_if_result(I64) + local_get(list) + [ELSE] + local_get(list) + i64_const(words) + call(reserve) + [END] + local_set(obj))
+    match item {
+        Some(value) => put(mut fg, copy_item_into(fg, obj, local_get(count), value, words, 16)),
+        None => for j in range(0, fields.len()) {
+            let ty = vt(ty_of(fg, fields[j]))?
+            put(mut fg, item_slot(obj, local_get(count), words) + vget(fg, fields[j]) + store_as(ty, 16 + 8 * j))
+        },
+    }
+    put(mut fg, addr(obj) + local_get(count) + i64_const(1) + [I64_ADD] + store(8) + local_get(obj))
+    Ok(())
+}
+
+fn inline_sort(fg: mut FuncGen, args: List[Int], site: Site) -> Unit {
+    let words = item_words(fg, args[0])
+    let keys = closure_sort_keys(fg.program, fg.func, args[1])
+    let boxed = keys == None && !borrows_args(fg.program, fg.func, args[1])
+    let flag = if boxed { 1 } else { 0 }
+    let items = temp(mut fg, TEMP_ITEM)
+    let spread = rt_func(mut fg.cg, if boxed { RBoxesOf } else { RViewsOf })
+    put(mut fg, vget(fg, args[0]) + i64_const(words) + call(spread) + local_set(items))
+    match keys {
+        Some(sort_keys) => {
+            let sort = func_of(mut fg.cg, KeyKeyedSort(sort_keys))
+            put(mut fg, local_get(items) + i64_const(flag) + call(sort))
+        }
+        None => {
+            let sort = func_of(mut fg.cg, KeySort(SortBy(I64)))
+            let ids = site_ids(mut fg, site)
+            put(mut fg, local_get(DEPTH_PARAM) + global_set(DEPTH) + local_get(items) + vget(fg, args[1]) + i64_const(ids.site) + i64_const(flag) + i64_const(flag))
+            next_call_at(mut fg.b, ids.site)
+            put(mut fg, call(sort))
+        }
+    }
+    let gather = rt_func(mut fg.cg, RGather)
+    put(mut fg, local_get(items) + i64_const(words) + i64_const(flag) + call(gather))
+}
+
+fn abort_on_problem(fg: mut FuncGen, problem_builder: Str, args: List[Int], site: Site) -> Unit {
+    let ids = site_ids(mut fg, site)
+    let abort = rt_func(mut fg.cg, RAbort)
+    let problem = temp(mut fg, TEMP_OBJ)
+    call_runtime(mut fg, problem_builder, args)
+    put(mut fg, local_set(problem) + addr(problem) + load(8) + i64_const(0) + [I64_NE] + begin_if())
+    put(mut fg, i64_const(ids.site) + local_get(problem) + i64_const(ids.caller) + local_get(DEPTH_PARAM) + call(abort) + [UNREACHABLE, END])
+}
+
+fn mix_step(z: Int, shift: Int, multiplier: Int) -> List[Int] {
+    local_get(z) + local_get(z) + i64_const(shift) + [I64_SHR_U, I64_XOR] + i64_const(multiplier) + [I64_MUL] + local_set(z)
+}
+
+fn vget(fg: FuncGen, value: Int) -> List[Int] {
+    local_get(fg.locals[value])
+}
+
+fn vaddr(fg: FuncGen, value: Int) -> List[Int] {
+    addr(fg.locals[value])
+}
+
+fn text_span(fg: FuncGen, text: Int) -> List[Int] {
+    vget(fg, text) + i64_const(16) + [I64_ADD, I32_WRAP_I64] + vaddr(fg, text) + load(8) + [I32_WRAP_I64]
+}
+
+fn put(fg: mut FuncGen, bytes: List[Int]) -> Unit {
+    emit(mut fg.b, bytes)
+}
+
+fn temp(fg: mut FuncGen, which: Int) -> Int {
+    match fg.temps.get(which) {
+        Some(local) => return local,
+        None => {}
+    }
+    let local = new_local(mut fg.b, if which == TEMP_FLOAT { F64 } else { I64 })
+    fg.temps = fg.temps.insert(which, local)
+    local
+}
+
+fn site_ids(fg: mut FuncGen, site: Site) -> SiteIds {
+    let caller = caller_chain(mut fg.cg, fg.p, site.inlined_at)
+    SiteIds { site: site_id(mut fg.cg, fg.p, site.module_index, site.at), caller: caller }
+}
+
+fn release_value(fg: mut FuncGen, object: Int, ty: Ty) -> Result[Unit, Str] {
+    let drop_func = drop_of(mut fg.cg, fg.p, ty)?
+    let scratch = temp(mut fg, TEMP_RC)
+    put(mut fg, release(object, scratch, drop_func))
+    Ok(())
+}
+
+fn fields_taken_from(fg: FuncGen, value: Int) -> Bool {
+    fg.field_takes.len() > 0 && heap_field_releases(fg, value).any(fn(entry) { fg.field_takes.has_key(pair_key(value, entry.index)) })
+}
+
+fn heap_field_releases(fg: FuncGen, value: Int) -> List[Released] {
+    let types = match field_types(fg.cg, fg.p, ty_of(fg, value)) {
+        Some(found) => found,
+        None => return [],
+    }
+    range(0, types.len()).filter(fn(index) { is_heap(types[index]) }).map(fn(index) { Released { index: index, offset: product_field(index), ty: types[index] } })
+}
+
+fn drop_keeping(fg: mut FuncGen, value: Int, kept: List[Int], released: List[Released]) -> Result[Unit, Str] {
+    let free_func = rt_func(mut fg.cg, RFree)
+    let object = fg.locals[value]
+    let item = temp(mut fg, TEMP_ITEM)
+    put(mut fg, shared(object) + begin_if() + dec_rc(object))
+    for field in kept {
+        put(mut fg, inc_rc(fg.locals[field]))
+    }
+    put(mut fg, [ELSE])
+    for entry in released {
+        if fg.field_takes.has_key(pair_key(value, entry.index)) {
+            put(mut fg, addr(object) + load(entry.offset) + local_tee(item) + [I64_EQZ, I32_EQZ] + begin_if())
+            release_value(mut fg, item, entry.ty)?
+            put(mut fg, [END])
+        } else {
+            put(mut fg, addr(object) + load(entry.offset) + local_set(item))
+            release_value(mut fg, item, entry.ty)?
+        }
+    }
+    put(mut fg, local_get(object) + call(free_func) + [END])
+    Ok(())
+}
+
+fn call_runtime(fg: mut FuncGen, name: Str, args: List[Int]) -> Unit {
+    put(mut fg, local_get(DEPTH_PARAM))
+    for arg in args {
+        if heap(fg, arg) {
+            put(mut fg, inc_rc(fg.locals[arg]))
+        }
+        put(mut fg, vget(fg, arg))
+    }
+    let func = runtime_func(mut fg.cg, name)
+    put(mut fg, call(func))
+}
+
+fn abort_if(fg: mut FuncGen, cond: List[Int], builder: Str, args: List[Arg], site: Site) -> Unit {
+    put(mut fg, cond + begin_if())
+    let ids = site_ids(mut fg, site)
+    put(mut fg, i64_const(ids.site) + local_get(DEPTH_PARAM))
+    for arg in args {
+        match arg {
+            ArgVal(value) => {
+                if heap(fg, value) {
+                    put(mut fg, inc_rc(fg.locals[value]))
+                }
+                put(mut fg, vget(fg, value))
+            }
+            ArgStr(text) => {
+                let at = str_const(mut fg.cg, text)
+                put(mut fg, i64_const(at))
+            }
+            ArgListLen(value) => put(mut fg, vaddr(fg, value) + load(8)),
+        }
+    }
+    let builder_func = runtime_func(mut fg.cg, builder)
+    let abort = rt_func(mut fg.cg, RAbort)
+    put(mut fg, call(builder_func) + i64_const(ids.caller) + local_get(DEPTH_PARAM) + call(abort) + [UNREACHABLE, END])
+}
+
+fn check_depth(fg: mut FuncGen, site: Site) -> Unit {
+    let ids = site_ids(mut fg, site)
+    let abort = rt_func(mut fg.cg, RAbort)
+    let overflow = fg.cg.statics.overflow
+    put(mut fg, depth_exceeded(DEPTH_PARAM) + begin_if() + i64_const(ids.site) + i64_const(overflow) + i64_const(ids.caller) + local_get(DEPTH_PARAM) + call(abort) + [UNREACHABLE, END])
+}
+
+fn gen_nodes(fg: mut FuncGen, nodes: List[Node]) -> Result[Unit, Str] {
+    for node in nodes {
+        match node {
+            NodeBlock(inner) => {
+                put(mut fg, begin_block())
+                gen_nodes(mut fg, inner)?
+                put(mut fg, [END])
+            }
+            NodeLoop(inner) => {
+                put(mut fg, begin_loop())
+                gen_nodes(mut fg, inner)?
+                put(mut fg, [END])
+            }
+            NodeCode(block) => block_code(mut fg, block)?,
+            NodeIf { block, then_nodes, else_nodes } => {
+                let cond = match fg.func.blocks[block].term {
+                    TBranch { cond, .. } => cond,
+                    _ => unreachable("an if node comes from a branch"),
+                }
+                put(mut fg, vget(fg, cond) + [I32_WRAP_I64] + begin_if())
+                gen_nodes(mut fg, then_nodes)?
+                put(mut fg, [ELSE])
+                gen_nodes(mut fg, else_nodes)?
+                put(mut fg, [END])
+            }
+            NodeEdge { from, slot, br: jump } => {
+                let edge = term_edges(fg.func.blocks[from].term)[slot]
+                let mut code: List[Int] = []
+                for arg in edge.args {
+                    code = code + vget(fg, arg)
+                }
+                let params = fg.func.blocks[edge.target].params
+                for back in range(0, params.len()) {
+                    code = code + local_set(fg.locals[params[params.len() - 1 - back]])
+                }
+                match jump {
+                    Some(depth) => code = code + br(depth),
+                    None => {}
+                }
+                put(mut fg, code)
+            }
+            NodeExit(block) => exit_code(mut fg, fg.func.blocks[block].term),
+        }
+    }
+    Ok(())
+}
+
+fn block_code(fg: mut FuncGen, block: Int) -> Result[Unit, Str] {
+    fg.block = block
+    index_checks_enter(mut fg.checks, block)
+    fg.unique = fg.uniqueness.at_entry[block]
+    fg.taken_fields = empty_map()
+    let insts = fg.func.blocks[block].insts
+    for at in range(0, insts.len()) {
+        fg.at = at
+        inst_code(mut fg, insts[at])?
+        index_checks_learn(mut fg.checks, insts[at])
+    }
+    for list in fg.uniqueness.unshared_before_jump[block] {
+        make_unique(mut fg, list)?
+    }
+    Ok(())
+}
+
+fn exit_code(fg: mut FuncGen, term: Term) -> Unit {
+    match term {
+        TReturn(values) => {
+            for value in values {
+                put(mut fg, vget(fg, value))
+            }
+            put(mut fg, [RETURN])
+        }
+        TAbort { site, message } => {
+            let ids = site_ids(mut fg, site)
+            let abort = rt_func(mut fg.cg, RAbort)
+            put(mut fg, i64_const(ids.site) + vget(fg, message) + i64_const(ids.caller) + local_get(DEPTH_PARAM) + call(abort) + [UNREACHABLE])
+        }
+        _ => put(mut fg, [UNREACHABLE]),
+    }
+}
+
+fn inst_code(fg: mut FuncGen, inst: Inst) -> Result[Unit, Str] {
+    if inst.results.len() == 0 && is_pure(inst.op) {
+        return Ok(())
+    }
+    if value_code(mut fg, inst)? {
+        if inst.results.len() > 0 {
+            put(mut fg, local_set(fg.locals[inst.results[0]]))
+        } else {
+            put(mut fg, [DROP])
+        }
+    }
+    Ok(())
+}
+
+fn unchecked(fg: FuncGen, result: Option[Int]) -> Bool {
+    match result {
+        Some(value) => ranges_unchecked(fg.checks.ranges, value),
+        None => false,
+    }
+}
+
+fn mark_result(fg: mut FuncGen, result: Option[Int]) -> Unit {
+    match result {
+        Some(value) => fg.unique = fg.unique.insert(value, true),
+        None => {}
+    }
+}
+
+fn value_code(fg: mut FuncGen, inst: Inst) -> Result[Bool, Str] {
+    let result = if inst.results.len() > 0 { Some(inst.results[0]) } else { None }
+    match inst.op {
+        OInt(n) => put(mut fg, i64_const(n)),
+        OFloat(x) => put(mut fg, f64_const(x)),
+        OBool(value) => put(mut fg, i64_const(if value { 1 } else { 0 })),
+        OStr(text) => {
+            let at = str_const(mut fg.cg, text)
+            put(mut fg, i64_const(at))
+        }
+        OBytes(_) => return Err("`Bytes`"),
+        OUnit => put(mut fg, i64_const(0)),
+        OUndef => {
+            let ty = match result {
+                Some(value) => ty_of(fg, value),
+                None => TyUnit,
+            }
+            if ty == TyFloat {
+                put(mut fg, f64_const(0.0))
+            } else if result != None && is_heap(ty) {
+                put(mut fg, i64_const(fg.cg.statics.undef))
+            } else {
+                put(mut fg, i64_const(0))
+            }
+        }
+        OArith { op, lhs, rhs, site } => arith(mut fg, op, lhs, rhs, site, result)?,
+        ONeg { value, site } => {
+            if ty_of(fg, value) == TyFloat {
+                put(mut fg, vget(fg, value) + [F64_NEG])
+            } else {
+                if !unchecked(fg, result) {
+                    abort_if(mut fg, vget(fg, value) + i64_const(MIN_INT) + [I64_EQ], "neg_overflow", [ArgVal(value)], site)
+                }
+                put(mut fg, i64_const(0) + vget(fg, value) + [I64_SUB])
+            }
+        }
+        ONot(value) => put(mut fg, vget(fg, value) + i64_const(1) + [I64_XOR]),
+        OCompare { op, lhs, rhs } => compare(mut fg, op, lhs, rhs)?,
+        OAddOverflows { lhs, rhs } => {
+            let sum = temp(mut fg, TEMP_KEY)
+            put(mut fg, vget(fg, lhs) + vget(fg, rhs) + [I64_ADD] + local_set(sum))
+            put(mut fg, vget(fg, lhs) + local_get(sum) + [I64_XOR] + vget(fg, rhs) + local_get(sum) + [I64_XOR, I64_AND] + i64_const(0) + [I64_LT_S, I64_EXTEND_I32_U])
+        }
+        OConcat { lhs, rhs } => {
+            let flag = flag_of(fg, lhs)
+            put(mut fg, vget(fg, lhs) + vget(fg, rhs))
+            let concat_func = if ty_of(fg, lhs) == TyStr {
+                rt_func(mut fg.cg, RConcat)
+            } else {
+                put(mut fg, i64_const(flag) + i64_const(list_words(fg, lhs)))
+                rt_func(mut fg.cg, RListConcat)
+            }
+            put(mut fg, call(concat_func))
+        }
+        OMake { adt, variant, fields } => match static_enum_words(fg.program, fg.scalar_words, adt, fields) {
+            Some(words) => put(mut fg, i64_const(static_object(mut fg.cg, [variant] + words))),
+            None => if is_struct(fg.program, adt) { product(mut fg, fields, result)? } else { object(mut fg, variant, fields, result, true)? },
+        },
+        OTuple(items) => product(mut fg, items, result)?,
+        OConstList { words, .. } => if fg.static_lists.has_key(inst.results[0]) {
+            put(mut fg, i64_const(static_object(mut fg.cg, [words.len()] + words)))
+        } else {
+            constant_list(mut fg, words, result)
+        },
+        OList(items) if result != None && item_words(fg, inst.results[0]) > 0 => inline_list(mut fg, items, result),
+        OList(items) => object(mut fg, items.len(), items, result, false)?,
+        OField { base, index } => field_load(mut fg, base, product_field(index), result)?,
+        OVariantField { base, index, .. } => field_load(mut fg, base, variant_field(index), result)?,
+        OTag(value) => put(mut fg, vaddr(fg, value) + load(8)),
+        OSetField { base, index, value } => set_field(mut fg, base, index, value, result)?,
+        OIndex { base, index, site } => {
+            let element = match element_of(fg, base) {
+                Some(found) => found,
+                None => return Err("indexing on ${shown(fg, base)}"),
+            }
+            checked_index(mut fg, base, index, site)
+            let words = item_words(fg, base)
+            if words > 0 {
+                put(mut fg, vget(fg, base) + vget(fg, index) + i64_const(8 * words) + [I64_MUL, I64_ADD] + i64_const(8) + [I64_ADD])
+            } else {
+                put(mut fg, item_address(fg.locals[base], fg.locals[index]) + load_as(vt(element)?, 16))
+            }
+        }
+        OSetIndex { base, index, value, site } => if item_words(fg, base) > 0 {
+            set_inline_item(mut fg, base, index, value, site, result)
+        } else {
+            set_index(mut fg, base, index, value, site, result)?
+        },
+        OTakeField { base, index, .. } => {
+            take_field(mut fg, base, index)?
+            return Ok(false)
+        }
+        OTake { base, index, .. } => {
+            make_unique(mut fg, base)?
+            put(mut fg, item_address(fg.locals[base], fg.locals[index]) + i64_const(0) + store(16))
+            return Ok(false)
+        }
+        OCall { func, args, site } => {
+            call_code(mut fg, func, args, site, inst.results)
+            return Ok(false)
+        }
+        OClosure { target, captures } => closure_code(mut fg, target, captures)?,
+        OCallClosure { callee, args, site } => {
+            let mut arg_types: List[Ty] = []
+            for arg in args {
+                arg_types = arg_types.push(ty_of(fg, arg))
+            }
+            let params = [I64, I64, I32] + vts(arg_types)?
+            let sig = func_type(params, [fn_result(ty_of(fg, callee))?])
+            let ty = type_of(mut fg.cg.wasm, sig)
+            let ids = site_ids(mut fg, site)
+            let mut code = vget(fg, callee) + i64_const(ids.site) + local_get(DEPTH_PARAM)
+            for arg in args {
+                code = code + vget(fg, arg)
+            }
+            put(mut fg, code + vaddr(fg, callee) + load(8) + [I32_WRAP_I64])
+            next_call_at(mut fg.b, ids.site)
+            put(mut fg, call_indirect(ty))
+        }
+        OBuiltin { name, args, site } => return builtin(mut fg, name, args, site),
+        OShow { value, limit } => {
+            put(mut fg, local_get(DEPTH_PARAM))
+            text_of(mut fg, value, "show")?
+            let truncate = runtime_func(mut fg.cg, "truncate")
+            put(mut fg, i64_const(limit) + call(truncate))
+        }
+        ODup(value) if fg.static_lists.has_key(value) => return Ok(false),
+        ODrop(value) if fg.static_lists.has_key(value) => return Ok(false),
+        ODup(value) => {
+            fg.unique = fg.unique.remove(value)
+            put(mut fg, inc_rc(fg.locals[value]))
+            return Ok(false)
+        }
+        ODrop(value) if fields_taken_from(fg, value) => {
+            drop_keeping(mut fg, value, [], heap_field_releases(fg, value))?
+            return Ok(false)
+        }
+        ODrop(value) => {
+            release_value(mut fg, fg.locals[value], ty_of(fg, value))?
+            return Ok(false)
+        }
+        ODropKeeping { value, kept, released } => {
+            drop_keeping(mut fg, value, kept, released)?
+            return Ok(false)
+        }
+        OInlined(site) => {
+            if fg.p == USER {
+                check_depth(mut fg, site)
+            }
+            return Ok(false)
+        }
+        OSelect { cond, then_value, else_value } => put(mut fg, vget(fg, then_value) + vget(fg, else_value) + vget(fg, cond) + [I32_WRAP_I64, SELECT]),
+        OPack(_, _) => return Err("float pairs"),
+        OLane { .. } => return Err("float pairs"),
+        OPairSum(_) => return Err("float pairs"),
+        OCopyItem(value) => {
+            mark_result(mut fg, result)
+            let words = inline_words(fg.program.adts, ty_of(fg, value))
+            let clone = rt_func(mut fg.cg, RClone)
+            put(mut fg, vget(fg, value) + i64_const(words + 1) + call(clone))
+        }
+        OSetItemFields { base, index, fields, values, site } => set_item_fields(mut fg, base, index, fields, values, site, result)?,
+        OParallel { .. } => return Err("parallel sites"),
+    }
+    Ok(true)
+}
+
+fn field_load(fg: mut FuncGen, base: Int, offset: Int, result: Option[Int]) -> Result[Unit, Str] {
+    let value = match result {
+        Some(found) => found,
+        None => unreachable("pure ops without results are skipped"),
+    }
+    let ty = vt(ty_of(fg, value))?
+    put(mut fg, vaddr(fg, base) + load_as(ty, offset))
+    Ok(())
+}
+
+fn closure_code(fg: mut FuncGen, target: Target, captures: List[Int]) -> Result[Unit, Str] {
+    let func = match target {
+        TargetFunc(id) => id,
+        TargetBuiltin(name) => return Err("builtin `${name}` used as a function value"),
+        _ => return Err("enum variants used as function values"),
+    }
+    let count = captures.len()
+    let code = slot_of(mut fg.cg, KeyThunk { p: fg.p, f: func, captures: count })
+    let drop_slot = slot_of(mut fg.cg, KeyThunkDrop { p: fg.p, f: func, captures: count })
+    let alloc_class = rt_func(mut fg.cg, RAllocClass)
+    let object = temp(mut fg, TEMP_OBJ)
+    put(mut fg, alloc_fixed(alloc_class, 24 + 8 * count) + local_set(object))
+    put(mut fg, addr(object) + i64_const(code) + store(8))
+    put(mut fg, addr(object) + i64_const(drop_slot) + store(16))
+    for index in range(0, count) {
+        let capture = captures[index]
+        let ty = vt(ty_of(fg, capture))?
+        put(mut fg, addr(object) + vget(fg, capture) + store_as(ty, 24 + 8 * index))
+    }
+    put(mut fg, local_get(object))
+    Ok(())
+}
+
+fn arith(fg: mut FuncGen, op: BinaryOp, lhs: Int, rhs: Int, site: Site, result: Option[Int]) -> Result[Unit, Str] {
+    let symbol = binary_symbol(op)
+    match ty_of(fg, lhs) {
+        TyFloat => {
+            let code = match op {
+                OpAdd => F64_ADD,
+                OpSub => F64_SUB,
+                OpMul => F64_MUL,
+                OpDiv => F64_DIV,
+                _ => return Err("`${symbol}` on Float"),
+            }
+            put(mut fg, vget(fg, lhs) + vget(fg, rhs) + [code])
+            Ok(())
+        }
+        TyInt => {
+            if !unchecked(fg, result) {
+                return int_arith(mut fg, op, lhs, rhs, site)
+            }
+            let code = match op {
+                OpAdd => I64_ADD,
+                OpSub => I64_SUB,
+                OpMul => I64_MUL,
+                OpDiv => I64_DIV_S,
+                OpRem => I64_REM_S,
+                _ => return Err("`${symbol}` on Int"),
+            }
+            put(mut fg, vget(fg, lhs) + vget(fg, rhs) + [code])
+            Ok(())
+        }
+        _ => Err("`${symbol}` on ${shown(fg, lhs)}"),
+    }
+}
+
+fn fits_i32(x: Int) -> List[Int] {
+    local_get(x) + [I32_WRAP_I64, I64_EXTEND_I32_S] + local_get(x) + [I64_EQ]
+}
+
+fn int_arith(fg: mut FuncGen, op: BinaryOp, lhs: Int, rhs: Int, site: Site) -> Result[Unit, Str] {
+    let symbol = binary_symbol(op)
+    let overflow = [ArgVal(lhs), ArgStr(symbol), ArgVal(rhs)]
+    let result = temp(mut fg, TEMP_KEY)
+    let a = fg.locals[lhs]
+    let b = fg.locals[rhs]
+    match op {
+        OpAdd => {
+            put(mut fg, local_get(a) + local_get(b) + [I64_ADD] + local_set(result))
+            let cond = local_get(a) + local_get(result) + [I64_XOR] + local_get(b) + local_get(result) + [I64_XOR, I64_AND] + i64_const(0) + [I64_LT_S]
+            abort_if(mut fg, cond, "arith_overflow", overflow, site)
+            put(mut fg, local_get(result))
+        }
+        OpSub => {
+            put(mut fg, local_get(a) + local_get(b) + [I64_SUB] + local_set(result))
+            let cond = local_get(a) + local_get(b) + [I64_XOR] + local_get(a) + local_get(result) + [I64_XOR, I64_AND] + i64_const(0) + [I64_LT_S]
+            abort_if(mut fg, cond, "arith_overflow", overflow, site)
+            put(mut fg, local_get(result))
+        }
+        OpMul => {
+            put(mut fg, local_get(a) + local_get(b) + [I64_MUL] + local_set(result))
+            put(mut fg, fits_i32(a) + fits_i32(b) + [I32_AND, I32_EQZ] + begin_if())
+            put(mut fg, local_get(a) + [I64_EQZ, I32_EQZ] + begin_if())
+            let cond = local_get(a) + i64_const(-1) + [I64_EQ] + begin_if_result(I32) + local_get(b) + i64_const(MIN_INT) + [I64_EQ, ELSE] +
+                local_get(result) + local_get(a) + [I64_DIV_S] + local_get(b) + [I64_NE, END]
+            abort_if(mut fg, cond, "arith_overflow", overflow, site)
+            put(mut fg, [END, END] + local_get(result))
+        }
+        OpDiv => {
+            abort_if(mut fg, local_get(b) + [I64_EQZ], "div_zero", [ArgVal(lhs), ArgStr(symbol)], site)
+            let cond = local_get(b) + i64_const(-1) + [I64_EQ] + local_get(a) + i64_const(MIN_INT) + [I64_EQ, I32_AND]
+            abort_if(mut fg, cond, "arith_overflow", overflow, site)
+            put(mut fg, local_get(a) + local_get(b) + [I64_DIV_S])
+        }
+        OpRem => {
+            abort_if(mut fg, local_get(b) + [I64_EQZ], "div_zero", [ArgVal(lhs), ArgStr(symbol)], site)
+            put(mut fg, local_get(a) + local_get(b) + [I64_REM_S])
+        }
+        _ => return Err("`${symbol}` on Int"),
+    }
+    Ok(())
+}
+
+fn compare(fg: mut FuncGen, op: BinaryOp, lhs: Int, rhs: Int) -> Result[Unit, Str] {
+    let unsupported = "`${binary_symbol(op)}` on ${shown(fg, lhs)}"
+    let ty = ty_of(fg, lhs)
+    if ty == TyInt || ty == TyBool || ty == TyUnit {
+        let code = match int_compare(op) {
+            Some(found) => found,
+            None => return Err(unsupported),
+        }
+        put(mut fg, vget(fg, lhs) + vget(fg, rhs) + [code])
+    } else if ty == TyFloat {
+        let code = match float_compare(op) {
+            Some(found) => found,
+            None => return Err(unsupported),
+        }
+        put(mut fg, vget(fg, lhs) + vget(fg, rhs) + [code])
+    } else if ty == TyStr {
+        let code = match int_compare(op) {
+            Some(found) => found,
+            None => return Err(unsupported),
+        }
+        let equality = op == OpEq || op == OpNotEq
+        let routine_func = rt_func(mut fg.cg, if equality { RStrEq } else { RStrCmp })
+        put(mut fg, vget(fg, lhs) + vget(fg, rhs) + call(routine_func) + i64_const(if equality { 1 } else { 0 }) + [code])
+    } else {
+        return Err(unsupported)
+    }
+    put(mut fg, [I64_EXTEND_I32_U])
+    Ok(())
+}
+
+fn product(fg: mut FuncGen, fields: List[Int], result: Option[Int]) -> Result[Unit, Str] {
+    mark_result(mut fg, result)
+    let obj = temp(mut fg, TEMP_OBJ)
+    put(mut fg, alloc_fixed(rt_func(mut fg.cg, RAllocClass), product_field(fields.len())) + local_set(obj))
+    store_fields(mut fg, obj, fields, product_field(0))
+}
+
+fn object(fg: mut FuncGen, tag: Int, fields: List[Int], result: Option[Int], fixed: Bool) -> Result[Unit, Str] {
+    mark_result(mut fg, result)
+    let obj = temp(mut fg, TEMP_OBJ)
+    let bytes = variant_field(fields.len())
+    let allocated = if fixed { alloc_fixed(rt_func(mut fg.cg, RAllocClass), bytes) } else { i64_const(bytes) + call(rt_func(mut fg.cg, RAlloc)) }
+    put(mut fg, allocated + local_set(obj))
+    put(mut fg, addr(obj) + i64_const(tag) + store(8))
+    store_fields(mut fg, obj, fields, variant_field(0))
+}
+
+fn constant_list(fg: mut FuncGen, words: List[Int], result: Option[Int]) -> Unit {
+    mark_result(mut fg, result)
+    let obj = temp(mut fg, TEMP_OBJ)
+    put(mut fg, i64_const(16 + 8 * words.len()) + call(rt_func(mut fg.cg, RAlloc)) + local_set(obj))
+    put(mut fg, addr(obj) + i64_const(words.len()) + store(8))
+    for at in range(0, words.len()) {
+        put(mut fg, addr(obj) + i64_const(words[at]) + store(16 + 8 * at))
+    }
+    put(mut fg, local_get(obj))
+}
+
+fn store_fields(fg: mut FuncGen, obj: Int, fields: List[Int], first: Int) -> Result[Unit, Str] {
+    for index in range(0, fields.len()) {
+        let field = fields[index]
+        let ty = vt(ty_of(fg, field))?
+        put(mut fg, addr(obj) + vget(fg, field) + store_as(ty, first + 8 * index))
+    }
+    put(mut fg, local_get(obj))
+    Ok(())
+}
+
+fn set_field(fg: mut FuncGen, base: Int, index: Int, value: Int, result: Option[Int]) -> Result[Unit, Str] {
+    let types = match field_types(fg.cg, fg.p, ty_of(fg, base)) {
+        Some(found) => found,
+        None => return Err("field assignment on ${shown(fg, base)}"),
+    }
+    let slot = product_field(index)
+    let ty = vt(types[index])?
+    let clone = rt_func(mut fg.cg, RClone)
+    let obj = temp(mut fg, TEMP_OBJ)
+    let item = temp(mut fg, TEMP_ITEM)
+    let old = temp(mut fg, TEMP_OLD)
+    let list = fg.locals[base]
+    let is_unique = fg.unique.has_key(base)
+    mark_result(mut fg, result)
+    if !is_unique {
+        put(mut fg, shared(list) + begin_if() + dec_rc(list) + local_get(list) + i64_const(product_words(types.len())) + call(clone) + local_set(obj))
+        for other in range(0, types.len()) {
+            if other != index && is_heap(types[other]) {
+                put(mut fg, addr(obj) + load(product_field(other)) + local_set(item) + inc_rc(item))
+            }
+        }
+        put(mut fg, addr(obj) + vget(fg, value) + store_as(ty, slot) + [ELSE])
+    }
+    let key = pair_key(base, index)
+    let was_taken = fg.taken_fields.has_key(key)
+    fg.taken_fields = fg.taken_fields.remove(key)
+    if is_heap(types[index]) && !was_taken {
+        if fg.field_takes.has_key(key) {
+            put(mut fg, addr(list) + load(slot) + local_tee(old) + [I64_EQZ, I32_EQZ] + begin_if())
+            release_value(mut fg, old, types[index])?
+            put(mut fg, [END])
+        } else {
+            put(mut fg, addr(list) + load(slot) + local_set(old))
+            release_value(mut fg, old, types[index])?
+        }
+    }
+    put(mut fg, addr(list) + vget(fg, value) + store_as(ty, slot))
+    if is_unique {
+        put(mut fg, local_get(list))
+    } else {
+        put(mut fg, local_get(list) + local_set(obj) + [END] + local_get(obj))
+    }
+    Ok(())
+}
+
+fn checked_index(fg: mut FuncGen, base: Int, index: Int, site: Site) -> Unit {
+    let rest = fg.func.blocks[fg.block].insts.drop(fg.at + 1)
+    match index_checks_check(mut fg.checks, base, index, rest) {
+        CheckProven => {}
+        CheckSingle => bounds(mut fg, base, index, site),
+        CheckOrdered { later, site: later_site } => {
+            put(mut fg, vget(fg, later) + vaddr(fg, base) + load(8) + [I64_GE_U] + begin_if())
+            bounds(mut fg, base, index, site)
+            bounds(mut fg, base, later, later_site)
+            put(mut fg, [END])
+        }
+    }
+}
+
+fn bounds(fg: mut FuncGen, base: Int, index: Int, site: Site) -> Unit {
+    let cond = vget(fg, index) + vaddr(fg, base) + load(8) + [I64_GE_U]
+    abort_if(mut fg, cond, "out_of_bounds", [ArgVal(index), ArgListLen(base)], site)
+}
+
+fn unshare(fg: mut FuncGen, base: Int) -> Option[Ty] {
+    let element = element_of(fg, base)
+    let heap_items = flag_of(fg, base) == 1
+    let clone = rt_func(mut fg.cg, RClone)
+    let dup_items = rt_func(mut fg.cg, RDupItems)
+    let obj = temp(mut fg, TEMP_OBJ)
+    let list = fg.locals[base]
+    put(mut fg, dec_rc(list) + local_get(list) + addr(list) + load(8) + i64_const(list_words(fg, base)) + [I64_MUL] + i64_const(2) + [I64_ADD] + call(clone) + local_set(obj))
+    if heap_items {
+        put(mut fg, local_get(obj) + i64_const(16) + [I64_ADD] + addr(obj) + load(8) + call(dup_items))
+        return element
+    }
+    None
+}
+
+fn take_field(fg: mut FuncGen, base: Int, index: Int) -> Result[Unit, Str] {
+    fg.taken_fields = fg.taken_fields.insert(pair_key(base, index), true)
+    if !fg.unique.has_key(base) {
+        fg.unique = fg.unique.insert(base, true)
+        unshare_struct(mut fg, base)?
+    }
+    let rest = fg.func.blocks[fg.block].insts.drop(fg.at + 1)
+    let put_back = rest.any(fn(inst) {
+        match inst.op {
+            OSetField { base: put_base, index: slot, .. } => put_base == base && slot == index,
+            _ => false,
+        }
+    })
+    if !put_back {
+        put(mut fg, addr(fg.locals[base]) + i64_const(0) + store(product_field(index)))
+    }
+    Ok(())
+}
+
+fn unshare_struct(fg: mut FuncGen, base: Int) -> Result[Unit, Str] {
+    let types = match field_types(fg.cg, fg.p, ty_of(fg, base)) {
+        Some(found) => found,
+        None => return Err("field take on ${shown(fg, base)}"),
+    }
+    let clone = rt_func(mut fg.cg, RClone)
+    let obj = temp(mut fg, TEMP_OBJ)
+    let item = temp(mut fg, TEMP_ITEM)
+    let list = fg.locals[base]
+    put(mut fg, shared(list) + begin_if() + dec_rc(list) + local_get(list) + i64_const(product_words(types.len())) + call(clone) + local_set(obj))
+    for field in range(0, types.len()) {
+        if is_heap(types[field]) {
+            put(mut fg, addr(obj) + load(product_field(field)) + local_set(item) + inc_rc(item))
+        }
+    }
+    put(mut fg, local_get(obj) + local_set(list) + [END])
+    Ok(())
+}
+
+fn make_unique(fg: mut FuncGen, base: Int) -> Result[Unit, Str] {
+    if fg.unique.has_key(base) {
+        return Ok(())
+    }
+    fg.unique = fg.unique.insert(base, true)
+    let list = fg.locals[base]
+    put(mut fg, shared(list) + begin_if())
+    let _ = unshare(mut fg, base)
+    let obj = temp(mut fg, TEMP_OBJ)
+    put(mut fg, local_get(obj) + local_set(list) + [END])
+    Ok(())
+}
+
+fn set_index(fg: mut FuncGen, base: Int, index: Int, value: Int, site: Site, result: Option[Int]) -> Result[Unit, Str] {
+    let element = match element_of(fg, base) {
+        Some(found) => found,
+        None => return Err("index assignment on ${shown(fg, base)}"),
+    }
+    let ty = vt(element)?
+    checked_index(mut fg, base, index, site)
+    let obj = temp(mut fg, TEMP_OBJ)
+    let old = temp(mut fg, TEMP_OLD)
+    let list = fg.locals[base]
+    let at = fg.locals[index]
+    let is_unique = fg.unique.has_key(base)
+    mark_result(mut fg, result)
+    if !is_unique {
+        put(mut fg, shared(list) + begin_if())
+        if unshare(mut fg, base) != None {
+            put(mut fg, item_address(obj, at) + load(16) + local_set(old) + dec_rc(old))
+        }
+        put(mut fg, item_address(obj, at) + vget(fg, value) + store_as(ty, 16) + [ELSE])
+    }
+    if is_heap(element) {
+        put(mut fg, item_address(list, at) + load(16) + local_tee(old) + [I64_EQZ, I32_EQZ] + begin_if())
+        release_value(mut fg, old, element)?
+        put(mut fg, [END])
+    }
+    put(mut fg, item_address(list, at) + vget(fg, value) + store_as(ty, 16))
+    if is_unique {
+        put(mut fg, local_get(list))
+    } else {
+        put(mut fg, local_get(list) + local_set(obj) + [END] + local_get(obj))
+    }
+    Ok(())
+}
+
+fn call_code(fg: mut FuncGen, func: Int, args: List[Int], site: Site, results: List[Int]) -> Unit {
+    let callee = fg.program.funcs[func]
+    let tracked = fg.p == USER && !callee.transparent
+    put(mut fg, local_get(DEPTH_PARAM))
+    if tracked {
+        check_depth(mut fg, site)
+        put(mut fg, i32_const(1) + [I32_ADD])
+    }
+    for arg in args {
+        put(mut fg, vget(fg, arg))
+    }
+    if tracked {
+        let ids = site_ids(mut fg, site)
+        next_call_at(mut fg.b, ids.site)
+    }
+    let target = func_of(mut fg.cg, KeyFunc { p: fg.p, f: func })
+    put(mut fg, call(target))
+    let count = callee.results.len()
+    for back in range(0, count) {
+        let index = count - 1 - back
+        if index < results.len() {
+            put(mut fg, local_set(fg.locals[results[index]]))
+        } else {
+            put(mut fg, [DROP])
+        }
+    }
+}
+
+fn text_of(fg: mut FuncGen, value: Int, what: Str) -> Result[Unit, Str] {
+    match ty_of(fg, value) {
+        TyInt => call_runtime(mut fg, "int_text", [value]),
+        TyFloat => call_runtime(mut fg, "float_text", [value]),
+        TyStr => if what == "show" {
+            call_runtime(mut fg, "show_str", [value])
+        } else {
+            put(mut fg, vget(fg, value))
+        },
+        TyBool => {
+            let yes = str_const(mut fg.cg, "true")
+            let no = str_const(mut fg.cg, "false")
+            put(mut fg, i64_const(yes) + i64_const(no) + vget(fg, value) + [I32_WRAP_I64, SELECT])
+        }
+        TyUnit => {
+            let unit = str_const(mut fg.cg, "()")
+            put(mut fg, i64_const(unit))
+        }
+        _ => return Err("${what} of ${shown(fg, value)}"),
+    }
+    Ok(())
+}
+
+fn is_list(ty: Option[Ty]) -> Bool {
+    match ty {
+        Some(TyList(_)) => true,
+        _ => false,
+    }
+}
+
+fn is_adt(ty: Option[Ty]) -> Bool {
+    match ty {
+        Some(TyAdt(_, _)) => true,
+        _ => false,
+    }
+}
+
+fn list_element(ty: Option[Ty]) -> Option[Ty] {
+    match ty {
+        Some(TyList(element)) => Some(element),
+        _ => None,
+    }
+}
+
+fn first_payload_heap(ty: Option[Ty]) -> Bool {
+    match ty {
+        Some(TyAdt(_, payload)) => payload.len() > 0 && is_heap(payload[0]),
+        _ => false,
+    }
+}
+
+fn net_builtins() -> List[Str] {
+    [
+        "connect", "listen", "accept", "read", "read_all", "write", "set_timeout", "close", "close_listener", "http_get",
+        "http_post", "http_request", "write_request", "read_response", "read_request", "write_response", "sys_socket",
+        "http_get_bytes", "http_post_bytes", "http_request_bytes", "write_request_bytes", "read_response_bytes", "read_request_bytes", "write_response_bytes",
+        "sys_connect", "sys_bind", "sys_listen", "sys_accept", "sys_getsockname", "sys_setsockopt", "sys_send", "serve",
+        "connect_tls", "set_ca_certs", "start_tls", "task_identity", "tls_slots", "connection_task", "serve_reap", "own_fd",
+        "disown_fd",
+    ] + tls_hooks().map(fn(pair) { pair[0] })
+}
+
+fn builtin(fg: mut FuncGen, name: Str, args: List[Int], site: Site) -> Result[Bool, Str] {
+    let first = if args.len() > 0 { Some(ty_of(fg, args[0])) } else { None }
+    let on_list = is_list(first)
+    let element = list_element(first)
+    if name == "print" || name == "web_print" {
+        let print = rt_func(mut fg.cg, RPrint)
+        put(mut fg, vget(fg, args[0]) + call(print) + i64_const(0))
+    } else if name == "object_address" || name == "take_object" {
+        put(mut fg, vget(fg, args[0]))
+    } else if name == "object_at" || name == "keep_object" {
+        let obj = temp(mut fg, TEMP_OBJ)
+        put(mut fg, vget(fg, args[0]) + local_set(obj) + inc_rc(obj) + local_get(obj))
+    } else if name == "web_slots" {
+        if fg.cg.web_slots == NO_WEB {
+            fg.cg.web_slots = static_object(mut fg.cg, [WEB_SLOT_COUNT] + range(0, WEB_SLOT_COUNT).map(fn(_) { 0 }))
+        }
+        put(mut fg, i64_const(fg.cg.web_slots))
+    } else if web_import_at(name) >= 0 && fg.cg.web_imports != NO_WEB {
+        web_import_call(mut fg, web_import_at(name), args)
+    } else if name == "read_line" {
+        let read_line = rt_func(mut fg.cg, RReadLine)
+        put(mut fg, call(read_line))
+    } else if name == "ok_or" && is_adt(first) {
+        ok_or_code(mut fg, first_payload_heap(first), args)
+    } else if name == "unwrap_or" && is_adt(first) {
+        let ty = vt(ty_of(fg, args[1]))?
+        put(mut fg, vaddr(fg, args[0]) + load(8) + [I64_EQZ] + begin_if_result(ty) + vaddr(fg, args[0]) + load_as(ty, 16) + [ELSE] + vget(fg, args[1]) + [END])
+    } else if (name == "is_some" || name == "is_ok" || name == "is_none" || name == "is_err") && is_adt(first) {
+        let code = if name == "is_some" || name == "is_ok" { I64_EQ } else { I64_NE }
+        put(mut fg, vaddr(fg, args[0]) + load(8) + i64_const(0) + [code, I64_EXTEND_I32_U])
+    } else if name == SHOW_TEXT {
+        call_runtime(mut fg, "show_str", args.take(1))
+    } else if name == TRUNCATE_TEXT {
+        call_runtime(mut fg, "truncate", args.take(2))
+    } else if name == "chars" && first == Some(TyStr) {
+        call_runtime(mut fg, "chars_list", args.take(1))
+    } else if name == "chars_view" {
+        call_runtime(mut fg, "chars_view", args.take(1))
+    } else if name == "char_run" {
+        call_runtime(mut fg, "char_run", args)
+    } else if name == "char_at" {
+        char_at(mut fg, args, site)
+    } else if name == "checked_byte_at" {
+        bounds(mut fg, args[0], args[1], site)
+        put(mut fg, vget(fg, args[0]) + vget(fg, args[1]) + [I64_ADD, I32_WRAP_I64] + load8(16))
+    } else if name == "byte_at" {
+        let text = args[0]
+        let index = args[1]
+        abort_if(mut fg, vget(fg, index) + vaddr(fg, text) + load(8) + [I64_GE_U], "byte_at_error", [ArgVal(index), ArgListLen(text)], site)
+        put(mut fg, vget(fg, text) + vget(fg, index) + [I64_ADD, I32_WRAP_I64] + load8(16))
+    } else if name == "byte_slice" {
+        byte_slice_check(mut fg, args, site)
+        raw_byte_slice(mut fg, args)
+    } else if name == "eprint" {
+        let flush = rt_func(mut fg.cg, RFlush)
+        let write_str = rt_func(mut fg.cg, RWriteStr)
+        let newline = fg.cg.statics.newline
+        put(mut fg, call(flush) + i64_const(STDERR) + vget(fg, args[0]) + call(write_str))
+        put(mut fg, i64_const(STDERR) + i64_const(newline) + call(write_str) + i64_const(0))
+    } else if name == "exit" {
+        let code = args[0]
+        abort_if(mut fg, vget(fg, code) + i64_const(MAX_EXIT_CODE) + [I64_GT_U], "exit_code_error", [ArgVal(code)], site)
+        if fg.cg.testing {
+            let ids = site_ids(mut fg, site)
+            let abort = rt_func(mut fg.cg, RAbort)
+            put(mut fg, i64_const(ids.site))
+            call_runtime(mut fg, "exit_in_test", [code])
+            put(mut fg, i64_const(ids.caller) + local_get(DEPTH_PARAM) + call(abort) + [UNREACHABLE])
+        } else {
+            let flush = rt_func(mut fg.cg, RFlush)
+            put(mut fg, call(flush) + vget(fg, code) + [I32_WRAP_I64] + call(EXIT) + [UNREACHABLE])
+        }
+    } else if name == "args" {
+        call_runtime(mut fg, "args_list", [])
+    } else if name == "read_file" {
+        call_runtime(mut fg, "read_file_result", args.take(1))
+    } else if name == "write_file" {
+        call_runtime(mut fg, "write_file_result", args.take(2))
+    } else if name == "write_bytes" || name == "write_executable" {
+        abort_on_problem(mut fg, "byte_range_problem", [args[1]], site)
+        call_runtime(mut fg, if name == "write_bytes" { "write_bytes_result" } else { "write_executable_result" }, args.take(2))
+    } else if fs_env_routine(name) != "" {
+        call_runtime(mut fg, fs_env_routine(name), args)
+    } else if name == "sys_access" || name == "sys_mkdir" {
+        put(mut fg, text_span(fg, args[0]) + vget(fg, args[1]) + [I32_WRAP_I64] + call(if name == "sys_access" { ACCESS } else { MKDIR }) + [I64_EXTEND_I32_S])
+    } else if name == "sys_stat_at" {
+        put(mut fg, i64_const(ENOSYS_RESULT))
+    } else if name == "sys_unlink" || name == "sys_rmdir" {
+        put(mut fg, text_span(fg, args[0]) + call(if name == "sys_unlink" { UNLINK } else { RMDIR }) + [I64_EXTEND_I32_S])
+    } else if name == "sys_getdents" {
+        put(mut fg, vget(fg, args[0]) + [I32_WRAP_I64] + text_span(fg, args[1]) + call(GETDENTS) + [I64_EXTEND_I32_S])
+    } else if name == "exec" {
+        let ids = site_ids(mut fg, site)
+        let abort = rt_func(mut fg.cg, RAbort)
+        let flush = rt_func(mut fg.cg, RFlush)
+        put(mut fg, call(flush) + i64_const(ids.site))
+        call_runtime(mut fg, "exec_problem", args.take(2))
+        put(mut fg, i64_const(ids.caller) + local_get(DEPTH_PARAM) + call(abort) + [UNREACHABLE])
+    } else if name == "target" {
+        put(mut fg, i64_const(str_const(mut fg.cg, WASM_TARGET)))
+    } else if name == "now_nanos" {
+        put(mut fg, i32_const(CLOCK_REALTIME) + call(CLOCK))
+    } else if name == "monotonic_nanos" {
+        put(mut fg, i32_const(CLOCK_MONOTONIC) + call(CLOCK))
+    } else if name == "sleep_millis" {
+        put(mut fg, vget(fg, args[0]) + call(SLEEP) + i64_const(0))
+    } else if name == "next_random" {
+        let z = temp(mut fg, TEMP_OLD)
+        put(mut fg, global_get(RANDOM_SEEDED) + [I32_EQZ] + begin_if() + call(ENTROPY) + global_set(RANDOM_STATE) + i32_const(1) + global_set(RANDOM_SEEDED) + [END])
+        put(mut fg, global_get(RANDOM_STATE) + i64_const(SPLITMIX_GAMMA) + [I64_ADD] + local_tee(z) + global_set(RANDOM_STATE))
+        put(mut fg, mix_step(z, 30, SPLITMIX_FIRST) + mix_step(z, 27, SPLITMIX_SECOND))
+        put(mut fg, local_get(z) + local_get(z) + i64_const(31) + [I64_SHR_U, I64_XOR])
+    } else if name == "seed_random" {
+        put(mut fg, vget(fg, args[0]) + global_set(RANDOM_STATE) + i32_const(1) + global_set(RANDOM_SEEDED) + i64_const(0))
+    } else if name == "random_int" {
+        abort_on_problem(mut fg, "random_int_problem", args.take(2), site)
+        call_runtime(mut fg, "random_int_value", args.take(2))
+    } else if name == "random_float" {
+        call_runtime(mut fg, "random_float_value", [])
+    } else if name == "command" {
+        call_runtime(mut fg, "command_value", args)
+    } else if net_builtins().contains(name) {
+        return Err("std.net")
+    } else if name == "float_from_bits" {
+        put(mut fg, vget(fg, args[0]) + [F64_REINTERPRET_I64])
+    } else if task_builtins().contains(name) {
+        return Err("std.task")
+    } else if name == "sys_fchmod" {
+        put(mut fg, vget(fg, args[0]) + [I32_WRAP_I64] + vget(fg, args[1]) + [I32_WRAP_I64] + call(FCHMOD) + [I64_EXTEND_I32_S])
+    } else if name == "sys_exec" {
+        for text in args.take(2) {
+            put(mut fg, text_span(fg, text))
+        }
+        put(mut fg, vget(fg, args[2]) + [I32_WRAP_I64] + call(EXEC) + [I64_EXTEND_I32_S])
+    } else if name == "test_manifest" {
+        put(mut fg, i64_const(str_const(mut fg.cg, test_manifest_text(fg.cg.programs[USER]))))
+    } else if name == "spawn_test" {
+        put(mut fg, vget(fg, args[0]) + [I32_WRAP_I64] + call(SPAWN_TEST) + [I64_EXTEND_I32_S])
+    } else if name == "wait_test" {
+        put(mut fg, call(WAIT_TEST) + [I64_EXTEND_I32_S])
+    } else if name == "owned_here" {
+        put(mut fg, i64_const(1))
+    } else if name == "text_is_ascii" {
+        put(mut fg, i64_const(0))
+    } else if name == "seek_char" || name == "seek_char_from" {
+        put(mut fg, i64_const(-1))
+    } else if name == "running_task" {
+        put(mut fg, i64_const(0))
+    } else if name == "arg_count" {
+        put(mut fg, call(ARG_COUNT) + [I64_EXTEND_I32_U])
+    } else if name == "arg_text" {
+        let alloc = rt_func(mut fg.cg, RAlloc)
+        let obj = temp(mut fg, TEMP_OBJ)
+        let len = temp(mut fg, TEMP_KEY)
+        put(mut fg, vget(fg, args[0]) + [I32_WRAP_I64] + call(ARG_LEN) + [I64_EXTEND_I32_U] + local_set(len))
+        put(mut fg, local_get(len) + i64_const(16) + [I64_ADD] + call(alloc) + local_set(obj))
+        put(mut fg, addr(obj) + local_get(len) + store(8))
+        put(mut fg, vget(fg, args[0]) + [I32_WRAP_I64])
+        put(mut fg, local_get(obj) + i64_const(16) + [I64_ADD, I32_WRAP_I64] + call(ARG_COPY) + local_get(obj))
+    } else if name == "sys_open" {
+        put(mut fg, text_span(fg, args[0]))
+        put(mut fg, vget(fg, args[1]) + [I32_WRAP_I64] + call(OPEN) + [I64_EXTEND_I32_S])
+    } else if name == "sys_read" || name == "sys_write" {
+        put(mut fg, vget(fg, args[0]) + [I32_WRAP_I64] + vget(fg, args[1]) + i64_const(16) + [I64_ADD])
+        put(mut fg, vget(fg, args[2]) + [I64_ADD, I32_WRAP_I64])
+        put(mut fg, vget(fg, args[3]) + [I32_WRAP_I64] + call(if name == "sys_read" { READ_FD } else { WRITE_FD }) + [I64_EXTEND_I32_S])
+    } else if name == "sys_close" {
+        put(mut fg, vget(fg, args[0]) + [I32_WRAP_I64] + call(CLOSE) + [I64_EXTEND_I32_S])
+    } else if name == "sys_lseek" {
+        put(mut fg, i64_const(NO_SEEK))
+    } else if name == "set_byte_len" {
+        put(mut fg, vaddr(fg, args[0]) + vget(fg, args[1]) + store(8) + i64_const(0))
+    } else if name == "ascii_range" {
+        ascii_range(mut fg, args)
+    } else if name == "join" && on_list {
+        call_runtime(mut fg, "join_texts", args.take(2))
+    } else if name == "split" && first == Some(TyStr) {
+        abort_if(mut fg, vaddr(fg, args[1]) + load(8) + [I64_EQZ], "split_empty", [], site)
+        call_runtime(mut fg, if args.len() == 3 { "split_prefix" } else { "split_text" }, args)
+    } else if runtime_routines().contains(name) {
+        call_runtime(mut fg, name, args)
+    } else if name == "trim" && first == Some(TyStr) {
+        call_runtime(mut fg, "trim_text", args.take(1))
+    } else if name == "to_int" && first == Some(TyStr) {
+        call_runtime(mut fg, "parse_int", args.take(1))
+    } else if name == "to_int_or" {
+        call_runtime(mut fg, "parse_int_or", args.take(2))
+    } else if name == "to_int" && first == Some(TyFloat) {
+        float_to_int(mut fg, args[0], site)
+    } else if name == "to_str" && first != None {
+        text_of(mut fg, args[0], "to_str")?
+    } else if name == "to_float" && first == Some(TyInt) {
+        put(mut fg, vget(fg, args[0]) + [F64_CONVERT_I64_S])
+    } else if (name == "sqrt" || name == "floor" || name == "ceil" || name == "abs") && first == Some(TyFloat) {
+        let code = if name == "sqrt" { F64_SQRT } else if name == "floor" { F64_FLOOR } else if name == "ceil" { F64_CEIL } else { F64_ABS }
+        put(mut fg, vget(fg, args[0]) + [code])
+    } else if name == "round" && first == Some(TyFloat) {
+        round_code(mut fg, args[0])
+    } else if (name == "is_alpha" || name == "is_digit" || name == "is_space") && first == Some(TyInt) {
+        let byte = temp(mut fg, TEMP_KEY)
+        put(mut fg, vget(fg, args[0]) + local_set(byte) + classify_byte(name, byte))
+    } else if name == "is_alpha" || name == "is_digit" || name == "is_space" {
+        char_class(mut fg, name, args[0])
+    } else if (name == "len" && on_list) || name == "byte_len" {
+        put(mut fg, vaddr(fg, args[0]) + load(8))
+    } else if name == "len" && first == Some(TyStr) {
+        let str_chars = rt_func(mut fg.cg, RStrChars)
+        put(mut fg, vget(fg, args[0]) + call(str_chars))
+    } else if name == "range" {
+        let range_func = rt_func(mut fg.cg, RRange)
+        put(mut fg, vget(fg, args[0]) + vget(fg, args[1]) + call(range_func))
+    } else if name == "map" && on_list {
+        let item_ty = match element {
+            Some(found) => found,
+            None => TyUnit,
+        }
+        let key = KeyMap { element: vt(item_ty)?, result: fn_result(ty_of(fg, args[1]))? }
+        let map_func = func_of(mut fg.cg, key)
+        let flag = flag_of(fg, args[0])
+        let ids = site_ids(mut fg, site)
+        put(mut fg, local_get(DEPTH_PARAM) + global_set(DEPTH) + vget(fg, args[0]) + vget(fg, args[1]) + i64_const(ids.site) + i64_const(flag))
+        next_call_at(mut fg.b, ids.site)
+        put(mut fg, call(map_func))
+    } else if name == "sort" && element == Some(TyInt) {
+        let sort = func_of(mut fg.cg, KeySort(SortInt))
+        let flag = flag_of(fg, args[0])
+        put(mut fg, vget(fg, args[0]) + i64_const(0) + i64_const(0) + i64_const(flag) + i64_const(0) + call(sort))
+    } else if name == "sort" && element == Some(TyStr) {
+        let whole_text = SortKey { path: [], kind: KeyStr, descending: false }
+        let sort = func_of(mut fg.cg, KeyKeyedSort([whole_text]))
+        let flag = flag_of(fg, args[0])
+        put(mut fg, vget(fg, args[0]) + i64_const(flag) + call(sort))
+    } else if name == "sort_by" && on_list && item_words(fg, args[0]) > 0 {
+        inline_sort(mut fg, args, site)
+    } else if name == "sort_by" && on_list && closure_sort_keys(fg.program, fg.func, args[1]) != None {
+        let sort_keys = match closure_sort_keys(fg.program, fg.func, args[1]) {
+            Some(found) => found,
+            None => [],
+        }
+        let sort = func_of(mut fg.cg, KeyKeyedSort(sort_keys))
+        let flag = flag_of(fg, args[0])
+        put(mut fg, vget(fg, args[0]) + i64_const(flag) + call(sort))
+    } else if name == "sort_by" && on_list {
+        let item_ty = match element {
+            Some(found) => found,
+            None => TyUnit,
+        }
+        let sort = func_of(mut fg.cg, KeySort(SortBy(vt(item_ty)?)))
+        let flag = flag_of(fg, args[0])
+        let owned_args = flag != 0 && !borrows_args(fg.program, fg.func, args[1])
+        let ids = site_ids(mut fg, site)
+        put(mut fg, local_get(DEPTH_PARAM) + global_set(DEPTH) + vget(fg, args[0]) + vget(fg, args[1]) + i64_const(ids.site) + i64_const(flag) + i64_const(if owned_args { 1 } else { 0 }))
+        next_call_at(mut fg.b, ids.site)
+        put(mut fg, call(sort))
+    } else if (name == "max" || name == "min") && (first == Some(TyInt) || first == Some(TyFloat)) {
+        min_max(mut fg, name == "max", args)
+    } else if name == "push" && on_list && item_words(fg, args[0]) > 0 {
+        push_items(mut fg, args[0], Some(args[1]), [])?
+    } else if name == "push_fields" {
+        push_items(mut fg, args[0], None, args.drop(1))?
+    } else if name == "push" && on_list {
+        push_code(mut fg, args)?
+    } else if name == "push_at" {
+        push_code(mut fg, [args[0], args[2]])?
+    } else if name == "reserve" {
+        put(mut fg, vget(fg, args[0]))
+    } else if name == "list_capacity" {
+        put(mut fg, i64_const(0))
+    } else if name == "concat" && on_list {
+        let concat_func = rt_func(mut fg.cg, RListConcat)
+        let flag = flag_of(fg, args[0])
+        put(mut fg, vget(fg, args[0]) + vget(fg, args[1]) + i64_const(flag) + i64_const(list_words(fg, args[0])) + call(concat_func))
+    } else if (name == "take" || name == "drop") && on_list {
+        take_drop(mut fg, name == "take", args)
+    } else if name == "unreachable" || name == "fail" {
+        let ids = site_ids(mut fg, site)
+        let abort = rt_func(mut fg.cg, RAbort)
+        put(mut fg, i64_const(ids.site))
+        if name == "fail" {
+            put(mut fg, vget(fg, args[0]))
+        } else {
+            call_runtime(mut fg, "unreachable_message", args.take(1))
+        }
+        put(mut fg, i64_const(ids.caller) + local_get(DEPTH_PARAM) + call(abort) + [UNREACHABLE])
+    } else if name == "band" || name == "bor" || name == "bxor" {
+        let code = if name == "band" { I64_AND } else if name == "bor" { I64_OR } else { I64_XOR }
+        put(mut fg, vget(fg, args[0]) + vget(fg, args[1]) + [code])
+    } else if name == "shl" || name == "shr" || name == "ushr" {
+        shift(mut fg, name, args, site)
+    } else if name == "wrapping_add" || name == "wrapping_sub" || name == "wrapping_mul" {
+        let code = if name == "wrapping_add" { I64_ADD } else if name == "wrapping_sub" { I64_SUB } else { I64_MUL }
+        put(mut fg, vget(fg, args[0]) + vget(fg, args[1]) + [code])
+    } else if name == "mul_high" {
+        mul_high(mut fg, args)
+    } else if name == "bnot" {
+        put(mut fg, vget(fg, args[0]) + i64_const(-1) + [I64_XOR])
+    } else if carry_builtins().contains(name) {
+        carry_operation(mut fg, name, args)
+    } else if word_builtins().contains(name) {
+        word_operation(mut fg, name, args)
+    } else if name == "count_ones" || name == "leading_zeros" || name == "trailing_zeros" {
+        let code = if name == "count_ones" { I64_POPCNT } else if name == "leading_zeros" { I64_CLZ } else { I64_CTZ }
+        put(mut fg, vget(fg, args[0]) + [code])
+    } else if name == "hash" && first == Some(TyStr) {
+        let str_hash = rt_func(mut fg.cg, RStrHash)
+        put(mut fg, vget(fg, args[0]) + call(str_hash))
+    } else if name == "hash" && first == Some(TyInt) {
+        let key = temp(mut fg, TEMP_KEY)
+        put(mut fg, vget(fg, args[0]) + i64_const(HASH_MULTIPLIER) + [I64_MUL] + local_tee(key))
+        put(mut fg, local_get(key) + i64_const(HASH_FOLD) + [I64_SHR_U, I64_XOR])
+    } else if name == "raw_byte_at" {
+        put(mut fg, vget(fg, args[0]) + vget(fg, args[1]) + [I64_ADD, I32_WRAP_I64] + load8(16))
+    } else if name == "str_word" {
+        str_word(mut fg, args)
+    } else if name == "find_byte" {
+        find_byte(mut fg, args)
+    } else if name == "scan_byte" {
+        scan_byte(mut fg, args)
+    } else if name == "scan_escape" {
+        scan_escape(mut fg, args)
+    } else if name == "ascii_case" {
+        ascii_case(mut fg, args)
+    } else if name == "ascii_char" {
+        put(mut fg, i64_const(fg.cg.statics.ascii) + vget(fg, args[0]) + i64_const(24) + [I64_MUL, I64_ADD])
+    } else if name == "raw_byte_slice" {
+        raw_byte_slice(mut fg, args)
+    } else if name == "str_from_bytes" {
+        let routine_func = rt_func(mut fg.cg, RStrFromWords)
+        put(mut fg, vget(fg, args[0]) + vget(fg, args[1]) + vget(fg, args[2]) + call(routine_func))
+    } else if name == "float_bits" {
+        put(mut fg, vget(fg, args[0]) + [I64_REINTERPRET_F64])
+    } else if name == "new_list" {
+        let new_list = rt_func(mut fg.cg, RNewList)
+        put(mut fg, vget(fg, args[0]) + call(new_list))
+    } else if name == "reserved_texts" || name == "unfilled_list" {
+        let alloc = rt_func(mut fg.cg, RAlloc)
+        let obj = temp(mut fg, TEMP_OBJ)
+        put(mut fg, count_to_bytes(vget(fg, args[0]), 2) + call(alloc) + local_set(obj))
+        let length = if name == "unfilled_list" { vget(fg, args[0]) } else { i64_const(0) }
+        put(mut fg, addr(obj) + length + store(8) + local_get(obj))
+    } else if name == "new_str" {
+        let alloc = rt_func(mut fg.cg, RAlloc)
+        let obj = temp(mut fg, TEMP_OBJ)
+        put(mut fg, vget(fg, args[0]) + i64_const(16) + [I64_ADD] + call(alloc) + local_set(obj))
+        put(mut fg, addr(obj) + vget(fg, args[0]) + store(8) + local_get(obj))
+    } else if name == "put_str" {
+        let dst = args[0]
+        let at = args[1]
+        let text = args[2]
+        let copy_bytes = rt_func(mut fg.cg, RCopyBytes)
+        put(mut fg, vget(fg, dst) + i64_const(16) + [I64_ADD] + vget(fg, at) + [I64_ADD])
+        put(mut fg, vget(fg, text) + i64_const(16) + [I64_ADD] + vaddr(fg, text) + load(8) + call(copy_bytes))
+        put(mut fg, vget(fg, at) + vaddr(fg, text) + load(8) + [I64_ADD])
+    } else if name == "put_str_word" {
+        put(mut fg, vget(fg, args[0]) + vget(fg, args[1]) + [I64_ADD, I32_WRAP_I64] + vget(fg, args[2]) + store(16) + i64_const(0))
+    } else if name == "poke" {
+        let ty = vt(ty_of(fg, args[2]))?
+        put(mut fg, item_address(fg.locals[args[0]], fg.locals[args[1]]) + vget(fg, args[2]) + store_as(ty, 16) + i64_const(0))
+    } else {
+        let mut shown_types: List[Str] = []
+        for arg in args {
+            shown_types = shown_types.push(shown(fg, arg))
+        }
+        return Err("builtin `${name}` on (${shown_types.join(", ")})")
+    }
+    Ok(true)
+}
+
+fn web_import_at(name: Str) -> Int {
+    let list = web_import_list()
+    for index in range(0, list.len()) {
+        if list[index].field == name {
+            return index
+        }
+    }
+    -1
+}
+
+fn web_import_call(fg: mut FuncGen, index: Int, args: List[Int]) -> Unit {
+    let entry = web_import_list()[index]
+    put(mut fg, call(rt_func(mut fg.cg, RFlush)))
+    for arg in args {
+        put(mut fg, vget(fg, arg) + [I32_WRAP_I64])
+    }
+    put(mut fg, call(fg.cg.web_imports + index))
+    put(mut fg, if entry.answers { [I64_EXTEND_I32_S] } else { i64_const(0) })
+}
+
+fn push_code(fg: mut FuncGen, args: List[Int]) -> Result[Unit, Str] {
+    let push = rt_func(mut fg.cg, RListPush)
+    let flag = flag_of(fg, args[0])
+    let list = fg.locals[args[0]]
+    let count = temp(mut fg, TEMP_KEY)
+    let ty = vt(ty_of(fg, args[1]))?
+    put(mut fg, addr(list) + load(8) + local_set(count) + room_to_push(list, count) + begin_if_result(I64))
+    put(mut fg, item_address(list, count) + vget(fg, args[1]) + store_as(ty, 16))
+    put(mut fg, addr(list) + local_get(count) + i64_const(1) + [I64_ADD] + store(8) + local_get(list))
+    put(mut fg, [ELSE] + local_get(list) + vget(fg, args[1]))
+    if ty == F64 {
+        put(mut fg, [I64_REINTERPRET_F64])
+    }
+    put(mut fg, i64_const(flag) + call(push) + [END])
+    Ok(())
+}
+
+fn raw_byte_slice(fg: mut FuncGen, args: List[Int]) -> Unit {
+    let str_from = rt_func(mut fg.cg, RStrFrom)
+    let start = temp(mut fg, TEMP_KEY)
+    let end = temp(mut fg, TEMP_END)
+    put(mut fg, vget(fg, args[2]) + i64_const(0) + vget(fg, args[2]) + vaddr(fg, args[0]) + load(8) + [I64_LE_U, SELECT] + local_set(end))
+    put(mut fg, vget(fg, args[1]) + local_get(end) + vget(fg, args[1]) + local_get(end) + [I64_LE_U, SELECT] + local_set(start))
+    put(mut fg, vget(fg, args[0]) + i64_const(16) + [I64_ADD] + local_get(start) + [I64_ADD] + local_get(end) + local_get(start) + [I64_SUB] + call(str_from))
+}
+
+fn splits_char_at(fg: FuncGen, text: Int, at: Int) -> List[Int] {
+    vget(fg, at) + vaddr(fg, text) + load(8) + [I64_LT_U] + begin_if_result(I32) + vget(fg, text) + vget(fg, at) + [I64_ADD, I32_WRAP_I64] + load8(16) +
+        i64_const(192) + [I64_AND] + i64_const(128) + [I64_EQ, ELSE] + i32_const(0) + [END]
+}
+
+fn byte_slice_check(fg: mut FuncGen, args: List[Int], site: Site) -> Unit {
+    let text = args[0]
+    let start = args[1]
+    let end = args[2]
+    let cond = vget(fg, end) + vaddr(fg, text) + load(8) + [I64_GT_U] + vget(fg, start) + vget(fg, end) + [I64_GT_U, I32_OR] + begin_if_result(I32) + i32_const(1) + [ELSE] +
+        splits_char_at(fg, text, start) + splits_char_at(fg, text, end) + [I32_OR, END]
+    abort_if(mut fg, cond, "byte_slice_error", [ArgVal(text), ArgVal(start), ArgVal(end)], site)
+}
+
+fn ok_or_code(fg: mut FuncGen, some_heap: Bool, args: List[Int]) -> Unit {
+    let err_heap = heap(fg, args[1])
+    let ok_or_func = rt_func(mut fg.cg, ROkOr)
+    let obj = temp(mut fg, TEMP_OBJ)
+    let item = temp(mut fg, TEMP_ITEM)
+    put(mut fg, vget(fg, args[0]) + vget(fg, args[1]) + call(ok_or_func) + local_set(obj))
+    if some_heap || err_heap {
+        if some_heap && err_heap {
+            put(mut fg, i32_const(1))
+        } else {
+            put(mut fg, addr(obj) + load(8) + i64_const(0) + [if some_heap { I64_EQ } else { I64_NE }])
+        }
+        put(mut fg, begin_if() + addr(obj) + load(16) + local_set(item) + inc_rc(item) + [END])
+    }
+    put(mut fg, local_get(obj))
+}
+
+fn char_at(fg: mut FuncGen, args: List[Int], site: Site) -> Unit {
+    let text = args[0]
+    let chars = args[1]
+    let index = args[2]
+    let item = temp(mut fg, TEMP_ITEM)
+    let ascii = fg.cg.statics.ascii
+    put(mut fg, vaddr(fg, chars) + load(8) + [I64_EQZ] + begin_if_result(I64))
+    bounds(mut fg, text, index, site)
+    put(mut fg, i64_const(ascii) + vget(fg, text) + vget(fg, index) + [I64_ADD, I32_WRAP_I64] + load8(16) + i64_const(24) + [I64_MUL, I64_ADD, ELSE])
+    bounds(mut fg, chars, index, site)
+    put(mut fg, item_address(fg.locals[chars], fg.locals[index]) + load(16) + local_set(item) + inc_rc(item) + local_get(item) + [END])
+}
+
+fn float_to_int(fg: mut FuncGen, value: Int, site: Site) -> Unit {
+    let v = vget(fg, value)
+    let cond = v + v + [F64_NE] + v + f64_const(TWO_POW_63) + [F64_GE, I32_OR] + v + f64_const(-TWO_POW_63) + [F64_LT, I32_OR]
+    abort_if(mut fg, cond, "to_int_overflow", [ArgVal(value)], site)
+    put(mut fg, v + [I64_TRUNC_F64_S])
+}
+
+fn round_code(fg: mut FuncGen, value: Int) -> Unit {
+    let truncated = temp(mut fg, TEMP_FLOAT)
+    let v = vget(fg, value)
+    put(mut fg, v + [F64_TRUNC] + local_set(truncated))
+    put(mut fg, v + local_get(truncated) + [F64_SUB, F64_ABS] + f64_const(0.5) + [F64_GE] + begin_if_result(F64))
+    put(mut fg, local_get(truncated) + f64_const(1.0) + v + [F64_COPYSIGN, F64_ADD, ELSE] + local_get(truncated) + [END])
+}
+
+fn char_class(fg: mut FuncGen, name: Str, text: Int) -> Unit {
+    let byte = temp(mut fg, TEMP_KEY)
+    put(mut fg, vaddr(fg, text) + load(8) + i64_const(1) + [I64_EQ] + begin_if_result(I64) + vaddr(fg, text) + load8(16) + local_set(byte))
+    put(mut fg, classify_byte(name, byte) + [ELSE] + i64_const(0) + [END])
+}
+
+fn classify_byte(name: Str, byte: Int) -> List[Int] {
+    if name == "is_alpha" {
+        return local_get(byte) + i64_const(32) + [I64_OR] + i64_const(97) + [I64_SUB] + i64_const(26) + [I64_LT_U, I64_EXTEND_I32_U]
+    }
+    if name == "is_digit" {
+        return local_get(byte) + i64_const(48) + [I64_SUB] + i64_const(10) + [I64_LT_U, I64_EXTEND_I32_U]
+    }
+    local_get(byte) + i64_const(32) + [I64_LE_U] + begin_if_result(I64) + i64_const(ASCII_SPACES) + local_get(byte) + [I64_SHR_U] + i64_const(1) + [I64_AND, ELSE] + i64_const(0) + [END]
+}
+
+fn total_order_key(fg: mut FuncGen, value: Int) -> Unit {
+    let key = temp(mut fg, TEMP_KEY)
+    put(mut fg, vget(fg, value) + [I64_REINTERPRET_F64] + local_set(key) + local_get(key) + local_get(key) + i64_const(63) + [I64_SHR_S] + i64_const(1) + [I64_SHR_U, I64_XOR])
+}
+
+fn min_max(fg: mut FuncGen, max: Bool, args: List[Int]) -> Unit {
+    let a = args[0]
+    let b = args[1]
+    let code = if max { I64_GT_S } else { I64_LT_S }
+    put(mut fg, vget(fg, b) + vget(fg, a))
+    if ty_of(fg, a) == TyFloat {
+        total_order_key(mut fg, b)
+        total_order_key(mut fg, a)
+    } else {
+        put(mut fg, vget(fg, b) + vget(fg, a))
+    }
+    put(mut fg, [code, SELECT])
+}
+
+fn take_drop(fg: mut FuncGen, take: Bool, args: List[Int]) -> Unit {
+    let list = args[0]
+    let count = args[1]
+    let slice = rt_func(mut fg.cg, RListSlice)
+    let flag = flag_of(fg, list)
+    let n = temp(mut fg, TEMP_KEY)
+    let len = vaddr(fg, list) + load(8)
+    put(mut fg, vget(fg, count) + i64_const(0) + vget(fg, count) + i64_const(0) + [I64_GT_S, SELECT] + local_set(n))
+    put(mut fg, local_get(n) + len + local_get(n) + len + [I64_LT_S, SELECT] + local_set(n))
+    put(mut fg, vget(fg, list))
+    if take {
+        put(mut fg, i64_const(0) + local_get(n))
+    } else {
+        put(mut fg, local_get(n) + len)
+    }
+    put(mut fg, i64_const(flag) + i64_const(list_words(fg, list)) + i64_const(element_drop_slot(mut fg, list, flag)) + call(slice))
+}
+
+fn element_drop_slot(fg: mut FuncGen, list: Int, flag: Int) -> Int {
+    if flag == 0 {
+        return 0
+    }
+    match element_of(fg, list) {
+        Some(TyStr) => slot_of(mut fg.cg, KeyRt(RFree)),
+        Some(element) => slot_of(mut fg.cg, KeyDrop { p: fg.p, ty: element }),
+        None => 0,
+    }
+}
+
+fn carry_operation(fg: mut FuncGen, name: Str, args: List[Int]) -> Unit {
+    let x = vget(fg, args[0])
+    let y = vget(fg, args[1])
+    let sum = x + y + [I64_ADD] + vget(fg, args[2]) + [I64_ADD]
+    let difference = x + y + [I64_SUB] + vget(fg, args[2]) + [I64_SUB]
+    let inverted = fn(code: List[Int]) -> List[Int] { code + i64_const(-1) + [I64_XOR] }
+    if name == ADD_CARRY {
+        put(mut fg, sum)
+    } else if name == SUB_BORROW {
+        put(mut fg, difference)
+    } else if name == CARRY_OUT {
+        put(mut fg, x + y + [I64_AND] + x + y + [I64_OR] + inverted(sum) + [I64_AND, I64_OR] + i64_const(63) + [I64_SHR_U])
+    } else {
+        put(mut fg, inverted(x) + y + [I64_AND] + inverted(x + y + [I64_XOR]) + difference + [I64_AND, I64_OR] + i64_const(63) + [I64_SHR_U])
+    }
+}
+
+fn mul_high(fg: mut FuncGen, args: List[Int]) -> Unit {
+    let a = temp(mut fg, TEMP_WIDE_A)
+    let b = temp(mut fg, TEMP_WIDE_B)
+    let t = temp(mut fg, TEMP_WIDE_T)
+    let low = i64_const(4_294_967_295) + [I64_AND]
+    let high = i64_const(32) + [I64_SHR_U]
+    put(mut fg, vget(fg, args[0]) + local_set(a) + vget(fg, args[1]) + local_set(b))
+    put(mut fg, local_get(a) + high + local_get(b) + low + [I64_MUL] + local_get(a) + low + local_get(b) + low + [I64_MUL] + high + [I64_ADD] + local_set(t))
+    put(mut fg, local_get(a) + high + local_get(b) + high + [I64_MUL] + local_get(t) + high + [I64_ADD])
+    put(mut fg, local_get(a) + low + local_get(b) + high + [I64_MUL] + local_get(t) + low + [I64_ADD] + high + [I64_ADD])
+}
+
+fn word_operation(fg: mut FuncGen, name: Str, args: List[Int]) -> Unit {
+    if name == FUNNEL_SHR {
+        put(mut fg, vget(fg, args[0]) + i64_const(64) + vget(fg, args[2]) + [I64_SUB, I64_SHL])
+        put(mut fg, vget(fg, args[1]) + vget(fg, args[2]) + [I64_SHR_U, I64_OR])
+        return
+    }
+    if name == WORD_ROTR {
+        put(mut fg, vget(fg, args[0]) + vget(fg, args[2]) + [I64_SHR_U])
+        put(mut fg, vget(fg, args[0]) + i64_const(32) + vget(fg, args[2]) + [I64_SUB, I64_SHL, I64_OR])
+    } else {
+        let code = if name == WORD_ADD { I64_ADD } else if name == WORD_SUB { I64_SUB } else { I64_MUL }
+        put(mut fg, vget(fg, args[0]) + vget(fg, args[1]) + [code])
+    }
+    put(mut fg, i64_const(4_294_967_295) + [I64_AND])
+}
+
+fn shift(fg: mut FuncGen, name: Str, args: List[Int], site: Site) -> Unit {
+    let a = args[0]
+    let n = args[1]
+    abort_if(mut fg, vget(fg, n) + i64_const(63) + [I64_GT_U], "shift_out_of_range", [ArgStr(name), ArgVal(a), ArgVal(n)], site)
+    let code = if name == "shl" { I64_SHL } else if name == "ushr" { I64_SHR_U } else { I64_SHR_S }
+    put(mut fg, vget(fg, a) + vget(fg, n) + [code])
+}
+
+const NO_SEEK: Int = -29
+
+fn clamp_to_length(fg: FuncGen, local: Int, value: List[Int], text: Int) -> List[Int] {
+    let length = vaddr(fg, text) + load(8)
+    value + local_set(local) + i64_const(0) + local_get(local) + local_get(local) + i64_const(0) + [I64_LT_S, SELECT] + local_set(local) +
+        length + local_get(local) + local_get(local) + length + [I64_GT_S, SELECT] + local_set(local)
+}
+
+fn clamped_scan(fg: mut FuncGen, text: Int, start: Int, end: Int) -> ScanBounds {
+    let at = temp(mut fg, TEMP_KEY)
+    let stop = temp(mut fg, TEMP_END)
+    put(mut fg, clamp_to_length(fg, at, vget(fg, start), text) + clamp_to_length(fg, stop, vget(fg, end), text))
+    ScanBounds { at: at, stop: stop }
+}
+
+struct ScanBounds {
+    at: Int,
+    stop: Int,
+}
+
+fn ascii_range(fg: mut FuncGen, args: List[Int]) -> Unit {
+    let text = args[0]
+    let bounds = clamped_scan(mut fg, text, args[1], args[2])
+    let at = bounds.at
+    put(mut fg, begin_block() + begin_loop() + local_get(at))
+    put(mut fg, local_get(bounds.stop) + [I64_GE_U] + br_if(1))
+    put(mut fg, vget(fg, text) + local_get(at) + [I64_ADD, I32_WRAP_I64] + load8(16))
+    put(mut fg, i64_const(128) + [I64_GE_U] + br_if(1))
+    put(mut fg, local_get(at) + i64_const(1) + [I64_ADD] + local_set(at) + br(0) + [END, END])
+    put(mut fg, local_get(at) + local_get(bounds.stop) + [I64_GE_U, I64_EXTEND_I32_U])
+}
+
+fn scan_byte(fg: mut FuncGen, args: List[Int]) -> Unit {
+    let bounds = clamped_scan(mut fg, args[0], args[2], args[3])
+    let at = bounds.at
+    put(mut fg, begin_block() + begin_loop() + local_get(at))
+    put(mut fg, local_get(bounds.stop) + [I64_GE_S] + br_if(1))
+    put(mut fg, vget(fg, args[0]) + local_get(at) + [I64_ADD, I32_WRAP_I64] + load8(16))
+    put(mut fg, vget(fg, args[1]) + [I64_EQ] + br_if(1))
+    put(mut fg, local_get(at) + i64_const(1) + [I64_ADD] + local_set(at) + br(0) + [END, END] + local_get(at))
+}
+
+fn scan_escape(fg: mut FuncGen, args: List[Int]) -> Unit {
+    let bounds = clamped_scan(mut fg, args[0], args[1], args[2])
+    let at = bounds.at
+    let byte = temp(mut fg, TEMP_ITEM)
+    put(mut fg, begin_block() + begin_loop() + local_get(at))
+    put(mut fg, local_get(bounds.stop) + [I64_GE_S] + br_if(1))
+    put(mut fg, vget(fg, args[0]) + local_get(at) + [I64_ADD, I32_WRAP_I64] + load8(16) + local_set(byte))
+    put(mut fg, local_get(byte) + i64_const(32) + [I64_LT_U] + br_if(1))
+    put(mut fg, local_get(byte) + i64_const(34) + [I64_EQ] + br_if(1))
+    put(mut fg, local_get(byte) + i64_const(92) + [I64_EQ] + br_if(1))
+    put(mut fg, local_get(at) + i64_const(1) + [I64_ADD] + local_set(at) + br(0) + [END, END] + local_get(at))
+}
+
+fn ascii_case(fg: mut FuncGen, args: List[Int]) -> Unit {
+    let text = args[0]
+    let low = args[1]
+    let alloc = rt_func(mut fg.cg, RAlloc)
+    let obj = temp(mut fg, TEMP_OBJ)
+    let at = temp(mut fg, TEMP_KEY)
+    let byte = temp(mut fg, TEMP_ITEM)
+    put(mut fg, vaddr(fg, text) + load(8) + i64_const(16) + [I64_ADD] + call(alloc) + local_set(obj))
+    put(mut fg, addr(obj) + vaddr(fg, text) + load(8) + store(8))
+    put(mut fg, i64_const(0) + local_set(at) + begin_block() + begin_loop() + local_get(at))
+    put(mut fg, vaddr(fg, text) + load(8) + [I64_GE_U] + br_if(1))
+    put(mut fg, vget(fg, text) + local_get(at) + [I64_ADD, I32_WRAP_I64] + load8(16) + local_set(byte))
+    put(mut fg, local_get(obj) + local_get(at) + [I64_ADD, I32_WRAP_I64] + local_get(byte))
+    put(mut fg, local_get(byte) + vget(fg, low) + [I64_SUB] + i64_const(26) + [I64_LT_U, I64_EXTEND_I32_U])
+    put(mut fg, i64_const(5) + [I64_SHL, I64_XOR] + store8(16))
+    put(mut fg, local_get(at) + i64_const(1) + [I64_ADD] + local_set(at) + br(0) + [END, END] + local_get(obj))
+}
+
+fn str_word(fg: mut FuncGen, args: List[Int]) -> Unit {
+    let text = args[0]
+    let at = temp(mut fg, TEMP_KEY)
+    let word = temp(mut fg, TEMP_ITEM)
+    put(mut fg, i64_const(0) + local_set(word) + vget(fg, args[1]) + local_set(at) + begin_block() + begin_loop() + local_get(at))
+    put(mut fg, vget(fg, args[1]) + i64_const(8) + [I64_ADD, I64_GE_S] + br_if(1))
+    put(mut fg, local_get(word) + i64_const(8) + [I64_SHL] + local_get(at) + vaddr(fg, text) + load(8) + [I64_LT_U] + begin_if_result(I64))
+    put(mut fg, vget(fg, text) + local_get(at) + [I64_ADD, I32_WRAP_I64] + load8(16) + [ELSE] + i64_const(0) + [END, I64_OR] + local_set(word))
+    put(mut fg, local_get(at) + i64_const(1) + [I64_ADD] + local_set(at) + br(0) + [END, END] + local_get(word))
+}
+
+fn find_byte(fg: mut FuncGen, args: List[Int]) -> Unit {
+    let text = args[0]
+    let byte = args[1]
+    let start = args[2]
+    let at = temp(mut fg, TEMP_KEY)
+    put(mut fg, vget(fg, start) + local_set(at) + begin_block() + begin_loop() + local_get(at))
+    put(mut fg, vaddr(fg, text) + load(8) + [I64_GE_U] + br_if(1))
+    put(mut fg, vget(fg, text) + local_get(at) + [I64_ADD, I32_WRAP_I64] + load8(16))
+    put(mut fg, vget(fg, byte) + [I64_EQ] + br_if(1))
+    put(mut fg, local_get(at) + i64_const(1) + [I64_ADD] + local_set(at) + br(0) + [END, END] + local_get(at))
+}

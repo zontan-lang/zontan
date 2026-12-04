@@ -1,0 +1,237 @@
+module calc
+
+pub enum CalcError {
+    UnexpectedChar { pos: Int, ch: Str },
+    UnexpectedToken { pos: Int },
+    UnexpectedEnd,
+    UnknownVariable(Str),
+    DivisionByZero,
+}
+
+enum TokenKind {
+    Number(Int),
+    Word(Str),
+    Symbol(Str),
+}
+
+struct Token {
+    kind: TokenKind,
+    pos: Int,
+}
+
+enum Expr {
+    Literal(Int),
+    Variable(Str),
+    Negate(Expr),
+    Binary { op: Str, left: Expr, right: Expr },
+    LetIn { name: Str, value: Expr, body: Expr },
+    If { cond: Expr, then: Expr, otherwise: Expr },
+}
+
+struct Parsed {
+    expr: Expr,
+    next: Int,
+}
+
+pub fn evaluate(text: Str, variables: Map[Str, Int]) -> Result[Int, CalcError] {
+    let tokens = tokenize(text)?
+    let parsed = parse_expr(tokens, 0)?
+    if parsed.next < tokens.len() {
+        return Err(unexpected(tokens, parsed.next))
+    }
+    eval_expr(parsed.expr, variables)
+}
+
+fn tokenize(text: Str) -> Result[List[Token], CalcError] {
+    let chars = text.chars()
+    let mut tokens: List[Token] = []
+    let mut i = 0
+    while i < chars.len() {
+        let start = i
+        let ch = chars[i]
+        if ch == " " {
+            i += 1
+        } else if ch.is_digit() {
+            let mut number = 0
+            while i < chars.len() && chars[i].is_digit() {
+                number = number * 10 + chars[i].to_int().unwrap_or(0)
+                i += 1
+            }
+            tokens = tokens.push(Token { kind: Number(number), pos: start })
+        } else if is_word_start(ch) {
+            let mut word = ""
+            while i < chars.len() && (is_word_start(chars[i]) || chars[i].is_digit()) {
+                word = word + chars[i]
+                i += 1
+            }
+            tokens = tokens.push(Token { kind: Word(word), pos: start })
+        } else if "+-*/%<>()=".contains(ch) {
+            tokens = tokens.push(Token { kind: Symbol(ch), pos: start })
+            i += 1
+        } else {
+            return Err(UnexpectedChar { pos: start, ch: ch })
+        }
+    }
+    Ok(tokens)
+}
+
+fn is_word_start(ch: Str) -> Bool {
+    ch == "_" || (ch.is_alpha() && ch == ch.lower())
+}
+
+fn is_keyword(word: Str) -> Bool {
+    ["let", "in", "if", "then", "else"].contains(word)
+}
+
+fn unexpected(tokens: List[Token], at: Int) -> CalcError {
+    match tokens.get(at) {
+        Some(token) => UnexpectedToken { pos: token.pos },
+        None => UnexpectedEnd,
+    }
+}
+
+fn symbol_at(tokens: List[Token], at: Int) -> Str {
+    match tokens.get(at) {
+        Some(Token { kind: Symbol(s), .. }) => s,
+        _ => "",
+    }
+}
+
+fn word_at(tokens: List[Token], at: Int) -> Str {
+    match tokens.get(at) {
+        Some(Token { kind: Word(w), .. }) => w,
+        _ => "",
+    }
+}
+
+fn expect_symbol(tokens: List[Token], at: Int, symbol: Str) -> Result[Int, CalcError] {
+    if symbol_at(tokens, at) == symbol {
+        Ok(at + 1)
+    } else {
+        Err(unexpected(tokens, at))
+    }
+}
+
+fn parse_expr(tokens: List[Token], at: Int) -> Result[Parsed, CalcError] {
+    let word = word_at(tokens, at)
+    if word == "if" {
+        return parse_if(tokens, at)
+    }
+    if word != "let" {
+        return parse_compare(tokens, at)
+    }
+    let name = word_at(tokens, at + 1)
+    if name == "" || is_keyword(name) {
+        return Err(unexpected(tokens, at + 1))
+    }
+    let value_start = expect_symbol(tokens, at + 2, "=")?
+    let value = parse_expr(tokens, value_start)?
+    if word_at(tokens, value.next) != "in" {
+        return Err(unexpected(tokens, value.next))
+    }
+    let body = parse_expr(tokens, value.next + 1)?
+    Ok(Parsed { expr: LetIn { name: name, value: value.expr, body: body.expr }, next: body.next })
+}
+
+fn parse_if(tokens: List[Token], at: Int) -> Result[Parsed, CalcError] {
+    let cond = parse_expr(tokens, at + 1)?
+    let then_start = expect_word(tokens, cond.next, "then")?
+    let then = parse_expr(tokens, then_start)?
+    let else_start = expect_word(tokens, then.next, "else")?
+    let otherwise = parse_expr(tokens, else_start)?
+    Ok(Parsed { expr: If { cond: cond.expr, then: then.expr, otherwise: otherwise.expr }, next: otherwise.next })
+}
+
+fn expect_word(tokens: List[Token], at: Int, word: Str) -> Result[Int, CalcError] {
+    if word_at(tokens, at) == word {
+        Ok(at + 1)
+    } else {
+        Err(unexpected(tokens, at))
+    }
+}
+
+fn parse_compare(tokens: List[Token], at: Int) -> Result[Parsed, CalcError] {
+    let left = parse_sum(tokens, at)?
+    let op = symbol_at(tokens, left.next)
+    if op != "<" && op != ">" {
+        return Ok(left)
+    }
+    let right = parse_sum(tokens, left.next + 1)?
+    Ok(Parsed { expr: Binary { op: op, left: left.expr, right: right.expr }, next: right.next })
+}
+
+fn parse_sum(tokens: List[Token], at: Int) -> Result[Parsed, CalcError] {
+    let mut current = parse_product(tokens, at)?
+    let mut op = symbol_at(tokens, current.next)
+    while op == "+" || op == "-" {
+        let right = parse_product(tokens, current.next + 1)?
+        current = Parsed { expr: Binary { op: op, left: current.expr, right: right.expr }, next: right.next }
+        op = symbol_at(tokens, current.next)
+    }
+    Ok(current)
+}
+
+fn parse_product(tokens: List[Token], at: Int) -> Result[Parsed, CalcError] {
+    let mut current = parse_factor(tokens, at)?
+    let mut op = symbol_at(tokens, current.next)
+    while op == "*" || op == "/" || op == "%" {
+        let right = parse_factor(tokens, current.next + 1)?
+        current = Parsed { expr: Binary { op: op, left: current.expr, right: right.expr }, next: right.next }
+        op = symbol_at(tokens, current.next)
+    }
+    Ok(current)
+}
+
+fn parse_factor(tokens: List[Token], at: Int) -> Result[Parsed, CalcError] {
+    let token = match tokens.get(at) {
+        Some(token) => token,
+        None => return Err(UnexpectedEnd),
+    }
+    match token.kind {
+        Number(n) => Ok(Parsed { expr: Literal(n), next: at + 1 }),
+        Word(w) if !is_keyword(w) => Ok(Parsed { expr: Variable(w), next: at + 1 }),
+        Symbol(s) if s == "-" => {
+            let inner = parse_factor(tokens, at + 1)?
+            Ok(Parsed { expr: Negate(inner.expr), next: inner.next })
+        }
+        Symbol(s) if s == "(" => {
+            let inner = parse_expr(tokens, at + 1)?
+            let after = expect_symbol(tokens, inner.next, ")")?
+            Ok(Parsed { expr: inner.expr, next: after })
+        }
+        _ => Err(UnexpectedToken { pos: token.pos }),
+    }
+}
+
+fn eval_expr(expr: Expr, env: Map[Str, Int]) -> Result[Int, CalcError] {
+    match expr {
+        Literal(n) => Ok(n),
+        Variable(name) => env.get(name).ok_or(UnknownVariable(name)),
+        Negate(inner) => Ok(-eval_expr(inner, env)?),
+        Binary { op, left, right } => {
+            let a = eval_expr(left, env)?
+            let b = eval_expr(right, env)?
+            apply(op, a, b)
+        }
+        LetIn { name, value, body } => {
+            let bound = eval_expr(value, env)?
+            eval_expr(body, env.insert(name, bound))
+        }
+        If { cond, then, otherwise } => {
+            if eval_expr(cond, env)? != 0 { eval_expr(then, env) } else { eval_expr(otherwise, env) }
+        }
+    }
+}
+
+fn apply(op: Str, a: Int, b: Int) -> Result[Int, CalcError] {
+    match op {
+        "+" => Ok(a + b),
+        "-" => Ok(a - b),
+        "*" => Ok(a * b),
+        "<" => Ok(if a < b { 1 } else { 0 }),
+        ">" => Ok(if a > b { 1 } else { 0 }),
+        _ if b == 0 => Err(DivisionByZero),
+        "%" => Ok(a % b),
+        _ => Ok(a / b),
+    }
+}

@@ -1,0 +1,156 @@
+module main
+
+import std.io (print, eprint)
+import std.env (args, exit)
+import std.fs (read_file, list_dir, is_dir, make_dir, write_file, exists)
+import std.net (http_get)
+import std.json (parse_json, field, as_int)
+
+const MAX_QTY: Int = 1000000
+const UNKNOWN_EXIT: Int = 3
+
+struct Order {
+    sku: Str,
+    qty: Int,
+}
+
+fn is_sku(text: Str) -> Bool {
+    text != "" && text.chars().all(fn(c) { c.is_alpha() || c.is_digit() || c == "_" || c == "-" })
+}
+
+fn parse_line(line: Str) -> Option[Order] {
+    let fields = line.split(" ")
+    if fields.len() != 2 || !is_sku(fields[0]) || !fields[1].chars().all(fn(c) { c.is_digit() }) || fields[1] == "" {
+        return None
+    }
+    let qty = to_int(fields[1])?
+    if qty < 1 || qty > MAX_QTY {
+        return None
+    }
+    Some(Order { sku: fields[0], qty: qty })
+}
+
+fn add_file(totals: Map[Str, Int], name: Str) -> Result[Map[Str, Int], Str] uses fs {
+    let text = read_file("in/${name}").map_err(fn(e) { to_str(e) })?
+    let mut result = totals
+    let mut number = 0
+    for line in text.split("\n") {
+        number += 1
+        if line == "" {
+            continue
+        }
+        match parse_line(line) {
+            None => {
+                return Err("${name}:${number}: malformed line")
+            },
+            Some(order) => {
+                result = result.insert(order.sku, result.get(order.sku).unwrap_or(0) + order.qty)
+            },
+        }
+    }
+    Ok(result)
+}
+
+fn read_orders() -> Result[Map[Str, Int], Str] uses fs {
+    if !is_dir("in") {
+        return Err("in is not a directory")
+    }
+    let names = list_dir("in").map_err(fn(e) { to_str(e) })?.sort()
+    let mut totals: Map[Str, Int] = empty_map()
+    for name in names {
+        if name.ends_with(".txt") && !is_dir("in/${name}") {
+            totals = add_file(totals, name)?
+        }
+    }
+    Ok(totals)
+}
+
+fn price(base: Str, sku: Str) -> Result[Option[Int], Str] uses net {
+    let url = "${base}/price/${sku}"
+    let response = http_get(url).map_err(fn(e) { "GET ${url}: ${e}" })?
+    if response.status == 404 {
+        return Ok(None)
+    }
+    if response.status != 200 {
+        return Err("GET ${url}: status ${response.status}")
+    }
+    let document = parse_json(response.body)?
+    let cents = field(document, "cents").and_then(fn(value) { as_int(value) })
+    match cents {
+        Some(value) => Ok(Some(value)),
+        None => Err("GET ${url}: cents is missing or not an integer"),
+    }
+}
+
+struct Priced {
+    known: Map[Str, Int],
+    unknown: List[Str],
+}
+
+fn fetch_prices(base: Str, skus: List[Str]) -> Result[Priced, Str] uses net {
+    let mut known: Map[Str, Int] = empty_map()
+    let mut unknown: List[Str] = []
+    for sku in skus {
+        match price(base, sku)? {
+            Some(cents) => {
+                known = known.insert(sku, cents)
+            },
+            None => {
+                unknown = unknown.push(sku)
+            },
+        }
+    }
+    Ok(Priced { known: known, unknown: unknown })
+}
+
+fn write_outputs(totals: Map[Str, Int], priced: Priced) -> Result[Int, Str] uses fs {
+    if !exists("out") {
+        make_dir("out").map_err(fn(e) { to_str(e) })?
+    }
+    let mut report = "sku,qty,unit_cents,total_cents\n"
+    let mut total = 0
+    for sku in totals.keys() {
+        match priced.known.get(sku) {
+            Some(cents) => {
+                let qty = totals.get(sku).unwrap_or(0)
+                report = "${report}${sku},${qty},${cents},${qty * cents}\n"
+                total += qty * cents
+            },
+            None => {},
+        }
+    }
+    write_file("out/report.csv", report).map_err(fn(e) { to_str(e) })?
+    if priced.unknown.len() > 0 {
+        let text = priced.unknown.map(fn(sku) { "${sku}\n" }).join("")
+        write_file("out/unknown.txt", text).map_err(fn(e) { to_str(e) })?
+    }
+    Ok(total)
+}
+
+fn run(base: Str) -> Result[Int, Str] uses io, fs, net {
+    let totals = read_orders()?
+    let priced = fetch_prices(base, totals.keys())?
+    let total = write_outputs(totals, priced)?
+    print("${totals.len()} skus, ${priced.unknown.len()} unknown, total ${total}")
+    Ok(priced.unknown.len())
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs, net {
+    let argv = args()
+    if argv.len() != 1 {
+        eprint("usage: orders <base_url>")
+        exit(2)
+    }
+    match run(argv[0]) {
+        Err(message) => {
+            eprint("error: ${message}")
+            exit(1)
+        },
+        Ok(unknown) => {
+            if unknown > 0 {
+                exit(UNKNOWN_EXIT)
+            }
+            Ok(())
+        },
+    }
+}

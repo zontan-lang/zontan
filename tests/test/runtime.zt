@@ -1,0 +1,335 @@
+module runtime
+
+struct Box {
+    items: List[Int],
+}
+
+struct Binding {
+    name: Str,
+    value: Int,
+}
+
+struct Env {
+    scopes: List[Map[Str, Int]],
+    vars: List[Binding],
+}
+
+struct Parser {
+    chars: List[Str],
+    pos: Int,
+}
+
+struct State {
+    p: Parser,
+    seen: Int,
+}
+
+fn third(xs: List[Int]) -> Int {
+    xs[2]
+}
+
+fn half(n: Int) -> Int
+    requires n % 2 == 0
+{
+    n / 2
+}
+
+fn count_up(n: Int, acc: Int) -> Int {
+    if n == 0 {
+        return acc
+    }
+    count_up(n - 1, acc + 1)
+}
+
+fn first_even(xs: List[Int]) -> Option[Int] {
+    for x in xs {
+        match x % 2 {
+            0 => return Some(x),
+            _ => continue,
+        }
+    }
+    None
+}
+
+fn parse(s: Str) -> Result[Int, Str] {
+    let n = match s.to_int() {
+        Some(n) => n,
+        None => return Err("not a number"),
+    }
+    Ok(n)
+}
+
+fn sum_numbers(words: List[Str]) -> Int {
+    let mut total = 0
+    for w in words {
+        match w.to_int() {
+            Some(n) => total += n,
+            None => continue,
+        }
+    }
+    total
+}
+
+fn clean(line: Str) -> Str {
+    let line = line.trim()
+    let line = line.lower()
+    line
+}
+
+fn count(text: Str) -> Int {
+    text.len()
+}
+
+fn define(env: mut Env, name: Str, value: Int) -> Unit {
+    env.scopes[env.scopes.len() - 1][name] = value
+}
+
+fn peek(p: Parser) -> Option[Str] {
+    if p.pos < p.chars.len() { Some(p.chars[p.pos]) } else { None }
+}
+
+fn advance(p: mut Parser) -> Unit {
+    p.pos += 1
+}
+
+fn one(p: mut Parser) -> Result[Int, Str] {
+    match peek(p) {
+        Some(c) if c == "1" => {
+            p.advance()
+            Ok(1)
+        }
+        _ => Err("expected 1 at ${p.pos}"),
+    }
+}
+
+fn ones(p: mut Parser) -> Result[Int, Str] {
+    let mut total = 0
+    while p.pos < p.chars.len() {
+        total += one(mut p)?
+    }
+    Ok(total)
+}
+
+fn skip(p: mut Parser, n: Int) -> Unit {
+    if n == 0 {
+        return
+    }
+    p.advance()
+    skip(mut p, n - 1)
+}
+
+fn bump_seen(st: mut State) -> Int
+    ensures result == st.seen
+{
+    st.seen += 1
+    st.seen
+}
+
+test "integer overflow aborts at the operator" {
+    let big = 9_223_372_036_854_775_807
+    assert big + 1 > 0
+}
+
+test "out of bounds index reports location and call site" {
+    assert third([1, 2]) == 0
+}
+
+test "failed assert reports both sides" {
+    assert [1, 2].push(3) == ["a"].map(fn(s) { s.len() })
+}
+
+test "requires failure names the contract and arguments" {
+    assert half(3) == 1
+}
+
+test "self tail calls run in constant stack" {
+    assert count_up(1_000_000, 0) == 1_000_000
+}
+
+test "empty float sum is a float" {
+    let xs: List[Float] = []
+    assert xs.sum() == 0.0
+    assert sum([1.5, 2.0]) == 3.5
+    assert [1, 2].sum() == 3
+}
+
+test "in place updates keep value semantics" {
+    let mut xs = [1]
+    let kept = xs
+    xs = xs.push(xs.len())
+    xs = push(xs, 2)
+    assert kept == [1]
+    assert xs == [1, 1, 2]
+    let mut text = "a"
+    let before = text
+    text = text + "b"
+    text += "c"
+    assert before == "a"
+    assert text == "abc"
+    let mut b = Box { items: [] }
+    let old = b
+    b.items = b.items.push(7)
+    assert old.items == []
+    assert b.items == [7]
+}
+
+test "division by zero aborts" {
+    let zero = 0
+    assert 1 / zero == 0
+}
+
+test "unreachable aborts" {
+    let n: Int = unreachable("no value")
+    assert n == 0
+}
+
+test "statement keywords can be match arm bodies" {
+    assert first_even([1, 3, 4, 6]) == Some(4)
+    assert sum_numbers(["1", "x", "5"]) == 6
+    match parse("12") {
+        Ok(n) => assert n == 12,
+        Err(_) => assert false,
+    }
+}
+
+test "a failing assert in a match arm" {
+    match parse("x") {
+        Ok(_) => assert true,
+        Err(e) => assert e == "other",
+    }
+}
+
+test "shadowing rebinds until the end of the block" {
+    let x = 1
+    let mut total = 0
+    for x in [10, 20] {
+        let x = x + 1
+        total += x
+    }
+    assert x == 1 && total == 32
+    assert clean("  AB ") == "ab"
+    let f = fn(x: Int) -> Int { x * 2 }
+    assert f(x) == 2
+}
+
+test "interpolation accepts nested string literals" {
+    let xs = ["a", "b"]
+    let m: Map[Str, Int] = empty_map().insert("k", 1)
+    assert "[${xs.join(", ")}]" == "[a, b]"
+    assert "${m.get("k").unwrap_or(0)}" == "1"
+    assert "<${"in${xs[0]}ner"}>" == "<inaner>"
+    assert "{}" == "{" + "}"
+}
+
+test "locals may reuse module function names" {
+    let count = count("abc")
+    assert count == 3
+    assert count("xy") == 2
+    assert "hello".count() == 5
+    let max = max(count, 7)
+    assert max(max, 9) == 9
+    let double = fn(n: Int) -> Int { n * 2 }
+    assert double(max) == 14
+}
+
+test "items of lists and maps can be assigned" {
+    let mut xs = [1, 2, 3]
+    let copy = xs
+    xs[1] = 20
+    xs[2] += 5
+    assert xs == [1, 20, 8]
+    assert copy == [1, 2, 3]
+    let mut counts: Map[Str, Int] = empty_map()
+    counts["a"] = 1
+    counts["a"] += 1
+    assert counts["a"] == 2
+    let mut env = Env { scopes: [empty_map(), empty_map()], vars: [Binding { name: "x", value: 1 }] }
+    env.vars[0].value = 7
+    define(mut env, "y", 3)
+    assert env.vars[0].value == 7
+    assert env.scopes[1].get("y") == Some(3)
+    assert env.scopes[0].len() == 0
+}
+
+test "a list item past the end aborts" {
+    let mut xs = [1]
+    xs[1] = 2
+}
+
+test "a missing map key aborts on update" {
+    let mut m: Map[Str, Int] = empty_map()
+    m["k"] += 1
+}
+
+test "a missing map key aborts on read" {
+    let m: Map[Str, Int] = empty_map()
+    assert m["k"] == 0
+}
+
+test "call and method sugar" {
+    let mut p = Parser { chars: ["1", "1"], pos: 0 }
+    advance(mut p)
+    assert p.pos == 1
+    p.advance()
+    assert p.pos == 2
+}
+
+test "an early return through ? still writes back" {
+    let mut p = Parser { chars: ["1", "1", "x", "1"], pos: 0 }
+    assert ones(mut p) == Err("expected 1 at 2")
+    assert p.pos == 2
+}
+
+test "fields are places" {
+    let mut st = State { p: Parser { chars: ["1"], pos: 0 }, seen: 0 }
+    advance(mut st.p)
+    st.p.advance()
+    assert st.p.pos == 2
+    assert bump_seen(mut st) == 1
+    assert st.seen == 1
+}
+
+test "self tail calls keep writing back" {
+    let mut p = Parser { chars: [], pos: 0 }
+    skip(mut p, 1_000_000)
+    assert p.pos == 1_000_000
+}
+
+test "other copies keep their value" {
+    let mut p = Parser { chars: ["1"], pos: 0 }
+    let copy = p
+    advance(mut p)
+    assert copy.pos == 0
+    assert p.pos == 1
+}
+
+test "bitwise builtins match twos complement" {
+    assert band(12, 10) == 8
+    assert bor(12, 10) == 14
+    assert bxor(12, 10) == 6
+    assert band(-1, 255) == 255
+    assert shl(1, 62) == 4_611_686_018_427_387_904
+    assert shl(-1, 63) == -9_223_372_036_854_775_807 - 1
+    assert shr(-7, 1) == -4
+    assert shr(200, 63) == 0
+    assert band(shl(255, 1), 255) == 254
+}
+
+test "shr past 63 aborts" {
+    assert shr(1, 64) == 0
+}
+
+test "a negative shl aborts" {
+    assert shl(1, -1) == 0
+}
+
+test "shl drops the bits shifted out" {
+    assert shl(1, 63) == -9_223_372_036_854_775_807 - 1
+    assert shl(3, 63) == -9_223_372_036_854_775_807 - 1
+    assert shl(-1, 1) == -2
+    assert ushr(-1, 60) == 15
+}
+
+test "ushr past 63 aborts" {
+    assert ushr(1, 64) == 0
+}

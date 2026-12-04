@@ -1,0 +1,50 @@
+module exit_drops
+
+import ir (Op, Inst, Func, IrProgram, term_edges)
+
+pub fn skip_drops_before_exit(program: mut IrProgram) -> Unit {
+    let main = match program.main {
+        Some(found) => found,
+        None => return,
+    }
+    let mut func = program.funcs[main]
+    let straight = straight_to_exit(func)
+    for block in range(0, func.blocks.len()) {
+        if straight[block] {
+            func.blocks[block].insts = func.blocks[block].insts.filter(fn(inst) { !is_drop(inst.op) })
+        }
+    }
+    program.funcs[main] = func
+}
+
+fn is_drop(op: Op) -> Bool {
+    match op {
+        ODrop(_) => true,
+        ODropKeeping { .. } => true,
+        _ => false,
+    }
+}
+
+fn is_call(op: Op) -> Bool {
+    match op {
+        OCall { .. } => true,
+        OCallClosure { .. } => true,
+        _ => false,
+    }
+}
+
+fn straight_to_exit(func: Func) -> List[Bool] {
+    let calls_nothing = func.blocks.map(fn(block) { !block.insts.any(fn(inst) { is_call(inst.op) }) })
+    let mut straight = func.blocks.map(fn(_) { false })
+    let mut changed = true
+    while changed {
+        changed = false
+        for id in range(0, func.blocks.len()) {
+            if !straight[id] && calls_nothing[id] && term_edges(func.blocks[id].term).all(fn(edge) { straight[edge.target] }) {
+                straight[id] = true
+                changed = true
+            }
+        }
+    }
+    straight
+}

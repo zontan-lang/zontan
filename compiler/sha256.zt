@@ -1,0 +1,140 @@
+module sha256
+
+const MASK: Int = 4_294_967_295
+
+pub fn push_be(bytes: mut List[Int], value: Int, size: Int) -> Unit {
+    for index in range(0, size) {
+        bytes = bytes.push(band(shr(value, 8 * (size - 1 - index)), 255))
+    }
+}
+
+pub fn sha256(bytes: List[Int], start: Int, end: Int) -> List[Int] {
+    let length = end - start
+    let full_end = start + length / 64 * 64
+    let mut tail: List[Int] = []
+    for index in range(full_end, end) {
+        tail = tail.push(bytes[index])
+    }
+    tail = tail.push(128)
+    while tail.len() % 64 != 56 {
+        tail = tail.push(0)
+    }
+    push_be(mut tail, 8 * length, 8)
+    let constants = round_constants()
+    let mut state = [1_779_033_703, 3_144_134_277, 1_013_904_242, 2_773_480_762, 1_359_893_119, 2_600_822_924, 528_734_635, 1_541_459_225]
+    let mut block = start
+    while block < full_end {
+        compress(mut state, constants, bytes, block)
+        block += 64
+    }
+    for index in range(0, tail.len() / 64) {
+        compress(mut state, constants, tail, 64 * index)
+    }
+    let mut digest: List[Int] = []
+    for word in state {
+        push_be(mut digest, word, 4)
+    }
+    digest
+}
+
+fn rotr(x: Int, n: Int) -> Int {
+    bor(shr(x, n), shl(band(x, shl(1, n) - 1), 32 - n))
+}
+
+fn big_word(bytes: List[Int], at: Int) -> Int {
+    bor(bor(shl(bytes[at], 24), shl(bytes[at + 1], 16)), bor(shl(bytes[at + 2], 8), bytes[at + 3]))
+}
+
+fn message_schedule(bytes: List[Int], at: Int) -> List[Int] {
+    let mut schedule: List[Int] = []
+    for index in range(0, 16) {
+        schedule = schedule.push(big_word(bytes, at + 4 * index))
+    }
+    for index in range(16, 64) {
+        let early = schedule[index - 15]
+        let late = schedule[index - 2]
+        let small_sigma0 = bxor(bxor(rotr(early, 7), rotr(early, 18)), shr(early, 3))
+        let small_sigma1 = bxor(bxor(rotr(late, 17), rotr(late, 19)), shr(late, 10))
+        schedule = schedule.push(band(schedule[index - 16] + small_sigma0 + schedule[index - 7] + small_sigma1, MASK))
+    }
+    schedule
+}
+
+fn compress(state: mut List[Int], constants: List[Int], bytes: List[Int], at: Int) -> Unit {
+    let schedule = message_schedule(bytes, at)
+    let mut a = state[0]
+    let mut b = state[1]
+    let mut c = state[2]
+    let mut d = state[3]
+    let mut e = state[4]
+    let mut f = state[5]
+    let mut g = state[6]
+    let mut h = state[7]
+    for index in range(0, 64) {
+        let big_sigma1 = bxor(bxor(rotr(e, 6), rotr(e, 11)), rotr(e, 25))
+        let choose = bxor(band(e, f), band(bxor(e, MASK), g))
+        let first = h + big_sigma1 + choose + constants[index] + schedule[index]
+        let big_sigma0 = bxor(bxor(rotr(a, 2), rotr(a, 13)), rotr(a, 22))
+        let majority = bxor(bxor(band(a, b), band(a, c)), band(b, c))
+        h = g
+        g = f
+        f = e
+        e = band(d + first, MASK)
+        d = c
+        c = b
+        b = a
+        a = band(first + big_sigma0 + majority, MASK)
+    }
+    let rounds = [a, b, c, d, e, f, g, h]
+    for index in range(0, 8) {
+        state[index] = band(state[index] + rounds[index], MASK)
+    }
+}
+
+fn round_constants() -> List[Int] {
+    [
+        1_116_352_408, 1_899_447_441, 3_049_323_471, 3_921_009_573, 961_987_163, 1_508_970_993, 2_453_635_748, 2_870_763_221,
+        3_624_381_080, 310_598_401, 607_225_278, 1_426_881_987, 1_925_078_388, 2_162_078_206, 2_614_888_103, 3_248_222_580,
+        3_835_390_401, 4_022_224_774, 264_347_078, 604_807_628, 770_255_983, 1_249_150_122, 1_555_081_692, 1_996_064_986,
+        2_554_220_882, 2_821_834_349, 2_952_996_808, 3_210_313_671, 3_336_571_891, 3_584_528_711, 113_926_993, 338_241_895,
+        666_307_205, 773_529_912, 1_294_757_372, 1_396_182_291, 1_695_183_700, 1_986_661_051, 2_177_026_350, 2_456_956_037,
+        2_730_485_921, 2_820_302_411, 3_259_730_800, 3_345_764_771, 3_516_065_817, 3_600_352_804, 4_094_571_909, 275_423_344,
+        430_227_734, 506_948_616, 659_060_556, 883_997_877, 958_139_571, 1_322_822_218, 1_537_002_063, 1_747_873_779,
+        1_955_562_222, 2_024_104_815, 2_227_730_452, 2_361_852_424, 2_428_436_474, 2_756_734_187, 3_204_031_479, 3_329_325_298,
+    ]
+}
+
+fn text_bytes(text: Str) -> List[Int] {
+    range(0, byte_len(text)).map(fn(index) { byte_at(text, index) })
+}
+
+fn hex(bytes: List[Int]) -> Str {
+    let digits = "0123456789abcdef"
+    let mut out = ""
+    for byte in bytes {
+        out = out + digits.slice(shr(byte, 4), shr(byte, 4) + 1) + digits.slice(band(byte, 15), band(byte, 15) + 1)
+    }
+    out
+}
+
+fn digest_of(text: Str) -> Str {
+    let bytes = text_bytes(text)
+    hex(sha256(bytes, 0, bytes.len()))
+}
+
+test "the empty message hashes to the published digest" {
+    assert digest_of("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+}
+
+test "abc hashes to the published digest" {
+    assert digest_of("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "a 56-byte message pads into a second block" {
+    assert digest_of("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") == "248d6a61d20638b8e5c026930c3e6039a33ce459" + "64ff2167f6ecedd419db06c1"
+}
+
+test "a range hashes only the bytes inside it" {
+    let bytes = [0, 0] + text_bytes("abc") + [9]
+    assert hex(sha256(bytes, 2, 5)) == digest_of("abc")
+}

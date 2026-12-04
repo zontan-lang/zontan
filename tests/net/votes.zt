@@ -1,0 +1,80 @@
+module votes
+
+import std.io (print)
+import std.net (listen, serve, set_timeout, read_request, write_response, http_get, Conn, HttpRequest, NetError)
+import std.task (Shared, Change, spawn, wait, stop, share, change)
+
+struct Reply {
+    status: Int,
+    body: Str,
+}
+
+fn route(request: HttpRequest, votes: mut Map[Str, Int]) -> Reply {
+    match request.path {
+        "/vote" => {
+            votes[request.query] = votes.get(request.query).unwrap_or(0) + 1
+            Reply { status: 200, body: "${votes[request.query]}\n" }
+        }
+        "/results" => Reply { status: 200, body: votes.entries().map(fn(e) { "${e.key} ${e.value}\n" }).join("") },
+        _ => Reply { status: 404, body: "not found\n" },
+    }
+}
+
+fn answer(votes: Map[Str, Int], request: HttpRequest) -> Change[Map[Str, Int], Reply] {
+    let mut next = votes
+    let reply = route(request, mut next)
+    Change { state: next, reply: reply }
+}
+
+fn handle(conn: Conn, votes: Shared[Map[Str, Int]]) -> Unit uses net, task {
+    match set_timeout(conn, 2000).and_then(fn(_) { read_request(conn) }) {
+        Ok(request) => {
+            let reply = votes.change(fn(v) { answer(v, request) })
+            let _ = write_response(conn, reply.status, ["Content-Type: text/plain; charset=utf-8"], reply.body)
+        }
+        Err(_) => {}
+    }
+}
+
+fn described(error: NetError) -> Str {
+    "${error}"
+}
+
+fn vote_many(port: Int, choice: Str, times: Int) -> Result[Int, Str] uses net {
+    let mut accepted = 0
+    for _ in range(0, times) {
+        let response = http_get("http://127.0.0.1:${port}/vote?${choice}").map_err(described)?
+        if response.status == 200 {
+            accepted += 1
+        }
+    }
+    Ok(accepted)
+}
+
+fn main() -> Result[Unit, Str] uses io, net, task {
+    let listener = listen("127.0.0.1", 0).map_err(described)?
+    let empty: Map[Str, Int] = empty_map()
+    let votes = share(empty)
+    let server = spawn(fn() { serve(listener, 8, fn(conn) { handle(conn, votes) }) })
+    let choices = ["tea", "coffee", "tea", "water", "tea", "coffee"]
+    let voters = range(0, choices.len()).map(fn(i) { spawn(fn() { vote_many(listener.port, choices[i], 25 + i) }) })
+    let mut accepted = 0
+    for voter in voters {
+        match wait(voter) {
+            Ok(Ok(count)) => accepted += count,
+            Ok(Err(text)) => print("voter failed: ${text}"),
+            Err(text) => print("voter aborted: ${text}"),
+        }
+    }
+    print("accepted: ${accepted}")
+    let results = http_get("http://127.0.0.1:${listener.port}/results").map_err(described)?
+    let lines = results.body.split("\n").filter(fn(line) { line != "" }).sort_by(fn(a, b) { a < b })
+    for line in lines {
+        print(line)
+    }
+    let missing = http_get("http://127.0.0.1:${listener.port}/nothing").map_err(described)?
+    print("missing: ${missing.status} ${missing.body.trim()}")
+    stop(server)
+    print("server stopped")
+    Ok(())
+}

@@ -1,0 +1,426 @@
+module sheet
+
+const COLUMNS: Str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+enum Tok {
+    Digits(Int),
+    Word(Str),
+    Sym(Str),
+}
+
+enum Expr {
+    Lit(Int),
+    Ref(Str),
+    Neg(Expr),
+    Bin { op: Str, left: Expr, right: Expr },
+    Call { name: Str, args: List[Arg] },
+}
+
+enum Arg {
+    Span { first: Str, last: Str },
+    Single(Expr),
+}
+
+enum Value {
+    Num(Int),
+    Text(Str),
+    Blank,
+    Fail(Str),
+}
+
+struct Parser {
+    toks: List[Tok],
+    pos: Int,
+}
+
+struct Sheet {
+    cells: Map[Str, Str],
+    memo: Map[Str, Value],
+    active: List[Str],
+}
+
+struct Cell {
+    col: Int,
+    row: Int,
+}
+
+pub fn evaluate(cells: Map[Str, Str]) -> Map[Str, Str] {
+    let mut s = Sheet { cells: cells, memo: empty_map(), active: [] }
+    let mut shown: Map[Str, Str] = empty_map()
+    for name in cells.keys().sort_by(before) {
+        shown = shown.insert(name, display(value_of(mut s, name)))
+    }
+    shown
+}
+
+fn display(v: Value) -> Str {
+    match v {
+        Num(n) => to_str(n),
+        Text(t) => t,
+        Blank => "",
+        Fail(code) => code,
+    }
+}
+
+fn column_of(letter: Str) -> Int {
+    match COLUMNS.chars().enumerate().find(fn(e) { e.item == letter }) {
+        Some(e) => e.index,
+        None => -1,
+    }
+}
+
+fn position(name: Str) -> Cell {
+    Cell { col: column_of(name.slice(0, 1)), row: to_int(name.slice(1, name.len())).unwrap_or(0) }
+}
+
+fn before(a: Str, b: Str) -> Bool {
+    let pa = position(a)
+    let pb = position(b)
+    pa.col < pb.col || (pa.col == pb.col && pa.row < pb.row)
+}
+
+fn is_cell_name(name: Str) -> Bool {
+    let cs = name.chars()
+    if cs.len() < 2 || cs.len() > 3 || column_of(cs[0]) < 0 || !cs[1].is_digit() || cs[1] == "0" {
+        return false
+    }
+    cs.len() == 2 || cs[2].is_digit()
+}
+
+fn is_number_content(content: Str) -> Bool {
+    let digits = if content.starts_with("-") { content.slice(1, content.len()) } else { content }
+    digits.len() > 0 && digits.chars().all(fn(c) { c.is_digit() })
+}
+
+fn tokenize(text: Str) -> Option[List[Tok]] {
+    let cs = text.chars()
+    let mut toks: List[Tok] = []
+    let mut i = 0
+    while i < cs.len() {
+        let ch = cs[i]
+        let pair = if i + 1 < cs.len() { ch + cs[i + 1] } else { ch }
+        if ch == " " {
+            i += 1
+        } else if ch.is_digit() {
+            let mut digits = ""
+            while i < cs.len() && cs[i].is_digit() {
+                digits = digits + cs[i]
+                i += 1
+            }
+            toks = toks.push(Digits(to_int(digits)?))
+        } else if ch.is_alpha() {
+            let mut word = ""
+            while i < cs.len() && cs[i].is_alpha() {
+                word = word + cs[i]
+                i += 1
+            }
+            while i < cs.len() && cs[i].is_digit() {
+                word = word + cs[i]
+                i += 1
+            }
+            toks = toks.push(Word(word))
+        } else if ["<=", ">=", "<>"].contains(pair) {
+            toks = toks.push(Sym(pair))
+            i += 2
+        } else if "+-*/(),:=<>".contains(ch) {
+            toks = toks.push(Sym(ch))
+            i += 1
+        } else {
+            return None
+        }
+    }
+    Some(toks)
+}
+
+fn sym_at(p: Parser, offset: Int) -> Str {
+    match p.toks.get(p.pos + offset) {
+        Some(Sym(s)) => s,
+        _ => "",
+    }
+}
+
+fn next_tok(p: mut Parser) -> Option[Tok] {
+    let tok = p.toks.get(p.pos)?
+    p.pos += 1
+    Some(tok)
+}
+
+fn expect(p: mut Parser, sym: Str) -> Option[Unit] {
+    if next_tok(mut p)? == Sym(sym) { Some(()) } else { None }
+}
+
+fn parse_formula(text: Str) -> Option[Expr] {
+    let mut p = Parser { toks: tokenize(text)?, pos: 0 }
+    let expr = parse_compare(mut p)?
+    if p.pos < p.toks.len() { None } else { Some(expr) }
+}
+
+fn parse_compare(p: mut Parser) -> Option[Expr] {
+    let left = parse_sum(mut p)?
+    let op = sym_at(p, 0)
+    if !["=", "<>", "<", ">", "<=", ">="].contains(op) {
+        return Some(left)
+    }
+    p.pos += 1
+    let right = parse_sum(mut p)?
+    Some(Bin { op: op, left: left, right: right })
+}
+
+fn parse_sum(p: mut Parser) -> Option[Expr] {
+    let mut left = parse_product(mut p)?
+    while ["+", "-"].contains(sym_at(p, 0)) {
+        let op = sym_at(p, 0)
+        p.pos += 1
+        let right = parse_product(mut p)?
+        left = Bin { op: op, left: left, right: right }
+    }
+    Some(left)
+}
+
+fn parse_product(p: mut Parser) -> Option[Expr] {
+    let mut left = parse_unary(mut p)?
+    while ["*", "/"].contains(sym_at(p, 0)) {
+        let op = sym_at(p, 0)
+        p.pos += 1
+        let right = parse_unary(mut p)?
+        left = Bin { op: op, left: left, right: right }
+    }
+    Some(left)
+}
+
+fn parse_unary(p: mut Parser) -> Option[Expr] {
+    if sym_at(p, 0) == "-" {
+        p.pos += 1
+        return Some(Neg(parse_unary(mut p)?))
+    }
+    parse_primary(mut p)
+}
+
+fn parse_primary(p: mut Parser) -> Option[Expr] {
+    match next_tok(mut p)? {
+        Digits(n) => Some(Lit(n)),
+        Word(w) if sym_at(p, 0) == "(" => parse_call(mut p, w),
+        Word(w) => Some(Ref(w)),
+        Sym(s) if s == "(" => {
+            let inner = parse_compare(mut p)?
+            expect(mut p, ")")?
+            Some(inner)
+        }
+        Sym(_) => None,
+    }
+}
+
+fn parse_call(p: mut Parser, name: Str) -> Option[Expr] {
+    expect(mut p, "(")?
+    let mut args: List[Arg] = []
+    if sym_at(p, 0) == ")" {
+        p.pos += 1
+    } else {
+        args = args.push(parse_arg(mut p)?)
+        while sym_at(p, 0) == "," {
+            p.pos += 1
+            args = args.push(parse_arg(mut p)?)
+        }
+        expect(mut p, ")")?
+    }
+    if name == "IF" && (args.len() != 3 || args.any(is_span)) {
+        return None
+    }
+    if is_aggregate(name) && args.len() == 0 {
+        return None
+    }
+    Some(Call { name: name, args: args })
+}
+
+fn parse_arg(p: mut Parser) -> Option[Arg] {
+    match p.toks.get(p.pos) {
+        Some(Word(first)) if sym_at(p, 1) == ":" => {
+            p.pos += 2
+            match next_tok(mut p)? {
+                Word(last) if sym_at(p, 0) != "(" => Some(Span { first: first, last: last }),
+                _ => None,
+            }
+        }
+        _ => Some(Single(parse_compare(mut p)?)),
+    }
+}
+
+fn is_span(arg: Arg) -> Bool {
+    match arg {
+        Span { .. } => true,
+        Single(_) => false,
+    }
+}
+
+fn is_aggregate(name: Str) -> Bool {
+    ["SUM", "MIN", "MAX", "COUNT"].contains(name)
+}
+
+fn value_of(s: mut Sheet, name: Str) -> Value {
+    match s.memo.get(name) {
+        Some(v) => v,
+        None if s.active.contains(name) => Fail("#CYCLE!"),
+        None => compute_cell(mut s, name),
+    }
+}
+
+fn compute_cell(s: mut Sheet, name: Str) -> Value {
+    let content = s.cells.get(name).unwrap_or("")
+    s.active = s.active.push(name)
+    let value = compute(mut s, content)
+    s.active = s.active.take(s.active.len() - 1)
+    s.memo = s.memo.insert(name, value)
+    value
+}
+
+fn compute(s: mut Sheet, content: Str) -> Value {
+    if content == "" {
+        return Blank
+    }
+    if is_number_content(content) {
+        return Num(to_int(content).unwrap_or(0))
+    }
+    if !content.starts_with("=") {
+        return Text(content)
+    }
+    match parse_formula(content.slice(1, content.len())) {
+        Some(expr) => eval(mut s, expr),
+        None => Fail("#PARSE!"),
+    }
+}
+
+fn is_fail(v: Value) -> Bool {
+    match v {
+        Fail(_) => true,
+        _ => false,
+    }
+}
+
+fn eval(s: mut Sheet, expr: Expr) -> Value {
+    match expr {
+        Lit(n) => Num(n),
+        Ref(name) => eval_ref(mut s, name),
+        Neg(inner) => match eval(mut s, inner) {
+            Num(n) => Num(-n),
+            Fail(code) => Fail(code),
+            _ => Fail("#VALUE!"),
+        },
+        Bin { op, left, right } => eval_binary(mut s, op, left, right),
+        Call { name, args } => eval_call(mut s, name, args),
+    }
+}
+
+fn eval_ref(s: mut Sheet, name: Str) -> Value {
+    if !is_cell_name(name) {
+        return Fail("#REF!")
+    }
+    match value_of(mut s, name) {
+        Blank => Num(0),
+        v => v,
+    }
+}
+
+fn eval_binary(s: mut Sheet, op: Str, left: Expr, right: Expr) -> Value {
+    let a = eval(mut s, left)
+    if is_fail(a) {
+        return a
+    }
+    let b = eval(mut s, right)
+    if is_fail(b) {
+        return b
+    }
+    match [a, b] {
+        [Num(x), Num(y)] => arithmetic(op, x, y),
+        _ => Fail("#VALUE!"),
+    }
+}
+
+fn arithmetic(op: Str, x: Int, y: Int) -> Value {
+    match op {
+        "+" => Num(x + y),
+        "-" => Num(x - y),
+        "*" => Num(x * y),
+        "/" => if y == 0 { Fail("#DIV/0!") } else { Num(x / y) },
+        _ => Num(if holds(op, x, y) { 1 } else { 0 }),
+    }
+}
+
+fn holds(op: Str, x: Int, y: Int) -> Bool {
+    match op {
+        "=" => x == y,
+        "<>" => x != y,
+        "<" => x < y,
+        ">" => x > y,
+        "<=" => x <= y,
+        _ => x >= y,
+    }
+}
+
+fn single(arg: Arg) -> Expr {
+    match arg {
+        Single(e) => e,
+        Span { .. } => unreachable("IF arguments are never ranges"),
+    }
+}
+
+fn eval_if(s: mut Sheet, args: List[Arg]) -> Value {
+    match eval(mut s, single(args[0])) {
+        Fail(code) => Fail(code),
+        Num(0) => eval(mut s, single(args[2])),
+        Num(_) => eval(mut s, single(args[1])),
+        _ => Fail("#VALUE!"),
+    }
+}
+
+fn eval_call(s: mut Sheet, name: Str, args: List[Arg]) -> Value {
+    if name == "IF" {
+        return eval_if(mut s, args)
+    }
+    if !is_aggregate(name) {
+        return Fail("#NAME?")
+    }
+    let mut numbers: List[Int] = []
+    for arg in args {
+        match collect(mut s, arg) {
+            Ok(found) => numbers = numbers + found,
+            Err(failure) => return failure,
+        }
+    }
+    match name {
+        "SUM" => Num(numbers.sum()),
+        "COUNT" => Num(numbers.len()),
+        _ if numbers.len() == 0 => Num(0),
+        "MIN" => Num(numbers.fold(numbers[0], fn(a, b) { min(a, b) })),
+        _ => Num(numbers.fold(numbers[0], fn(a, b) { max(a, b) })),
+    }
+}
+
+fn collect(s: mut Sheet, arg: Arg) -> Result[List[Int], Value] {
+    match arg {
+        Span { first, last } => collect_span(mut s, first, last),
+        Single(expr) => match eval(mut s, expr) {
+            Num(n) => Ok([n]),
+            Fail(code) => Err(Fail(code)),
+            _ => Err(Fail("#VALUE!")),
+        },
+    }
+}
+
+fn collect_span(s: mut Sheet, first: Str, last: Str) -> Result[List[Int], Value] {
+    if !is_cell_name(first) || !is_cell_name(last) {
+        return Err(Fail("#REF!"))
+    }
+    let a = position(first)
+    let b = position(last)
+    let mut numbers: List[Int] = []
+    for row in range(min(a.row, b.row), max(a.row, b.row) + 1) {
+        for col in range(min(a.col, b.col), max(a.col, b.col) + 1) {
+            match value_of(mut s, "${COLUMNS.slice(col, col + 1)}${row}") {
+                Num(n) => numbers = numbers.push(n),
+                Fail(code) => return Err(Fail(code)),
+                _ => (),
+            }
+        }
+    }
+    Ok(numbers)
+}

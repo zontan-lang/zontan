@@ -1,0 +1,107 @@
+module printing
+
+import nodes (ATOM_LEVEL, CONDITIONAL_LEVEL, Expr, Item, LOWEST_BINARY_LEVEL, Program, Stmt, UNARY_LEVEL)
+import parsing (precedence)
+
+const INDENT: Str = "    "
+
+fn level(expr: Expr) -> Int {
+    match expr {
+        Binary { op, .. } => precedence(op),
+        Unary { .. } => UNARY_LEVEL,
+        Cond { .. } => CONDITIONAL_LEVEL,
+        _ => ATOM_LEVEL,
+    }
+}
+
+fn show_at(expr: Expr, minimum: Int) -> Str {
+    let text = show(expr)
+    if level(expr) < minimum { "(${text})" } else { text }
+}
+
+fn show(expr: Expr) -> Str {
+    match expr {
+        Num(value) => to_str(value),
+        Var { name, .. } => name,
+        Unary { op, operand } => op + show_at(operand, UNARY_LEVEL),
+        Binary { op, left, right, .. } => {
+            let own = precedence(op)
+            "${show_at(left, own)} ${op} ${show_at(right, own + 1)}"
+        }
+        Call { name, args, .. } => "${name}(${args.map(show).join(", ")})",
+        Cond { condition, then, otherwise, .. } => {
+            "${show_at(condition, LOWEST_BINARY_LEVEL)} ? ${show(then)} : ${show(otherwise)}"
+        }
+    }
+}
+
+fn indentation(indent: Int) -> Str {
+    range(0, indent).map(fn(i) { INDENT }).join("")
+}
+
+fn emit(lines: mut List[Str], indent: Int, text: Str) -> Unit {
+    lines = lines.push(indentation(indent) + text)
+}
+
+fn print_block(lines: mut List[Str], statements: List[Stmt], indent: Int) -> Unit {
+    for statement in statements {
+        print_statement(mut lines, statement, indent)
+    }
+}
+
+fn print_statement(lines: mut List[Str], statement: Stmt, indent: Int) -> Unit {
+    match statement {
+        Let { name, value, .. } => emit(mut lines, indent, "let ${name} = ${show(value)};"),
+        Assign { name, value, .. } => emit(mut lines, indent, "${name} = ${show(value)};"),
+        Print { value, .. } => emit(mut lines, indent, "print ${show(value)};"),
+        Return { value, .. } => emit(mut lines, indent, "return ${show(value)};"),
+        CallStmt { call, .. } => emit(mut lines, indent, "${show(call)};"),
+        If { condition, then_body, else_body, .. } => {
+            print_if(mut lines, condition, then_body, else_body, indent, "if")
+            emit(mut lines, indent, "}")
+        }
+        While { condition, body, .. } => {
+            emit(mut lines, indent, "while ${show(condition)} {")
+            print_block(mut lines, body, indent + 1)
+            emit(mut lines, indent, "}")
+        }
+    }
+}
+
+fn print_if(
+    lines: mut List[Str],
+    condition: Expr,
+    then_body: List[Stmt],
+    else_body: Option[List[Stmt]],
+    indent: Int,
+    opener: Str,
+) -> Unit {
+    emit(mut lines, indent, "${opener} ${show(condition)} {")
+    print_block(mut lines, then_body, indent + 1)
+    match else_body {
+        None => {}
+        Some([If { condition: inner, then_body: inner_then, else_body: inner_else, .. }]) => {
+            print_if(mut lines, inner, inner_then, inner_else, indent, "} else if")
+        }
+        Some(body) => {
+            emit(mut lines, indent, "} else {")
+            print_block(mut lines, body, indent + 1)
+        }
+    }
+}
+
+pub fn print_program(program: Program) -> List[Str] {
+    let mut lines: List[Str] = []
+    for item in program.items {
+        match item {
+            Function(f) => {
+                let params = f.params.map(fn(param) { param.name }).join(", ")
+                emit(mut lines, 0, "fn ${f.name}(${params}) {")
+                print_block(mut lines, f.body, 1)
+                emit(mut lines, 0, "}")
+            }
+            Statement(statement) => print_statement(mut lines, statement, 0),
+        }
+    }
+    lines
+}

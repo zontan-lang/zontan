@@ -1,0 +1,92 @@
+module error_fixtures
+
+import std.io (print, eprint)
+import std.env (args, exit)
+import std.fs (read_file)
+import diag (Diagnostic, apply_fixes)
+import check (check_source)
+
+struct Expectation {
+    code: Str,
+    message: Str,
+}
+
+const HEADER: Str = "// error: "
+const NO_FIX: Str = "// no fix"
+const FIX_ROUNDS: Int = 4
+
+fn expectation(source: Str) -> Result[Expectation, Str] {
+    let header = source.split("\n")[0]
+    if !header.starts_with(HEADER) {
+        return Err("must start with `${HEADER}<code> <message>`")
+    }
+    let rest = byte_slice(header, HEADER.byte_len(), header.byte_len())
+    let code = rest.split(" ")[0]
+    let message = byte_slice(rest, min(code.byte_len() + 1, rest.byte_len()), rest.byte_len())
+    Ok(Expectation { code: code, message: message })
+}
+
+fn summary(diagnostics: List[Diagnostic]) -> Str {
+    diagnostics.map(fn(d: Diagnostic) -> Str { "${d.code} ${d.message}" }).join("\n")
+}
+
+fn fixture_problem(path: Str, source: Str) -> Option[Str] uses fs {
+    let expected = match expectation(source) {
+        Ok(found) => found,
+        Err(problem) => return Some(problem),
+    }
+    let diagnostics = check_source(path, source)
+    let reported = diagnostics.find(fn(d: Diagnostic) -> Bool { d.code == expected.code && d.message.contains(expected.message) })
+    let found = match reported {
+        Some(d) => d,
+        None => return Some("expected ${expected.code} `${expected.message}`, got:\n${summary(diagnostics)}"),
+    }
+    match diagnostics.find(fn(d: Diagnostic) -> Bool { d.code != expected.code }) {
+        Some(other) => return Some("unexpected extra diagnostic ${other.code} ${other.message}"),
+        None => {}
+    }
+    if found.fix.is_none() {
+        return None
+    }
+    if source.split("\n")[1] == NO_FIX {
+        return Some("expected no fix, got one")
+    }
+    let mut fixed = apply_fixes(source, [found]).source
+    let mut remaining = check_source(path, fixed)
+    let mut rounds = 1
+    while remaining.len() > 0 && rounds < FIX_ROUNDS && remaining.any(fn(d: Diagnostic) -> Bool { d.fix.is_some() }) {
+        fixed = apply_fixes(fixed, remaining).source
+        remaining = check_source(path, fixed)
+        rounds += 1
+    }
+    if remaining.len() == 0 {
+        return None
+    }
+    Some("after the fix:\n${fixed}\nstill reports:\n${summary(remaining)}")
+}
+
+fn problem_in(path: Str) -> Option[Str] uses fs {
+    match read_file(path) {
+        Ok(source) => fixture_problem(path, source),
+        Err(_) => Some("cannot read"),
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs {
+    let paths = args()
+    let mut failed = 0
+    for path in paths {
+        match problem_in(path) {
+            Some(problem) => {
+                eprint("FAIL ${path}: ${problem}")
+                failed += 1
+            }
+            None => {}
+        }
+    }
+    print("error fixtures: ${paths.len() - failed} passed, ${failed} failed")
+    if failed > 0 {
+        let _: Unit = exit(1)
+    }
+    Ok(())
+}

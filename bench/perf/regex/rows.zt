@@ -1,0 +1,108 @@
+module rows
+
+import std.io (print)
+import std.env (args)
+import std.fs (read_lines, FsError)
+import std.regex (Regex, regex, is_match, find_all, replace_all, split_text)
+
+const CHECKSUM_MODULUS: Int = 2147483647
+const LINEAR_REPEATS: Int = 200
+
+fn cannot_read(error: FsError) -> Str {
+    "cannot read the corpus: ${error}"
+}
+
+fn count_matches(re: Regex, path: Str) -> Result[Str, Str] uses fs {
+    let mut count = 0
+    for line in read_lines(path).map_err(cannot_read)? {
+        if re.is_match(line) {
+            count += 1
+        }
+    }
+    Ok("${count}")
+}
+
+fn words(path: Str) -> Result[Str, Str] uses fs {
+    let word = regex("\\w+")
+    let mut count = 0
+    let mut length = 0
+    for line in read_lines(path).map_err(cannot_read)? {
+        for found in word.find_all(line) {
+            count += 1
+            length += found.byte_end - found.byte_start
+        }
+    }
+    Ok("${count} ${length}")
+}
+
+fn captures(path: Str) -> Result[Str, Str] uses fs {
+    let pair = regex("(\\w+)=(\"[^\"]*\"|\\S+)")
+    let mut count = 0
+    let mut length = 0
+    for line in read_lines(path).map_err(cannot_read)? {
+        for found in pair.find_all(line) {
+            count += 1
+            length += byte_len(found.groups[1]) + byte_len(found.groups[2])
+        }
+    }
+    Ok("${count} ${length}")
+}
+
+fn replaced(path: Str) -> Result[Str, Str] uses fs {
+    let address = regex("(\\w+)@(\\w+)\\.com")
+    let mut checksum = 0
+    for line in read_lines(path).map_err(cannot_read)? {
+        checksum = (checksum * 31 + byte_len(address.replace_all(line, "$2 at $1"))) % CHECKSUM_MODULUS
+    }
+    Ok("${checksum}")
+}
+
+fn pieces(path: Str) -> Result[Str, Str] uses fs {
+    let separator = regex("\\s*[,;]\\s*")
+    let mut pieces = 0
+    for line in read_lines(path).map_err(cannot_read)? {
+        pieces += separator.split_text(line).len()
+    }
+    Ok("${pieces}")
+}
+
+fn linear(kilobytes: Int) -> Str {
+    let text = "x".pad_right(kilobytes * 1024, "x")
+    let nested = regex("(x+x+)+y")
+    let mut found = 0
+    for i in range(0, LINEAR_REPEATS) {
+        if nested.is_match(text) {
+            found += 1
+        }
+    }
+    "${found}"
+}
+
+fn run(row: Str, dir: Str) -> Result[Str, Str] uses fs {
+    let log = "${dir}/log.txt"
+    match row {
+        "filter_prefix" => count_matches(regex("ERROR [a-z]+: timeout"), log),
+        "filter_inner" => count_matches(regex("[a-z0-9.]+@[a-z]+\\.com"), log),
+        "filter_classes" => count_matches(regex("\\b[A-Z][a-z]+ [A-Z][a-z]+\\b"), log),
+        "filter_alternation" => count_matches(regex("(GET|POST|PUT|DELETE) /api/v[0-9]+/"), log),
+        "filter_case" => count_matches(regex("(?i)fatal|panic"), log),
+        "words" => words("${dir}/prose.txt"),
+        "captures" => captures(log),
+        "replace" => replaced(log),
+        "split" => pieces(log),
+        "validate" => count_matches(regex("^[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,}$"), "${dir}/emails.txt"),
+        "linear10" => Ok(linear(10)),
+        "linear20" => Ok(linear(20)),
+        "linear40" => Ok(linear(40)),
+        _ => Err("unknown row `${row}`"),
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io, fs, env {
+    let given = args()
+    if given.len() != 2 {
+        return Err("usage: regex ROW DIR")
+    }
+    print("${given[0]} ${run(given[0], given[1])?}")
+    Ok(())
+}

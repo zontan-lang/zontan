@@ -1,0 +1,380 @@
+module hash_kernels
+
+import arm64 (Asm, SP, FP, LR, ZR, NE, HS, LS, new_label, bind, here, emit, data_bytes, b, bl, b_cond, cbz, adr_data, add_imm, sub_imm, add, sub, cmp, cmp_imm, subs_imm, mov, mov_sp, mov_imm, lsl_imm, lsr_imm, rev, ret, ldr, str, stp, stp_pre, ldp_post, ldr_idx, str_idx, ldrb_idx, strb_idx, ldr_q, str_q, mov_16b, rev32_16b, rev64_16b, add_4s, add_2d, ext_16b, sha1c, sha1p, sha1m, sha1h, sha1su0, sha1su1, sha256h, sha256h2, sha256su0, sha256su1, sha512h, sha512h2, sha512su0, sha512su1, ldr_s, str_s, ldr_w, str_w, add_w, eor_w, and_w, orr_w, bic_w, orn_w, ror_w)
+
+const OUT: Int = 0
+const STATE: Int = 1
+const DATA: Int = 2
+const AT: Int = 3
+const COUNT: Int = 4
+const TOTAL: Int = 3
+const TABLE: Int = 15
+const HEADER: Int = 16
+const PADDING_BYTE: Int = 128
+
+const MD5_CONSTANTS: Str = "d76aa478e8c7b756242070dbc1bdceeef57c0faf4787c62aa8304613fd469501698098d88b44f7afffff5bb1895cd7be6b901122fd987193a679438e49b40821f61e2562c040b340265e5a51e9b6c7aad62f105d02441453d8a1e681e7d3fbc821e1cde6c33707d6f4d50d87455a14eda9e3e905fcefa3f8676f02d98d2a4c8afffa39428771f6816d9d6122fde5380ca4beea444bdecfa9f6bb4b60bebfbc70289b7ec6eaa127fad4ef308504881d05d9d4d039e6db99e51fa27cf8c4ac5665f4292244432aff97ab9423a7fc93a039655b59c38f0ccc92ffeff47d85845dd16fa87e4ffe2ce6e0a30143144e0811a1f7537e82bd3af2352ad7d2bbeb86d391"
+const SHA1_CONSTANTS: Str = "5a8279995a8279995a8279995a8279996ed9eba16ed9eba16ed9eba16ed9eba18f1bbcdc8f1bbcdc8f1bbcdc8f1bbcdcca62c1d6ca62c1d6ca62c1d6ca62c1d6"
+const SHA256_CONSTANTS: Str = "428a2f9871374491b5c0fbcfe9b5dba53956c25b59f111f1923f82a4ab1c5ed5d807aa9812835b01243185be550c7dc372be5d7480deb1fe9bdc06a7c19bf174e49b69c1efbe47860fc19dc6240ca1cc2de92c6f4a7484aa5cb0a9dc76f988da983e5152a831c66db00327c8bf597fc7c6e00bf3d5a7914706ca63511429296727b70a852e1b21384d2c6dfc53380d13650a7354766a0abb81c2c92e92722c85a2bfe8a1a81a664bc24b8b70c76c51a3d192e819d6990624f40e3585106aa07019a4c1161e376c082748774c34b0bcb5391c0cb34ed8aa4a5b9cca4f682e6ff3748f82ee78a5636f84c878148cc7020890befffaa4506cebbef9a3f7c67178f2"
+const SHA512_CONSTANTS: Str = "428a2f98d728ae227137449123ef65cdb5c0fbcfec4d3b2fe9b5dba58189dbbc3956c25bf348b53859f111f1b605d019923f82a4af194f9bab1c5ed5da6d8118d807aa98a303024212835b0145706fbe243185be4ee4b28c550c7dc3d5ffb4e272be5d74f27b896f80deb1fe3b1696b19bdc06a725c71235c19bf174cf692694e49b69c19ef14ad2efbe4786384f25e30fc19dc68b8cd5b5240ca1cc77ac9c652de92c6f592b02754a7484aa6ea6e4835cb0a9dcbd41fbd476f988da831153b5983e5152ee66dfaba831c66d2db43210b00327c898fb213fbf597fc7beef0ee4c6e00bf33da88fc2d5a79147930aa72506ca6351e003826f142929670a0e6e7027b70a8546d22ffc2e1b21385c26c9264d2c6dfc5ac42aed53380d139d95b3df650a73548baf63de766a0abb3c77b2a881c2c92e47edaee692722c851482353ba2bfe8a14cf10364a81a664bbc423001c24b8b70d0f89791c76c51a30654be30d192e819d6ef5218d69906245565a910f40e35855771202a106aa07032bbd1b819a4c116b8d2d0c81e376c085141ab532748774cdf8eeb9934b0bcb5e19b48a8391c0cb3c5c95a634ed8aa4ae3418acb5b9cca4f7763e373682e6ff3d6b2b8a3748f82ee5defb2fc78a5636f43172f6084c87814a1f0ab728cc702081a6439ec90befffa23631e28a4506cebde82bde9bef9a3f7b2c67915c67178f2e372532bca273eceea26619cd186b8c721c0c207eada7dd6cde0eb1ef57d4f7fee6ed17806f067aa72176fba0a637dc5a2c898a6113f9804bef90dae1b710b35131c471b28db77f523047d8432caab7b40c724933c9ebe0a15c9bebc431d67c49c100d4c4cc5d4becb3e42b6597f299cfc657e2a5fcb6fab3ad6faec6c44198c4a475817"
+
+pub fn is_hash_kernel(name: Str) -> Bool {
+    hash_algorithms().any(fn(algorithm) { name == "${algorithm}_blocks" || name == "${algorithm}_final" })
+}
+
+pub fn hash_algorithms() -> List[Str] {
+    ["md5", "sha1", "sha256", "sha512"]
+}
+
+pub fn emit_hash_kernel(asm: mut Asm, algorithm: Str, blocks: Int, final: Int) -> Unit {
+    let body = new_label(mut asm)
+    bind(mut asm, blocks)
+    emit(mut asm, add_imm(OUT, OUT, HEADER))
+    emit(mut asm, add_imm(STATE, STATE, HEADER))
+    emit(mut asm, add(DATA, DATA, AT))
+    emit(mut asm, add_imm(DATA, DATA, HEADER))
+    b(mut asm, body)
+    bind(mut asm, final)
+    final_entry(mut asm, algorithm, body)
+    bind(mut asm, body)
+    if algorithm == "md5" {
+        md5_kernel(mut asm)
+    } else if algorithm == "sha1" {
+        sha1_kernel(mut asm)
+    } else if algorithm == "sha256" {
+        sha256_kernel(mut asm)
+    } else {
+        sha512_kernel(mut asm)
+    }
+    emit(mut asm, ret())
+}
+
+fn final_entry(asm: mut Asm, algorithm: Str, body: Int) -> Unit {
+    let block = if algorithm == "sha512" { 128 } else { 64 }
+    let block_shift = if block == 128 { 7 } else { 6 }
+    let length_size = block / 8
+    let buffer = 2 * block
+    let saved_tail = buffer
+    let saved_total = buffer + 8
+    let tail = 6
+    let dst = 7
+    let index = 9
+    let value = 10
+    let bits = 11
+    let end = 12
+    let no_whole_blocks = new_label(mut asm)
+    emit(mut asm, stp_pre(FP, LR, SP, -16))
+    emit(mut asm, sub_imm(SP, SP, buffer + 16))
+    emit(mut asm, str(TOTAL, SP, saved_total))
+    emit(mut asm, add_imm(OUT, OUT, HEADER))
+    emit(mut asm, add_imm(STATE, STATE, HEADER))
+    emit(mut asm, ldr(tail, DATA, 8))
+    emit(mut asm, add_imm(DATA, DATA, HEADER))
+    emit(mut asm, lsr_imm(COUNT, tail, block_shift))
+    emit(mut asm, lsl_imm(value, COUNT, block_shift))
+    emit(mut asm, sub(tail, tail, value))
+    emit(mut asm, str(tail, SP, saved_tail))
+    cbz(mut asm, COUNT, no_whole_blocks)
+    bl(mut asm, body)
+    emit(mut asm, mov(STATE, OUT))
+    bind(mut asm, no_whole_blocks)
+    for k in range(0, buffer / 16) {
+        emit(mut asm, stp(ZR, ZR, SP, 16 * k))
+    }
+    emit(mut asm, ldr(tail, SP, saved_tail))
+    emit(mut asm, mov_sp(dst, SP))
+    copy_tail(mut asm, tail, dst, index, value)
+    mov_imm(mut asm, value, PADDING_BYTE)
+    emit(mut asm, strb_idx(value, dst, tail))
+    let one_block = new_label(mut asm)
+    mov_imm(mut asm, COUNT, 1)
+    emit(mut asm, cmp_imm(tail, block - 1 - length_size))
+    b_cond(mut asm, LS, one_block)
+    mov_imm(mut asm, COUNT, 2)
+    bind(mut asm, one_block)
+    emit(mut asm, lsl_imm(end, COUNT, block_shift))
+    emit(mut asm, add(end, dst, end))
+    emit(mut asm, sub_imm(end, end, 8))
+    emit(mut asm, ldr(value, SP, saved_total))
+    emit(mut asm, lsl_imm(bits, value, 3))
+    if algorithm != "md5" {
+        emit(mut asm, rev(bits, bits))
+    }
+    emit(mut asm, str(bits, end, 0))
+    if block == 128 {
+        emit(mut asm, lsr_imm(bits, value, 61))
+        emit(mut asm, rev(bits, bits))
+        emit(mut asm, sub_imm(end, end, 8))
+        emit(mut asm, str(bits, end, 0))
+    }
+    emit(mut asm, mov(DATA, dst))
+    bl(mut asm, body)
+    emit(mut asm, add_imm(SP, SP, buffer + 16))
+    emit(mut asm, ldp_post(FP, LR, SP, 16))
+    emit(mut asm, ret())
+}
+
+fn copy_tail(asm: mut Asm, tail: Int, dst: Int, index: Int, value: Int) -> Unit {
+    let words = 8
+    let words_done = new_label(mut asm)
+    let bytes_done = new_label(mut asm)
+    emit(mut asm, lsr_imm(words, tail, 3))
+    mov_imm(mut asm, index, 0)
+    let word_loop = here(mut asm)
+    emit(mut asm, cmp(index, words))
+    b_cond(mut asm, HS, words_done)
+    emit(mut asm, ldr_idx(value, DATA, index))
+    emit(mut asm, str_idx(value, dst, index))
+    emit(mut asm, add_imm(index, index, 1))
+    b(mut asm, word_loop)
+    bind(mut asm, words_done)
+    emit(mut asm, lsl_imm(index, index, 3))
+    let byte_loop = here(mut asm)
+    emit(mut asm, cmp(index, tail))
+    b_cond(mut asm, HS, bytes_done)
+    emit(mut asm, ldrb_idx(value, DATA, index))
+    emit(mut asm, strb_idx(value, dst, index))
+    emit(mut asm, add_imm(index, index, 1))
+    b(mut asm, byte_loop)
+    bind(mut asm, bytes_done)
+}
+
+fn hex_value(byte: Int) -> Int {
+    if byte >= 97 { byte - 87 } else { byte - 48 }
+}
+
+fn little_endian_words(digits: Str, word_bytes: Int) -> List[Int] {
+    let mut out: List[Int] = []
+    let word_digits = 2 * word_bytes
+    for word in range(0, byte_len(digits) / word_digits) {
+        for k in range(0, word_bytes) {
+            let at = word * word_digits + word_digits - 2 - 2 * k
+            out = out.push(16 * hex_value(byte_at(digits, at)) + hex_value(byte_at(digits, at + 1)))
+        }
+    }
+    out
+}
+
+fn constants(asm: mut Asm, digits: Str, word_bytes: Int) -> Unit {
+    let table = data_bytes(mut asm, little_endian_words(digits, word_bytes))
+    adr_data(mut asm, TABLE, table)
+}
+
+fn next_block(asm: mut Asm, top: Int, block: Int) -> Unit {
+    emit(mut asm, add_imm(DATA, DATA, block))
+    emit(mut asm, subs_imm(COUNT, COUNT, 1))
+    b_cond(mut asm, NE, top)
+}
+
+fn md5_kernel(asm: mut Asm) -> Unit {
+    let words = [5, 6, 7, 8]
+    let saved = 9
+    let message = 13
+    let constant = 14
+    let mixed = 16
+    let other = 17
+    let shifts = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21]
+    constants(mut asm, MD5_CONSTANTS, 4)
+    for k in range(0, 4) {
+        emit(mut asm, ldr_w(words[k], STATE, 4 * k))
+    }
+    let top = here(mut asm)
+    for k in range(0, 4) {
+        emit(mut asm, orr_w(saved + k, ZR, words[k]))
+    }
+    for i in range(0, 64) {
+        let a = words[(4 - i % 4) % 4]
+        let b = words[(5 - i % 4) % 4]
+        let c = words[(6 - i % 4) % 4]
+        let d = words[(7 - i % 4) % 4]
+        let round = i / 16
+        let word = if round == 0 { i } else if round == 1 { (5 * i + 1) % 16 } else if round == 2 { (3 * i + 5) % 16 } else { 7 * i % 16 }
+        emit(mut asm, ldr_w(message, DATA, 4 * word))
+        emit(mut asm, ldr_w(constant, TABLE, 4 * i))
+        emit(mut asm, add_w(a, a, message))
+        emit(mut asm, add_w(a, a, constant))
+        if round == 0 {
+            emit(mut asm, eor_w(mixed, c, d))
+            emit(mut asm, and_w(mixed, mixed, b))
+            emit(mut asm, eor_w(mixed, mixed, d))
+        } else if round == 1 {
+            emit(mut asm, bic_w(other, c, d))
+            emit(mut asm, add_w(a, a, other))
+            emit(mut asm, and_w(mixed, b, d))
+        } else if round == 2 {
+            emit(mut asm, eor_w(mixed, c, d))
+            emit(mut asm, eor_w(mixed, mixed, b))
+        } else {
+            emit(mut asm, orn_w(mixed, b, d))
+            emit(mut asm, eor_w(mixed, mixed, c))
+        }
+        emit(mut asm, add_w(a, a, mixed))
+        emit(mut asm, ror_w(a, a, 32 - shifts[4 * round + i % 4]))
+        emit(mut asm, add_w(a, a, b))
+    }
+    for k in range(0, 4) {
+        emit(mut asm, add_w(words[k], words[k], saved + k))
+    }
+    next_block(mut asm, top, 64)
+    for k in range(0, 4) {
+        emit(mut asm, str_w(words[k], OUT, 4 * k))
+    }
+}
+
+fn sha1_kernel(asm: mut Asm) -> Unit {
+    let abcd = 0
+    let e = 1
+    let work = 2
+    let sum = 5
+    let chained = [16, 17]
+    let first_constant = 20
+    let first_word = 24
+    constants(mut asm, SHA1_CONSTANTS, 4)
+    for k in range(0, 4) {
+        emit(mut asm, ldr_q(first_constant + k, TABLE, 16 * k))
+    }
+    emit(mut asm, ldr_q(abcd, STATE, 0))
+    emit(mut asm, rev32_16b(abcd, abcd))
+    emit(mut asm, ldr_s(e, STATE, 16))
+    emit(mut asm, rev32_16b(e, e))
+    let top = here(mut asm)
+    for k in range(0, 4) {
+        emit(mut asm, ldr_q(first_word + k, DATA, 16 * k))
+        emit(mut asm, rev32_16b(first_word + k, first_word + k))
+    }
+    emit(mut asm, mov_16b(work, abcd))
+    for i in range(0, 20) {
+        let w = first_word + i % 4
+        let e_in = if i == 0 { e } else { chained[(i + 1) % 2] }
+        emit(mut asm, add_4s(sum, w, first_constant + i / 5))
+        emit(mut asm, sha1h(chained[i % 2], work))
+        emit(mut asm, if i < 5 { sha1c(work, e_in, sum) } else if i >= 10 && i < 15 { sha1m(work, e_in, sum) } else { sha1p(work, e_in, sum) })
+        if i < 16 {
+            emit(mut asm, sha1su0(w, first_word + (i + 1) % 4, first_word + (i + 2) % 4))
+            emit(mut asm, sha1su1(w, first_word + (i + 3) % 4))
+        }
+    }
+    emit(mut asm, add_4s(abcd, abcd, work))
+    emit(mut asm, add_4s(e, e, chained[1]))
+    next_block(mut asm, top, 64)
+    emit(mut asm, rev32_16b(abcd, abcd))
+    emit(mut asm, str_q(abcd, OUT, 0))
+    emit(mut asm, rev32_16b(e, e))
+    emit(mut asm, str_s(e, OUT, 16))
+}
+
+fn sha256_kernel(asm: mut Asm) -> Unit {
+    let abcd = 0
+    let efgh = 1
+    let work = 2
+    let work_efgh = 3
+    let before = 4
+    let sums = [5, 6]
+    let late_constant = 7
+    let first_word = 16
+    let first_constant = 20
+    let kept_constants = 12
+    constants(mut asm, SHA256_CONSTANTS, 4)
+    for k in range(0, kept_constants) {
+        emit(mut asm, ldr_q(first_constant + k, TABLE, 16 * k))
+    }
+    emit(mut asm, ldr_q(abcd, STATE, 0))
+    emit(mut asm, ldr_q(efgh, STATE, 16))
+    emit(mut asm, rev32_16b(abcd, abcd))
+    emit(mut asm, rev32_16b(efgh, efgh))
+    let top = here(mut asm)
+    for k in range(0, 4) {
+        emit(mut asm, ldr_q(first_word + k, DATA, 16 * k))
+        emit(mut asm, rev32_16b(first_word + k, first_word + k))
+    }
+    emit(mut asm, mov_16b(work, abcd))
+    emit(mut asm, mov_16b(work_efgh, efgh))
+    for i in range(0, 16) {
+        let w = first_word + i % 4
+        let sum = sums[i % 2]
+        let constant = if i < kept_constants { first_constant + i } else { late_constant }
+        if i >= kept_constants {
+            emit(mut asm, ldr_q(late_constant, TABLE, 16 * i))
+        }
+        emit(mut asm, add_4s(sum, w, constant))
+        if i < 12 {
+            emit(mut asm, sha256su0(w, first_word + (i + 1) % 4))
+        }
+        emit(mut asm, mov_16b(before, work))
+        emit(mut asm, sha256h(work, work_efgh, sum))
+        emit(mut asm, sha256h2(work_efgh, before, sum))
+        if i < 12 {
+            emit(mut asm, sha256su1(w, first_word + (i + 2) % 4, first_word + (i + 3) % 4))
+        }
+    }
+    emit(mut asm, add_4s(abcd, abcd, work))
+    emit(mut asm, add_4s(efgh, efgh, work_efgh))
+    next_block(mut asm, top, 64)
+    emit(mut asm, rev32_16b(abcd, abcd))
+    emit(mut asm, rev32_16b(efgh, efgh))
+    emit(mut asm, str_q(abcd, OUT, 0))
+    emit(mut asm, str_q(efgh, OUT, 16))
+}
+
+fn sha512_kernel(asm: mut Asm) -> Unit {
+    let first_saved = 16
+    let first_word = 20
+    let first_constant = 28
+    let sum = 5
+    let middle = 6
+    let shifted = 7
+    let orders = [[0, 1, 2, 3, 4], [3, 0, 4, 2, 1], [2, 3, 1, 4, 0], [4, 2, 0, 1, 3], [1, 4, 3, 0, 2]]
+    constants(mut asm, SHA512_CONSTANTS, 8)
+    for k in range(0, 4) {
+        emit(mut asm, ldr_q(first_saved + k, STATE, 16 * k))
+        emit(mut asm, rev64_16b(first_saved + k, first_saved + k))
+    }
+    let top = here(mut asm)
+    for k in range(0, 8) {
+        emit(mut asm, ldr_q(first_word + k, DATA, 16 * k))
+        emit(mut asm, rev64_16b(first_word + k, first_word + k))
+    }
+    for k in range(0, 4) {
+        emit(mut asm, mov_16b(k, first_saved + k))
+    }
+    for round in range(0, 40) {
+        let order = orders[round % 5]
+        let constant = first_constant + round % 4
+        let w0 = first_word + round % 8
+        let w1 = first_word + (round + 1) % 8
+        let w7 = first_word + (round + 7) % 8
+        let w4 = first_word + (round + 4) % 8
+        let w5 = first_word + (round + 5) % 8
+        let schedules = round < 32
+        emit(mut asm, ldr_q(constant, TABLE, 16 * round))
+        emit(mut asm, add_2d(sum, constant, w0))
+        emit(mut asm, ext_16b(middle, order[2], order[3], 8))
+        emit(mut asm, ext_16b(sum, sum, sum, 8))
+        emit(mut asm, ext_16b(shifted, order[1], order[2], 8))
+        emit(mut asm, add_2d(order[3], order[3], sum))
+        if schedules {
+            emit(mut asm, ext_16b(sum, w4, w5, 8))
+            emit(mut asm, sha512su0(w0, w1))
+        }
+        emit(mut asm, sha512h(order[3], middle, shifted))
+        if schedules {
+            emit(mut asm, sha512su1(w0, w7, sum))
+        }
+        emit(mut asm, add_2d(order[4], order[1], order[3]))
+        emit(mut asm, sha512h2(order[3], order[1], order[0]))
+    }
+    for k in range(0, 4) {
+        emit(mut asm, add_2d(first_saved + k, first_saved + k, k))
+    }
+    next_block(mut asm, top, 128)
+    for k in range(0, 4) {
+        emit(mut asm, rev64_16b(first_saved + k, first_saved + k))
+        emit(mut asm, str_q(first_saved + k, OUT, 16 * k))
+    }
+}
+
+test "constants are little-endian words" {
+    assert little_endian_words("428a2f98", 4) == [152, 47, 138, 66]
+    assert little_endian_words(SHA256_CONSTANTS, 4).len() == 256
+    assert little_endian_words(SHA512_CONSTANTS, 8).len() == 640
+    assert little_endian_words(MD5_CONSTANTS, 4).len() == 256
+}

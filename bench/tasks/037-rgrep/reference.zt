@@ -1,0 +1,141 @@
+module main
+
+import std.io (print, eprint, read_all)
+import std.env (args, exit)
+import std.fs (read_file)
+import std.regex (Regex, compile_regex, is_match, find_all, replace_all)
+
+struct Options {
+    ignore_case: Bool,
+    invert: Bool,
+    count: Bool,
+    only_matching: Bool,
+    numbered: Bool,
+    template: Option[Str],
+    pattern: Str,
+    files: List[Str],
+}
+
+fn fail(reason: Str) -> Unit uses io, env {
+    eprint("error: ${reason}")
+    exit(2)
+}
+
+fn parse_options(argv: List[Str]) -> Result[Options, Str] {
+    let mut options = Options { ignore_case: false, invert: false, count: false, only_matching: false, numbered: false, template: None, pattern: "", files: [] }
+    let mut at = 0
+    while at < argv.len() && argv[at].starts_with("-") {
+        let flag = argv[at]
+        if flag == "-i" {
+            options.ignore_case = true
+        } else if flag == "-v" {
+            options.invert = true
+        } else if flag == "-c" {
+            options.count = true
+        } else if flag == "-o" {
+            options.only_matching = true
+        } else if flag == "-n" {
+            options.numbered = true
+        } else if flag == "--replace" {
+            at = at + 1
+            options.template = Some(argv.get(at).ok_or("--replace needs a template")?)
+        } else {
+            return Err("unknown option ${flag}")
+        }
+        at = at + 1
+    }
+    options.pattern = argv.get(at).ok_or("usage: rgrep [options] PATTERN [file ...]")?
+    options.files = argv.drop(at + 1)
+    Ok(options)
+}
+
+fn lines_of(text: Str) -> List[Str] {
+    let pieces = text.split("\n")
+    if pieces.last() == Some("") {
+        return pieces.take(pieces.len() - 1)
+    }
+    pieces
+}
+
+fn load(path: Option[Str]) -> Result[List[Str], Str] uses io, fs {
+    match path {
+        None => Ok(lines_of(read_all())),
+        Some(name) => match read_file(name) {
+            Ok(text) => Ok(lines_of(text)),
+            Err(e) => Err("cannot read ${name}: ${e}"),
+        },
+    }
+}
+
+fn output_lines(options: Options, re: Regex, prefix: Str, number: Int, line: Str) -> List[Str] {
+    let label = prefix + (if options.numbered { "${number}:" } else { "" })
+    if options.only_matching {
+        return find_all(re, line).map(fn(m) { m.text }).filter(fn(t) { t != "" }).map(fn(t) { label + t })
+    }
+    match options.template {
+        Some(template) => [label + replace_all(re, line, template)],
+        None => [label + line],
+    }
+}
+
+struct Report {
+    lines: List[Str],
+    selected: Int,
+}
+
+fn report(options: Options, re: Regex, names: List[Str], sources: List[List[Str]]) -> Report {
+    let named = names.len() > 1
+    let mut out: List[Str] = []
+    let mut selected = 0
+    for entry in sources.enumerate() {
+        let prefix = if named { "${names[entry.index]}:" } else { "" }
+        let mut count = 0
+        for numbered in entry.item.enumerate() {
+            if is_match(re, numbered.item) == options.invert {
+                continue
+            }
+            count = count + 1
+            if !options.count {
+                out = out.concat(output_lines(options, re, prefix, numbered.index + 1, numbered.item))
+            }
+        }
+        selected = selected + count
+        if options.count {
+            out = out.push(prefix + to_str(count))
+        }
+    }
+    Report { lines: out, selected: selected }
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs {
+    let options = match parse_options(args()) {
+        Ok(found) => found,
+        Err(reason) => {
+            fail(reason)
+            return Ok(())
+        },
+    }
+    let re = match compile_regex(if options.ignore_case { "(?i)${options.pattern}" } else { options.pattern }) {
+        Ok(found) => found,
+        Err(reason) => {
+            fail("invalid pattern: ${reason}")
+            return Ok(())
+        },
+    }
+    let names = options.files
+    let mut sources: List[List[Str]] = []
+    for source in (if names.len() == 0 { [None] } else { names.map(fn(n) { Some(n) }) }) {
+        match load(source) {
+            Ok(lines) => sources = sources.push(lines),
+            Err(reason) => {
+                fail(reason)
+                return Ok(())
+            },
+        }
+    }
+    let result = report(options, re, names, sources)
+    for line in result.lines {
+        print(line)
+    }
+    exit(if result.selected > 0 { 0 } else { 1 })
+}

@@ -1,0 +1,935 @@
+module pipelines
+
+import ast (BinaryOp)
+import types (Ty, AdtDef)
+import ir (Site, Target, Op, Edge, Term, Inst, Func, IrProgram, op_operands, term_uses, term_edges, inline_item_words)
+import legalize (Builder, no_site, deep_comparisons, new_builder, add_block, switch_to, add_inst, add_builtin, increment, finish)
+import closures (StateSlot, Walk, walk_from, count_up, step, add_to_sum, checked_sum, abort_sum_overflow)
+import parallel (UNIT_STORE, UNIT_RECORD, REGION_END, REGION_TOTAL, REGION_LOW, REGION_HIGH, pure_funcs)
+import rc (is_heap, REGION_GATHER, REGION_ADOPT, REGION_FILLED, UNIT_MOVE)
+
+fn pure_builtins() -> List[Str] {
+    ["len", "to_str", "to_float", "max", "min", "is_some", "is_none", "is_ok", "is_err", "unwrap_or",
+    "contains", "starts_with", "ends_with", "trim", "lower", "upper", "has_key", "get", "sqrt", "floor", "ceil", "byte_len"] + deep_comparisons()
+}
+
+struct Callback {
+    func: Int,
+    captures: List[Int],
+    closure: Int,
+    site: Site,
+}
+
+struct Stage {
+    keeps: Bool,
+    callback: Callback,
+    result: Int,
+}
+
+enum Reduce {
+    ReduceLen,
+    ReduceIntSum(Site),
+    ReduceFloatSum,
+    ReduceFold { init: Int, callback: Callback },
+}
+
+struct Terminal {
+    list: Int,
+    reduce: Reduce,
+}
+
+struct Chain {
+    source: Int,
+    bounds: List[Int],
+    stages: List[Stage],
+    reduce: Reduce,
+}
+
+struct Fusion {
+    first_new: Int,
+    unsafe_funcs: List[Bool],
+    cheap_funcs: List[Bool],
+    pure_funcs: List[Bool],
+    parallel: Bool,
+    adts: List[AdtDef],
+    made: List[Func],
+}
+
+struct Source {
+    values: List[Int],
+    range: Option[Int],
+}
+
+struct Kept {
+    item: Int,
+    keep: Int,
+}
+
+pub fn fuse_pipelines(program: mut IrProgram) -> Unit {
+    let unsafe_funcs = program.funcs.map(may_misbehave)
+    let cheap_funcs = range(0, program.funcs.len()).map(fn(f) { !unsafe_funcs[f] && allocation_free(program.funcs[f]) })
+    let parallel = program.parallel > 0
+    let pure = if parallel { pure_funcs(program) } else { [] }
+    let mut fusion = Fusion { first_new: program.funcs.len(), unsafe_funcs: unsafe_funcs, cheap_funcs: cheap_funcs, pure_funcs: pure, parallel: parallel, adts: program.adts, made: [] }
+    for f in range(0, program.funcs.len()) {
+        program.funcs[f] = fuse_func(mut fusion, program.funcs[f])
+    }
+    program.funcs = program.funcs + fusion.made
+}
+
+fn may_misbehave(func: Func) -> Bool {
+    let constants = int_constants(func)
+    for b in range(0, func.blocks.len()) {
+        let block = func.blocks[b]
+        if block.insts.any(fn(inst) { !harmless(func.value_types, constants, inst.op) }) {
+            return true
+        }
+        let ends_well = match block.term {
+            TJump(_) => true,
+            TBranch { .. } => true,
+            TReturn(_) => true,
+            _ => false,
+        }
+        if !ends_well || term_edges(block.term).any(fn(edge) { edge.target <= b }) {
+            return true
+        }
+    }
+    false
+}
+
+fn allocation_free(func: Func) -> Bool {
+    func.blocks.all(fn(block) { block.insts.all(fn(inst) { constant_time(inst.op) }) })
+}
+
+fn constant_time(op: Op) -> Bool {
+    match op {
+        OMake { .. } => false,
+        OList(_) => false,
+        OConstList { .. } => false,
+        OConcat { .. } => false,
+        OBuiltin { name, .. } => (["len", "byte_len", "to_float", "max", "min", "is_some", "is_none", "is_ok", "is_err", "unwrap_or", "sqrt", "floor", "ceil"] + deep_comparisons()).contains(name),
+        _ => true,
+    }
+}
+
+fn int_constants(func: Func) -> Map[Int, Int] {
+    let mut constants: Map[Int, Int] = empty_map()
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OInt(n) => constants = constants.insert(inst.results[0], n),
+                _ => {}
+            }
+        }
+    }
+    constants
+}
+
+fn harmless(types: List[Ty], constants: Map[Int, Int], op: Op) -> Bool {
+    match op {
+        OInt(_) => true,
+        OFloat(_) => true,
+        OBool(_) => true,
+        OStr(_) => true,
+        OBytes(_) => true,
+        OUnit => true,
+        OCompare { .. } => true,
+        OField { .. } => true,
+        OTag(_) => true,
+        ONot(_) => true,
+        OMake { .. } => true,
+        OList(_) => true,
+        OConstList { .. } => true,
+        OConcat { .. } => true,
+        OVariantField { .. } => true,
+        OSelect { .. } => true,
+        OArith { op, lhs, rhs, .. } => types[lhs] == TyFloat || ((op == OpDiv || op == OpRem) && safe_divisor(constants, rhs)),
+        ONeg { value, .. } => types[value] == TyFloat,
+        OBuiltin { name, .. } => pure_builtins().contains(name),
+        _ => false,
+    }
+}
+
+fn safe_divisor(constants: Map[Int, Int], value: Int) -> Bool {
+    match constants.get(value) {
+        Some(n) => n != 0 && n != -1,
+        None => false,
+    }
+}
+
+fn use_counts(func: Func) -> List[Int] {
+    let mut counts = func.value_types.map(fn(_) { 0 })
+    for block in func.blocks {
+        for inst in block.insts {
+            for value in op_operands(inst.op) {
+                counts[value] += 1
+            }
+        }
+        for value in term_uses(block.term) {
+            counts[value] += 1
+        }
+    }
+    counts
+}
+
+fn closures_of(func: Func) -> Map[Int, Callback] {
+    let mut found: Map[Int, Callback] = empty_map()
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OClosure { target: TargetFunc(callee), captures } => {
+                    let closure = inst.results[0]
+                    found = found.insert(closure, Callback { func: callee, captures: captures, closure: closure, site: no_site() })
+                }
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+fn callback_at(closures: Map[Int, Callback], closure: Int, site: Site) -> Option[Callback] {
+    let known = closures.get(closure)?
+    Some(Callback { func: known.func, captures: known.captures, closure: closure, site: site })
+}
+
+fn is_list(ty: Ty) -> Bool {
+    match ty {
+        TyList(_) => true,
+        _ => false,
+    }
+}
+
+fn element_of(ty: Ty) -> Ty {
+    match ty {
+        TyList(element) => element,
+        _ => unreachable("pipeline stages work on lists"),
+    }
+}
+
+fn terminal_of(types: List[Ty], closures: Map[Int, Callback], op: Op) -> Option[Terminal] {
+    match op {
+        OBuiltin { name, args, .. } if name == "len" && args.len() == 1 && is_list(types[args[0]]) => Some(Terminal { list: args[0], reduce: ReduceLen }),
+        OBuiltin { name, args, site } if name == "sum" && args.len() == 1 && types[args[0]] == TyList(TyInt) => Some(Terminal { list: args[0], reduce: ReduceIntSum(site) }),
+        OBuiltin { name, args, .. } if name == "sum" && args.len() == 1 && types[args[0]] == TyList(TyFloat) => Some(Terminal { list: args[0], reduce: ReduceFloatSum }),
+        OBuiltin { name, args, site } if name == "fold" && args.len() == 3 => {
+            let callback = callback_at(closures, args[2], site)?
+            Some(Terminal { list: args[0], reduce: ReduceFold { init: args[1], callback: callback } })
+        }
+        _ => None,
+    }
+}
+
+fn stage_of(types: List[Ty], closures: Map[Int, Callback], inst: Inst) -> Option[Stage] {
+    match inst.op {
+        OBuiltin { name, args, site } if (name == "filter" || name == "map") && args.len() == 2 && is_list(types[args[0]]) => {
+            let callback = callback_at(closures, args[1], site)?
+            Some(Stage { keeps: name == "filter", callback: callback, result: inst.results[0] })
+        }
+        _ => None,
+    }
+}
+
+fn stage_source(insts: List[Inst], at: Int) -> Int {
+    op_operands(insts[at].op)[0]
+}
+
+fn chain_ending(func: Func, closures: Map[Int, Callback], counts: List[Int], defined_at: Map[Int, Int], insts: List[Inst], terminal: Terminal) -> Option[Chain] {
+    let mut list = terminal.list
+    let mut stages: List[Stage] = []
+    let mut more = true
+    while more {
+        more = false
+        if counts[list] == 1 {
+            match defined_at.get(list) {
+                Some(at) => match stage_of(func.value_types, closures, insts[at]) {
+                    Some(stage) => {
+                        stages = [stage] + stages
+                        list = stage_source(insts, at)
+                        more = true
+                    }
+                    None => {}
+                },
+                None => {}
+            }
+        }
+    }
+    if stages.len() == 0 {
+        return None
+    }
+    Some(Chain { source: list, bounds: [], stages: stages, reduce: terminal.reduce })
+}
+
+fn reduce_misbehaves(unsafe_funcs: List[Bool], reduce: Reduce) -> Bool {
+    match reduce {
+        ReduceFold { callback, .. } => unsafe_funcs[callback.func],
+        _ => false,
+    }
+}
+
+fn keeps_strict_order(unsafe_funcs: List[Bool], chain: Chain) -> Bool {
+    let risky = chain.stages.filter(fn(stage) { unsafe_funcs[stage.callback.func] }).len()
+    risky + (if reduce_misbehaves(unsafe_funcs, chain.reduce) { 1 } else { 0 }) <= 1
+}
+
+fn fuse_func(fusion: mut Fusion, start: Func) -> Func {
+    let mut func = start
+    let closures = closures_of(func)
+    let mut counts = use_counts(func)
+    let mut removed: Map[Int, Bool] = empty_map()
+    for b in range(0, func.blocks.len()) {
+        let insts = func.blocks[b].insts
+        let mut defined_at: Map[Int, Int] = empty_map()
+        for at in range(0, insts.len()) {
+            for result in insts[at].results {
+                defined_at = defined_at.insert(result, at)
+            }
+            let terminal = match terminal_of(func.value_types, closures, insts[at].op) {
+                Some(found) => found,
+                None => continue,
+            }
+            let found = match chain_ending(func, closures, counts, defined_at, insts, terminal) {
+                Some(found) => Some(found),
+                None => plain_sum(fusion, terminal),
+            }
+            let chain = match found {
+                Some(chain) => ranged_chain(fusion, counts, defined_at, insts, chain),
+                None => continue,
+            }
+            if !keeps_strict_order(fusion.unsafe_funcs, chain) {
+                continue
+            }
+            let result = insts[at].results[0]
+            let unbranched = selects_kept_items(fusion.cheap_funcs, chain, func.value_types[result])
+            let callee = fusion.first_new + fusion.made.len()
+            let unit = if chain_in_parallel(fusion, chain) { Some(callee + 1) } else { None }
+            let risky_through = last_risky_stage(fusion.unsafe_funcs, chain)
+            let site = terminal_site(insts[at].op)
+            fusion.made = fusion.made.push(fused_func(func.value_types, chain, risky_through, unbranched, func.value_types[result], unit, site))
+            if unit.is_some() {
+                fusion.made = fusion.made.push(chain_unit_func(func.value_types, chain, unbranched, site))
+            }
+            func.blocks[b].insts[at].op = OCall { func: callee, args: fused_args(chain), site: site }
+            if chain.bounds.len() > 0 {
+                removed = removed.insert(chain.source, true)
+            }
+            for stage in chain.stages {
+                removed = removed.insert(stage.result, true)
+                counts[stage.callback.closure] -= 1
+            }
+            match chain.reduce {
+                ReduceFold { callback, .. } => counts[callback.closure] -= 1,
+                _ => {}
+            }
+        }
+    }
+    lower_lone_stages(mut fusion, mut func, closures, mut counts, mut removed)
+    for closure in closures.keys() {
+        if counts[closure] == 0 {
+            removed = removed.insert(closure, true)
+        }
+    }
+    for b in range(0, func.blocks.len()) {
+        func.blocks[b].insts = func.blocks[b].insts.filter(fn(inst) { !inst.results.any(fn(result) { removed.has_key(result) }) })
+    }
+    func
+}
+
+fn plain_sum(fusion: Fusion, terminal: Terminal) -> Option[Chain] {
+    match terminal.reduce {
+        ReduceIntSum(_) if fusion.parallel => Some(Chain { source: terminal.list, bounds: [], stages: [], reduce: terminal.reduce }),
+        _ => None,
+    }
+}
+
+fn ranged_chain(fusion: Fusion, counts: List[Int], defined_at: Map[Int, Int], insts: List[Inst], chain: Chain) -> Chain {
+    if !fusion.parallel || counts[chain.source] != 1 {
+        return chain
+    }
+    let at = match defined_at.get(chain.source) {
+        Some(found) => found,
+        None => return chain,
+    }
+    match insts[at].op {
+        OBuiltin { name, args, .. } if name == "range" && args.len() == 2 => Chain { source: chain.source, bounds: args, stages: chain.stages, reduce: chain.reduce },
+        _ => chain,
+    }
+}
+
+fn chain_in_parallel(fusion: Fusion, chain: Chain) -> Bool {
+    let reduces_in_parallel = match chain.reduce {
+        ReduceLen => true,
+        ReduceIntSum(_) => true,
+        _ => false,
+    }
+    fusion.parallel && reduces_in_parallel && chain.stages.all(fn(stage) { fusion.pure_funcs[stage.callback.func] })
+}
+
+fn lower_lone_stages(fusion: mut Fusion, func: mut Func, closures: Map[Int, Callback], counts: mut List[Int], removed: mut Map[Int, Bool]) -> Unit {
+    let joined = joined_lists(func)
+    for b in range(0, func.blocks.len()) {
+        let insts = func.blocks[b].insts
+        let mut defined_at: Map[Int, Int] = empty_map()
+        for at in range(0, insts.len()) {
+            for result in insts[at].results {
+                defined_at = defined_at.insert(result, at)
+            }
+            if insts[at].results.any(fn(result) { removed.has_key(result) }) {
+                continue
+            }
+            let stage = match stage_of(func.value_types, closures, insts[at]) {
+                Some(found) => found,
+                None => continue,
+            }
+            if !stage.keeps && counts[stage.result] == 1 && joined.has_key(stage.result) {
+                continue
+            }
+            let source = source_of(func.value_types, counts, defined_at, insts, stage, stage_source(insts, at))
+            let callee = fusion.first_new + fusion.made.len()
+            if runs_in_parallel(fusion, func.value_types, stage) {
+                fusion.made = fusion.made.push(lone_stage_func(func.value_types, stage, source, Some(callee + 1)))
+                fusion.made = fusion.made.push(if stage.keeps { filter_unit_func(func.value_types, stage, source) } else { unit_func(func.value_types, stage, source) })
+            } else {
+                fusion.made = fusion.made.push(lone_stage_func(func.value_types, stage, source, None))
+            }
+            func.blocks[b].insts[at].op = OCall { func: callee, args: source.values + stage.callback.captures, site: stage.callback.site }
+            counts[stage.callback.closure] -= 1
+            match source.range {
+                Some(range) => removed = removed.insert(range, true),
+                None => {}
+            }
+        }
+    }
+}
+
+fn joined_lists(func: Func) -> Map[Int, Bool] {
+    let mut found: Map[Int, Bool] = empty_map()
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OBuiltin { name, args, .. } if name == "join" && args.len() == 2 => found = found.insert(args[0], true),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+fn fills_by_index(ty: Ty) -> Bool {
+    ty == TyInt || ty == TyFloat || ty == TyBool
+}
+
+fn source_of(types: List[Ty], counts: List[Int], defined_at: Map[Int, Int], insts: List[Inst], stage: Stage, list: Int) -> Source {
+    let as_list = Source { values: [list], range: None }
+    if stage.keeps || !fills_by_index(element_of(types[stage.result])) || counts[list] != 1 {
+        return as_list
+    }
+    let at = match defined_at.get(list) {
+        Some(found) => found,
+        None => return as_list,
+    }
+    match insts[at].op {
+        OBuiltin { name, args, .. } if name == "range" && args.len() == 2 => Source { values: args, range: Some(list) },
+        _ => as_list,
+    }
+}
+
+fn runs_in_parallel(fusion: Fusion, types: List[Ty], stage: Stage) -> Bool {
+    let item = element_of(types[stage.result])
+    let fits = if stage.keeps { fills_by_index(item) || (is_heap(item) && inline_item_words(fusion.adts, types[stage.result]) == 0) } else { fills_by_index(item) || (is_heap(item) && inline_item_words(fusion.adts, types[stage.result]) == 0) }
+    fusion.parallel && fits && fusion.pure_funcs[stage.callback.func]
+}
+
+fn stage_item(b: mut Builder, types: List[Ty], source: Source, values: List[Int], index: Int) -> Int {
+    match source.range {
+        Some(_) => b.add_builtin("wrapping_add", [values[0], index], TyInt),
+        None => b.add_inst(OIndex { base: values[0], index: index, site: no_site() }, element_of(types[source.values[0]])),
+    }
+}
+
+fn unit_func(types: List[Ty], stage: Stage, source: Source) -> Func {
+    let result = types[stage.result]
+    let params = [TyInt, TyInt, result] + (source.values + stage.callback.captures).map(fn(arg) { types[arg] })
+    let name = if source.range.is_some() { "range_map_unit" } else { "map_each_unit" }
+    let mut b = new_builder(name, params, TyUnit)
+    b.func.transparent = true
+    let entry = b.func.blocks[0].params
+    let out = entry[2]
+    let values = entry.drop(3)
+    let captures = values.drop(source.values.len())
+    let bounds = match source.range {
+        Some(_) => [entry[0], entry[1]],
+        None => clamped_to_list(mut b, entry[0], entry[1], values[0]),
+    }
+    let walked = count_up(mut b, bounds[1], bounds[0], [])
+    let item = stage_item(mut b, types, source, values, walked.index)
+    let mapped = b.add_inst(OCall { func: stage.callback.func, args: captures.push(item), site: stage.callback.site }, element_of(result))
+    let stored = b.add_builtin(if fills_by_index(element_of(result)) { UNIT_STORE } else { UNIT_MOVE }, [out, walked.index, mapped], TyUnit)
+    step(mut b, walked, [])
+    b.switch_to(walked.done)
+    let unit = b.add_inst(OUnit, TyUnit)
+    b.finish(TReturn([unit]))
+    b.func
+}
+
+fn lone_stage_func(types: List[Ty], stage: Stage, source: Source, unit: Option[Int]) -> Func {
+    let result = types[stage.result]
+    let item_ty = element_of(result)
+    let params = (source.values + stage.callback.captures).map(fn(arg) { types[arg] })
+    let name = if source.range.is_some() { "range_map" } else if stage.keeps { "filter_each" } else { "map_each" }
+    let mut b = new_builder(name, params, result)
+    b.func.transparent = true
+    let values = b.func.blocks[0].params
+    let captures = values.drop(source.values.len())
+    let by_index = fills_by_index(item_ty)
+    let filled = !stage.keeps && by_index
+    let packed = stage.keeps && by_index
+    let count = match source.range {
+        Some(_) => range_count(mut b, values[0], values[1]),
+        None => b.add_builtin("len", [values[0]], TyInt),
+    }
+    let start = if by_index {
+        b.add_builtin("unfilled_list", [count], result)
+    } else if stage.keeps && unit.is_none() {
+        b.add_inst(OList([]), result)
+    } else {
+        b.add_builtin("reserved_texts", [count], result)
+    }
+    let zero = b.add_inst(OInt(0), TyInt)
+    let resumed = match unit {
+        Some(f) if stage.keeps => filter_join(mut b, f, count, start, values, by_index, result, stage.callback.site),
+        Some(f) => map_join(mut b, f, count, start, values, by_index, result, stage.callback.site).push(zero),
+        None => [zero, start, zero],
+    }
+    let kept_count = if packed { [StateSlot { value: resumed[2], ty: TyInt }] } else { [] }
+    let walked = count_up(mut b, count, resumed[0], [StateSlot { value: resumed[1], ty: result }] + kept_count)
+    let item = stage_item(mut b, types, source, values, walked.index)
+    let call = OCall { func: stage.callback.func, args: captures.push(item), site: stage.callback.site }
+    let built = walked.state[0]
+    if packed {
+        let keep = b.add_inst(call, TyBool)
+        let placed = b.add_inst(OSetIndex { base: built, index: walked.state[1], value: item, site: no_site() }, result)
+        let one = b.add_inst(OInt(1), TyInt)
+        let bump = b.add_inst(OSelect { cond: keep, then_value: one, else_value: zero }, TyInt)
+        let kept = b.add_builtin("wrapping_add", [walked.state[1], bump], TyInt)
+        step(mut b, walked, [placed, kept])
+        b.switch_to(walked.done)
+        let packed_list = b.add_builtin("take", walked.done_state, result)
+        b.finish(TReturn([packed_list]))
+        return b.func
+    }
+    if stage.keeps {
+        let keep = b.add_inst(call, TyBool)
+        let kept = b.add_block([])
+        let skipped = b.add_block([])
+        b.finish(TBranch { cond: keep, then_edge: Edge { target: kept, args: [] }, else_edge: Edge { target: skipped, args: [] } })
+        b.switch_to(skipped)
+        step(mut b, walked, [built])
+        b.switch_to(kept)
+        let grown = b.add_builtin("push", [built, item], result)
+        step(mut b, walked, [grown])
+    } else {
+        let mapped = b.add_inst(call, item_ty)
+        let next = if filled {
+            b.add_inst(OSetIndex { base: built, index: walked.index, value: mapped, site: no_site() }, result)
+        } else {
+            b.add_builtin("push", [built, mapped], result)
+        }
+        step(mut b, walked, [next])
+    }
+    b.switch_to(walked.done)
+    b.finish(TReturn([walked.done_state[0]]))
+    b.func
+}
+
+fn map_join(b: mut Builder, unit: Int, count: Int, start: Int, values: List[Int], by_index: Bool, result: Ty, site: Site) -> List[Int] {
+    let resume = b.add_inst(OParallel { unit: unit, args: [count, start] + values, site: site }, TyInt)
+    let built = if by_index { start } else { b.add_builtin(REGION_FILLED, [start, resume], result) }
+    [resume, built]
+}
+
+fn filter_join(b: mut Builder, unit: Int, count: Int, start: Int, values: List[Int], by_index: Bool, result: Ty, site: Site) -> List[Int] {
+    let zero = b.add_inst(OInt(0), TyInt)
+    let slots = b.add_inst(OParallel { unit: unit, args: [count, start] + values, site: site }, TyInt)
+    let int_slot = StateSlot { value: zero, ty: TyInt }
+    let scan = count_up(mut b, slots, zero, [StateSlot { value: start, ty: result }, int_slot, int_slot])
+    let end = b.add_builtin(REGION_END, [scan.index], TyInt)
+    let kept_here = b.add_builtin(REGION_TOTAL, [scan.index], TyInt)
+    let moved = b.add_builtin(REGION_GATHER, [scan.state[0], scan.state[2], scan.state[1], kept_here], result)
+    let kept = b.add_builtin("wrapping_add", [scan.state[1], kept_here], TyInt)
+    step(mut b, scan, [moved, kept, end])
+    b.switch_to(scan.done)
+    let gathered = scan.done_state
+    let built = if by_index { gathered[0] } else { b.add_builtin(REGION_ADOPT, [gathered[0], gathered[1]], result) }
+    [gathered[2], built, gathered[1]]
+}
+
+fn filter_unit_func(types: List[Ty], stage: Stage, source: Source) -> Func {
+    let result = types[stage.result]
+    let params = [TyInt, TyInt, TyInt, result] + (source.values + stage.callback.captures).map(fn(arg) { types[arg] })
+    let mut b = new_builder("filter_each_unit", params, TyUnit)
+    b.func.transparent = true
+    let entry = b.func.blocks[0].params
+    let out = entry[3]
+    let values = entry.drop(4)
+    let captures = values.drop(source.values.len())
+    let zero = b.add_inst(OInt(0), TyInt)
+    let bounds = clamped_to_list(mut b, entry[0], entry[1], values[0])
+    let walked = count_up(mut b, bounds[1], bounds[0], [StateSlot { value: zero, ty: TyInt }])
+    let item = stage_item(mut b, types, source, values, walked.index)
+    let keep = b.add_inst(OCall { func: stage.callback.func, args: captures.push(item), site: stage.callback.site }, TyBool)
+    let at = b.add_builtin("wrapping_add", [entry[0], walked.state[0]], TyInt)
+    let stored = b.add_builtin(UNIT_STORE, [out, at, item], TyUnit)
+    let one = b.add_inst(OInt(1), TyInt)
+    let bump = b.add_inst(OSelect { cond: keep, then_value: one, else_value: zero }, TyInt)
+    let kept = b.add_builtin("wrapping_add", [walked.state[0], bump], TyInt)
+    step(mut b, walked, [kept])
+    b.switch_to(walked.done)
+    let recorded = b.add_builtin(UNIT_RECORD, [entry[2], entry[1], walked.done_state[0], zero, zero], TyUnit)
+    let unit = b.add_inst(OUnit, TyUnit)
+    b.finish(TReturn([unit]))
+    b.func
+}
+
+fn clamped_to_list(b: mut Builder, start: Int, end: Int, list: Int) -> List[Int] {
+    let zero = b.add_inst(OInt(0), TyInt)
+    let length = b.add_builtin("len", [list], TyInt)
+    [b.add_builtin("max", [start, zero], TyInt), b.add_builtin("min", [end, length], TyInt)]
+}
+
+fn range_count(b: mut Builder, low: Int, high: Int) -> Int {
+    let ascending = b.add_inst(OCompare { op: OpGt, lhs: high, rhs: low }, TyBool)
+    let span = b.add_builtin("wrapping_sub", [high, low], TyInt)
+    let empty = b.add_inst(OInt(0), TyInt)
+    b.add_inst(OSelect { cond: ascending, then_value: span, else_value: empty }, TyInt)
+}
+
+fn terminal_site(op: Op) -> Site {
+    match op {
+        OBuiltin { site, .. } => site,
+        _ => unreachable("a pipeline ends in a builtin call"),
+    }
+}
+
+fn source_args(chain: Chain) -> List[Int] {
+    if chain.bounds.len() > 0 { chain.bounds } else { [chain.source] }
+}
+
+fn fused_args(chain: Chain) -> List[Int] {
+    let staged = chain.stages.fold(source_args(chain), fn(args, stage) { args + stage.callback.captures })
+    match chain.reduce {
+        ReduceFold { init, callback } => staged + [init] + callback.captures,
+        _ => staged,
+    }
+}
+
+fn fused_name(chain: Chain) -> Str {
+    let reduce = match chain.reduce {
+        ReduceLen => "len",
+        ReduceIntSum(_) => "sum",
+        ReduceFloatSum => "sum",
+        ReduceFold { .. } => "fold",
+    }
+    chain.stages.map(fn(stage) { if stage.keeps { "filter" } else { "map" } }).push(reduce).join("_")
+}
+
+fn last_risky_stage(unsafe_funcs: List[Bool], chain: Chain) -> Int {
+    let mut last = -1
+    for s in range(0, chain.stages.len()) {
+        if unsafe_funcs[chain.stages[s].callback.func] {
+            last = s
+        }
+    }
+    last
+}
+
+fn selects_kept_items(cheap_funcs: List[Bool], chain: Chain, result: Ty) -> Bool {
+    let first_filter = match range(0, chain.stages.len()).find(fn(s) { chain.stages[s].keeps }) {
+        Some(found) => found,
+        None => return false,
+    }
+    let later_stages_cheap = chain.stages.drop(first_filter).all(fn(stage) { cheap_funcs[stage.callback.func] })
+    let reduce_selectable = match chain.reduce {
+        ReduceLen => true,
+        ReduceIntSum(_) => true,
+        ReduceFloatSum => true,
+        ReduceFold { callback, .. } => cheap_funcs[callback.func] && (result == TyInt || result == TyBool || result == TyFloat),
+    }
+    later_stages_cheap && reduce_selectable
+}
+
+fn run_stages_unbranched(b: mut Builder, types: List[Ty], stages: List[Stage], stage_captures: List[List[Int]], start: Int) -> Kept {
+    let mut item = start
+    let mut keep: Option[Int] = None
+    for s in range(0, stages.len()) {
+        let stage = stages[s]
+        let call = OCall { func: stage.callback.func, args: stage_captures[s].push(item), site: stage.callback.site }
+        if !stage.keeps {
+            item = b.add_inst(call, element_of(types[stage.result]))
+            continue
+        }
+        let kept = b.add_inst(call, TyBool)
+        keep = match keep {
+            Some(earlier) => {
+                let rejected = b.add_inst(OBool(false), TyBool)
+                Some(b.add_inst(OSelect { cond: earlier, then_value: kept, else_value: rejected }, TyBool))
+            }
+            None => Some(kept),
+        }
+    }
+    match keep {
+        Some(found) => Kept { item: item, keep: found },
+        None => unreachable("an unbranched chain has a filter"),
+    }
+}
+
+fn keep_or(b: mut Builder, kept: Kept, value: Int, otherwise: Int, ty: Ty) -> Int {
+    b.add_inst(OSelect { cond: kept.keep, then_value: value, else_value: otherwise }, ty)
+}
+
+fn run_stages(b: mut Builder, types: List[Ty], stages: List[Stage], stage_captures: List[List[Int]], walked: Walk, skip_state: List[Int]) -> Int {
+    let mut item = walked.item
+    for s in range(0, stages.len()) {
+        let stage = stages[s]
+        let call = OCall { func: stage.callback.func, args: stage_captures[s].push(item), site: stage.callback.site }
+        if stage.keeps {
+            let keep = b.add_inst(call, TyBool)
+            let kept = b.add_block([])
+            let skipped = b.add_block([])
+            b.finish(TBranch { cond: keep, then_edge: Edge { target: kept, args: [] }, else_edge: Edge { target: skipped, args: [] } })
+            b.switch_to(skipped)
+            step(mut b, walked, skip_state)
+            b.switch_to(kept)
+        } else {
+            item = b.add_inst(call, element_of(types[stage.result]))
+        }
+    }
+    item
+}
+
+struct Walked {
+    values: List[Int],
+    count: Option[Int],
+}
+
+fn source_count(b: mut Builder, chain: Chain, values: List[Int]) -> Int {
+    if chain.bounds.len() > 0 { range_count(mut b, values[0], values[1]) } else { b.add_builtin("len", [values[0]], TyInt) }
+}
+
+fn source_walk(b: mut Builder, types: List[Ty], chain: Chain, source: Walked, start: Int, state: List[StateSlot]) -> Walk {
+    let count = match source.count {
+        Some(found) => found,
+        None => return walk_from(mut b, source.values[0], element_of(types[chain.source]), start, state),
+    }
+    let counted = count_up(mut b, count, start, state)
+    let item = if chain.bounds.len() > 0 {
+        b.add_builtin("wrapping_add", [source.values[0], counted.index], TyInt)
+    } else {
+        b.add_inst(OIndex { base: source.values[0], index: counted.index, site: no_site() }, element_of(types[chain.source]))
+    }
+    Walk { index: counted.index, item: item, state: counted.state, head: counted.head, done: counted.done, done_state: counted.done_state }
+}
+
+fn sum_or_drain(b: mut Builder, types: List[Ty], chain: Chain, source: Walked, risky_through: Int, stage_captures: List[List[Int]], walked: Walk, total: Int, item: Int, site: Site) -> Int {
+    if risky_through < 0 {
+        return add_to_sum(mut b, total, item, site)
+    }
+    let overflow = b.add_block([])
+    let summing = b.current
+    b.switch_to(overflow)
+    let after = b.increment(walked.index)
+    let drained = source_walk(mut b, types, chain, source, after, [])
+    let _ = run_stages(mut b, types, chain.stages.take(risky_through + 1), stage_captures, drained, [])
+    step(mut b, drained, [])
+    b.switch_to(drained.done)
+    abort_sum_overflow(mut b, total, item, site)
+    b.switch_to(summing)
+    checked_sum(mut b, total, item, overflow)
+}
+
+fn captures_by_stage(chain: Chain, values: List[Int]) -> List[List[Int]] {
+    let mut next_param = source_args(chain).len()
+    let mut stage_captures: List[List[Int]] = []
+    for stage in chain.stages {
+        let count = stage.callback.captures.len()
+        stage_captures = stage_captures.push(values.drop(next_param).take(count))
+        next_param += count
+    }
+    stage_captures
+}
+
+fn exit_on_overflow(b: mut Builder, total: Int, extreme: Int, exit: Edge) -> Unit {
+    let fits = b.add_block([])
+    let overflows = b.add_inst(OAddOverflows { lhs: total, rhs: extreme }, TyBool)
+    b.finish(TBranch { cond: overflows, then_edge: exit, else_edge: Edge { target: fits, args: [] } })
+    b.switch_to(fits)
+}
+
+fn chain_join(b: mut Builder, chain: Chain, unit: Int, source: Walked, site: Site) -> List[Int] {
+    let zero = b.add_inst(OInt(0), TyInt)
+    let count = source.count.unwrap_or(0)
+    let slots = b.add_inst(OParallel { unit: unit, args: [count] + source.values, site: site }, TyInt)
+    let int_slot = StateSlot { value: zero, ty: TyInt }
+    let scan = count_up(mut b, slots, zero, [int_slot, int_slot])
+    let total = scan.state[0]
+    let end = b.add_builtin(REGION_END, [scan.index], TyInt)
+    let part = b.add_builtin(REGION_TOTAL, [scan.index], TyInt)
+    match chain.reduce {
+        ReduceIntSum(_) => {
+            let exit = Edge { target: scan.done, args: scan.state }
+            let high = b.add_builtin(REGION_HIGH, [scan.index], TyInt)
+            exit_on_overflow(mut b, total, high, exit)
+            let low = b.add_builtin(REGION_LOW, [scan.index], TyInt)
+            exit_on_overflow(mut b, total, low, exit)
+        }
+        _ => {}
+    }
+    let next = b.add_builtin("wrapping_add", [total, part], TyInt)
+    step(mut b, scan, [next, end])
+    b.switch_to(scan.done)
+    scan.done_state
+}
+
+fn chain_unit_func(types: List[Ty], chain: Chain, unbranched: Bool, site: Site) -> Func {
+    let params = [TyInt, TyInt, TyInt] + fused_args(chain).map(fn(arg) { types[arg] })
+    let mut b = new_builder("${fused_name(chain)}_unit", params, TyUnit)
+    b.func.transparent = true
+    let entry = b.func.blocks[0].params
+    let values = entry.drop(3)
+    let stage_captures = captures_by_stage(chain, values)
+    let zero = b.add_inst(OInt(0), TyInt)
+    let int_slot = StateSlot { value: zero, ty: TyInt }
+    let bounds = if chain.bounds.len() > 0 { [entry[0], entry[1]] } else { clamped_to_list(mut b, entry[0], entry[1], values[0]) }
+    let source = Walked { values: values, count: Some(bounds[1]) }
+    let sum = match chain.reduce {
+        ReduceIntSum(_) => true,
+        _ => false,
+    }
+    if !sum {
+        let walked = source_walk(mut b, types, chain, source, bounds[0], [int_slot])
+        let one = b.add_inst(OInt(1), TyInt)
+        let counted = if unbranched {
+            let kept = run_stages_unbranched(mut b, types, chain.stages, stage_captures, walked.item)
+            keep_or(mut b, kept, one, zero, TyInt)
+        } else {
+            let _ = run_stages(mut b, types, chain.stages, stage_captures, walked, walked.state)
+            one
+        }
+        let total = b.add_builtin("wrapping_add", [walked.state[0], counted], TyInt)
+        step(mut b, walked, [total])
+        b.switch_to(walked.done)
+        let recorded = b.add_builtin(UNIT_RECORD, [entry[2], entry[1], walked.done_state[0], zero, zero], TyUnit)
+        let unit = b.add_inst(OUnit, TyUnit)
+        b.finish(TReturn([unit]))
+        return b.func
+    }
+    let walked = source_walk(mut b, types, chain, source, bounds[0], [int_slot, int_slot])
+    let item = chain_item(mut b, types, chain, unbranched, stage_captures, walked)
+    let added = add_in_unit(mut b, walked.state[0], item, site)
+    let signs = b.add_builtin("bor", [walked.state[1], item], TyInt)
+    step(mut b, walked, [added, signs])
+    b.switch_to(walked.done)
+    let summed = walked.done_state[0]
+    let recording = b.add_block([TyInt, TyInt, TyInt])
+    let rewalk = b.add_block([])
+    let negative = b.add_inst(OCompare { op: OpLt, lhs: walked.done_state[1], rhs: zero }, TyBool)
+    b.finish(TBranch { cond: negative, then_edge: Edge { target: rewalk, args: [] }, else_edge: Edge { target: recording, args: [summed, zero, summed] } })
+    b.switch_to(rewalk)
+    let again = source_walk(mut b, types, chain, source, bounds[0], [int_slot, int_slot, int_slot])
+    let again_item = chain_item(mut b, types, chain, unbranched, stage_captures, again)
+    let prefix = b.add_builtin("wrapping_add", [again.state[0], again_item], TyInt)
+    let low = b.add_builtin("min", [again.state[1], prefix], TyInt)
+    let high = b.add_builtin("max", [again.state[2], prefix], TyInt)
+    step(mut b, again, [prefix, low, high])
+    b.switch_to(again.done)
+    b.finish(TJump(Edge { target: recording, args: again.done_state }))
+    b.switch_to(recording)
+    let done = b.func.blocks[recording].params
+    let recorded = b.add_builtin(UNIT_RECORD, [entry[2], entry[1], done[0], done[1], done[2]], TyUnit)
+    let unit = b.add_inst(OUnit, TyUnit)
+    b.finish(TReturn([unit]))
+    b.func
+}
+
+fn chain_item(b: mut Builder, types: List[Ty], chain: Chain, unbranched: Bool, stage_captures: List[List[Int]], walked: Walk) -> Int {
+    if !unbranched {
+        return run_stages(mut b, types, chain.stages, stage_captures, walked, walked.state)
+    }
+    let kept = run_stages_unbranched(mut b, types, chain.stages, stage_captures, walked.item)
+    let zero = b.add_inst(OInt(0), TyInt)
+    keep_or(mut b, kept, kept.item, zero, TyInt)
+}
+
+fn add_in_unit(b: mut Builder, total: Int, item: Int, site: Site) -> Int {
+    let leaves_int = b.add_block([])
+    let adding = b.current
+    b.switch_to(leaves_int)
+    let resume_here = b.add_inst(OStr(""), TyStr)
+    b.finish(TAbort { site: site, message: resume_here })
+    b.switch_to(adding)
+    checked_sum(mut b, total, item, leaves_int)
+}
+
+fn fused_func(types: List[Ty], chain: Chain, risky_through: Int, unbranched: Bool, result: Ty, unit: Option[Int], site: Site) -> Func {
+    let params = fused_args(chain).map(fn(arg) { types[arg] })
+    let mut b = new_builder(fused_name(chain), params, result)
+    b.func.transparent = true
+    let values = b.func.blocks[0].params
+    let stage_captures = captures_by_stage(chain, values)
+    let next_param = source_args(chain).len() + chain.stages.fold(0, fn(sum, stage) { sum + stage.callback.captures.len() })
+    let counted = chain.bounds.len() > 0 || unit.is_some()
+    let source = Walked { values: values, count: if counted { Some(source_count(mut b, chain, values)) } else { None } }
+    let start = match chain.reduce {
+        ReduceFold { .. } => values[next_param],
+        ReduceFloatSum => b.add_inst(OFloat(-0.0), TyFloat),
+        _ => b.add_inst(OInt(0), TyInt),
+    }
+    let resumed = match unit {
+        Some(f) => chain_join(mut b, chain, f, source, site),
+        None => [start, b.add_inst(OInt(0), TyInt)],
+    }
+    let walked = source_walk(mut b, types, chain, source, resumed[1], [StateSlot { value: resumed[0], ty: result }])
+    let total = walked.state[0]
+    if unbranched {
+        let kept = run_stages_unbranched(mut b, types, chain.stages, stage_captures, walked.item)
+        let next = match chain.reduce {
+            ReduceLen => {
+                let counted = b.increment(total)
+                keep_or(mut b, kept, counted, total, TyInt)
+            }
+            ReduceIntSum(site) => {
+                let zero = b.add_inst(OInt(0), TyInt)
+                let item = keep_or(mut b, kept, kept.item, zero, TyInt)
+                sum_or_drain(mut b, types, chain, source, risky_through, stage_captures, walked, total, item, site)
+            }
+            ReduceFold { callback, .. } => {
+                let fold_captures = values.drop(next_param + 1)
+                let folded = b.add_inst(OCall { func: callback.func, args: fold_captures + [total, kept.item], site: callback.site }, result)
+                keep_or(mut b, kept, folded, total, result)
+            }
+            ReduceFloatSum => {
+                let identity = b.add_inst(OFloat(-0.0), TyFloat)
+                let item = keep_or(mut b, kept, kept.item, identity, TyFloat)
+                b.add_inst(OArith { op: OpAdd, lhs: total, rhs: item, site: no_site() }, TyFloat)
+            }
+        }
+        step(mut b, walked, [next])
+        b.switch_to(walked.done)
+        b.finish(TReturn([walked.done_state[0]]))
+        return b.func
+    }
+    let item = run_stages(mut b, types, chain.stages, stage_captures, walked, walked.state)
+    let next = match chain.reduce {
+        ReduceLen => b.increment(total),
+        ReduceIntSum(site) => sum_or_drain(mut b, types, chain, source, risky_through, stage_captures, walked, total, item, site),
+        ReduceFloatSum => b.add_inst(OArith { op: OpAdd, lhs: total, rhs: item, site: no_site() }, TyFloat),
+        ReduceFold { callback, .. } => {
+            let fold_captures = values.drop(next_param + 1)
+            b.add_inst(OCall { func: callback.func, args: fold_captures + [total, item], site: callback.site }, result)
+        }
+    }
+    step(mut b, walked, [next])
+    b.switch_to(walked.done)
+    b.finish(TReturn([walked.done_state[0]]))
+    b.func
+}

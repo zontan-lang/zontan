@@ -1,0 +1,91 @@
+module http
+
+import std.io (print, read_line)
+import std.net (connect, listen, accept, read, write, close, close_listener, Conn, NetError)
+import std.net (write_request, read_response)
+
+const MODULUS: Int = 1000000007
+
+struct Request {
+    method: Str,
+    path: Str,
+    body: Str,
+}
+
+fn head_end(text: Str) -> Int {
+    let parts = text.split("\r\n\r\n")
+    if parts.len() < 2 { -1 } else { byte_len(parts[0]) + 4 }
+}
+
+fn content_length(head: Str) -> Int {
+    let mut length = 0
+    for line in head.split("\r\n") {
+        if line.lower().starts_with("content-length:") {
+            length = line.split(":")[1].trim().to_int().unwrap_or(0)
+        }
+    }
+    length
+}
+
+fn next_request(server: Conn) -> Result[Request, NetError] uses net {
+    let mut text = read(server)?
+    while head_end(text) < 0 {
+        text += read(server)?
+    }
+    let end = head_end(text)
+    let wanted = end + content_length(byte_slice(text, 0, end))
+    while byte_len(text) < wanted {
+        text += read(server)?
+    }
+    let words = text.split("\r\n")[0].split(" ")
+    Ok(Request { method: words[0], path: words[1], body: byte_slice(text, end, wanted) })
+}
+
+fn reply(request: Request, i: Int) -> Str {
+    let body = "{\"ok\": true, \"method\": \"${request.method}\", \"path\": \"${request.path}\", \"received\": ${byte_len(request.body)}}"
+    if i % 3 == 0 {
+        let half = byte_len(body) / 2
+        let first = byte_slice(body, 0, half)
+        let second = byte_slice(body, half, byte_len(body))
+        return "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n${hex(byte_len(first))}\r\n${first}\r\n${hex(byte_len(second))}\r\n${second}\r\n0\r\n\r\n"
+    }
+    "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: ${byte_len(body)}\r\n\r\n${body}"
+}
+
+fn hex(n: Int) -> Str {
+    let digits = "0123456789abcdef"
+    if n < 16 {
+        return byte_slice(digits, n, n + 1)
+    }
+    hex(n / 16) + byte_slice(digits, n % 16, n % 16 + 1)
+}
+
+fn run(n: Int) -> Result[Int, NetError] uses net {
+    let listener = listen("127.0.0.1", 0)?
+    let url = "http://127.0.0.1:${listener.port}/items"
+    let client = connect("127.0.0.1", listener.port)?
+    let server = accept(listener)?
+    let mut checksum = 0
+    for i in range(0, n) {
+        let body = "{\"id\": ${i}, \"name\": \"item ${i}\", \"tags\": [\"a\", \"b\"]}"
+        write_request(client, "POST", "${url}/${i % 100}", ["Content-Type: application/json", "Accept: application/json"], body)?
+        let request = next_request(server)?
+        write(server, reply(request, i))?
+        let response = read_response(client, "POST")?
+        let kind = response.headers.get("content-type").unwrap_or("").len()
+        checksum = (checksum * 31 + response.status + byte_len(response.body) + kind) % MODULUS
+    }
+    close(server)
+    close(client)
+    close_listener(listener)
+    Ok(checksum)
+}
+
+fn main() -> Result[Unit, Str] uses io, net {
+    let n = read_line().unwrap_or("0").trim().to_int().unwrap_or(0)
+    match run(n) {
+        Ok(checksum) => print("${checksum}"),
+        Err(error) => return Err("${error}"),
+    }
+    Ok(())
+}

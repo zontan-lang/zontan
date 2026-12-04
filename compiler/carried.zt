@@ -1,0 +1,213 @@
+module carried
+
+import ast (BinaryOp)
+import types (Ty)
+import ir (Site, Op, Edge, Term, Inst, IrBlock, Func, IrProgram, term_edges, with_edges, new_value)
+import unroll (predecessors)
+import version (EdgeAt, SimpleLoop, Scope, Linear, SetAt, Read, MemberUses, Copy, Emit, scope_of, linear, simple_loops, loop_contains, single_exit, loop_size, member_uses, exported_params, version_loop, emit_push, emit_shifted, emit_finish, edge_args, edge_arg, replace_edge, push_edge_arg)
+import elements (substitute_aliases, is_scalar)
+
+const MAX_LOOP_INSTS: Int = 300
+
+enum Written {
+    WrittenValue(Int),
+    WrittenMerge(Int, List[Incoming]),
+}
+
+struct Incoming {
+    source: Int,
+    at: Int,
+    written: Written,
+}
+
+struct Plan {
+    lp: SimpleLoop,
+    exit: Int,
+    exported: List[Int],
+    counter: Int,
+    list: Int,
+    reads: List[Int],
+    written: Written,
+    element: Ty,
+    site: Site,
+}
+
+struct Applied {
+    func: Func,
+    versioned: List[Int],
+}
+
+pub fn carry_written_elements(program: mut IrProgram) -> Unit {
+    program.funcs = program.funcs.map(carry_in_func)
+}
+
+fn carry_in_func(start: Func) -> Func {
+    let mut func = start
+    let mut versioned: List[Int] = []
+    let mut planning = true
+    while planning {
+        match next_plan(func, versioned) {
+            Some(plan) => {
+                let applied = apply(func, plan)
+                func = applied.func
+                versioned = versioned + applied.versioned
+            }
+            None => planning = false,
+        }
+    }
+    func
+}
+
+fn next_plan(func: Func, versioned: List[Int]) -> Option[Plan] {
+    let preds = predecessors(func)
+    let scope = scope_of(func)
+    for lp in simple_loops(func, preds) {
+        if versioned.contains(lp.header) {
+            continue
+        }
+        let count = func.blocks[lp.header].params.len()
+        for list in range(0, count) {
+            for counter in range(0, count) {
+                match plan_at(scope, preds, lp, list, counter) {
+                    Some(plan) => return Some(plan),
+                    None => {}
+                }
+            }
+        }
+    }
+    None
+}
+
+fn plan_at(scope: Scope, preds: List[List[Int]], lp: SimpleLoop, list: Int, counter: Int) -> Option[Plan] {
+    let func = scope.func
+    let params = func.blocks[lp.header].params
+    let element = match func.value_types[params[list]] {
+        TyList(inner) => inner,
+        _ => return None,
+    }
+    let counted = func.value_types[params[counter]] == TyInt && list != counter
+    if !counted || !is_scalar(element) {
+        return None
+    }
+    let steps_by_one = linear(scope, edge_arg(func, lp.latch, counter)) == Linear { base: params[counter], offset: 1 }
+    if !steps_by_one || loop_size(func, lp.blocks) > MAX_LOOP_INSTS {
+        return None
+    }
+    let found = member_uses(func, lp, list)?
+    if found.sets.len() == 0 {
+        return None
+    }
+    let site = found.sets[0].site
+    let at_counter = fn(index: Int, offset: Int) -> Bool { linear(scope, index) == Linear { base: params[counter], offset: offset } }
+    if !found.sets.all(fn(set) { at_counter(set.index, 0) }) {
+        return None
+    }
+    let reads = found.reads.filter(fn(read) { at_counter(read.index, -1) }).map(fn(read) { read.result })
+    if reads.len() == 0 {
+        return None
+    }
+    let mut seen: List[Int] = []
+    let written = written_value(scope, preds, lp, edge_arg(func, lp.latch, list), mut seen)?
+    let exit = single_exit(func, preds, lp)?
+    let exported = exported_params(func, lp)?
+    Some(Plan { lp: lp, exit: exit, exported: exported, counter: counter, list: list, reads: reads, written: written, element: element, site: site })
+}
+
+fn param_position(params: List[Int], member: Int) -> Option[Int] {
+    for at in range(0, params.len()) {
+        if params[at] == member {
+            return Some(at)
+        }
+    }
+    None
+}
+
+fn written_value(scope: Scope, preds: List[List[Int]], lp: SimpleLoop, member: Int, seen: mut List[Int]) -> Option[Written] {
+    match scope.defs.get(member) {
+        Some(OSetIndex { value, .. }) => return Some(WrittenValue(value)),
+        _ => {}
+    }
+    let block = scope.home.get(member)?
+    let position = param_position(scope.func.blocks[block].params, member)?
+    if block == lp.header || !loop_contains(lp, block) || seen.contains(block) {
+        return None
+    }
+    seen = seen.push(block)
+    let mut incoming: List[Incoming] = []
+    for source in preds[block] {
+        let edges = term_edges(scope.func.blocks[source].term)
+        for at in range(0, edges.len()) {
+            if edges[at].target == block {
+                let inner = written_value(scope, preds, lp, edges[at].args[position], mut seen)?
+                incoming = incoming.push(Incoming { source: source, at: at, written: inner })
+            }
+        }
+    }
+    Some(WrittenMerge(block, incoming))
+}
+
+fn materialize(func: mut Func, written: Written, element: Ty) -> Int {
+    match written {
+        WrittenValue(value) => value,
+        WrittenMerge(block, incoming) => {
+            let param = new_value(mut func, element)
+            func.blocks[block].params = func.blocks[block].params.push(param)
+            for entry in incoming {
+                let value = materialize(mut func, entry.written, element)
+                func.blocks[entry.source].term = push_edge_arg(func.blocks[entry.source].term, entry.at, value)
+            }
+            param
+        }
+    }
+}
+
+fn apply(start: Func, plan: Plan) -> Applied {
+    let mut func = start
+    let copy = version_loop(mut func, plan.lp, plan.exit, plan.exported)
+    let header = plan.lp.header
+    let entry = plan.lp.entry
+    let latch = plan.lp.latch
+    let header_params = func.blocks[header].params
+    let entry_args = edge_args(func, entry)
+    let list = entry_args[plan.list]
+    let first_counter = entry_args[plan.counter]
+
+    let check_low = func.blocks.len()
+    let check_high = check_low + 1
+    let read_first = check_low + 2
+    let fallback = Edge { target: copy.blocks[header], args: entry_args }
+    let mut emit = Emit { func: func, site: plan.site, insts: [] }
+
+    let before = emit_shifted(mut emit, first_counter, -1)
+    let zero = emit_push(mut emit, TyInt, OInt(0))
+    let above = emit_push(mut emit, TyBool, OCompare { op: OpGtEq, lhs: before, rhs: zero })
+    let low_block = emit_finish(mut emit, TBranch { cond: above, then_edge: Edge { target: check_high, args: [] }, else_edge: fallback })
+
+    let length = emit_push(mut emit, TyInt, OBuiltin { name: "len", args: [list], site: plan.site })
+    let below = emit_push(mut emit, TyBool, OCompare { op: OpLt, lhs: before, rhs: length })
+    let high_block = emit_finish(mut emit, TBranch { cond: below, then_edge: Edge { target: read_first, args: [] }, else_edge: fallback })
+
+    let first = emit_push(mut emit, plan.element, OIndex { base: list, index: before, site: plan.site })
+    let read_block = emit_finish(mut emit, TJump(Edge { target: header, args: entry_args.push(first) }))
+    func = emit.func
+    func.blocks = func.blocks + [low_block, high_block, read_block]
+
+    func.blocks[entry.block].term = replace_edge(func.blocks[entry.block].term, entry.at, Edge { target: check_low, args: [] })
+    let exit_args = plan.exported.map(fn(at) { header_params[at] })
+    let header_term = func.blocks[header].term
+    func.blocks[header].term = with_edges(header_term, term_edges(header_term).map(fn(edge) { if edge.target == plan.exit { Edge { target: edge.target, args: exit_args } } else { edge } }))
+    let carried = new_value(mut func, plan.element)
+    func.blocks[header].params = func.blocks[header].params.push(carried)
+    let last = materialize(mut func, plan.written, plan.element)
+    func.blocks[latch.block].term = push_edge_arg(func.blocks[latch.block].term, latch.at, last)
+    let reads = plan.reads
+    for b in range(0, func.blocks.len()) {
+        func.blocks[b].insts = func.blocks[b].insts.filter(fn(inst) { !(inst.results.len() == 1 && reads.contains(inst.results[0])) })
+    }
+    let mut alias: Map[Int, Int] = empty_map()
+    for read in reads {
+        alias = alias.insert(read, carried)
+    }
+    func = substitute_aliases(func, alias)
+    Applied { func: func, versioned: plan.lp.blocks.map(fn(block) { copy.blocks[block] }) }
+}

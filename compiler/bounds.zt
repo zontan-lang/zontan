@@ -1,0 +1,1284 @@
+module bounds
+
+import diag (Span)
+import ast (BinaryOp)
+import types (Ty)
+import ir (Site, Op, Edge, Term, Inst, IrBlock, Func, func_params, term_edges)
+import words (word_valued, carry_valued)
+import parallel (REGION_END)
+
+const INT_MIN: Int = -9223372036854775807 - 1
+const INT_MAX: Int = 9223372036854775807
+const LENGTHS_HI: Int = 281_474_976_710_655
+const PAIR_STRIDE: Int = 4_294_967_296
+const NO_ROOT: Int = -1
+const LANDMARK_ROUNDS: Int = 8
+const LEARNED_PAIRS_LIMIT: Int = 4096
+
+pub struct Bounds {
+    less: Map[Int, Bool],
+}
+
+pub struct Less {
+    smaller: Int,
+    larger: Int,
+}
+
+pub struct Offset {
+    base: Int,
+    offset: Int,
+}
+
+struct Comparison {
+    op: BinaryOp,
+    lhs: Int,
+    rhs: Int,
+}
+
+struct Learned {
+    holds: Bounds,
+    fails: Bounds,
+}
+
+struct Successor {
+    edge: Edge,
+    learned: Bounds,
+}
+
+fn pair_key(smaller: Int, larger: Int) -> Int {
+    smaller * PAIR_STRIDE + larger
+}
+
+fn pair_smaller(key: Int) -> Int {
+    key / PAIR_STRIDE
+}
+
+fn pair_larger(key: Int) -> Int {
+    key % PAIR_STRIDE
+}
+
+pub fn no_bounds() -> Bounds {
+    Bounds { less: empty_map() }
+}
+
+fn bounds_less(smaller: Int, larger: Int) -> Bounds {
+    Bounds { less: no_bounds().less.insert(pair_key(smaller, larger), true) }
+}
+
+fn bounds_union(bounds: Bounds, other: Bounds) -> Bounds {
+    let mut less = bounds.less
+    for entry in other.less {
+        less = less.insert(entry.key, true)
+    }
+    Bounds { less: less }
+}
+
+fn bounds_intersection(bounds: Bounds, other: Bounds) -> Bounds {
+    let mut less: Map[Int, Bool] = empty_map()
+    for entry in bounds.less {
+        if other.less.has_key(entry.key) {
+            less = less.insert(entry.key, true)
+        }
+    }
+    Bounds { less: less }
+}
+
+pub fn bounds_holds(bounds: Bounds, smaller: Int, larger: Int) -> Bool {
+    bounds.less.has_key(pair_key(smaller, larger))
+}
+
+pub fn bounds_ordered(bounds: Bounds, a: Int, b: Int) -> Bool {
+    bounds_holds(bounds, a, b) || bounds_holds(bounds, b, a)
+}
+
+pub fn bounds_with(closed: Bounds, smaller: Int, larger: Int) -> Bounds {
+    let uppers = bounds_upper_limits(closed, larger).push(larger)
+    let mut less = closed.less
+    for lower in bounds_lower_limits(closed, smaller).push(smaller) {
+        for upper in uppers {
+            if lower != upper {
+                less = less.insert(pair_key(lower, upper), true)
+            }
+        }
+    }
+    Bounds { less: less }
+}
+
+pub fn bounds_upper_limits(bounds: Bounds, value: Int) -> List[Int] {
+    let mut found: List[Int] = []
+    for entry in bounds.less {
+        if pair_smaller(entry.key) == value {
+            found = found.push(pair_larger(entry.key))
+        }
+    }
+    found
+}
+
+pub fn bounds_lower_limits(bounds: Bounds, value: Int) -> List[Int] {
+    let mut found: List[Int] = []
+    for entry in bounds.less {
+        if pair_larger(entry.key) == value {
+            found = found.push(pair_smaller(entry.key))
+        }
+    }
+    found
+}
+
+fn int_comparisons(func: Func) -> Map[Int, Comparison] {
+    let mut found: Map[Int, Comparison] = empty_map()
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OCompare { op, lhs, rhs } if func.value_types[lhs] == TyInt => found = found.insert(inst.results[0], Comparison { op: op, lhs: lhs, rhs: rhs }),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+fn int_mins(func: Func) -> Map[Int, List[Int]] {
+    let mut found: Map[Int, List[Int]] = empty_map()
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OBuiltin { name, args, .. } if name == "min" && func.value_types[inst.results[0]] == TyInt => found = found.insert(inst.results[0], args),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+fn below_min_tree(mins: Map[Int, List[Int]], smaller: Int, larger: Int) -> Bounds {
+    mins.get(larger).unwrap_or([]).fold(bounds_less(smaller, larger), fn(found, arg) { bounds_union(found, below_min_tree(mins, smaller, arg)) })
+}
+
+fn learned(mins: Map[Int, List[Int]], comparison: Comparison) -> Learned {
+    let lhs = comparison.lhs
+    let rhs = comparison.rhs
+    match comparison.op {
+        OpLt => Learned { holds: below_min_tree(mins, lhs, rhs), fails: no_bounds() },
+        OpGt => Learned { holds: below_min_tree(mins, rhs, lhs), fails: no_bounds() },
+        OpLtEq => Learned { holds: no_bounds(), fails: below_min_tree(mins, rhs, lhs) },
+        OpGtEq => Learned { holds: no_bounds(), fails: below_min_tree(mins, lhs, rhs) },
+        _ => Learned { holds: no_bounds(), fails: no_bounds() },
+    }
+}
+
+fn successors(term: Term, comparisons: Map[Int, Comparison], mins: Map[Int, List[Int]]) -> List[Successor] {
+    match term {
+        TBranch { cond, then_edge, else_edge } if then_edge.target != else_edge.target => {
+            let found = match comparisons.get(cond) {
+                Some(comparison) => learned(mins, comparison),
+                None => Learned { holds: no_bounds(), fails: no_bounds() },
+            }
+            [Successor { edge: then_edge, learned: found.holds }, Successor { edge: else_edge, learned: found.fails }]
+        }
+        _ => term_edges(term).map(fn(edge) { Successor { edge: edge, learned: no_bounds() } }),
+    }
+}
+
+pub fn int_constants(func: Func) -> Map[Int, Int] {
+    let mut found: Map[Int, Int] = empty_map()
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OInt(n) => found = found.insert(inst.results[0], n),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+pub fn int_offsets(func: Func, constants: Map[Int, Int]) -> Map[Int, Offset] {
+    let mut found: Map[Int, Offset] = empty_map()
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OArith { op, lhs, rhs, .. } => match constants.get(rhs) {
+                    Some(step) => {
+                        if op == OpAdd {
+                            found = found.insert(inst.results[0], Offset { base: lhs, offset: step })
+                        } else if op == OpSub && step != INT_MIN {
+                            found = found.insert(inst.results[0], Offset { base: lhs, offset: -step })
+                        }
+                    }
+                    None => {}
+                },
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+pub fn step_order(op: Op, result: Int, constants: Map[Int, Int]) -> Option[Less] {
+    match op {
+        OArith { op, lhs, rhs, .. } => match constants.get(rhs) {
+            Some(step) => {
+                if (op == OpAdd && step > 0) || (op == OpSub && step < 0) {
+                    Some(Less { smaller: lhs, larger: result })
+                } else if (op == OpAdd && step < 0) || (op == OpSub && step > 0) {
+                    Some(Less { smaller: result, larger: lhs })
+                } else {
+                    None
+                }
+            }
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+fn passed_steps(block: IrBlock, constants: Map[Int, Int]) -> Bounds {
+    let mut passed: Map[Int, Bool] = empty_map()
+    for edge in term_edges(block.term) {
+        for arg in edge.args {
+            passed = passed.insert(arg, true)
+        }
+    }
+    let mut less: Map[Int, Bool] = empty_map()
+    for inst in block.insts {
+        if inst.results.len() == 1 && passed.has_key(inst.results[0]) {
+            match step_order(inst.op, inst.results[0], constants) {
+                Some(order) => less = less.insert(pair_key(order.smaller, order.larger), true),
+                None => {}
+            }
+        }
+    }
+    Bounds { less: less }
+}
+
+fn transitive(start: Bounds) -> Bounds {
+    let mut bounds = start
+    let mut growing = true
+    while growing {
+        let mut uppers: Map[Int, List[Int]] = empty_map()
+        for entry in bounds.less {
+            let smaller = pair_smaller(entry.key)
+            uppers = uppers.insert(smaller, uppers.get(smaller).unwrap_or([]).push(pair_larger(entry.key)))
+        }
+        let mut chained: List[Int] = []
+        for entry in bounds.less {
+            let a = pair_smaller(entry.key)
+            for c in uppers.get(pair_larger(entry.key)).unwrap_or([]) {
+                if a != c && !bounds.less.has_key(pair_key(a, c)) {
+                    chained = chained.push(pair_key(a, c))
+                }
+            }
+        }
+        growing = chained.len() > 0
+        for key in chained {
+            bounds.less = bounds.less.insert(key, true)
+        }
+    }
+    bounds
+}
+
+fn image(value: Int, edge: Edge, params: List[Int]) -> List[Int] {
+    let mut found: List[Int] = []
+    for position in range(0, min(edge.args.len(), params.len())) {
+        if edge.args[position] == value {
+            found = found.push(params[position])
+        }
+    }
+    if !params.contains(value) {
+        found = found.push(value)
+    }
+    found
+}
+
+fn across(bounds: Bounds, edge: Edge, params: List[Int]) -> Bounds {
+    let mut less: Map[Int, Bool] = empty_map()
+    for entry in bounds.less {
+        let larger_images = image(pair_larger(entry.key), edge, params)
+        for a in image(pair_smaller(entry.key), edge, params) {
+            for b in larger_images {
+                if b != a {
+                    less = less.insert(pair_key(a, b), true)
+                }
+            }
+        }
+    }
+    Bounds { less: less }
+}
+
+pub fn strict_bounds(func: Func) -> List[Bounds] {
+    let comparisons = int_comparisons(func)
+    let constants = int_constants(func)
+    let mins = int_mins(func)
+    let mut entry: List[Option[Bounds]] = func.blocks.map(fn(_) { None })
+    entry[0] = Some(no_bounds())
+    let mut changed = true
+    while changed {
+        changed = false
+        for block in range(0, func.blocks.len()) {
+            let known = match entry[block] {
+                Some(found) => bounds_union(found, passed_steps(func.blocks[block], constants)),
+                None => continue,
+            }
+            for successor in successors(func.blocks[block].term, comparisons, mins) {
+                let target = successor.edge.target
+                let out = across(transitive(bounds_union(known, successor.learned)), successor.edge, func.blocks[target].params)
+                let merged = match entry[target] {
+                    Some(old) => bounds_intersection(old, out),
+                    None => out,
+                }
+                if entry[target] != Some(merged) {
+                    entry[target] = Some(merged)
+                    changed = true
+                }
+            }
+        }
+    }
+    entry.map(fn(found) { found.unwrap_or(no_bounds()) })
+}
+
+fn same_length_base(op: Op) -> Option[Int] {
+    match op {
+        OSetIndex { base, .. } => Some(base),
+        OSetItemFields { base, .. } => Some(base),
+        _ => None,
+    }
+}
+
+pub fn length_roots(func: Func) -> List[Int] {
+    let mut roots = range(0, func.value_types.len())
+    for block in func.blocks.drop(1) {
+        for param in block.params {
+            roots[param] = NO_ROOT
+        }
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        for block in func.blocks {
+            for inst in block.insts {
+                match same_length_base(inst.op) {
+                    Some(base) => {
+                        let result = inst.results[0]
+                        if roots[result] != roots[base] {
+                            changed = true
+                        }
+                        roots[result] = roots[base]
+                    }
+                    None => {}
+                }
+            }
+            for edge in term_edges(block.term) {
+                let params = func.blocks[edge.target].params
+                for position in range(0, min(params.len(), edge.args.len())) {
+                    let param = params[position]
+                    let current = roots[param]
+                    let incoming = roots[edge.args[position]]
+                    let merged = if incoming == NO_ROOT {
+                        current
+                    } else if current == NO_ROOT {
+                        incoming
+                    } else if current == incoming {
+                        current
+                    } else {
+                        param
+                    }
+                    if roots[param] != merged {
+                        changed = true
+                    }
+                    roots[param] = merged
+                }
+            }
+        }
+    }
+    range(0, roots.len()).map(fn(value) { if roots[value] == NO_ROOT { value } else { roots[value] } })
+}
+
+pub struct IntRange {
+    lo: Int,
+    hi: Int,
+}
+
+struct Wide {
+    over: Int,
+    value: Int,
+}
+
+struct WideRange {
+    lo: Wide,
+    hi: Wide,
+}
+
+fn wide(value: Int) -> Wide {
+    Wide { over: 0, value: value }
+}
+
+fn above_int() -> Wide {
+    Wide { over: 1, value: 0 }
+}
+
+fn below_int() -> Wide {
+    Wide { over: -1, value: 0 }
+}
+
+fn wide_less(a: Wide, b: Wide) -> Bool {
+    a.over < b.over || (a.over == b.over && a.value < b.value)
+}
+
+fn wide_min(a: Wide, b: Wide) -> Wide {
+    if wide_less(b, a) { b } else { a }
+}
+
+fn wide_max(a: Wide, b: Wide) -> Wide {
+    if wide_less(a, b) { b } else { a }
+}
+
+fn wide_add(x: Int, y: Int) -> Wide {
+    if y > 0 && x > INT_MAX - y {
+        above_int()
+    } else if y < 0 && x < INT_MIN - y {
+        below_int()
+    } else {
+        wide(x + y)
+    }
+}
+
+fn wide_sub(x: Int, y: Int) -> Wide {
+    if y < 0 && x > INT_MAX + y {
+        above_int()
+    } else if y > 0 && x < INT_MIN + y {
+        below_int()
+    } else {
+        wide(x - y)
+    }
+}
+
+fn wide_neg(x: Int) -> Wide {
+    if x == INT_MIN { above_int() } else { wide(-x) }
+}
+
+fn magnitude(x: Int) -> Int {
+    if x < 0 { -x } else { x }
+}
+
+fn overflowed(negative: Bool) -> Wide {
+    if negative { below_int() } else { above_int() }
+}
+
+fn wide_mul(x: Int, y: Int) -> Wide {
+    if x == 0 || y == 0 {
+        return wide(0)
+    }
+    let negative = (x < 0) != (y < 0)
+    if x == INT_MIN || y == INT_MIN {
+        let other = if x == INT_MIN { y } else { x }
+        return if other == 1 { wide(INT_MIN) } else { overflowed(negative) }
+    }
+    let mx = magnitude(x)
+    let my = magnitude(y)
+    if mx <= INT_MAX / my {
+        return wide(x * y)
+    }
+    if negative && INT_MIN % my == 0 && mx == -(INT_MIN / my) {
+        return wide(INT_MIN)
+    }
+    overflowed(negative)
+}
+
+fn wide_div(x: Int, y: Int) -> Wide {
+    if x == INT_MIN && y == -1 { above_int() } else { wide(x / y) }
+}
+
+fn full_range() -> IntRange {
+    IntRange { lo: INT_MIN, hi: INT_MAX }
+}
+
+fn widened(range: IntRange) -> WideRange {
+    WideRange { lo: wide(range.lo), hi: wide(range.hi) }
+}
+
+fn fits(raw: WideRange) -> Bool {
+    raw.lo.over >= 0 && raw.hi.over <= 0
+}
+
+fn resume_range(count: Option[IntRange]) -> IntRange {
+    match count {
+        Some(known) if known.hi >= 0 => IntRange { lo: 0, hi: known.hi },
+        _ => IntRange { lo: 0, hi: INT_MAX },
+    }
+}
+
+fn clamp(raw: WideRange) -> Option[IntRange] {
+    let lo = if raw.lo.over < 0 { wide(INT_MIN) } else { raw.lo }
+    let hi = if raw.hi.over > 0 { wide(INT_MAX) } else { raw.hi }
+    if wide_less(hi, lo) { None } else { Some(IntRange { lo: lo.value, hi: hi.value }) }
+}
+
+fn hull(a: Option[IntRange], b: Option[IntRange]) -> Option[IntRange] {
+    match a {
+        Some(x) => match b {
+            Some(y) => Some(IntRange { lo: min(x.lo, y.lo), hi: max(x.hi, y.hi) }),
+            None => a,
+        },
+        None => b,
+    }
+}
+
+fn landmark_at_or_below(landmarks: List[Int], value: Int) -> Int {
+    let mut found = INT_MIN
+    for landmark in landmarks {
+        if landmark <= value && landmark > found {
+            found = landmark
+        }
+    }
+    found
+}
+
+fn landmark_at_or_above(landmarks: List[Int], value: Int) -> Int {
+    let mut found = INT_MAX
+    for landmark in landmarks {
+        if landmark >= value && landmark < found {
+            found = landmark
+        }
+    }
+    found
+}
+
+fn widen(old: Option[IntRange], incoming: Option[IntRange], landmarks: List[Int]) -> Option[IntRange] {
+    let merged = hull(old, incoming)
+    match old {
+        Some(previous) => match merged {
+            Some(joined) => {
+                let lo = if joined.lo < previous.lo { landmark_at_or_below(landmarks, joined.lo) } else { previous.lo }
+                let hi = if joined.hi > previous.hi { landmark_at_or_above(landmarks, joined.hi) } else { previous.hi }
+                Some(IntRange { lo: lo, hi: hi })
+            }
+            None => merged,
+        },
+        None => merged,
+    }
+}
+
+fn around(value: Int) -> List[Int] {
+    let below = if value > INT_MIN { [value - 1] } else { [] }
+    let above = if value < INT_MAX { [value + 1] } else { [] }
+    below.push(value).concat(above)
+}
+
+fn constant_operands(values: List[Int], constants: Map[Int, Int]) -> List[Int] {
+    let mut found: List[Int] = []
+    for value in values {
+        match constants.get(value) {
+            Some(n) => found = found.push(n),
+            None => {}
+        }
+    }
+    found
+}
+
+fn bounding_constants(op: Op, constants: Map[Int, Int]) -> List[Int] {
+    match op {
+        OArith { op, rhs, .. } if op == OpRem => match constants.get(rhs) {
+            Some(divisor) => if divisor == 0 || divisor == INT_MIN { [] } else { [magnitude(divisor) - 1, 1 - magnitude(divisor)] },
+            None => [],
+        },
+        OCompare { lhs, rhs, .. } => {
+            let mut found: List[Int] = []
+            for value in constant_operands([lhs, rhs], constants) {
+                found = found.concat(around(value))
+            }
+            found
+        }
+        OBuiltin { name, args, .. } if name == "band" => constant_operands(args, constants).filter(fn(mask) { mask >= 0 }),
+        _ => [],
+    }
+}
+
+pub fn widening_landmarks(func: Func) -> List[Int] {
+    let constants = int_constants(func)
+    let mut found: List[Int] = [0]
+    for block in func.blocks {
+        for inst in block.insts {
+            found = found.concat(bounding_constants(inst.op, constants))
+        }
+    }
+    found
+}
+
+fn corners(values: List[Wide]) -> WideRange {
+    let mut lo = values[0]
+    let mut hi = values[0]
+    for value in values.drop(1) {
+        lo = wide_min(lo, value)
+        hi = wide_max(hi, value)
+    }
+    WideRange { lo: lo, hi: hi }
+}
+
+fn without_zero(range: IntRange) -> Option[IntRange] {
+    let lo = if range.lo == 0 { 1 } else { range.lo }
+    let hi = if range.hi == 0 { -1 } else { range.hi }
+    if lo <= hi { Some(IntRange { lo: lo, hi: hi }) } else { None }
+}
+
+fn contains_zero(range: IntRange) -> Bool {
+    range.lo <= 0 && 0 <= range.hi
+}
+
+fn quotient(a: IntRange, divisor: IntRange) -> Option[WideRange] {
+    let b = match without_zero(divisor) {
+        Some(nonzero) => nonzero,
+        None => return None,
+    }
+    if contains_zero(b) {
+        if a.lo == INT_MIN {
+            return Some(WideRange { lo: wide(INT_MIN), hi: above_int() })
+        }
+        let largest = max(magnitude(a.lo), magnitude(a.hi))
+        return Some(WideRange { lo: wide(-largest), hi: wide(largest) })
+    }
+    Some(corners([wide_div(a.lo, b.lo), wide_div(a.lo, b.hi), wide_div(a.hi, b.lo), wide_div(a.hi, b.hi)]))
+}
+
+fn remainder(a: IntRange, divisor: IntRange) -> Option[WideRange] {
+    let b = match without_zero(divisor) {
+        Some(nonzero) => nonzero,
+        None => return None,
+    }
+    let below_divisor = if b.lo == INT_MIN || b.hi == INT_MIN { INT_MAX } else { max(magnitude(b.lo), magnitude(b.hi)) - 1 }
+    Some(WideRange { lo: wide(max(min(a.lo, 0), -below_divisor)), hi: wide(min(max(a.hi, 0), below_divisor)) })
+}
+
+fn raw_arith(op: BinaryOp, a: IntRange, b: IntRange) -> Option[WideRange] {
+    match op {
+        OpAdd => Some(WideRange { lo: wide_add(a.lo, b.lo), hi: wide_add(a.hi, b.hi) }),
+        OpSub => Some(WideRange { lo: wide_sub(a.lo, b.hi), hi: wide_sub(a.hi, b.lo) }),
+        OpMul => Some(corners([wide_mul(a.lo, b.lo), wide_mul(a.lo, b.hi), wide_mul(a.hi, b.lo), wide_mul(a.hi, b.hi)])),
+        OpDiv => quotient(a, b),
+        OpRem => remainder(a, b),
+        _ => Some(widened(full_range())),
+    }
+}
+
+fn needs_no_check(op: BinaryOp, raw: WideRange, divisor: IntRange) -> Bool {
+    match op {
+        OpAdd => fits(raw),
+        OpSub => fits(raw),
+        OpMul => fits(raw),
+        OpDiv => fits(raw) && !contains_zero(divisor),
+        OpRem => !contains_zero(divisor),
+        _ => false,
+    }
+}
+
+pub struct IntRanges {
+    ranges: List[Option[IntRange]],
+    unchecked: List[Bool],
+}
+
+pub fn ranges_non_negative(ranges: IntRanges, value: Int) -> Bool {
+    ranges_at_least(ranges, value, 0)
+}
+
+pub fn ranges_at_least(ranges: IntRanges, value: Int, lo: Int) -> Bool {
+    ranges_within(ranges, value, lo, INT_MAX)
+}
+
+pub fn ranges_within(ranges: IntRanges, value: Int, lo: Int, hi: Int) -> Bool {
+    match ranges.ranges[value] {
+        Some(range) => range.lo >= lo && range.hi <= hi,
+        None => false,
+    }
+}
+
+const BYTE_HI: Int = 255
+const HALF_WORD_HI: Int = 65_535
+const WORD_HI: Int = 4_294_967_295
+
+fn byte_read_range(name: Str, args: List[Int]) -> Option[IntRange] {
+    if ["bytes_at", "byte_at", "checked_byte_at"].contains(name) {
+        return Some(IntRange { lo: 0, hi: BYTE_HI })
+    }
+    if args.len() != 2 {
+        return None
+    }
+    if name == "le16" || name == "be16" {
+        return Some(IntRange { lo: 0, hi: HALF_WORD_HI })
+    }
+    if name == "le32" || name == "be32" {
+        return Some(IntRange { lo: 0, hi: WORD_HI })
+    }
+    None
+}
+
+fn non_negative_hi(analysis: RangeAnalysis, value: Int, block: Int) -> Int {
+    match range_at(analysis, value, block) {
+        Some(found) => if found.lo >= 0 { found.hi } else { -1 },
+        None => -1,
+    }
+}
+
+fn covering_mask(hi: Int) -> Int {
+    let mut mask = 0
+    while mask < hi {
+        mask = mask * 2 + 1
+    }
+    mask
+}
+
+fn builtin_range(analysis: RangeAnalysis, name: Str, args: List[Int], block: Int) -> IntRange {
+    match byte_read_range(name, args) {
+        Some(found) => return found,
+        None => {}
+    }
+    if word_valued(name) {
+        return IntRange { lo: 0, hi: 4_294_967_295 }
+    }
+    if carry_valued(name) {
+        return IntRange { lo: 0, hi: 1 }
+    }
+    if args.len() != 2 {
+        return full_range()
+    }
+    if name == "min" || name == "max" {
+        return extreme_range(analysis, name == "min", args, block)
+    }
+    let a = non_negative_hi(analysis, args[0], block)
+    let b = non_negative_hi(analysis, args[1], block)
+    if name == "band" && (a >= 0 || b >= 0) {
+        return IntRange { lo: 0, hi: if a < 0 { b } else if b < 0 { a } else { min(a, b) } }
+    }
+    if (name == "bor" || name == "bxor") && a >= 0 && b >= 0 {
+        return IntRange { lo: 0, hi: covering_mask(max(a, b)) }
+    }
+    if name == "wrapping_add" && a >= 0 && b >= 0 && a <= INT_MAX - b {
+        return IntRange { lo: 0, hi: a + b }
+    }
+    if name == "wrapping_mul" && a >= 0 && b >= 0 && (b == 0 || a <= INT_MAX / b) {
+        return IntRange { lo: 0, hi: a * b }
+    }
+    if name == "shl" && a >= 0 {
+        match range_at(analysis, args[1], block) {
+            Some(amount) => if amount.lo == amount.hi && amount.lo >= 0 && amount.lo <= 62 && a <= shr(INT_MAX, amount.lo) {
+                return IntRange { lo: 0, hi: shl(a, amount.lo) }
+            },
+            None => {}
+        }
+    }
+    if name == "shr" {
+        match range_at(analysis, args[1], block) {
+            Some(amount) => if amount.lo == amount.hi && amount.lo >= 0 && amount.lo <= 63 {
+                match range_at(analysis, args[0], block) {
+                    Some(shifted) => return IntRange { lo: shr(shifted.lo, amount.lo), hi: shr(shifted.hi, amount.lo) },
+                    None => {}
+                }
+            },
+            None => {}
+        }
+    }
+    if name == "ushr" {
+        match range_at(analysis, args[1], block) {
+            Some(amount) => if amount.lo == amount.hi && amount.lo >= 1 && amount.lo <= 63 {
+                return IntRange { lo: 0, hi: if a >= 0 { shr(a, amount.lo) } else { shr(INT_MAX, amount.lo - 1) } }
+            },
+            None => {}
+        }
+    }
+    full_range()
+}
+
+fn extreme_range(analysis: RangeAnalysis, smaller: Bool, args: List[Int], block: Int) -> IntRange {
+    if analysis.func.value_types[args[0]] != TyInt {
+        return full_range()
+    }
+    let a = match range_at(analysis, args[0], block) {
+        Some(found) => found,
+        None => return full_range(),
+    }
+    let b = match range_at(analysis, args[1], block) {
+        Some(found) => found,
+        None => return full_range(),
+    }
+    if smaller { IntRange { lo: min(a.lo, b.lo), hi: min(a.hi, b.hi) } } else { IntRange { lo: max(a.lo, b.lo), hi: max(a.hi, b.hi) } }
+}
+
+pub fn ranges_unchecked(ranges: IntRanges, result: Int) -> Bool {
+    ranges.unchecked[result]
+}
+
+struct RangeAnalysis {
+    func: Func,
+    bounds: List[Bounds],
+    ranges: List[Option[IntRange]],
+    unchecked: List[Bool],
+    landmarks: List[Int],
+}
+
+struct Evaluated {
+    range: Option[IntRange],
+    unchecked: Bool,
+}
+
+fn range_at(analysis: RangeAnalysis, value: Int, block: Int) -> Option[IntRange] {
+    let start = match analysis.ranges[value] {
+        Some(found) => found,
+        None => return None,
+    }
+    let mut lo = start.lo
+    let mut hi = start.hi
+    for limit in bounds_upper_limits(analysis.bounds[block], value) {
+        match analysis.ranges[limit] {
+            Some(limit_range) => {
+                if limit_range.hi == INT_MIN {
+                    return None
+                }
+                hi = min(hi, limit_range.hi - 1)
+            }
+            None => {}
+        }
+    }
+    for limit in bounds_lower_limits(analysis.bounds[block], value) {
+        match analysis.ranges[limit] {
+            Some(limit_range) => {
+                if limit_range.lo == INT_MAX {
+                    return None
+                }
+                lo = max(lo, limit_range.lo + 1)
+            }
+            None => {}
+        }
+    }
+    if lo <= hi { Some(IntRange { lo: lo, hi: hi }) } else { None }
+}
+
+fn evaluated(range: Option[IntRange], unchecked: Bool) -> Evaluated {
+    Evaluated { range: range, unchecked: unchecked }
+}
+
+fn evaluate(analysis: RangeAnalysis, op: Op, block: Int) -> Evaluated {
+    match op {
+        OInt(n) => evaluated(Some(IntRange { lo: n, hi: n }), false),
+        OBuiltin { name, .. } if name == "len" || name == "byte_len" || name == REGION_END => evaluated(Some(IntRange { lo: 0, hi: LENGTHS_HI }), false),
+        OParallel { args, .. } => evaluated(Some(resume_range(range_at(analysis, args[0], block))), false),
+        OArith { op, lhs, rhs, .. } => match range_at(analysis, lhs, block) {
+            Some(a) => match range_at(analysis, rhs, block) {
+                Some(b) => match raw_arith(op, a, b) {
+                    Some(raw) => evaluated(clamp(raw), needs_no_check(op, raw, b)),
+                    None => evaluated(None, false),
+                },
+                None => evaluated(None, false),
+            },
+            None => evaluated(None, false),
+        },
+        ONeg { value, .. } => match range_at(analysis, value, block) {
+            Some(range) => {
+                let negated = WideRange { lo: wide_neg(range.hi), hi: wide_neg(range.lo) }
+                evaluated(clamp(negated), fits(negated))
+            }
+            None => evaluated(None, false),
+        },
+        OSelect { then_value, else_value, .. } => evaluated(hull(range_at(analysis, then_value, block), range_at(analysis, else_value, block)), false),
+        OBuiltin { name, args, .. } => evaluated(Some(builtin_range(analysis, name, args, block)), false),
+        _ => evaluated(Some(full_range()), false),
+    }
+}
+
+fn incoming(analysis: RangeAnalysis, target: Int, index: Int) -> Option[IntRange] {
+    let mut merged: Option[IntRange] = None
+    for source in range(0, analysis.func.blocks.len()) {
+        for edge in term_edges(analysis.func.blocks[source].term) {
+            if edge.target == target {
+                merged = hull(merged, range_at(analysis, edge.args[index], source))
+            }
+        }
+    }
+    merged
+}
+
+fn analysis_pass(analysis: mut RangeAnalysis) -> Bool {
+    let mut changed = false
+    for block in range(0, analysis.func.blocks.len()) {
+        let params = analysis.func.blocks[block].params
+        for index in range(0, params.len()) {
+            let param = params[index]
+            if block == 0 || analysis.func.value_types[param] != TyInt {
+                continue
+            }
+            let widened_range = widen(analysis.ranges[param], incoming(analysis, block, index), analysis.landmarks)
+            if widened_range != analysis.ranges[param] {
+                changed = true
+            }
+            analysis.ranges[param] = widened_range
+        }
+        for inst in analysis.func.blocks[block].insts {
+            if inst.results.len() != 1 {
+                continue
+            }
+            let result = inst.results[0]
+            if analysis.func.value_types[result] != TyInt {
+                continue
+            }
+            let found = evaluate(analysis, inst.op, block)
+            if found.range != analysis.ranges[result] {
+                changed = true
+            }
+            analysis.ranges[result] = found.range
+            analysis.unchecked[result] = found.unchecked
+        }
+    }
+    changed
+}
+
+pub fn int_ranges(func: Func, bounds: List[Bounds]) -> IntRanges {
+    let values = func.value_types.len()
+    let mut analysis = RangeAnalysis { func: func, bounds: bounds, ranges: range(0, values).map(fn(_) { None }), unchecked: range(0, values).map(fn(_) { false }), landmarks: widening_landmarks(func) }
+    for param in func_params(func) {
+        analysis.ranges[param] = Some(full_range())
+    }
+    for block in func.blocks {
+        for inst in block.insts {
+            if inst.results.len() > 1 {
+                for result in inst.results {
+                    analysis.ranges[result] = Some(full_range())
+                }
+            }
+        }
+    }
+    let mut passes = 0
+    while analysis_pass(mut analysis) {
+        passes += 1
+        if passes == LANDMARK_ROUNDS {
+            analysis.landmarks = []
+        }
+    }
+    IntRanges { ranges: analysis.ranges, unchecked: analysis.unchecked }
+}
+
+fn is_list(ty: Ty) -> Bool {
+    match ty {
+        TyList(_) => true,
+        _ => false,
+    }
+}
+
+fn measured_lengths(func: Func) -> Map[Int, List[Int]] {
+    let mut found: Map[Int, List[Int]] = empty_map()
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OBuiltin { name, args, .. } if name == "len" && is_list(func.value_types[args[0]]) => found = with_length(found, inst.results[0], args[0]),
+                OBuiltin { name, args, .. } if name == "byte_len" => found = with_length(found, inst.results[0], args[0]),
+                OBuiltin { name, args, .. } if name == "new_list" || name == "unfilled_list" => found = with_length(found, args[0], inst.results[0]),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+fn with_length(found: Map[Int, List[Int]], length: Int, list: Int) -> Map[Int, List[Int]] {
+    found.insert(length, found.get(length).unwrap_or([]).push(list))
+}
+
+pub enum IndexCheck {
+    CheckProven,
+    CheckSingle,
+    CheckOrdered { later: Int, site: Site },
+}
+
+struct LaterIndex {
+    later: Int,
+    site: Site,
+}
+
+pub struct IndexChecks {
+    func: Func,
+    ranges: IntRanges,
+    facts: Bounds,
+    entry: List[Bounds],
+    roots: List[Int],
+    lengths: Map[Int, List[Int]],
+    constants: Map[Int, Int],
+    offsets: Map[Int, Offset],
+    known_lengths: Map[Int, Int],
+    checked: Map[Int, Bool],
+}
+
+pub fn new_index_checks(func: Func, known_lengths: Map[Int, Int]) -> IndexChecks {
+    let entry = strict_bounds(func)
+    let constants = int_constants(func)
+    IndexChecks {
+        func: func,
+        ranges: int_ranges(func, entry),
+        facts: no_bounds(),
+        entry: entry,
+        roots: length_roots(func),
+        lengths: measured_lengths(func),
+        constants: constants,
+        offsets: int_offsets(func, constants),
+        known_lengths: with_constant_lists(func, known_lengths),
+        checked: empty_map(),
+    }
+}
+
+fn with_constant_lists(func: Func, known_lengths: Map[Int, Int]) -> Map[Int, Int] {
+    let mut lengths = known_lengths
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OConstList { words, .. } => lengths = lengths.insert(inst.results[0], words.len()),
+                _ => {}
+            }
+        }
+    }
+    lengths
+}
+
+pub fn index_checks_enter(checks: mut IndexChecks, block: Int) -> Unit {
+    checks.facts = checks.entry[block]
+    checks.checked = empty_map()
+}
+
+pub fn index_checks_learn(checks: mut IndexChecks, inst: Inst) -> Unit {
+    if inst.results.len() != 1 {
+        return
+    }
+    if checks.facts.less.len() >= LEARNED_PAIRS_LIMIT {
+        return
+    }
+    match step_order(inst.op, inst.results[0], checks.constants) {
+        Some(order) => checks.facts = bounds_with(checks.facts, order.smaller, order.larger),
+        None => {}
+    }
+}
+
+pub fn index_checks_check(checks: mut IndexChecks, base: Int, index: Int, rest: List[Inst]) -> IndexCheck {
+    let root = checks.roots[base]
+    let first_check = !checks.checked.has_key(pair_key(root, index))
+    checks.checked = checks.checked.insert(pair_key(root, index), true)
+    if !first_check || proven_in_bounds(checks, base, index) || implied(checks, root, index) {
+        return CheckProven
+    }
+    match later_index(checks, root, index, rest) {
+        Some(found) => {
+            checks.checked = checks.checked.insert(pair_key(root, found.later), true)
+            CheckOrdered { later: found.later, site: found.site }
+        }
+        None => CheckSingle,
+    }
+}
+
+fn cannot_abort(checks: IndexChecks, inst: Inst) -> Bool {
+    match inst.op {
+        OInt(_) => true,
+        OFloat(_) => true,
+        OBool(_) => true,
+        OUnit => true,
+        OField { .. } => true,
+        OTag(_) => true,
+        ONot(_) => true,
+        OArith { lhs, .. } => checks.func.value_types[lhs] == TyFloat || ranges_unchecked(checks.ranges, inst.results[0]),
+        ONeg { value, .. } => checks.func.value_types[value] == TyFloat || ranges_unchecked(checks.ranges, inst.results[0]),
+        OCompare { .. } => true,
+        _ => false,
+    }
+}
+
+fn offset_of(checks: IndexChecks, value: Int) -> Offset {
+    checks.offsets.get(value).unwrap_or(Offset { base: value, offset: 0 })
+}
+
+fn slack_fits(extra: Int, shift: Int) -> Bool {
+    if shift > 0 && extra > INT_MAX - shift {
+        return false
+    }
+    if shift < 0 && extra < INT_MIN - shift {
+        return false
+    }
+    extra + shift <= 0
+}
+
+fn below_length(checks: IndexChecks, length: Int, limit: Int, shift: Int) -> Bool {
+    let bound = offset_of(checks, limit)
+    if !slack_fits(bound.offset, shift) {
+        return false
+    }
+    match checks.lengths.get(bound.base) {
+        Some(lists) => lists.any(fn(list) { checks.roots[list] == length }),
+        None => false,
+    }
+}
+
+fn proven_in_bounds(checks: IndexChecks, base: Int, index: Int) -> Bool {
+    match checks.constants.get(index) {
+        Some(at) => match checks.known_lengths.get(base) {
+            Some(known) => return at >= 0 && at < known,
+            None => {}
+        },
+        None => {}
+    }
+    match checks.known_lengths.get(base) {
+        Some(known) if ranges_within(checks.ranges, index, 0, known - 1) => return true,
+        Some(known) if ranges_non_negative(checks.ranges, index) && bounds_upper_limits(checks.facts, index).any(fn(limit) { checks.constants.get(limit).unwrap_or(known + 1) <= known }) => return true,
+        _ => {}
+    }
+    let length = checks.roots[base]
+    let shifted = offset_of(checks, index)
+    ranges_non_negative(checks.ranges, index) &&
+        (bounds_upper_limits(checks.facts, index).any(fn(limit) { below_length(checks, length, limit, 0) }) ||
+            bounds_upper_limits(checks.facts, shifted.base).any(fn(limit) { below_length(checks, length, limit, shifted.offset) }))
+}
+
+fn implied(checks: IndexChecks, root: Int, index: Int) -> Bool {
+    if !ranges_non_negative(checks.ranges, index) {
+        return false
+    }
+    for entry in checks.checked {
+        if pair_smaller(entry.key) == root && bounds_holds(checks.facts, index, pair_larger(entry.key)) {
+            return true
+        }
+    }
+    false
+}
+
+fn later_index(checks: IndexChecks, root: Int, index: Int, rest: List[Inst]) -> Option[LaterIndex] {
+    if !ranges_non_negative(checks.ranges, index) {
+        return None
+    }
+    for inst in rest {
+        match inst.op {
+            OIndex { base, index: later, site } if checks.roots[base] == root && bounds_holds(checks.facts, index, later) => return Some(LaterIndex { later: later, site: site }),
+            OSetIndex { base, index: later, site, .. } if checks.roots[base] == root && bounds_holds(checks.facts, index, later) => return Some(LaterIndex { later: later, site: site }),
+            OSetItemFields { base, index: later, site, .. } if checks.roots[base] == root && bounds_holds(checks.facts, index, later) => return Some(LaterIndex { later: later, site: site }),
+            _ => if !cannot_abort(checks, inst) {
+                return None
+            },
+        }
+    }
+    None
+}
+
+fn test_site() -> Site {
+    Site { module_index: 0, at: Span { start: 0, end: 0 }, inlined_at: [] }
+}
+
+fn counted_loop() -> Func {
+    let site = test_site()
+    let entry = IrBlock { params: [0], insts: [Inst { results: [1], op: OInt(0) }, Inst { results: [2], op: OBuiltin { name: "len", args: [0], site: site } }], term: TJump(Edge { target: 1, args: [1] }) }
+    let header = IrBlock { params: [3], insts: [Inst { results: [4], op: OCompare { op: OpLt, lhs: 3, rhs: 2 } }], term: TBranch { cond: 4, then_edge: Edge { target: 2, args: [] }, else_edge: Edge { target: 3, args: [] } } }
+    let body_insts = [Inst { results: [5], op: OIndex { base: 0, index: 3, site: site } }, Inst { results: [6], op: OInt(1) }, Inst { results: [7], op: OArith { op: OpAdd, lhs: 3, rhs: 6, site: site } }]
+    let body = IrBlock { params: [], insts: body_insts, term: TJump(Edge { target: 1, args: [7] }) }
+    let exit = IrBlock { params: [], insts: [], term: TReturn([0]) }
+    Func { name: "walk", module_index: 0, results: [TyList(TyInt)], value_types: [TyList(TyInt), TyInt, TyInt, TyInt, TyBool, TyInt, TyInt, TyInt], blocks: [entry, header, body, exit], transparent: false, borrowed_params: [], effects: 0 }
+}
+
+test "wide arithmetic saturates like i128 then clamps" {
+    assert wide_mul(-4_611_686_018_427_387_904, 2) == wide(INT_MIN)
+    assert wide_mul(INT_MIN, -1) == above_int()
+    assert wide_mul(3_037_000_500, 3_037_000_500) == above_int()
+    assert wide_add(INT_MAX, 1) == above_int()
+    assert wide_sub(INT_MIN, 1) == below_int()
+    assert wide_div(INT_MIN, -1) == above_int()
+    assert clamp(WideRange { lo: above_int(), hi: above_int() }) == None
+    assert clamp(WideRange { lo: below_int(), hi: wide(3) }) == Some(IntRange { lo: INT_MIN, hi: 3 })
+    assert !fits(WideRange { lo: wide(0), hi: above_int() })
+    assert remainder(IntRange { lo: -5, hi: 9 }, IntRange { lo: 0, hi: 4 }) == Some(WideRange { lo: wide(-3), hi: wide(3) })
+    assert quotient(IntRange { lo: 1, hi: 1 }, IntRange { lo: 0, hi: 0 }) == None
+}
+
+test "loop index below its length needs no check" {
+    let func = counted_loop()
+    let entry = strict_bounds(func)
+    assert bounds_holds(entry[2], 3, 2)
+    assert !bounds_holds(entry[3], 3, 2)
+    let ranges = int_ranges(func, entry)
+    assert ranges_non_negative(ranges, 3)
+    assert ranges_unchecked(ranges, 7)
+    assert length_roots(func)[0] == 0
+    assert step_order(OArith { op: OpAdd, lhs: 3, rhs: 6, site: test_site() }, 7, int_constants(func)) == Some(Less { smaller: 3, larger: 7 })
+    let mut checks = new_index_checks(func, empty_map())
+    index_checks_enter(mut checks, 2)
+    assert index_checks_check(mut checks, 0, 3, []) == CheckProven
+    index_checks_enter(mut checks, 0)
+    assert index_checks_check(mut checks, 0, 1, []) == CheckSingle
+    assert index_checks_check(mut checks, 0, 1, []) == CheckProven
+    let mut known = new_index_checks(func, empty_map().insert(0, 3))
+    index_checks_enter(mut known, 0)
+    assert index_checks_check(mut known, 0, 1, []) == CheckProven
+}
+
+fn loop_below(limit_op: Op) -> Func {
+    loop_from([Inst { results: [2], op: OInt(1) }], limit_op)
+}
+
+fn loop_from(start_insts: List[Inst], limit_op: Op) -> Func {
+    let site = test_site()
+    let entry_insts = start_insts + [Inst { results: [3], op: OBuiltin { name: "len", args: [0], site: site } }, Inst { results: [4], op: limit_op }]
+    let entry = IrBlock { params: [0, 1], insts: entry_insts, term: TJump(Edge { target: 1, args: [2] }) }
+    let header = IrBlock { params: [5], insts: [Inst { results: [6], op: OCompare { op: OpLt, lhs: 5, rhs: 4 } }], term: TBranch { cond: 6, then_edge: Edge { target: 2, args: [] }, else_edge: Edge { target: 3, args: [] } } }
+    let body_insts = [
+        Inst { results: [7], op: OIndex { base: 0, index: 5, site: site } },
+        Inst { results: [8], op: OInt(-1) },
+        Inst { results: [9], op: OArith { op: OpAdd, lhs: 5, rhs: 8, site: site } },
+        Inst { results: [10], op: OIndex { base: 0, index: 9, site: site } },
+        Inst { results: [11], op: OInt(1) },
+        Inst { results: [12], op: OArith { op: OpAdd, lhs: 5, rhs: 11, site: site } },
+    ]
+    let body = IrBlock { params: [], insts: body_insts, term: TJump(Edge { target: 1, args: [12] }) }
+    let exit = IrBlock { params: [], insts: [], term: TReturn([0]) }
+    let value_types = [TyList(TyInt), TyInt, TyInt, TyInt, TyInt, TyInt, TyBool, TyInt, TyInt, TyInt, TyInt, TyInt, TyInt, TyInt]
+    Func { name: "walk_below", module_index: 0, results: [TyList(TyInt)], value_types: value_types, blocks: [entry, header, body, exit], transparent: false, borrowed_params: [], effects: 0 }
+}
+
+fn body_check(func: Func, index: Int) -> IndexCheck {
+    let mut checks = new_index_checks(func, empty_map())
+    index_checks_enter(mut checks, 2)
+    index_checks_check(mut checks, 0, index, [])
+}
+
+test "an index below a min of the length needs no check" {
+    let site = test_site()
+    let through_min = loop_below(OBuiltin { name: "min", args: [1, 3], site: site })
+    assert bounds_holds(strict_bounds(through_min)[2], 5, 3)
+    assert body_check(through_min, 5) == CheckProven
+    assert body_check(through_min, 9) == CheckProven
+    let unrelated = loop_below(OBuiltin { name: "max", args: [1, 3], site: site })
+    assert body_check(unrelated, 5) != CheckProven
+    assert body_check(unrelated, 9) != CheckProven
+}
+
+test "a walk clamped to max(start, 0) and min(end, len) needs no check" {
+    let site = test_site()
+    let clamped_start = [Inst { results: [13], op: OInt(0) }, Inst { results: [2], op: OBuiltin { name: "max", args: [1, 13], site: site } }]
+    let clamped = loop_from(clamped_start, OBuiltin { name: "min", args: [1, 3], site: site })
+    assert body_check(clamped, 5) == CheckProven
+    assert body_check(clamped, 9) != CheckProven
+    let unclamped_start = [Inst { results: [13], op: OInt(0) }, Inst { results: [2], op: OBuiltin { name: "min", args: [1, 13], site: site } }]
+    let unclamped = loop_from(unclamped_start, OBuiltin { name: "min", args: [1, 3], site: site })
+    assert body_check(unclamped, 5) != CheckProven
+}
+
+fn lcg_loop(addend: Int) -> Func {
+    let site = test_site()
+    let entry = IrBlock { params: [0, 9], insts: [Inst { results: [1], op: OInt(7) }], term: TJump(Edge { target: 1, args: [1] }) }
+    let step = [Inst { results: [3], op: OInt(5) }, Inst { results: [4], op: OArith { op: OpMul, lhs: 2, rhs: 3, site: site } }, Inst { results: [5], op: OInt(3) }, Inst { results: [6], op: OArith { op: OpAdd, lhs: 4, rhs: addend, site: site } }, Inst { results: [7], op: OInt(8) }, Inst { results: [8], op: OArith { op: OpRem, lhs: 6, rhs: 7, site: site } }]
+    let header = IrBlock { params: [2], insts: step, term: TBranch { cond: 0, then_edge: Edge { target: 1, args: [8] }, else_edge: Edge { target: 2, args: [] } } }
+    let exit = IrBlock { params: [], insts: [], term: TReturn([2]) }
+    Func { name: "lcg", module_index: 0, results: [TyInt], value_types: [TyBool].concat(range(1, 10).map(fn(_) { TyInt })), blocks: [entry, header, exit], transparent: false, borrowed_params: [], effects: 0 }
+}
+
+test "a loop state reduced by a constant remainder widens to its landmark" {
+    let func = lcg_loop(5)
+    let ranges = int_ranges(func, strict_bounds(func))
+    assert ranges.ranges[2] == Some(IntRange { lo: 0, hi: 7 })
+    assert ranges_unchecked(ranges, 4)
+    assert ranges_unchecked(ranges, 6)
+    assert widening_landmarks(func).contains(7)
+}
+
+test "an unbounded addend keeps the loop add checked" {
+    let func = lcg_loop(9)
+    let ranges = int_ranges(func, strict_bounds(func))
+    assert ranges.ranges[2] == Some(IntRange { lo: -7, hi: 7 })
+    assert ranges_unchecked(ranges, 4)
+    assert !ranges_unchecked(ranges, 6)
+}

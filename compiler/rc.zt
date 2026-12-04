@@ -1,0 +1,1258 @@
+module rc
+
+import types (Ty, AdtDef)
+import ir (Op, Target, Edge, Term, Inst, IrBlock, Func, IrProgram, is_entry_point, func_params, term_edges, with_edges, term_uses, op_operands, inline_item_words, map_operands, map_term_uses)
+import bytes (BYTES_SET)
+import inline_items (rewrite_inline_stores, split_inline_items, copy_dup_items, check_views)
+import unroll (predecessors)
+import dominance (Dominators, dominators_of, strict_dominators)
+
+pub const REGION_GATHER: Str = "region_gather"
+pub const REGION_ADOPT: Str = "region_adopt"
+pub const REGION_FILLED: Str = "region_filled"
+pub const UNIT_MOVE: Str = "unit_move"
+
+enum Mode {
+    Consume,
+    Borrow,
+}
+
+struct ModeUse {
+    value: Int,
+    mode: Mode,
+}
+
+struct UseCounts {
+    consumed: Int,
+    borrowed: Int,
+}
+
+struct Borrowing {
+    borrowed: List[Bool],
+    dirty: List[Bool],
+}
+
+struct FuncModes {
+    modes: List[List[List[ModeUse]]],
+    heap: List[Bool],
+    inline_list: List[Bool],
+}
+
+struct Liveness {
+    live_in: List[Map[Int, Bool]],
+    live_out: List[Map[Int, Bool]],
+}
+
+pub const SHARED_SET_ROOT: Str = "shared_set_root"
+pub const SHARED_DISCARD: Str = "shared_discard"
+pub const SHARED_WAIT_KEEP: Str = "shared_wait_keep"
+pub const SHARED_WAIT_REPLY: Str = "shared_wait_reply"
+
+pub fn is_heap(ty: Ty) -> Bool {
+    match ty {
+        TyStr => true,
+        TyList(_) => true,
+        TyMap(_, _) => true,
+        TyFn(_, _) => true,
+        TyTuple(_) => true,
+        TyAdt(_, _) => true,
+        TyParam(_) => true,
+        _ => false,
+    }
+}
+
+pub fn insert_rc(program: mut IrProgram) -> Unit {
+    rewrite_inline_stores(mut program)
+    borrow_comparator_args(mut program)
+    let view_safe = split_inline_items(mut program, closure_targets(program))
+    let borrows = call_borrows(program)
+    let adts = program.adts
+    let funcs = program.funcs
+    program.funcs = range(0, funcs.len()).map(fn(f) { insert_in_func(funcs[f], borrows, adts, view_safe[f]) })
+    copy_dup_items(mut program)
+    check_views(program, view_safe)
+}
+
+fn inline_lists(func: Func, adts: List[AdtDef]) -> List[Bool] {
+    func.value_types.map(fn(ty) { inline_item_words(adts, ty) > 0 })
+}
+
+fn call_borrows(program: IrProgram) -> List[List[Int]] {
+    program.funcs.map(fn(func) {
+        let params = func_params(func)
+        range(0, params.len()).filter(fn(position) { func.borrowed_params.contains(params[position]) })
+    })
+}
+
+fn closure_targets(program: IrProgram) -> List[Int] {
+    let mut found: List[Int] = []
+    for func in program.funcs {
+        for block in func.blocks {
+            for inst in block.insts {
+                match inst.op {
+                    OClosure { target: TargetFunc(target), .. } => found = found.push(target),
+                    _ => {}
+                }
+            }
+        }
+    }
+    found
+}
+
+fn parallel_units(program: IrProgram) -> List[Int] {
+    let mut found: List[Int] = []
+    for func in program.funcs {
+        for block in func.blocks {
+            for inst in block.insts {
+                match inst.op {
+                    OParallel { unit, .. } => found = found.push(unit),
+                    _ => {}
+                }
+            }
+        }
+    }
+    found
+}
+
+pub fn infer_borrowed_params(program: mut IrProgram) -> Unit {
+    let targets = closure_targets(program)
+    let units = parallel_units(program)
+    let eligible = range(0, program.funcs.len()).filter(fn(f) { !is_entry_point(program, f) && !targets.contains(f) })
+    for f in eligible {
+        let func = program.funcs[f]
+        program.funcs[f].borrowed_params = func_params(func).filter(fn(param) { is_heap(func.value_types[param]) })
+    }
+    let callees = program.funcs.map(direct_callees)
+    let mut narrowed = program.funcs.map(fn(_) { true })
+    let mut changed = true
+    while changed {
+        changed = false
+        let borrows = call_borrows(program)
+        let narrowed_before = narrowed
+        narrowed = program.funcs.map(fn(_) { false })
+        for f in eligible {
+            let func = program.funcs[f]
+            let inputs_changed = narrowed_before[f] || callees[f].any(fn(callee) { callee < narrowed_before.len() && narrowed_before[callee] })
+            if func.borrowed_params.len() == 0 || !inputs_changed {
+                continue
+            }
+            let found = func_modes(func, borrows, program.adts)
+            let borrowing = borrowed_values(func, found.modes, found.heap, found.inline_list)
+            let kept = func.borrowed_params.filter(fn(param) { borrowing.borrowed[param] && (units.contains(f) || !borrowing.dirty[param]) })
+            if kept.len() != func.borrowed_params.len() {
+                program.funcs[f].borrowed_params = kept
+                narrowed[f] = true
+                changed = true
+            }
+        }
+    }
+}
+
+fn direct_callees(func: Func) -> List[Int] {
+    let mut found: List[Int] = []
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OCall { func: callee, .. } => found = found.push(callee),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+fn is_comparator_use(op: Op, value: Int) -> Bool {
+    match op {
+        OBuiltin { name, args, .. } => name == "sort_by" && args[0] != value && args[1] == value,
+        _ => false,
+    }
+}
+
+fn borrow_comparator_args(program: mut IrProgram) -> Unit {
+    let mut captures_of: Map[Int, Int] = empty_map()
+    let mut excluded: Map[Int, Bool] = empty_map()
+    for func in program.funcs {
+        let mut closures: Map[Int, Int] = empty_map()
+        for block in func.blocks {
+            for inst in block.insts {
+                match inst.op {
+                    OClosure { target: TargetFunc(target), captures } => {
+                        closures = closures.insert(inst.results[0], target)
+                        if !captures_of.has_key(target) {
+                            captures_of = captures_of.insert(target, captures.len())
+                        }
+                        if captures_of[target] != captures.len() {
+                            excluded = excluded.insert(target, true)
+                        }
+                    }
+                    OCall { func, .. } => excluded = excluded.insert(func, true),
+                    _ => {}
+                }
+            }
+        }
+        for block in func.blocks {
+            let mut used: List[Int] = []
+            for inst in block.insts {
+                used = used + op_operands(inst.op).filter(fn(value) { !is_comparator_use(inst.op, value) })
+            }
+            for value in used + term_uses(block.term) {
+                match closures.get(value) {
+                    Some(target) => excluded = excluded.insert(target, true),
+                    None => {}
+                }
+            }
+        }
+    }
+    for entry in captures_of {
+        let target = entry.key
+        let func = program.funcs[target]
+        let reentered = func.blocks.any(fn(block) { term_edges(block.term).any(fn(edge) { edge.target == 0 }) })
+        if !excluded.has_key(target) && !reentered {
+            program.funcs[target].borrowed_params = func_params(func).drop(entry.value)
+        }
+    }
+}
+
+fn borrowed_values(func: Func, modes: List[List[List[ModeUse]]], heap: List[Bool], inline_list: List[Bool]) -> Borrowing {
+    let mut sources: Map[Int, List[Int]] = empty_map()
+    for param in func.borrowed_params {
+        if heap[param] {
+            sources = sources.insert(param, [])
+        }
+    }
+    for b in range(1, func.blocks.len()) {
+        for param in func.blocks[b].params {
+            if heap[param] {
+                sources = sources.insert(param, [])
+            }
+        }
+    }
+    let mut item_copies = heap.map(fn(_) { false })
+    for block in func.blocks {
+        for inst in block.insts {
+            match projected_base(inst.op) {
+                Some(base) if heap[inst.results[0]] => sources = sources.insert(inst.results[0], [base]),
+                _ => {}
+            }
+            match inst.op {
+                OIndex { base, .. } if inline_list[base] => item_copies[inst.results[0]] = true,
+                _ => {}
+            }
+        }
+    }
+    let mut feed_args: List[Int] = []
+    let mut feed_params: List[Int] = []
+    let mut consumed = heap.map(fn(_) { false })
+    for block_modes in modes {
+        for inst_modes in block_modes {
+            for found in inst_modes {
+                if found.mode == Consume {
+                    consumed[found.value] = true
+                }
+            }
+        }
+    }
+    for block in func.blocks {
+        match block.term {
+            TReturn(values) => for value in values {
+                consumed[value] = true
+            },
+            _ => {}
+        }
+        for edge in term_edges(block.term) {
+            let params = func.blocks[edge.target].params
+            for position in range(0, min(params.len(), edge.args.len())) {
+                let param = params[position]
+                let arg = edge.args[position]
+                feed_args = feed_args.push(arg)
+                feed_params = feed_params.push(param)
+                match sources.get(param) {
+                    Some(incoming) => sources = sources.insert(param, incoming.push(arg)),
+                    None => {}
+                }
+            }
+        }
+    }
+    let mut borrowed = heap.map(fn(_) { false })
+    for entry in sources {
+        if !consumed[entry.key] {
+            borrowed[entry.key] = true
+        }
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        for entry in sources {
+            let value = entry.key
+            if !borrowed[value] {
+                continue
+            }
+            let mut fed_owned = false
+            for at in range(0, feed_args.len()) {
+                if feed_args[at] == value && !borrowed[feed_params[at]] {
+                    fed_owned = true
+                }
+            }
+            if fed_owned || entry.value.any(fn(source) { !borrowed[source] }) {
+                borrowed[value] = false
+                changed = true
+            }
+        }
+    }
+    let mut dirty = heap.map(fn(_) { false })
+    changed = true
+    while changed {
+        changed = false
+        for entry in sources {
+            if (!borrowed[entry.key] || dirty[entry.key]) && !item_copies[entry.key] {
+                for source in entry.value {
+                    if borrowed[source] && !dirty[source] {
+                        dirty[source] = true
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    Borrowing { borrowed: borrowed, dirty: dirty }
+}
+
+fn builtin_consumes(name: Str, index: Int) -> Bool {
+    name == "push" || (name == "push_at" && (index == 0 || index == 2)) || (name == "reserve" && index == 0) || (name == "concat" && index == 0) || (name == "push_fields" && index == 0) || (name == BYTES_SET && index == 0) || ((name == "take" || name == "drop" || name == REGION_GATHER || name == REGION_ADOPT || name == REGION_FILLED) && index == 0) || (name == UNIT_MOVE && index == 2) || (name == SHARED_SET_ROOT && index == 1) || (name == SHARED_DISCARD && index == 2) || ((name == SHARED_WAIT_KEEP || name == SHARED_WAIT_REPLY) && index == 1)
+}
+
+fn borrow_all(values: List[Int]) -> List[ModeUse] {
+    values.map(fn(value) { ModeUse { value: value, mode: Borrow } })
+}
+
+fn inst_modes(inst: Inst, borrows: List[List[Int]], inline_list: List[Bool]) -> List[ModeUse] {
+    match inst.op {
+        OList(values) if inline_list[inst.results[0]] => borrow_all(values),
+        OBuiltin { name, args, .. } if name == "push" && inline_list[args[0]] => [ModeUse { value: args[0], mode: Consume }, ModeUse { value: args[1], mode: Borrow }],
+        OSetIndex { base, index, value, .. } if inline_list[base] => [ModeUse { value: base, mode: Consume }] + borrow_all([index, value]),
+        _ => operand_modes(inst.op, borrows),
+    }
+}
+
+fn consume_all(values: List[Int]) -> List[ModeUse] {
+    values.map(fn(value) { ModeUse { value: value, mode: Consume } })
+}
+
+fn operand_modes(op: Op, borrows: List[List[Int]]) -> List[ModeUse] {
+    match op {
+        OMake { fields, .. } => consume_all(fields),
+        OTuple(values) => consume_all(values),
+        OList(values) => consume_all(values),
+        OClosure { captures, .. } => consume_all(captures),
+        OCall { func, args, .. } => {
+            let borrowed = if func < borrows.len() { borrows[func] } else { [] }
+            range(0, args.len()).map(fn(position) { ModeUse { value: args[position], mode: if borrowed.contains(position) { Borrow } else { Consume } } })
+        }
+        OCallClosure { callee, args, .. } => [ModeUse { value: callee, mode: Borrow }] + consume_all(args),
+        OSetField { base, value, .. } => [ModeUse { value: base, mode: Consume }, ModeUse { value: value, mode: Consume }],
+        OSetIndex { base, index, value, .. } => [ModeUse { value: base, mode: Consume }, ModeUse { value: index, mode: Borrow }, ModeUse { value: value, mode: Consume }],
+        OSetItemFields { base, index, values, .. } => [ModeUse { value: base, mode: Consume }] + borrow_all([index] + values),
+        OConcat { lhs, rhs } => [ModeUse { value: lhs, mode: Consume }, ModeUse { value: rhs, mode: Borrow }],
+        OBuiltin { name, args, .. } => range(0, args.len()).map(fn(index) { ModeUse { value: args[index], mode: if builtin_consumes(name, index) { Consume } else { Borrow } } }),
+        other => op_operands(other).map(fn(value) { ModeUse { value: value, mode: Borrow } }),
+    }
+}
+
+pub fn consumed_operands(op: Op) -> List[Int] {
+    operand_modes(op, []).filter(fn(found) { found.mode == Consume }).map(fn(found) { found.value })
+}
+
+fn is_projection(op: Op, types: List[Ty]) -> Bool {
+    match op {
+        OField { .. } => true,
+        OVariantField { .. } => true,
+        OIndex { .. } => true,
+        OBuiltin { name, args, .. } => name == "unwrap_or" || (name == "to_str" && args.len() > 0 && types[args[0]] == TyStr),
+        _ => false,
+    }
+}
+
+fn projected_base(op: Op) -> Option[Int] {
+    match op {
+        OField { base, .. } => Some(base),
+        OVariantField { base, .. } => Some(base),
+        OIndex { base, .. } => Some(base),
+        _ => None,
+    }
+}
+
+fn term_modes(term: Term) -> List[ModeUse] {
+    match term {
+        TBranch { cond, .. } => [ModeUse { value: cond, mode: Borrow }],
+        TReturn(values) => consume_all(values),
+        TAbort { message, .. } => [ModeUse { value: message, mode: Borrow }],
+        _ => [],
+    }
+}
+
+fn rc_inst(op: Op) -> Inst {
+    Inst { results: [], op: op }
+}
+
+fn mentions(found_uses: List[ModeUse], value: Int) -> Bool {
+    found_uses.any(fn(found) { found.value == value })
+}
+
+fn elide_cross_block_views(func: Func, modes: mut List[List[List[ModeUse]]], heap: mut List[Bool], inline_list: List[Bool], roots: Map[Int, Int]) -> Unit {
+    let mut consumed = heap.map(fn(_) { false })
+    for block_modes in modes {
+        for inst_modes in block_modes {
+            for found in inst_modes {
+                if found.mode == Consume {
+                    consumed[found.value] = true
+                }
+            }
+        }
+    }
+    let mut in_term = heap.map(fn(_) { false })
+    for block in func.blocks {
+        for value in term_uses(block.term) {
+            in_term[value] = true
+        }
+    }
+    let mut view_roots: Map[Int, Int] = empty_map()
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OIndex { base, .. } if inline_list[base] => {
+                    let result = inst.results[0]
+                    let root = roots.get(base).unwrap_or(base)
+                    if heap[result] && !in_term[result] && !consumed[result] && !consumed[root] && !in_term[root] {
+                        view_roots = view_roots.insert(result, root)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if view_roots.len() == 0 {
+        return
+    }
+    for entry in view_roots {
+        heap[entry.key] = false
+    }
+    let to_root = fn(found: ModeUse) -> ModeUse {
+        match view_roots.get(found.value) {
+            Some(root) => ModeUse { value: root, mode: found.mode },
+            None => found,
+        }
+    }
+    modes = modes.map(fn(block_modes) { block_modes.map(fn(inst_modes) { inst_modes.map(to_root) }) })
+}
+
+fn elide_borrowed_projections(func: Func, modes: mut List[List[List[ModeUse]]], heap: mut List[Bool]) -> Map[Int, Int] {
+    let mut total_uses = heap.map(fn(_) { 0 })
+    let mut in_term = heap.map(fn(_) { false })
+    for b in range(0, func.blocks.len()) {
+        for inst_modes in modes[b] {
+            for found in inst_modes {
+                total_uses[found.value] += 1
+            }
+        }
+        for value in term_uses(func.blocks[b].term) {
+            in_term[value] = true
+        }
+    }
+    let mut roots: Map[Int, Int] = empty_map()
+    for b in range(0, func.blocks.len()) {
+        let insts = func.blocks[b].insts
+        let mut block_modes = modes[b]
+        for at in range(0, insts.len()) {
+            let base = match projected_base(insts[at].op) {
+                Some(found) => found,
+                None => continue,
+            }
+            let result = insts[at].results[0]
+            if !heap[result] || in_term[result] {
+                continue
+            }
+            let root = roots.get(base).unwrap_or(base)
+            let later = range(at + 1, block_modes.len()).filter(fn(u) { mentions(block_modes[u], result) })
+            if later.len() == 0 {
+                continue
+            }
+            let last = later[later.len() - 1]
+            let mut local = 0
+            let mut only_borrowed = true
+            for u in later {
+                for found in block_modes[u] {
+                    if found.value == result {
+                        local += 1
+                        if found.mode != Borrow {
+                            only_borrowed = false
+                        }
+                    }
+                }
+            }
+            let mut root_kept = true
+            for u in range(at + 1, last + 1) {
+                for found in block_modes[u] {
+                    if found.value == root && found.mode != Borrow {
+                        root_kept = false
+                    }
+                }
+            }
+            if local != total_uses[result] || !only_borrowed || !root_kept {
+                continue
+            }
+            for u in later {
+                block_modes[u] = block_modes[u].map(fn(found) { if found.value == result { ModeUse { value: root, mode: found.mode } } else { found } })
+            }
+            roots = roots.insert(result, root)
+            heap[result] = false
+        }
+        modes[b] = block_modes
+    }
+    roots
+}
+
+fn union_into(set: Map[Int, Bool], values: List[Int]) -> Map[Int, Bool] {
+    values.fold(set, fn(acc, value) { acc.insert(value, true) })
+}
+
+fn liveness(func: Func, modes: List[List[List[ModeUse]]], heap: List[Bool]) -> Liveness {
+    let count = func.blocks.len()
+    let mut upward: List[Map[Int, Bool]] = []
+    let mut defs: List[Map[Int, Bool]] = []
+    for index in range(0, count) {
+        let block = func.blocks[index]
+        let mut defined = union_into(empty_map(), block.params)
+        for inst in block.insts {
+            defined = union_into(defined, inst.results)
+        }
+        let mut used: List[Int] = []
+        for inst_modes in modes[index] {
+            used = used + inst_modes.map(fn(found) { found.value })
+        }
+        used = used + term_uses(block.term)
+        upward = upward.push(union_into(empty_map(), used.filter(fn(value) { heap[value] && !defined.has_key(value) })))
+        defs = defs.push(defined)
+    }
+    let mut live_in = upward
+    let mut live_out: List[Map[Int, Bool]] = range(0, count).map(fn(_) { empty_map() })
+    let mut changed = true
+    while changed {
+        changed = false
+        let mut index = count - 1
+        while index >= 0 {
+            let mut out: Map[Int, Bool] = empty_map()
+            for edge in term_edges(func.blocks[index].term) {
+                out = union_into(out, live_in[edge.target].keys())
+            }
+            let defined = defs[index]
+            let inside = union_into(upward[index], out.keys().filter(fn(value) { !defined.has_key(value) }))
+            if inside != live_in[index] || out != live_out[index] {
+                live_in[index] = inside
+                live_out[index] = out
+                changed = true
+            }
+            index -= 1
+        }
+    }
+    Liveness { live_in: live_in, live_out: live_out }
+}
+
+fn counts(found_uses: List[ModeUse], heap: List[Bool]) -> Map[Int, UseCounts] {
+    let mut found: Map[Int, UseCounts] = empty_map()
+    for use_of in found_uses {
+        if !heap[use_of.value] {
+            continue
+        }
+        let entry = found.get(use_of.value).unwrap_or(UseCounts { consumed: 0, borrowed: 0 })
+        let updated = if use_of.mode == Consume {
+            UseCounts { consumed: entry.consumed + 1, borrowed: entry.borrowed }
+        } else {
+            UseCounts { consumed: entry.consumed, borrowed: entry.borrowed + 1 }
+        }
+        found = found.insert(use_of.value, updated)
+    }
+    found
+}
+
+fn repeated(op: Op, times: Int) -> List[Inst] {
+    range(0, times).map(fn(_) { rc_inst(op) })
+}
+
+fn edge_ops(edge: Edge, at_term: Map[Int, Bool], target_live_in: Map[Int, Bool]) -> List[Inst] {
+    let mut ops: List[Inst] = []
+    for entry in at_term {
+        let value = entry.key
+        let passed = edge.args.filter(fn(arg) { arg == value }).len()
+        let dups = if target_live_in.has_key(value) {
+            passed
+        } else if passed > 0 {
+            passed - 1
+        } else {
+            ops = ops.push(rc_inst(ODrop(value)))
+            0
+        }
+        ops = ops + repeated(ODup(value), dups)
+    }
+    ops
+}
+
+fn first_use_after(modes: List[List[ModeUse]], at: Int, value: Int) -> Option[Int] {
+    for u in range(at + 1, modes.len()) {
+        if mentions(modes[u], value) {
+            return Some(u)
+        }
+    }
+    None
+}
+
+struct Projection {
+    base: Int,
+    field: Int,
+}
+
+fn projections_of(func: Func) -> Map[Int, Projection] {
+    let mut found: Map[Int, Projection] = empty_map()
+    for block in func.blocks {
+        for inst in block.insts {
+            let field = match inst.op {
+                OField { index, .. } => index,
+                _ => -1,
+            }
+            match projected_base(inst.op) {
+                Some(base) => found = found.insert(inst.results[0], Projection { base: base, field: field }),
+                None => {}
+            }
+        }
+    }
+    found
+}
+
+fn field_under(projections: Map[Int, Projection], value: Int, root: Int) -> Option[Int] {
+    let mut step = projections.get(value)?
+    while step.base != root {
+        step = projections.get(step.base)?
+    }
+    Some(step.field)
+}
+
+fn reads_other_field(inst: Inst, found_uses: List[ModeUse], base: Int, field: Int, taken: Int, projections: Map[Int, Projection]) -> Bool {
+    if found_uses.any(fn(found) { found.value == base && found.mode != Borrow }) {
+        return false
+    }
+    let reads_other = match inst.op {
+        OField { index, .. } => index != field,
+        _ => false,
+    }
+    op_operands(inst.op).all(fn(operand) {
+        if operand == base { reads_other } else { operand == taken || field_under(projections, operand, base) != Some(field) }
+    })
+}
+
+fn first_use_besides_other_fields(insts: List[Inst], modes: List[List[ModeUse]], at: Int, base: Int, field: Int, taken: Int, projections: Map[Int, Projection]) -> Option[Int] {
+    for u in range(at + 1, modes.len()) {
+        if mentions(modes[u], base) && !reads_other_field(insts[u], modes[u], base, field, taken, projections) {
+            return Some(u)
+        }
+    }
+    None
+}
+
+fn put_back_at(insts: List[Inst], modes: List[List[ModeUse]], at: Int, base_dies_at: Map[Int, Bool], projections: Map[Int, Projection]) -> Option[Op] {
+    let value = insts[at].results[0]
+    match insts[at].op {
+        OIndex { base, index, .. } => {
+            let put = first_use_after(modes, at, base)?
+            match insts[put].op {
+                OSetIndex { base: put_base, index: put_index, value: put_value, .. } if base_dies_at.has_key(put) && put_base == base && put_index == index && put_value != base => Some(OTake { value: value, base: base, index: index }),
+                _ => None,
+            }
+        }
+        OField { base, index } => {
+            let put = first_use_besides_other_fields(insts, modes, at, base, index, value, projections)?
+            match insts[put].op {
+                OSetField { base: put_base, index: put_index, value: put_value } if base_dies_at.has_key(put) && put_base == base && put_index == index && put_value != base => Some(OTakeField { value: value, base: base, index: index }),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+struct PutBackSearch {
+    func: Func,
+    modes: List[List[List[ModeUse]]],
+    live: Liveness,
+    preds: List[List[Int]],
+    projections: Map[Int, Projection],
+}
+
+fn later_put_backs(func: Func, modes: List[List[List[ModeUse]]], live: Liveness, projections: Map[Int, Projection]) -> List[Map[Int, Bool]] {
+    let mut preds: List[List[Int]] = func.blocks.map(fn(_) { [] })
+    for block in range(0, func.blocks.len()) {
+        for edge in term_edges(func.blocks[block].term) {
+            preds[edge.target] = preds[edge.target].push(block)
+        }
+    }
+    let search = PutBackSearch { func: func, modes: modes, live: live, preds: preds, projections: projections }
+    let mut takes: List[Map[Int, Bool]] = []
+    for block in range(0, func.blocks.len()) {
+        let insts = func.blocks[block].insts
+        let mut found: Map[Int, Bool] = empty_map()
+        for at in range(0, insts.len()) {
+            match insts[at].op {
+                OField { base, index } => {
+                    if reaches_put_back(search, block, at, base, index, insts[at].results[0]) {
+                        found = found.insert(at, true)
+                    }
+                }
+                _ => {}
+            }
+        }
+        takes = takes.push(found)
+    }
+    takes
+}
+
+fn first_use_in_block(search: PutBackSearch, block: Int, at: Int, base: Int, index: Int, taken: Int) -> Option[Int] {
+    first_use_besides_other_fields(search.func.blocks[block].insts, search.modes[block], at, base, index, taken, search.projections)
+}
+
+fn reaches_put_back(search: PutBackSearch, from: Int, at: Int, base: Int, index: Int, taken: Int) -> Bool {
+    if first_use_in_block(search, from, at, base, index, taken).is_some() || !passes_on(search, from, base) {
+        return false
+    }
+    let mut region: Map[Int, Bool] = empty_map()
+    let mut pending = block_successors(search.func, from)
+    let mut put_back_found = false
+    while pending.len() > 0 {
+        let block = pending[pending.len() - 1]
+        pending = pending.take(pending.len() - 1)
+        if block == from {
+            return false
+        }
+        if !search.live.live_in[block].has_key(base) || region.has_key(block) {
+            continue
+        }
+        region = region.insert(block, true)
+        match first_use_in_block(search, block, -1, base, index, taken) {
+            Some(put) => {
+                if !puts_back_and_dies(search, block, put, base, index) {
+                    return false
+                }
+                put_back_found = true
+            }
+            None => {
+                if !passes_on(search, block, base) {
+                    return false
+                }
+                pending = pending + block_successors(search.func, block)
+            }
+        }
+    }
+    let visited = region
+    put_back_found && visited.keys().all(fn(block) { search.preds[block].all(fn(pred) { pred == from || visited.has_key(pred) }) })
+}
+
+fn block_successors(func: Func, block: Int) -> List[Int] {
+    term_edges(func.blocks[block].term).map(fn(edge) { edge.target })
+}
+
+fn passes_on(search: PutBackSearch, block: Int, base: Int) -> Bool {
+    !term_uses(search.func.blocks[block].term).contains(base) && search.live.live_out[block].has_key(base)
+}
+
+fn puts_back_and_dies(search: PutBackSearch, block: Int, put: Int, base: Int, index: Int) -> Bool {
+    let puts_back = match search.func.blocks[block].insts[put].op {
+        OSetField { base: put_base, index: put_index, value } => put_base == base && put_index == index && value != base,
+        _ => false,
+    }
+    puts_back && first_use_after(search.modes[block], put, base).is_none() && !term_uses(search.func.blocks[block].term).contains(base) && !search.live.live_out[block].has_key(base)
+}
+
+fn later_take(op: Op, result: Int, put_back_later: Bool) -> Option[Op] {
+    match op {
+        OField { base, index } if put_back_later => Some(OTakeField { value: result, base: base, index: index }),
+        _ => None,
+    }
+}
+
+fn consumed_anywhere(func: Func) -> List[Bool] {
+    let mut consumed = func.value_types.map(fn(_) { false })
+    for block in func.blocks {
+        for inst in block.insts {
+            for value in consumed_operands(inst.op) {
+                consumed[value] = true
+            }
+        }
+        for value in term_uses(block.term) {
+            consumed[value] = true
+        }
+    }
+    consumed
+}
+
+fn renamed(op: Op, replaced: Map[Int, Int]) -> Op {
+    map_operands(op, fn(value) { replaced.get(value).unwrap_or(value) })
+}
+
+struct FieldReads {
+    replaced: Map[Int, Int],
+    at_exit: List[Map[Int, Map[Int, Int]]],
+}
+
+struct ReadSite {
+    block: Int,
+    at: Int,
+    base: Int,
+    field: Int,
+    result: Int,
+}
+
+struct EarlierRead {
+    block: Int,
+    value: Int,
+}
+
+fn merge_repeated_field_reads(func: mut Func, adts: List[AdtDef]) -> Unit {
+    let consumed = consumed_anywhere(func)
+    let in_blocks = merge_field_reads_in_blocks(func, consumed, inline_lists(func, adts))
+    let replaced = merge_consumed_reads_across_blocks(func, consumed, in_blocks)
+    if replaced.len() == 0 {
+        return
+    }
+    let rename = fn(value: Int) -> Int { replaced.get(value).unwrap_or(value) }
+    for b in range(0, func.blocks.len()) {
+        let block = func.blocks[b]
+        let kept = block.insts.filter(fn(inst) { inst.results.len() != 1 || !replaced.has_key(inst.results[0]) })
+        func.blocks[b].insts = kept.map(fn(inst) { Inst { results: inst.results, op: map_operands(inst.op, rename) } })
+        func.blocks[b].term = map_term_uses(block.term, rename)
+    }
+}
+
+fn element_slot(index: Int) -> Int {
+    -1 - index
+}
+
+fn repeatable_read(op: Op, inline_list: List[Bool]) -> Option[Projection] {
+    match op {
+        OField { base, index } => Some(Projection { base: base, field: index }),
+        OIndex { base, index, .. } if !inline_list[base] => Some(Projection { base: base, field: element_slot(index) }),
+        _ => None,
+    }
+}
+
+fn merge_field_reads_in_blocks(func: Func, consumed: List[Bool], inline_list: List[Bool]) -> FieldReads {
+    let mut replaced: Map[Int, Int] = empty_map()
+    let mut at_exit: List[Map[Int, Map[Int, Int]]] = []
+    for block in func.blocks {
+        let mut reads: Map[Int, Map[Int, Int]] = empty_map()
+        for inst in block.insts {
+            let op = renamed(inst.op, replaced)
+            let field_read = repeatable_read(op, inline_list)
+            if field_read.is_none() {
+                for value in op_operands(op) {
+                    reads = reads.remove(value)
+                }
+            }
+            let read = match field_read {
+                Some(found) => found,
+                None => continue,
+            }
+            let result = inst.results[0]
+            if !is_heap(func.value_types[result]) {
+                continue
+            }
+            let fields = reads.get(read.base).unwrap_or(empty_map())
+            match fields.get(read.field) {
+                Some(earlier) => {
+                    replaced = replaced.insert(result, earlier)
+                    if consumed[result] {
+                        reads = reads.insert(read.base, fields.remove(read.field))
+                    }
+                }
+                None => if !consumed[result] {
+                    reads = reads.insert(read.base, fields.insert(read.field, result))
+                },
+            }
+        }
+        for value in term_uses(block.term) {
+            reads = reads.remove(replaced.get(value).unwrap_or(value))
+        }
+        at_exit = at_exit.push(reads)
+    }
+    FieldReads { replaced: replaced, at_exit: at_exit }
+}
+
+fn merge_consumed_reads_across_blocks(func: Func, consumed: List[Bool], found: FieldReads) -> Map[Int, Int] {
+    let mut replaced = found.replaced
+    let sites = later_consumed_reads(func, consumed, found)
+    if sites.len() == 0 {
+        return replaced
+    }
+    let preds = predecessors(func)
+    let doms = dominators_of(func, preds)
+    for site in sites {
+        if !first_touches_field(func.blocks[site.block].insts, site, replaced) {
+            continue
+        }
+        let earlier = match dominating_read(doms, found.at_exit, site) {
+            Some(read) => read,
+            None => continue,
+        }
+        if only_other_fields_between(func, preds, replaced, earlier.block, site) {
+            replaced = replaced.insert(site.result, earlier.value)
+        }
+    }
+    replaced
+}
+
+fn later_consumed_reads(func: Func, consumed: List[Bool], found: FieldReads) -> List[ReadSite] {
+    let mut exiting: Map[Int, Bool] = empty_map()
+    for reads in found.at_exit {
+        exiting = union_into(exiting, reads.keys())
+    }
+    let mut sites: List[ReadSite] = []
+    if exiting.len() == 0 {
+        return sites
+    }
+    for block in range(0, func.blocks.len()) {
+        let insts = func.blocks[block].insts
+        for at in range(0, insts.len()) {
+            match insts[at].op {
+                OField { base, index } => {
+                    let result = insts[at].results[0]
+                    let from = found.replaced.get(base).unwrap_or(base)
+                    if consumed[result] && exiting.has_key(from) && !found.replaced.has_key(result) && is_heap(func.value_types[result]) {
+                        sites = sites.push(ReadSite { block: block, at: at, base: from, field: index, result: result })
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    sites
+}
+
+fn dominating_read(doms: Dominators, at_exit: List[Map[Int, Map[Int, Int]]], site: ReadSite) -> Option[EarlierRead] {
+    for block in strict_dominators(doms, site.block) {
+        match at_exit[block].get(site.base) {
+            Some(fields) => match fields.get(site.field) {
+                Some(value) => return Some(EarlierRead { block: block, value: value }),
+                None => {}
+            },
+            None => {}
+        }
+    }
+    None
+}
+
+fn first_touches_field(insts: List[Inst], site: ReadSite, replaced: Map[Int, Int]) -> Bool {
+    range(0, site.at).all(fn(at) { reads_other_fields_only(renamed(insts[at].op, replaced), site) })
+}
+
+fn reads_other_fields_only(op: Op, site: ReadSite) -> Bool {
+    match op {
+        OField { base, index } if base == site.base => index != site.field,
+        _ => !op_operands(op).contains(site.base),
+    }
+}
+
+fn term_mentions(term: Term, value: Int, replaced: Map[Int, Int]) -> Bool {
+    term_uses(term).any(fn(used) { replaced.get(used).unwrap_or(used) == value })
+}
+
+fn passes_base_through(block: IrBlock, site: ReadSite, replaced: Map[Int, Int]) -> Bool {
+    block.insts.all(fn(inst) { reads_other_fields_only(renamed(inst.op, replaced), site) }) && !term_mentions(block.term, site.base, replaced)
+}
+
+fn only_other_fields_between(func: Func, preds: List[List[Int]], replaced: Map[Int, Int], from: Int, site: ReadSite) -> Bool {
+    if term_mentions(func.blocks[from].term, site.base, replaced) {
+        return false
+    }
+    let mut region: Map[Int, Bool] = empty_map()
+    let mut reached = false
+    let mut pending = block_successors(func, from)
+    while pending.len() > 0 {
+        let block = pending[pending.len() - 1]
+        pending = pending.take(pending.len() - 1)
+        if block == from {
+            return false
+        }
+        if block == site.block {
+            reached = true
+            continue
+        }
+        if region.has_key(block) {
+            continue
+        }
+        region = region.insert(block, true)
+        let successors = block_successors(func, block)
+        if successors.len() == 0 || !passes_base_through(func.blocks[block], site, replaced) {
+            return false
+        }
+        pending = pending + successors
+    }
+    let entered = region.insert(site.block, true)
+    reached && entered.keys().all(fn(block) { preds[block].all(fn(pred) { pred == from || region.has_key(pred) }) })
+}
+
+fn sink_field_reads_to_first_use(func: mut Func) -> Unit {
+    for block_index in range(0, func.blocks.len()) {
+        let mut insts = func.blocks[block_index].insts
+        let mut sunk: Map[Int, Bool] = empty_map()
+        let mut at = 0
+        while at < insts.len() {
+            match sunk_field_position(insts, at) {
+                Some(first_use) if !sunk.has_key(insts[at].results[0]) => {
+                    sunk = sunk.insert(insts[at].results[0], true)
+                    insts = insts.take(at) + insts.drop(at + 1).take(first_use - at - 1) + [insts[at]] + insts.drop(first_use)
+                }
+                _ => at = at + 1,
+            }
+        }
+        if sunk.len() > 0 {
+            func.blocks[block_index].insts = insts
+        }
+    }
+}
+
+fn sunk_field_position(insts: List[Inst], at: Int) -> Option[Int] {
+    match insts[at].op {
+        OField { base, index } => {
+            let first_use = first_operand_use(insts, at, insts[at].results[0])?
+            if first_use > at + 1 && puts_field_back(insts, first_use, base, index) {
+                Some(first_use)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn first_operand_use(insts: List[Inst], at: Int, value: Int) -> Option[Int] {
+    for u in range(at + 1, insts.len()) {
+        if op_operands(insts[u].op).contains(value) {
+            return Some(u)
+        }
+    }
+    None
+}
+
+fn puts_field_back(insts: List[Inst], from: Int, base: Int, index: Int) -> Bool {
+    for u in range(from, insts.len()) {
+        match insts[u].op {
+            OSetField { base: put_base, index: put_index, .. } if put_base == base && put_index == index => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn cluster_field_reads(func: mut Func) -> Unit {
+    let spanning = values_spanning_blocks(func)
+    for block_index in range(0, func.blocks.len()) {
+        let mut insts = func.blocks[block_index].insts
+        let mut clustered: Map[Int, Bool] = empty_map()
+        for at in range(0, insts.len()) {
+            match insts[at].op {
+                OField { base, .. } if !spanning.has_key(base) && !clustered.has_key(base) => {
+                    clustered = clustered.insert(base, true)
+                    match with_reads_together(insts, at, base, func.value_types) {
+                        Some(reordered) => insts = reordered,
+                        None => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        func.blocks[block_index].insts = insts
+    }
+}
+
+fn values_spanning_blocks(func: Func) -> Map[Int, Bool] {
+    let mut used_in: Map[Int, Int] = empty_map()
+    let mut spanning: Map[Int, Bool] = empty_map()
+    for block_index in range(0, func.blocks.len()) {
+        let block = func.blocks[block_index]
+        for value in term_uses(block.term) {
+            spanning = spanning.insert(value, true)
+        }
+        for inst in block.insts {
+            for value in op_operands(inst.op) {
+                if used_in.get(value).unwrap_or(block_index) != block_index {
+                    spanning = spanning.insert(value, true)
+                }
+                used_in = used_in.insert(value, block_index)
+            }
+        }
+    }
+    spanning
+}
+
+fn with_reads_together(insts: List[Inst], first: Int, base: Int, types: List[Ty]) -> Option[List[Inst]] {
+    let using = range(first, insts.len()).filter(fn(at) { op_operands(insts[at].op).contains(base) })
+    if using.len() < 2 || !using.all(fn(at) { reads_field_of(insts[at].op, base) }) {
+        return None
+    }
+    let reads = using.map(fn(at) { insts[at] })
+    if !reads.any(fn(read) { is_heap(types[read.results[0]]) }) {
+        return None
+    }
+    let scalar_first = reads.filter(fn(read) { !is_heap(types[read.results[0]]) }) + reads.filter(fn(read) { is_heap(types[read.results[0]]) })
+    let others = range(first, insts.len()).filter(fn(at) { !using.contains(at) }).map(fn(at) { insts[at] })
+    Some(insts.take(first) + scalar_first + others)
+}
+
+fn reads_field_of(op: Op, base: Int) -> Bool {
+    match op {
+        OField { base: read, .. } => read == base,
+        _ => false,
+    }
+}
+
+fn taken_next(insts: List[Inst], at: Int, result: Int) -> Bool {
+    if at + 1 >= insts.len() {
+        return false
+    }
+    match insts[at + 1].op {
+        OTake { value, .. } => value == result,
+        _ => false,
+    }
+}
+
+fn func_modes(func: Func, borrows: List[List[Int]], adts: List[AdtDef]) -> FuncModes {
+    let mut heap = func.value_types.map(is_heap)
+    let inline_list = inline_lists(func, adts)
+    let mut modes = func.blocks.map(fn(block) { block.insts.map(fn(inst) { inst_modes(inst, borrows, inline_list) }) })
+    let roots = elide_borrowed_projections(func, mut modes, mut heap)
+    elide_cross_block_views(func, mut modes, mut heap, inline_list, roots)
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OBuiltin { name, .. } if name == "ascii_char" => heap[inst.results[0]] = false,
+                _ => {}
+            }
+        }
+    }
+    FuncModes { modes: modes, heap: heap, inline_list: inline_list }
+}
+
+fn insert_in_func(start: Func, borrows: List[List[Int]], adts: List[AdtDef], view_safe: List[Int]) -> Func {
+    let mut func = start
+    merge_repeated_field_reads(mut func, adts)
+    sink_field_reads_to_first_use(mut func)
+    cluster_field_reads(mut func)
+    let found = func_modes(func, borrows, adts)
+    let modes = found.modes
+    let mut heap = found.heap
+    let borrowing = borrowed_values(func, modes, heap, found.inline_list)
+    let params = func_params(func)
+    for position in view_safe {
+        if !borrowing.borrowed[params[position]] {
+            unreachable("view escapes: parameter ${position} of `${func.name}` is owned")
+        }
+    }
+    let owned_on_entry = func.borrowed_params.filter(fn(param) { heap[param] && !borrowing.borrowed[param] }).map(fn(param) { rc_inst(ODup(param)) })
+    for value in range(0, borrowing.borrowed.len()) {
+        if borrowing.borrowed[value] {
+            heap[value] = false
+        }
+    }
+    let live = liveness(func, modes, heap)
+    let projections = projections_of(func)
+    let put_backs_later = later_put_backs(func, modes, live, projections)
+    let mut split_blocks: List[IrBlock] = []
+    let original_blocks = func.blocks.len()
+    for index in range(0, original_blocks) {
+        let block = func.blocks[index]
+        let block_modes = modes[index]
+        let term_counts = counts(term_modes(block.term), heap)
+        let mut at_term = union_into(live.live_out[index], term_counts.keys())
+        for edge in term_edges(block.term) {
+            at_term = union_into(at_term, edge.args.filter(fn(arg) { heap[arg] }))
+        }
+        let mut tail: List[Inst] = []
+        let mut term = block.term
+        match block.term {
+            TJump(edge) => tail = edge_ops(edge, at_term, live.live_in[edge.target]),
+            TBranch { cond, then_edge, else_edge } => {
+                let mut edges: List[Edge] = []
+                for edge in [then_edge, else_edge] {
+                    let ops = edge_ops(edge, at_term, live.live_in[edge.target])
+                    if ops.len() == 0 {
+                        edges = edges.push(edge)
+                        continue
+                    }
+                    edges = edges.push(Edge { target: original_blocks + split_blocks.len(), args: [] })
+                    split_blocks = split_blocks.push(IrBlock { params: [], insts: ops, term: TJump(edge) })
+                }
+                term = TBranch { cond: cond, then_edge: edges[0], else_edge: edges[1] }
+            }
+            TReturn(_) => for entry in term_counts {
+                tail = tail + repeated(ODup(entry.key), entry.value.consumed - 1)
+            },
+            _ => {}
+        }
+        let insts = block.insts
+        let mut alive = at_term
+        let mut base_dies_at: Map[Int, Bool] = empty_map()
+        let mut before_ops: List[List[Inst]] = insts.map(fn(_) { [] })
+        let mut after_ops: List[List[Inst]] = insts.map(fn(_) { [] })
+        let mut at = insts.len() - 1
+        while at >= 0 {
+            let inst = insts[at]
+            let projection = is_projection(inst.op, func.value_types)
+            let mut after: List[Inst] = []
+            let mut dead_results: List[Inst] = []
+            for result in inst.results {
+                if !heap[result] {
+                    continue
+                }
+                if alive.has_key(result) {
+                    if projection && !taken_next(insts, at, result) {
+                        let take = match put_back_at(insts, block_modes, at, base_dies_at, projections) {
+                            Some(op) => Some(op),
+                            None => later_take(inst.op, result, put_backs_later[index].has_key(at)),
+                        }
+                        after = after.push(rc_inst(take.unwrap_or(ODup(result))))
+                    }
+                } else if !projection {
+                    dead_results = dead_results.push(rc_inst(ODrop(result)))
+                }
+                alive = alive.remove(result)
+            }
+            match inst.op {
+                OSetIndex { base, .. } if !alive.has_key(base) => base_dies_at = base_dies_at.insert(at, true),
+                OSetField { base, .. } if !alive.has_key(base) => base_dies_at = base_dies_at.insert(at, true),
+                _ => {}
+            }
+            let mut before: List[Inst] = []
+            let operand_counts = counts(block_modes[at], heap)
+            for entry in operand_counts {
+                let live_after = alive.has_key(entry.key)
+                let dups = if live_after || entry.value.borrowed > 0 { entry.value.consumed } else { entry.value.consumed - 1 }
+                before = before + repeated(ODup(entry.key), dups)
+                if !live_after && entry.value.borrowed > 0 {
+                    after = after.push(rc_inst(ODrop(entry.key)))
+                }
+            }
+            after = after + dead_results
+            alive = union_into(alive, operand_counts.keys())
+            before_ops[at] = before
+            after_ops[at] = after
+            at -= 1
+        }
+        let mut rebuilt = block.params.filter(fn(param) { heap[param] && !alive.has_key(param) }).map(fn(param) { rc_inst(ODrop(param)) })
+        for position in range(0, insts.len()) {
+            rebuilt = rebuilt + before_ops[position]
+            rebuilt = rebuilt.push(insts[position])
+            rebuilt = rebuilt + after_ops[position]
+        }
+        func.blocks[index].insts = rebuilt + tail
+        func.blocks[index].term = term
+    }
+    func.blocks = func.blocks + split_blocks
+    func.blocks[0].insts = owned_on_entry + func.blocks[0].insts
+    func
+}

@@ -1,0 +1,84 @@
+module check
+
+import std.io (print)
+import std.env (args)
+import std.fs (read_file, FsError)
+import std.time (utc, weekday, format_rfc3339, parse_rfc3339)
+
+fn shown(error: FsError) -> Str {
+    "${error}"
+}
+
+fn fields_line(nanos: Int) -> Str {
+    let time = utc(nanos)
+    "f ${nanos} ${time.year} ${time.month} ${time.day} ${time.hour} ${time.minute} ${time.second} ${time.nanosecond} ${time.weekday()} ${format_rfc3339(nanos)}"
+}
+
+fn parsed_text(text: Str) -> Str {
+    match parse_rfc3339(text) {
+        Ok(nanos) => to_str(nanos),
+        Err(_) => "err",
+    }
+}
+
+fn known_differences() -> List[Str] {
+    ["2024-01-01T23:59:59+07:60", "2024-01-01T23:59:59+24:00", "1990-12-31T23:59:60Z"]
+}
+
+fn mismatch(line: Str) -> Option[Str] {
+    let parts = line.split(" ")
+    let kind = parts[0]
+    if kind == "f" {
+        let nanos = parts[1].to_int().unwrap_or(0)
+        let ours = fields_line(nanos)
+        if ours != line {
+            return Some("fields: go `${line}`, zontan `${ours}`")
+        }
+        let back = parsed_text(parts[parts.len() - 1])
+        if back != parts[1] {
+            return Some("round trip: `${parts[parts.len() - 1]}` parsed to ${back}, want ${parts[1]}")
+        }
+        return None
+    }
+    let want = parts[1]
+    let text = byte_slice(line, byte_len(kind) + byte_len(want) + 2, byte_len(line))
+    let got = parsed_text(text)
+    if known_differences().contains(text) {
+        if got == want {
+            return Some("parse `${text}`: expected to differ from Go, both gave ${got}")
+        }
+        print("known difference: parse `${text}`: go ${want}, zontan ${got}")
+        return None
+    }
+    if got != want {
+        return Some("parse `${text}`: go ${want}, zontan ${got}")
+    }
+    None
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs {
+    let given = args()
+    if given.len() != 1 {
+        return Err("usage: check <go oracle output>")
+    }
+    let mut checked = 0
+    let mut failures: List[Str] = []
+    for line in read_file(given[0]).map_err(shown)?.split("\n") {
+        if line == "" {
+            continue
+        }
+        checked += 1
+        match mismatch(line) {
+            Some(problem) => failures = failures.push(problem),
+            None => {}
+        }
+    }
+    for problem in failures.take(20) {
+        print(problem)
+    }
+    print("time oracle: ${checked} lines, ${failures.len()} mismatches")
+    if failures.len() > 0 {
+        return Err("std.time disagrees with Go's time package")
+    }
+    Ok(())
+}

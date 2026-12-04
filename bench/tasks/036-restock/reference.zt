@@ -1,0 +1,137 @@
+module main
+
+import std.io (print, eprint)
+import std.env (args, exit, getenv)
+import std.fs (read_file)
+import std.csv (csv_text)
+import std.time (parse_rfc3339)
+import std.json (Json, as_str)
+import std.postgres (connect_postgres, query, transaction, close, Postgres)
+
+struct Line {
+    order: Int,
+    sku: Str,
+    qty: Int,
+    sold_at: Str,
+}
+
+struct Order {
+    id: Int,
+    lines: List[Line],
+}
+
+fn digits(text: Str) -> Bool {
+    text != "" && text.chars().all(fn(c) { c.is_digit() })
+}
+
+fn parse_line(number: Int, text: Str) -> Result[Line, Str] {
+    let fields = text.split(",")
+    if fields.len() != 4 {
+        return Err("line ${number}: expected 4 fields")
+    }
+    if !digits(fields[0]) || !digits(fields[2]) {
+        return Err("line ${number}: order id and quantity are digits")
+    }
+    let qty = to_int(fields[2]).unwrap_or(0)
+    if qty < 1 {
+        return Err("line ${number}: quantity is at least 1")
+    }
+    match parse_rfc3339(fields[3]) {
+        Ok(_) => {},
+        Err(reason) => return Err("line ${number}: ${reason}"),
+    }
+    Ok(Line { order: to_int(fields[0]).unwrap_or(0), sku: fields[1], qty: qty, sold_at: fields[3] })
+}
+
+fn parse_orders(text: Str) -> Result[List[Order], Str] {
+    let mut orders: List[Order] = []
+    for entry in text.split("\n").enumerate() {
+        if entry.item == "" {
+            continue
+        }
+        let line = parse_line(entry.index + 1, entry.item)?
+        let mut found = false
+        for i in range(0, orders.len()) {
+            if orders[i].id == line.order {
+                orders[i] = Order { id: line.order, lines: orders[i].lines.concat([line]) }
+                found = true
+            }
+        }
+        if !found {
+            orders = orders.concat([Order { id: line.order, lines: [line] }])
+        }
+    }
+    Ok(orders)
+}
+
+fn cents_of(price: Str) -> Int {
+    let parts = price.split(".")
+    to_int(parts[0]).unwrap_or(0) * 100 + to_int(parts[1]).unwrap_or(0)
+}
+
+fn money(cents: Int) -> Str {
+    "${cents / 100}.${to_str(cents % 100).pad_left(2, "0")}"
+}
+
+fn ship(db: Postgres, order: Order) -> Result[Int, Str] uses net {
+    let mut cents = 0
+    for line in order.lines {
+        let moved = query(db, "update products set stock = stock - $2, last_sale = greatest(last_sale, $3::timestamptz) where sku = $1 and stock >= $2 returning price::text as price", [JsonStr(line.sku), JsonInt(line.qty), JsonStr(line.sold_at)])?
+        if moved.rows.len() == 0 {
+            return Err("rejected: ${line.sku} is unknown or short")
+        }
+        cents += cents_of(moved.rows[0]["price"].as_str().unwrap_or("0.00")) * line.qty
+    }
+    let inserted = query(db, "insert into orders (id, total, placed_at) values ($1, $2::numeric, $3::timestamptz)", [JsonInt(order.id), JsonStr(money(cents)), JsonStr(order.lines[0].sold_at)])?
+    Ok(cents)
+}
+
+fn process(db: Postgres, order: Order) -> Result[Unit, Str] uses io, net {
+    match transaction(db, fn() { ship(db, order) }) {
+        Ok(cents) => print("order ${order.id} shipped ${money(cents)}"),
+        Err(reason) => {
+            if reason.starts_with("08") {
+                return Err(reason)
+            }
+            print("order ${order.id} rejected")
+        },
+    }
+    Ok(())
+}
+
+fn low_stock(db: Postgres, warehouses: List[Str]) -> Result[Str, Str] uses net {
+    let found = query(db, "select sku, name, stock::text as stock, reorder_level::text as reorder_level, coalesce(to_char(last_sale at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), '') as last_sale from products where stock < reorder_level and warehouse = any($1) order by sku collate \"C\"", [JsonList(warehouses.map(fn(w) { JsonStr(w) }))])?
+    let text = fn(row: Map[Str, Json], column: Str) { row[column].as_str().unwrap_or("") }
+    let rows = found.rows.map(fn(row) { [text(row, "sku"), text(row, "name"), text(row, "stock"), text(row, "reorder_level"), text(row, "last_sale")] })
+    Ok(csv_text([["sku", "name", "stock", "reorder_level", "last_sale"]].concat(rows)))
+}
+
+fn run(file: Str, warehouses: List[Str]) -> Result[Unit, Str] uses io, env, fs, net {
+    let url = getenv("DATABASE_URL").ok_or("DATABASE_URL is not set")?
+    let text = read_file(file).map_err(fn(e) { "cannot read ${file}: ${e}" })?
+    let orders = parse_orders(text)?
+    let db = connect_postgres(url)?
+    for order in orders {
+        process(db, order)?
+    }
+    print("")
+    print(low_stock(db, warehouses)?.trim())
+    close(db)
+    Ok(())
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs, net {
+    let argv = args()
+    if argv.len() < 2 {
+        eprint("error: usage: restock <orders-file> <warehouse>...")
+        exit(2)
+    }
+    match run(argv[0], argv.drop(1)) {
+        Ok(_) => {},
+        Err(reason) => {
+            eprint("error: ${reason}")
+            exit(1)
+        },
+    }
+    Ok(())
+}

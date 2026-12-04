@@ -1,0 +1,71 @@
+module csv_report_test
+
+import csv_report (CsvError, ReportError, RegionTotal, parse_csv, summarize)
+
+fn total(region: Str, rows: Int, sum: Int) -> RegionTotal {
+    RegionTotal { region: region, rows: rows, sum: sum }
+}
+
+test "plain records" {
+    assert parse_csv("a,b\n1,2\n") == Ok([["a", "b"], ["1", "2"]])
+    assert parse_csv("") == Ok([])
+    assert parse_csv("x") == Ok([["x"]])
+    assert parse_csv("\n") == Ok([[""]])
+    assert parse_csv("a,,c\n\n") == Ok([["a", "", "c"], [""]])
+    assert parse_csv(",") == Ok([["", ""]])
+}
+
+test "quoted fields" {
+    assert parse_csv("\"a,b\",\"say \"\"hi\"\"\"\n\"line1\nline2\",x") == Ok([["a,b", "say \"hi\""], ["line1\nline2", "x"]])
+    assert parse_csv("\"\",\"\"") == Ok([["", ""]])
+    assert parse_csv("\"end\"\n") == Ok([["end"]])
+}
+
+test "quote errors" {
+    assert parse_csv("a,b\n\"open,x\ny") == Err(UnterminatedQuote { line: 2 })
+    assert parse_csv("ab\"c") == Err(BadQuote { line: 1, col: 3 })
+    assert parse_csv("ok\n\"q\"x,1") == Err(BadQuote { line: 2, col: 4 })
+    assert parse_csv("\"multi\nline\" ,1") == Err(BadQuote { line: 2, col: 6 })
+    assert parse_csv("a\"b,\"unterminated") == Err(BadQuote { line: 1, col: 2 })
+}
+
+test "totals ordered by sum then region" {
+    let report = summarize("region,amount\nnorth,10\nsouth,5\nnorth,-3\neast,7\n")
+    assert report == Ok([total("east", 1, 7), total("north", 2, 7), total("south", 1, 5)])
+}
+
+test "columns in any position with quoted values" {
+    let text = "id,amount,region,note\n1,100,\"west, coast\",x\n2,50,\"west, coast\",\"a,b\"\n3,1,,y"
+    assert summarize(text) == Ok([total("west, coast", 2, 150), total("", 1, 1)])
+    assert summarize("region,amount") == Ok([])
+    assert summarize("region,amount,region\nn,4,s") == Ok([total("n", 1, 4)])
+}
+
+test "missing columns" {
+    assert summarize("") == Err(MissingColumn("region"))
+    assert summarize("amount,region2\nx,1") == Err(MissingColumn("region"))
+    assert summarize("region,total\n") == Err(MissingColumn("amount"))
+}
+
+test "ragged rows" {
+    assert summarize("region,amount\nn,1\nn,2,3") == Err(RaggedRow(3))
+    assert summarize("region,amount\nn,x,extra") == Err(RaggedRow(2))
+    assert summarize("region,amount\nn") == Err(RaggedRow(2))
+}
+
+test "bad amounts" {
+    assert summarize("region,amount\nn,1\ns,+5") == Err(BadAmount { row: 3, text: "+5" })
+    assert summarize("region,amount\nn, 5") == Err(BadAmount { row: 2, text: " 5" })
+    assert summarize("region,amount\nn,") == Err(BadAmount { row: 2, text: "" })
+    assert summarize("region,amount\nn,-") == Err(BadAmount { row: 2, text: "-" })
+    assert summarize("region,amount\nn,1_0") == Err(BadAmount { row: 2, text: "1_0" })
+    assert summarize("region,amount\nn,1.5") == Err(BadAmount { row: 2, text: "1.5" })
+}
+
+test "rows count records, not lines" {
+    assert summarize("region,amount\n\"a\nb\",1\nc,zz") == Err(BadAmount { row: 3, text: "zz" })
+}
+
+test "csv errors are wrapped" {
+    assert summarize("region,amount\n\"n,1") == Err(Csv(UnterminatedQuote { line: 2 }))
+}

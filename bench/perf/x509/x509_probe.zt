@@ -1,0 +1,173 @@
+module x509probe
+
+import std.io (print)
+import std.env (getenv)
+import std.fs (read_bytes)
+import std.time (monotonic_nanos)
+import std.crypto (from_base64, sha256, sha384, sha512)
+import std.tls_cert (verify_server_certificates, parse_certificate, parse_ca_certs, ecdsa_verify_asn1, PublicKey)
+import std.tls_rsa (SignatureHash, rsa_verify_pkcs1v15)
+
+struct Link {
+    issuer_key: PublicKey,
+    hash: Int,
+    signed: Bytes,
+    signature: Bytes,
+}
+
+fn digest(hash: Int, data: Bytes) -> Bytes {
+    if hash == 256 { sha256(data) } else if hash == 384 { sha384(data) } else { sha512(data) }
+}
+
+fn rsa_hash(hash: Int) -> SignatureHash {
+    if hash == 256 { Sha256 } else if hash == 384 { Sha384 } else { Sha512 }
+}
+
+fn link_verifies(link: Link) -> Bool {
+    let d = digest(link.hash, link.signed)
+    match link.issuer_key {
+        EcdsaPublicKey { curve, point } => ecdsa_verify_asn1(curve, point, d, link.signature),
+        RsaPublicKey { modulus, exponent } => rsa_verify_pkcs1v15(modulus, exponent, rsa_hash(link.hash), d, link.signature).is_ok(),
+        NoPublicKey => false,
+    }
+}
+
+fn path_links(ders: List[Bytes], roots: List[Bytes]) -> List[Link] {
+    let mut links: List[Link] = []
+    for i in range(0, ders.len()) {
+        let child = match parse_certificate(ders[i]) {
+            Ok(cert) => cert,
+            Err(_) => return links,
+        }
+        let mut candidates: List[Bytes] = []
+        for j in range(i + 1, ders.len()) {
+            candidates = candidates.push(ders[j])
+        }
+        for root in roots {
+            candidates = candidates.push(root)
+        }
+        let mut found = false
+        for candidate in candidates {
+            if found {
+                break
+            }
+            match parse_certificate(candidate) {
+                Ok(issuer) => {
+                    for hash in [256, 384, 512] {
+                        let link = Link { issuer_key: issuer.public_key, hash: hash, signed: child.der.slice(child.tbs_start, child.tbs_end), signature: child.der.slice(child.signature_start, child.signature_end) }
+                        if !found && link_verifies(link) {
+                            links = links.push(link)
+                            found = true
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        if !found || i + 1 == ders.len() {
+            return links
+        }
+    }
+    links
+}
+
+fn text_of(path: Str) -> Str uses fs {
+    match read_bytes(path) {
+        Ok(data) => to_text(data).unwrap_or(""),
+        Err(_) => "",
+    }
+}
+
+fn pem_ders(text: Str) -> List[Bytes] {
+    let mut ders: List[Bytes] = []
+    let mut body = ""
+    let mut inside = false
+    for line in text.split("\n") {
+        if line.starts_with("-----BEGIN") {
+            inside = true
+            body = ""
+        } else if line.starts_with("-----END") {
+            inside = false
+            match from_base64(body) {
+                Ok(der) => ders = ders.push(der),
+                Err(_) => {}
+            }
+        } else if inside {
+            body = body + line.trim()
+        }
+    }
+    ders
+}
+
+fn chain_ders(dir: Str, names: Str) -> List[Bytes] uses fs {
+    let mut ders: List[Bytes] = []
+    for name in names.split(",") {
+        for der in pem_ders(text_of("${dir}/${name}")) {
+            ders = ders.push(der)
+        }
+    }
+    ders
+}
+
+fn per_op_us(started: Int, n: Int) -> Str {
+    let tenths = (monotonic_nanos() - started) / n / 100
+    "${tenths / 10}.${tenths % 10}"
+}
+
+test "x509 bench (X509_BENCH_SPEC, X509_BENCH_DIR, X509_BENCH_N)" uses fs, env, time, io {
+    let spec = getenv("X509_BENCH_SPEC").unwrap_or("")
+    if spec == "" {
+        return
+    }
+    let dir = getenv("X509_BENCH_DIR").unwrap_or("")
+    let n = getenv("X509_BENCH_N").unwrap_or("1000").to_int().unwrap_or(1000)
+    for line in text_of(spec).trim().split("\n") {
+        let fields = line.split(" ")
+        let now = fields[2].to_int().unwrap_or(0) * 1000000000
+        let store = match parse_ca_certs(text_of("${dir}/${fields[3]}")) {
+            Ok(bytes) => bytes,
+            Err(message) => {
+                print("${fields[0]} roots: ${message}")
+                return
+            }
+        }
+        let ders = chain_ders(dir, fields[4])
+        match verify_server_certificates(ders, fields[1], now, store) {
+            Ok(_) => {}
+            Err(message) => {
+                print("${fields[0]} verify: ${message}")
+                return
+            }
+        }
+        let mut parsed = 0
+        let parse_started = monotonic_nanos()
+        for i in range(0, n) {
+            for der in ders {
+                if parse_certificate(der).is_ok() {
+                    parsed = parsed + 1
+                }
+            }
+        }
+        let parse_us = per_op_us(parse_started, n)
+        let mut verified = 0
+        let verify_started = monotonic_nanos()
+        for i in range(0, n) {
+            if verify_server_certificates(ders, fields[1], now, store).is_ok() {
+                verified = verified + 1
+            }
+        }
+        let verify_us = per_op_us(verify_started, n)
+        let links = path_links(ders, pem_ders(text_of("${dir}/${fields[3]}")))
+        let mut signed = 0
+        let signatures_started = monotonic_nanos()
+        for i in range(0, n) {
+            for link in links {
+                if link_verifies(link) {
+                    signed = signed + 1
+                }
+            }
+        }
+        let signatures_us = per_op_us(signatures_started, n)
+        print("${fields[0]} certs ${ders.len()} parse_us ${parse_us} verify_us ${verify_us} signatures_us ${signatures_us} links ${links.len()} ok ${parsed / n}/${verified / n}/${signed / n}")
+    }
+}

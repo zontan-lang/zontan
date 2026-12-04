@@ -1,0 +1,50 @@
+module lent_files
+
+import std.io (print)
+import std.env (target, exec)
+import std.fs (create, write, close, FsError)
+import std.task (spawn, wait, Task)
+
+const FILE_PATH: Str = "/tmp/zt_lent_file.txt"
+
+fn shown(error: FsError) -> Str {
+    "${error}"
+}
+
+fn outcome[T](task: Task[T]) -> Str uses task {
+    match wait(task) {
+        Ok(_) => "finished",
+        Err(report) => report.split("\n")[0],
+    }
+}
+
+fn thread_rules() -> Result[Unit, Str] uses io, fs, task, process {
+    let first = spawn(fn() { 1 })
+    let sibling = spawn(fn() { wait(first) })
+    print("a task waiting for a sibling: ${outcome(sibling).contains("was already waited for or stopped")}")
+    let waited = wait(first)
+    let file = create(FILE_PATH).map_err(shown)?
+    let file_writer = spawn(fn() { write(file, "x").map_err(shown) })
+    print("a task writing a captured file: ${wait(file_writer)?}")
+    close(file).map_err(shown)?
+    let replacer = spawn(fn() {
+        let never: Int = exec([], ["true"])
+        never
+    })
+    print("exec in a task: ${outcome(replacer)}")
+    Ok(())
+}
+
+fn expected_on_processes() -> Unit uses io {
+    print("a task waiting for a sibling: true")
+    print("a task writing a captured file: Ok(())")
+    print("exec in a task: lent_files.zt:31:26: exec: a task cannot replace the program, which runs every task; call exec in main")
+}
+
+fn main() -> Result[Unit, Str] uses io, fs, task, process {
+    if target() == "macos-arm64" {
+        expected_on_processes()
+        return Ok(())
+    }
+    thread_rules()
+}

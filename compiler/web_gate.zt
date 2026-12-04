@@ -1,0 +1,134 @@
+module web_gate
+
+import diag (Diagnostic, make_error)
+import ast (Ident, ItemKind)
+import check (Checked, LoadedModule)
+import ir (Op, IrProgram)
+
+const WEB_MODULE_PATH: Str = "<std>/web.zt"
+const STD_PREFIX: Str = "<std>/"
+const START_PREFIX: Str = "start["
+const NOT_FOUND: Int = -1
+
+pub struct GateReport {
+    module_index: Int,
+    diagnostics: List[Diagnostic],
+}
+
+pub fn reaches_web_start(checked: Checked, program: IrProgram) -> Bool {
+    program.funcs.any(fn(func) { func.name.starts_with(START_PREFIX) && checked.modules[func.module_index].path == WEB_MODULE_PATH })
+}
+
+pub fn web_gate(checked: Checked, program: IrProgram) -> List[GateReport] {
+    let root = checked.modules.len() - 1
+    let mut reports = [GateReport { module_index: root, diagnostics: page_effect_diagnostics(checked.modules[root]) }]
+    for func in program.funcs {
+        for block in func.blocks {
+            for inst in block.insts {
+                match inst.op {
+                    OBuiltin { name, site, .. } => {
+                        if checked.modules[site.module_index].path.starts_with(STD_PREFIX) {
+                            continue
+                        }
+                        let message = waiting_call_message(name)
+                        if message == "" {
+                            continue
+                        }
+                        let diagnostic = make_error("E0304", site.at, message)
+                        let at = report_index(reports, site.module_index)
+                        if at == NOT_FOUND {
+                            reports = reports.push(GateReport { module_index: site.module_index, diagnostics: [diagnostic] })
+                        } else if !reports[at].diagnostics.any(fn(seen) { seen.span == diagnostic.span }) {
+                            reports[at] = GateReport { module_index: site.module_index, diagnostics: reports[at].diagnostics.push(diagnostic) }
+                        }
+                    },
+                    _ => {}
+                }
+            }
+        }
+    }
+    reports.filter(fn(report) { report.diagnostics.len() > 0 })
+}
+
+fn report_index(reports: List[GateReport], module_index: Int) -> Int {
+    for at in range(0, reports.len()) {
+        if reports[at].module_index == module_index {
+            return at
+        }
+    }
+    NOT_FOUND
+}
+
+fn page_effect_diagnostics(root: LoadedModule) -> List[Diagnostic] {
+    let mut found: List[Diagnostic] = []
+    for item in root.tree.items {
+        match item.kind {
+            IFn(decl) => if decl.name.text == "main" {
+                for effect in decl.effects {
+                    let hint = missing_effect_hint(effect.text)
+                    if hint != "" {
+                        found = found.push(make_error("E0303", effect.span, "a web page has no `${effect.text}`: ${hint} (zontan doc std.web) (§7)"))
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+    found
+}
+
+fn missing_effect_hint(effect: Str) -> Str {
+    match effect {
+        "fs" => "keep data with `save_item` and `load_item`",
+        "env" => "read the page's address with `path()`",
+        "task" => "start later work with commands such as `after` and `fetch`",
+        "process" => "ask a server for the work with `fetch`",
+        _ => "",
+    }
+}
+
+fn waiting_call_message(builtin: Str) -> Str {
+    let shown = shown_name(builtin)
+    if net_waits().contains(builtin) {
+        "`${shown}` waits for its answer, and a web page cannot wait: use `fetch(url, done)` (zontan doc std.web) (§7)"
+    } else if builtin == "sleep_millis" {
+        "`sleep_millis` waits, and a web page cannot wait: use `after(millis, msg)` (zontan doc std.web) (§7)"
+    } else if builtin == "wait_signal" || builtin == "wait_signal_within" {
+        "`${builtin}` waits for an OS signal, and a web page gets none: handle page events with `on_click` or `after(millis, msg)` (zontan doc std.web) (§7)"
+    } else if stdin_reads().contains(builtin) {
+        "`${shown}` reads standard input, and a web page has no standard input: read fields with `on_input` (zontan doc std.web) (§7)"
+    } else {
+        ""
+    }
+}
+
+fn shown_name(builtin: Str) -> Str {
+    match builtin {
+        "read_all_input" => "read_all",
+        "read_lines_input" => "read_lines",
+        _ => builtin,
+    }
+}
+
+fn net_waits() -> List[Str] {
+    ["connect", "connect_tls", "start_tls", "listen", "accept", "read", "read_all", "write", "read_bytes", "write_bytes", "http_get", "http_post", "http_request", "write_request", "read_response", "read_request", "write_response", "serve", "http_get_bytes", "http_post_bytes", "http_request_bytes", "write_request_bytes", "read_response_bytes", "read_request_bytes", "write_response_bytes"]
+}
+
+fn stdin_reads() -> List[Str] {
+    ["read_line", "read_lines_input", "read_all_input", "read_chunks"]
+}
+
+test "waiting calls name what to use instead" {
+    assert waiting_call_message("http_get").contains("use `fetch(url, done)`")
+    assert waiting_call_message("sleep_millis").contains("`after(millis, msg)`")
+    assert waiting_call_message("read_all_input").starts_with("`read_all` reads standard input")
+    assert waiting_call_message("wait_signal_within").starts_with("`wait_signal_within` waits for an OS signal")
+    assert waiting_call_message("print") == ""
+}
+
+test "page effects have hints only for the rejected ones" {
+    assert missing_effect_hint("fs") != ""
+    assert missing_effect_hint("process") != ""
+    assert missing_effect_hint("net") == ""
+    assert missing_effect_hint("time") == ""
+}

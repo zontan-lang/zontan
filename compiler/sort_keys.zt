@@ -1,0 +1,306 @@
+module sort_keys
+
+import ast (BinaryOp)
+import types (Ty)
+import ir (Op, Target, Term, Edge, Func, IrBlock, Inst, IrProgram, func_params)
+
+const MAX_BLOCK_VISITS: Int = 64
+const LEFT: Int = 0
+
+pub enum KeyKind {
+    KeyInt,
+    KeyStr,
+}
+
+pub struct SortKey {
+    path: List[Int],
+    kind: KeyKind,
+    descending: Bool,
+}
+
+struct Operand {
+    side: Int,
+    path: List[Int],
+}
+
+enum Cond {
+    CondConst(Bool),
+    CondCompare { op: BinaryOp, lhs: Operand, rhs: Operand, kind: KeyKind },
+    CondIf(Cond, Cond, Cond),
+}
+
+enum Sym {
+    SymOperand(Operand),
+    SymCond(Cond),
+}
+
+struct Evaluator {
+    func: Func,
+    visits: Int,
+}
+
+pub fn closure_sort_keys(program: IrProgram, func: Func, closure: Int) -> Option[List[SortKey]] {
+    for block in func.blocks {
+        for inst in block.insts {
+            if inst.results.len() > 0 && inst.results[0] == closure {
+                return match inst.op {
+                    OClosure { target: TargetFunc(target), .. } => lexicographic_keys(program.funcs[target]),
+                    _ => None,
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn lexicographic_keys(comparator: Func) -> Option[List[SortKey]] {
+    let params = func_params(comparator)
+    if params.len() != 2 {
+        return None
+    }
+    let mut env: Map[Int, Sym] = empty_map()
+    env = env.insert(params[0], SymOperand(Operand { side: LEFT, path: [] }))
+    env = env.insert(params[1], SymOperand(Operand { side: 1 - LEFT, path: [] }))
+    let mut evaluator = Evaluator { func: comparator, visits: 0 }
+    match evaluate_block(mut evaluator, 0, env) {
+        Some(less) => keys_of(less),
+        None => None,
+    }
+}
+
+fn keys_of(less: Cond) -> Option[List[SortKey]] {
+    match less {
+        CondConst(false) => Some([]),
+        CondCompare { .. } => match strict_key(less) {
+            Some(key) => Some([key]),
+            None => None,
+        },
+        CondIf(test, then_cond, otherwise) => {
+            let key = match strict_key(test) {
+                Some(key) => key,
+                None => return None,
+            }
+            match otherwise {
+                CondIf(tie, rest, unequal) => {
+                    let shaped = then_cond == CondConst(true) && unequal == CondConst(false)
+                    if !shaped || !is_tie(tie, key) {
+                        return None
+                    }
+                    match keys_of(rest) {
+                        Some(more) => Some([key] + more),
+                        None => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+        CondConst(true) => None,
+    }
+}
+
+fn strict_key(cond: Cond) -> Option[SortKey] {
+    match cond {
+        CondCompare { op, lhs, rhs, kind } => {
+            if !mirrored(lhs, rhs) || !(op == OpLt || op == OpGt) {
+                return None
+            }
+            let ascending = (op == OpLt) == (lhs.side == LEFT)
+            Some(SortKey { path: lhs.path, kind: kind, descending: !ascending })
+        }
+        _ => None,
+    }
+}
+
+fn is_tie(cond: Cond, key: SortKey) -> Bool {
+    match cond {
+        CondCompare { op, lhs, rhs, .. } => op == OpEq && mirrored(lhs, rhs) && lhs.path == key.path,
+        _ => false,
+    }
+}
+
+fn mirrored(lhs: Operand, rhs: Operand) -> Bool {
+    lhs.path == rhs.path && lhs.side != rhs.side
+}
+
+fn is_skipped(op: Op) -> Bool {
+    match op {
+        ODup(_) => true,
+        ODrop(_) => true,
+        OInlined(_) => true,
+        _ => false,
+    }
+}
+
+fn evaluate_block(evaluator: mut Evaluator, id: Int, start: Map[Int, Sym]) -> Option[Cond] {
+    evaluator.visits += 1
+    if evaluator.visits > MAX_BLOCK_VISITS {
+        return None
+    }
+    let mut env = start
+    let block = evaluator.func.blocks[id]
+    for inst in block.insts {
+        if is_skipped(inst.op) {
+            continue
+        }
+        let sym = match symbolic_value(evaluator.func, inst.op, env) {
+            Some(sym) => sym,
+            None => return None,
+        }
+        if inst.results.len() == 0 {
+            return None
+        }
+        env = env.insert(inst.results[0], sym)
+    }
+    match block.term {
+        TReturn(values) => {
+            if values.len() != 1 {
+                return None
+            }
+            match env.get(values[0]) {
+                Some(sym) => cond_of(sym),
+                None => None,
+            }
+        }
+        TJump(edge) => follow(mut evaluator, edge, env),
+        TBranch { cond, then_edge, else_edge } => {
+            let test = match env.get(cond) {
+                Some(sym) => match cond_of(sym) {
+                    Some(test) => test,
+                    None => return None,
+                },
+                None => return None,
+            }
+            let then_cond = match follow(mut evaluator, then_edge, env) {
+                Some(found) => found,
+                None => return None,
+            }
+            let else_cond = match follow(mut evaluator, else_edge, env) {
+                Some(found) => found,
+                None => return None,
+            }
+            Some(CondIf(test, then_cond, else_cond))
+        }
+        TAbort { .. } => None,
+        TUnreachable => None,
+    }
+}
+
+fn follow(evaluator: mut Evaluator, edge: Edge, start: Map[Int, Sym]) -> Option[Cond] {
+    let mut bound: List[Sym] = []
+    for arg in edge.args {
+        match start.get(arg) {
+            Some(sym) => bound = bound.push(sym),
+            None => return None,
+        }
+    }
+    let params = evaluator.func.blocks[edge.target].params
+    let mut env = start
+    for position in range(0, min(params.len(), bound.len())) {
+        env = env.insert(params[position], bound[position])
+    }
+    evaluate_block(mut evaluator, edge.target, env)
+}
+
+fn key_kind(ty: Ty) -> Option[KeyKind] {
+    match ty {
+        TyInt => Some(KeyInt),
+        TyStr => Some(KeyStr),
+        _ => None,
+    }
+}
+
+fn operand_of(env: Map[Int, Sym], value: Int) -> Option[Operand] {
+    match env.get(value) {
+        Some(SymOperand(operand)) => Some(operand),
+        _ => None,
+    }
+}
+
+fn cond_at(env: Map[Int, Sym], value: Int) -> Option[Cond] {
+    match env.get(value) {
+        Some(sym) => cond_of(sym),
+        None => None,
+    }
+}
+
+fn symbolic_value(func: Func, op: Op, env: Map[Int, Sym]) -> Option[Sym] {
+    match op {
+        OBool(value) => Some(SymCond(CondConst(value))),
+        OField { base, index } => match operand_of(env, base) {
+            Some(operand) => Some(SymOperand(Operand { side: operand.side, path: operand.path.push(index) })),
+            None => None,
+        },
+        OCompare { op, lhs, rhs } => {
+            let kind = match key_kind(func.value_types[lhs]) {
+                Some(kind) => kind,
+                None => return None,
+            }
+            match operand_of(env, lhs) {
+                Some(left) => match operand_of(env, rhs) {
+                    Some(right) => Some(SymCond(CondCompare { op: op, lhs: left, rhs: right, kind: kind })),
+                    None => None,
+                },
+                None => None,
+            }
+        }
+        OSelect { cond, then_value, else_value } => {
+            let test = cond_at(env, cond)
+            let then_cond = cond_at(env, then_value)
+            let else_cond = cond_at(env, else_value)
+            match test {
+                Some(t) => match then_cond {
+                    Some(a) => match else_cond {
+                        Some(b) => Some(SymCond(CondIf(t, a, b))),
+                        None => None,
+                    },
+                    None => None,
+                },
+                None => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn cond_of(sym: Sym) -> Option[Cond] {
+    match sym {
+        SymCond(cond) => Some(cond),
+        SymOperand(_) => None,
+    }
+}
+
+fn comparator(insts: List[Inst], result: Int, value_types: List[Ty]) -> Func {
+    let entry = IrBlock { params: [0, 1], insts: insts, term: TReturn([result]) }
+    Func { name: "less", module_index: 0, results: [TyBool], value_types: value_types, blocks: [entry], transparent: false, borrowed_params: [], effects: 0 }
+}
+
+fn field(result: Int, base: Int, index: Int) -> Inst {
+    Inst { results: [result], op: OField { base: base, index: index } }
+}
+
+fn compare(result: Int, op: BinaryOp, lhs: Int, rhs: Int) -> Inst {
+    Inst { results: [result], op: OCompare { op: op, lhs: lhs, rhs: rhs } }
+}
+
+test "single field comparator gives one key" {
+    let types = [TyTuple([TyInt]), TyTuple([TyInt]), TyInt, TyInt, TyBool]
+    let ascending = comparator([field(2, 0, 0), field(3, 1, 0), compare(4, OpLt, 2, 3)], 4, types)
+    assert lexicographic_keys(ascending) == Some([SortKey { path: [0], kind: KeyInt, descending: false }])
+    let descending = comparator([field(2, 0, 0), field(3, 1, 0), compare(4, OpLt, 3, 2)], 4, types)
+    assert lexicographic_keys(descending) == Some([SortKey { path: [0], kind: KeyInt, descending: true }])
+    let unmirrored = comparator([field(2, 0, 0), field(3, 0, 0), compare(4, OpLt, 2, 3)], 4, types)
+    assert lexicographic_keys(unmirrored) == None
+}
+
+test "tie-broken selects give lexicographic keys" {
+    let types = [TyTuple([TyInt, TyStr]), TyTuple([TyInt, TyStr]), TyInt, TyInt, TyBool, TyBool, TyStr, TyStr, TyBool, TyBool, TyBool, TyBool, TyBool]
+    let insts = [
+        field(2, 0, 0), field(3, 1, 0), compare(4, OpLt, 2, 3), compare(5, OpEq, 2, 3),
+        field(6, 0, 1), field(7, 1, 1), compare(8, OpGt, 6, 7),
+        Inst { results: [9], op: OBool(true) }, Inst { results: [10], op: OBool(false) },
+        Inst { results: [11], op: OSelect { cond: 5, then_value: 8, else_value: 10 } },
+        Inst { results: [12], op: OSelect { cond: 4, then_value: 9, else_value: 11 } },
+    ]
+    let keys = lexicographic_keys(comparator(insts, 12, types))
+    assert keys == Some([SortKey { path: [0], kind: KeyInt, descending: false }, SortKey { path: [1], kind: KeyStr, descending: true }])
+}

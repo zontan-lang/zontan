@@ -1,0 +1,156 @@
+module crypto_hashes
+
+import std.io (print)
+import std.fs (write_bytes, read_chunks, remove_file)
+import std.crypto (md5, sha1, sha256, sha384, sha512, hmac_sha1, hmac_sha256, hmac_sha384, hmac_sha512, pbkdf2_sha256, hex)
+
+const BOUNDARY_LIMIT: Int = 300
+const RANDOM_LENGTHS: Int = 1_000
+const FORM_PATH: Str = "/tmp/zontan_crypto_hashes_forms.bin"
+
+struct Known {
+    label: Str,
+    data: Bytes,
+}
+
+struct HmacCase {
+    key: Bytes,
+    message: Bytes,
+}
+
+fn repeated(byte: Int, n: Int) -> Bytes {
+    to_bytes(range(0, n).map(fn(_) { byte }))
+}
+
+fn patterned(n: Int) -> Bytes {
+    to_bytes(range(0, n).map(fn(j) { (j * 31 + n * 7 + 5) % 256 }))
+}
+
+fn lettered(n: Int) -> Str {
+    to_text(to_bytes(range(0, n).map(fn(j) { (j * 31 + n * 7) % 26 + 97 }))).unwrap_or("")
+}
+
+fn random_length(k: Int) -> Int {
+    (k * 1103515245 + 12345) % 4097
+}
+
+fn algorithm_names() -> List[Str] {
+    ["md5", "sha1", "sha256", "sha384", "sha512"]
+}
+
+fn digest_by_name(name: Str, data: Bytes) -> Bytes {
+    if name == "md5" {
+        md5(data)
+    } else if name == "sha1" {
+        sha1(data)
+    } else if name == "sha256" {
+        sha256(data)
+    } else if name == "sha384" {
+        sha384(data)
+    } else {
+        sha512(data)
+    }
+}
+
+fn known_inputs() -> List[Known] {
+    [
+        Known { label: "empty", data: b"" },
+        Known { label: "abc", data: to_bytes("abc") },
+        Known { label: "a", data: to_bytes("a") },
+        Known { label: "message digest", data: to_bytes("message digest") },
+        Known { label: "alphabet", data: to_bytes("abcdefghijklmnopqrstuvwxyz") },
+        Known { label: "alphanumeric", data: to_bytes("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") },
+        Known { label: "digits", data: to_bytes("12345678901234567890123456789012345678901234567890123456789012345678901234567890") },
+        Known { label: "448 bits", data: to_bytes("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") },
+        Known { label: "896 bits", data: to_bytes("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu") },
+        Known { label: "million a", data: repeated(97, 1_000_000) },
+    ]
+}
+
+fn print_known_answers() -> Unit uses io {
+    for name in algorithm_names() {
+        for known in known_inputs() {
+            print("${name} ${known.label} ${hex(digest_by_name(name, known.data))}")
+        }
+    }
+}
+
+fn hmac_cases() -> List[HmacCase] {
+    let counting = to_bytes(range(1, 26))
+    [
+        HmacCase { key: repeated(11, 20), message: to_bytes("Hi There") },
+        HmacCase { key: to_bytes("Jefe"), message: to_bytes("what do ya want for nothing?") },
+        HmacCase { key: repeated(170, 20), message: repeated(221, 50) },
+        HmacCase { key: counting, message: repeated(205, 50) },
+        HmacCase { key: repeated(12, 20), message: to_bytes("Test With Truncation") },
+        HmacCase { key: repeated(170, 131), message: to_bytes("Test Using Larger Than Block-Size Key - Hash Key First") },
+        HmacCase { key: repeated(170, 131), message: to_bytes("This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.") },
+    ]
+}
+
+fn print_hmacs() -> Unit uses io {
+    let mut number = 0
+    for case in hmac_cases() {
+        let key = case.key
+        let message = case.message
+        number += 1
+        print("hmac ${number} sha1 ${hex(hmac_sha1(key, message))}")
+        print("hmac ${number} sha256 ${hex(hmac_sha256(key, message))}")
+        print("hmac ${number} sha384 ${hex(hmac_sha384(key, message))}")
+        print("hmac ${number} sha512 ${hex(hmac_sha512(key, message))}")
+        print("hmac ${number} sha256 truncated ${hex(hmac_sha256(key, message).slice(0, 16))}")
+    }
+}
+
+fn print_pbkdf2() -> Unit uses io {
+    print("pbkdf2 passwd salt 1 64 ${hex(pbkdf2_sha256("passwd", to_bytes("salt"), 1, 64))}")
+    print("pbkdf2 Password NaCl 80000 64 ${hex(pbkdf2_sha256("Password", to_bytes("NaCl"), 80_000, 64))}")
+    print("pbkdf2 password salt 2 20 ${hex(pbkdf2_sha256("password", to_bytes("salt"), 2, 20))}")
+    print("pbkdf2 password salt 3 100 ${hex(pbkdf2_sha256("password", to_bytes("salt"), 3, 100))}")
+    print("pbkdf2 empty salt 1 1 ${hex(pbkdf2_sha256("", b"", 1, 1))}")
+}
+
+fn digest_of_digests(name: Str, lengths: List[Int]) -> Bytes {
+    let mut all = b""
+    for n in lengths {
+        all = all + digest_by_name(name, patterned(n))
+    }
+    digest_by_name(name, all)
+}
+
+fn print_boundaries() -> Unit uses io {
+    let lengths = range(0, BOUNDARY_LIMIT + 1)
+    for n in lengths {
+        print("length ${n} ${hex(sha256(patterned(n)))}")
+    }
+    let random = range(0, RANDOM_LENGTHS).map(random_length)
+    for name in algorithm_names() {
+        print("${name} digest of digests 0..${BOUNDARY_LIMIT} ${hex(digest_of_digests(name, lengths))}")
+        print("${name} digest of digests random ${hex(digest_of_digests(name, random))}")
+    }
+}
+
+fn print_forms() -> Result[Unit, Str] uses io, fs {
+    for n in [0, 1, 55, 56, 63, 64, 65, 127, 128, 129, 4096, 100_000, 300_001] {
+        let text = lettered(n)
+        let data = to_bytes(text)
+        write_bytes(FORM_PATH, data).map_err(fn(e) { "${e}" })?
+        let chunks = read_chunks(FORM_PATH).map_err(fn(e) { "${e}" })?
+        let streamed = sha256(chunks)
+        print("forms ${n} ${hex(sha256(data))} str ${sha256(text) == sha256(data)} chunks ${streamed == sha256(data)}")
+        let chunks_md5 = read_chunks(FORM_PATH).map_err(fn(e) { "${e}" })?
+        let chunks_sha512 = read_chunks(FORM_PATH).map_err(fn(e) { "${e}" })?
+        print("forms ${n} md5 ${md5(chunks_md5) == md5(data) && md5(text) == md5(data)} sha512 ${sha512(chunks_sha512) == sha512(data) && sha512(text) == sha512(data)}")
+    }
+    remove_file(FORM_PATH).map_err(fn(e) { "${e}" })?
+    Ok(())
+}
+
+fn main() -> Result[Unit, Str] uses io, fs {
+    print_known_answers()
+    print_hmacs()
+    print_pbkdf2()
+    print_boundaries()
+    print_forms()?
+    Ok(())
+}

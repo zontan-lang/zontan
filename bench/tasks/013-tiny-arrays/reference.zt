@@ -1,0 +1,784 @@
+module tiny
+
+pub enum TinyError {
+    UnexpectedChar { pos: Int, ch: Str },
+    UnexpectedToken { pos: Int },
+    UnexpectedEnd,
+    DuplicateFunction { pos: Int, name: Str },
+    UnknownVariable { pos: Int, name: Str },
+    UnknownFunction { pos: Int, name: Str },
+    WrongArity { pos: Int, expected: Int, given: Int },
+    TypeMismatch { pos: Int },
+    DivisionByZero { pos: Int },
+    IndexOutOfRange { pos: Int, index: Int, length: Int },
+    StackOverflow { pos: Int },
+    StepLimit,
+}
+
+pub struct Outcome {
+    output: List[Str],
+    error: Option[TinyError],
+}
+
+const MAX_DEPTH: Int = 50
+const MAX_STEPS: Int = 10_000
+
+enum Tok {
+    Number(Int),
+    Ident(Str),
+    Keyword(Str),
+    Symbol(Str),
+}
+
+struct Token {
+    tok: Tok,
+    pos: Int,
+}
+
+enum Value {
+    Num(Int),
+    Flag(Bool),
+    Arr(Int),
+}
+
+enum Expr {
+    Lit(Value),
+    Var { name: Str, pos: Int },
+    Unary { op: Str, pos: Int, operand: Expr },
+    Binary { op: Str, pos: Int, left: Expr, right: Expr },
+    Call { name: Str, pos: Int, args: List[Expr] },
+    Index { base: Expr, at: Suffix },
+    Array(List[Expr]),
+}
+
+struct Suffix {
+    pos: Int,
+    index: Expr,
+}
+
+enum Stmt {
+    Let { name: Str, value: Expr },
+    Assign { name: Str, pos: Int, path: List[Suffix], value: Expr },
+    Print(Expr),
+    If { pos: Int, cond: Expr, then: List[Stmt], otherwise: List[Stmt] },
+    While { pos: Int, cond: Expr, body: List[Stmt] },
+    Return(Expr),
+    Break,
+    Continue,
+    ExprStmt(Expr),
+}
+
+enum Flow {
+    Normal,
+    Returned(Value),
+    Broke,
+    Continued,
+}
+
+struct Function {
+    name: Str,
+    pos: Int,
+    params: List[Str],
+    body: List[Stmt],
+}
+
+struct Program {
+    functions: List[Function],
+    statements: List[Stmt],
+}
+
+struct Parsed[T] {
+    node: T,
+    next: Int,
+}
+
+struct State {
+    output: List[Str],
+    steps: Int,
+    scopes: List[Map[Str, Value]],
+    heap: List[List[Value]],
+}
+
+struct Failure {
+    output: List[Str],
+    error: TinyError,
+}
+
+struct Evaluated {
+    state: State,
+    value: Value,
+}
+
+struct Done {
+    state: State,
+    flow: Flow,
+}
+
+struct Slot {
+    state: State,
+    id: Int,
+    index: Int,
+}
+
+pub fn run(source: Str) -> Outcome {
+    match load(source) {
+        Err(error) => Outcome { output: [], error: Some(error) },
+        Ok(program) => execute(program),
+    }
+}
+
+fn load(source: Str) -> Result[Program, TinyError] {
+    let tokens = tokenize(source)?
+    let program = parse_program(tokens)?
+    let mut seen: Map[Str, Int] = empty_map()
+    for f in program.functions {
+        if f.name == "len" || f.name == "push" || seen.has_key(f.name) {
+            return Err(DuplicateFunction { pos: f.pos, name: f.name })
+        }
+        seen = seen.insert(f.name, f.pos)
+    }
+    Ok(program)
+}
+
+fn tokenize(source: Str) -> Result[List[Token], TinyError] {
+    let chars = source.chars()
+    let mut tokens: List[Token] = []
+    let mut i = 0
+    while i < chars.len() {
+        let start = i
+        let ch = chars[i]
+        let pair = if i + 1 < chars.len() { ch + chars[i + 1] } else { ch }
+        if ch == " " || ch == "\t" || ch == "\n" {
+            i += 1
+        } else if ch == "#" {
+            while i < chars.len() && chars[i] != "\n" {
+                i += 1
+            }
+        } else if ch.is_digit() {
+            let mut digits = ""
+            while i < chars.len() && chars[i].is_digit() {
+                digits = digits + chars[i]
+                i += 1
+            }
+            tokens = tokens.push(Token { tok: Number(to_int(digits).unwrap_or(0)), pos: start })
+        } else if is_name_start(ch) {
+            let mut word = ""
+            while i < chars.len() && (is_name_start(chars[i]) || chars[i].is_digit()) {
+                word = word + chars[i]
+                i += 1
+            }
+            let tok = if is_keyword(word) { Keyword(word) } else { Ident(word) }
+            tokens = tokens.push(Token { tok: tok, pos: start })
+        } else if ["==", "!=", "<=", ">=", "&&", "||"].contains(pair) {
+            tokens = tokens.push(Token { tok: Symbol(pair), pos: start })
+            i += 2
+        } else if "+-*/%<>!=(){}[],;".contains(ch) {
+            tokens = tokens.push(Token { tok: Symbol(ch), pos: start })
+            i += 1
+        } else {
+            return Err(UnexpectedChar { pos: start, ch: ch })
+        }
+    }
+    Ok(tokens)
+}
+
+fn is_keyword(word: Str) -> Bool {
+    ["let", "if", "else", "while", "fn", "return", "print", "true", "false", "break", "continue"].contains(word)
+}
+
+fn is_name_start(ch: Str) -> Bool {
+    ch == "_" || ch.is_alpha()
+}
+
+fn unexpected(tokens: List[Token], at: Int) -> TinyError {
+    match tokens.get(at) {
+        Some(token) => UnexpectedToken { pos: token.pos },
+        None => UnexpectedEnd,
+    }
+}
+
+fn symbol_at(tokens: List[Token], at: Int) -> Str {
+    match tokens.get(at) {
+        Some(Token { tok: Symbol(s), .. }) => s,
+        _ => "",
+    }
+}
+
+fn keyword_at(tokens: List[Token], at: Int) -> Str {
+    match tokens.get(at) {
+        Some(Token { tok: Keyword(k), .. }) => k,
+        _ => "",
+    }
+}
+
+fn expect_symbol(tokens: List[Token], at: Int, symbol: Str) -> Result[Int, TinyError] {
+    if symbol_at(tokens, at) == symbol { Ok(at + 1) } else { Err(unexpected(tokens, at)) }
+}
+
+fn expect_ident(tokens: List[Token], at: Int) -> Result[Str, TinyError] {
+    match tokens.get(at) {
+        Some(Token { tok: Ident(name), .. }) => Ok(name),
+        _ => Err(unexpected(tokens, at)),
+    }
+}
+
+fn parse_program(tokens: List[Token]) -> Result[Program, TinyError] {
+    let mut functions: List[Function] = []
+    let mut statements: List[Stmt] = []
+    let mut at = 0
+    while at < tokens.len() {
+        if keyword_at(tokens, at) == "fn" {
+            let f = parse_function(tokens, at + 1)?
+            functions = functions.push(f.node)
+            at = f.next
+        } else {
+            let s = parse_stmt(tokens, at, false, false)?
+            statements = statements.push(s.node)
+            at = s.next
+        }
+    }
+    Ok(Program { functions: functions, statements: statements })
+}
+
+fn parse_function(tokens: List[Token], at: Int) -> Result[Parsed[Function], TinyError] {
+    let name = expect_ident(tokens, at)?
+    let pos = tokens[at].pos
+    let mut next = expect_symbol(tokens, at + 1, "(")?
+    let mut params: List[Str] = []
+    if symbol_at(tokens, next) != ")" {
+        params = params.push(expect_ident(tokens, next)?)
+        next += 1
+        while symbol_at(tokens, next) == "," {
+            params = params.push(expect_ident(tokens, next + 1)?)
+            next += 2
+        }
+    }
+    let body_start = expect_symbol(tokens, next, ")")?
+    let body = parse_block(tokens, body_start, true, false)?
+    Ok(Parsed { node: Function { name: name, pos: pos, params: params, body: body.node }, next: body.next })
+}
+
+fn parse_block(
+    tokens: List[Token],
+    at: Int,
+    in_function: Bool,
+    in_loop: Bool,
+) -> Result[Parsed[List[Stmt]], TinyError] {
+    let mut next = expect_symbol(tokens, at, "{")?
+    let mut statements: List[Stmt] = []
+    while symbol_at(tokens, next) != "}" {
+        let s = parse_stmt(tokens, next, in_function, in_loop)?
+        statements = statements.push(s.node)
+        next = s.next
+    }
+    Ok(Parsed { node: statements, next: next + 1 })
+}
+
+fn parse_terminated(tokens: List[Token], at: Int) -> Result[Parsed[Expr], TinyError] {
+    let e = parse_expr(tokens, at)?
+    let next = expect_symbol(tokens, e.next, ";")?
+    Ok(Parsed { node: e.node, next: next })
+}
+
+fn parse_expr_stmt(tokens: List[Token], at: Int) -> Result[Parsed[Stmt], TinyError] {
+    let value = parse_terminated(tokens, at)?
+    Ok(Parsed { node: ExprStmt(value.node), next: value.next })
+}
+
+fn parse_target(tokens: List[Token], at: Int) -> Result[Parsed[List[Suffix]], TinyError] {
+    let mut path: List[Suffix] = []
+    let mut next = at
+    while symbol_at(tokens, next) == "[" {
+        let index = parse_expr(tokens, next + 1)?
+        path = path.push(Suffix { pos: tokens[next].pos, index: index.node })
+        next = expect_symbol(tokens, index.next, "]")?
+    }
+    Ok(Parsed { node: path, next: next })
+}
+
+fn parse_stmt(tokens: List[Token], at: Int, in_function: Bool, in_loop: Bool) -> Result[Parsed[Stmt], TinyError] {
+    match tokens.get(at) {
+        None => Err(UnexpectedEnd),
+        Some(Token { tok: Keyword("let"), .. }) => {
+            let name = expect_ident(tokens, at + 1)?
+            let value_start = expect_symbol(tokens, at + 2, "=")?
+            let value = parse_terminated(tokens, value_start)?
+            Ok(Parsed { node: Let { name: name, value: value.node }, next: value.next })
+        }
+        Some(Token { tok: Ident(name), pos }) => match parse_target(tokens, at + 1) {
+            Ok(target) if symbol_at(tokens, target.next) == "=" => {
+                let value = parse_terminated(tokens, target.next + 1)?
+                let node = Assign { name: name, pos: pos, path: target.node, value: value.node }
+                Ok(Parsed { node: node, next: value.next })
+            }
+            _ => parse_expr_stmt(tokens, at),
+        },
+        Some(Token { tok: Keyword("print"), .. }) => {
+            let value = parse_terminated(tokens, at + 1)?
+            Ok(Parsed { node: Print(value.node), next: value.next })
+        }
+        Some(Token { tok: Keyword("if"), .. }) => parse_if(tokens, at, in_function, in_loop),
+        Some(Token { tok: Keyword("while"), pos }) => {
+            let cond = parse_expr(tokens, at + 1)?
+            let body = parse_block(tokens, cond.next, in_function, true)?
+            Ok(Parsed { node: While { pos: pos, cond: cond.node, body: body.node }, next: body.next })
+        }
+        Some(Token { tok: Keyword("return"), .. }) if in_function => {
+            let value = parse_terminated(tokens, at + 1)?
+            Ok(Parsed { node: Return(value.node), next: value.next })
+        }
+        Some(Token { tok: Keyword("break"), .. }) if in_loop => {
+            Ok(Parsed { node: Break, next: expect_symbol(tokens, at + 1, ";")? })
+        }
+        Some(Token { tok: Keyword("continue"), .. }) if in_loop => {
+            Ok(Parsed { node: Continue, next: expect_symbol(tokens, at + 1, ";")? })
+        }
+        _ => parse_expr_stmt(tokens, at),
+    }
+}
+
+fn parse_if(tokens: List[Token], at: Int, in_function: Bool, in_loop: Bool) -> Result[Parsed[Stmt], TinyError] {
+    let pos = tokens[at].pos
+    let cond = parse_expr(tokens, at + 1)?
+    let then = parse_block(tokens, cond.next, in_function, in_loop)?
+    let mut otherwise: List[Stmt] = []
+    let mut next = then.next
+    if keyword_at(tokens, next) == "else" {
+        if keyword_at(tokens, next + 1) == "if" {
+            let chained = parse_if(tokens, next + 1, in_function, in_loop)?
+            otherwise = [chained.node]
+            next = chained.next
+        } else {
+            let block = parse_block(tokens, next + 1, in_function, in_loop)?
+            otherwise = block.node
+            next = block.next
+        }
+    }
+    let node = If { pos: pos, cond: cond.node, then: then.node, otherwise: otherwise }
+    Ok(Parsed { node: node, next: next })
+}
+
+fn parse_level(
+    tokens: List[Token],
+    at: Int,
+    ops: List[Str],
+    operand: fn(List[Token], Int) -> Result[Parsed[Expr], TinyError],
+    chains: Bool,
+) -> Result[Parsed[Expr], TinyError] {
+    let mut current = operand(tokens, at)?
+    while ops.contains(symbol_at(tokens, current.next)) {
+        let op = symbol_at(tokens, current.next)
+        let right = operand(tokens, current.next + 1)?
+        let node = Binary { op: op, pos: tokens[current.next].pos, left: current.node, right: right.node }
+        current = Parsed { node: node, next: right.next }
+        if !chains {
+            break
+        }
+    }
+    Ok(current)
+}
+
+fn parse_expr(tokens: List[Token], at: Int) -> Result[Parsed[Expr], TinyError] {
+    parse_level(tokens, at, ["||"], parse_and, true)
+}
+
+fn parse_and(tokens: List[Token], at: Int) -> Result[Parsed[Expr], TinyError] {
+    parse_level(tokens, at, ["&&"], parse_compare, true)
+}
+
+fn parse_compare(tokens: List[Token], at: Int) -> Result[Parsed[Expr], TinyError] {
+    parse_level(tokens, at, ["==", "!=", "<", "<=", ">", ">="], parse_sum, false)
+}
+
+fn parse_sum(tokens: List[Token], at: Int) -> Result[Parsed[Expr], TinyError] {
+    parse_level(tokens, at, ["+", "-"], parse_product, true)
+}
+
+fn parse_product(tokens: List[Token], at: Int) -> Result[Parsed[Expr], TinyError] {
+    parse_level(tokens, at, ["*", "/", "%"], parse_unary, true)
+}
+
+fn parse_unary(tokens: List[Token], at: Int) -> Result[Parsed[Expr], TinyError] {
+    let op = symbol_at(tokens, at)
+    if op == "-" || op == "!" {
+        let operand = parse_unary(tokens, at + 1)?
+        return Ok(Parsed { node: Unary { op: op, pos: tokens[at].pos, operand: operand.node }, next: operand.next })
+    }
+    let mut current = parse_primary(tokens, at)?
+    while symbol_at(tokens, current.next) == "[" {
+        let index = parse_expr(tokens, current.next + 1)?
+        let next = expect_symbol(tokens, index.next, "]")?
+        let suffix = Suffix { pos: tokens[current.next].pos, index: index.node }
+        current = Parsed { node: Index { base: current.node, at: suffix }, next: next }
+    }
+    Ok(current)
+}
+
+fn parse_primary(tokens: List[Token], at: Int) -> Result[Parsed[Expr], TinyError] {
+    let token = match tokens.get(at) {
+        Some(token) => token,
+        None => return Err(UnexpectedEnd),
+    }
+    match token.tok {
+        Number(n) => Ok(Parsed { node: Lit(Num(n)), next: at + 1 }),
+        Keyword("true") => Ok(Parsed { node: Lit(Flag(true)), next: at + 1 }),
+        Keyword("false") => Ok(Parsed { node: Lit(Flag(false)), next: at + 1 }),
+        Ident(name) if symbol_at(tokens, at + 1) == "(" => parse_call(tokens, at, name),
+        Ident(name) => Ok(Parsed { node: Var { name: name, pos: token.pos }, next: at + 1 }),
+        Symbol("(") => {
+            let inner = parse_expr(tokens, at + 1)?
+            let next = expect_symbol(tokens, inner.next, ")")?
+            Ok(Parsed { node: inner.node, next: next })
+        }
+        Symbol("[") => {
+            let items = parse_items(tokens, at + 1, "]")?
+            Ok(Parsed { node: Array(items.node), next: items.next })
+        }
+        _ => Err(UnexpectedToken { pos: token.pos }),
+    }
+}
+
+fn parse_call(tokens: List[Token], at: Int, name: Str) -> Result[Parsed[Expr], TinyError] {
+    let args = parse_items(tokens, at + 2, ")")?
+    Ok(Parsed { node: Call { name: name, pos: tokens[at].pos, args: args.node }, next: args.next })
+}
+
+fn parse_items(tokens: List[Token], at: Int, close: Str) -> Result[Parsed[List[Expr]], TinyError] {
+    let mut items: List[Expr] = []
+    let mut next = at
+    if symbol_at(tokens, next) != close {
+        let first = parse_expr(tokens, next)?
+        items = items.push(first.node)
+        next = first.next
+        while symbol_at(tokens, next) == "," {
+            let item = parse_expr(tokens, next + 1)?
+            items = items.push(item.node)
+            next = item.next
+        }
+    }
+    let after = expect_symbol(tokens, next, close)?
+    Ok(Parsed { node: items, next: after })
+}
+
+fn execute(program: Program) -> Outcome {
+    let mut functions: Map[Str, Function] = empty_map()
+    for f in program.functions {
+        functions = functions.insert(f.name, f)
+    }
+    let mut state = State { output: [], steps: 0, scopes: [empty_map()], heap: [] }
+    for statement in program.statements {
+        match exec_stmt(functions, state, statement, 0) {
+            Ok(done) => state = done.state,
+            Err(failure) => return Outcome { output: failure.output, error: Some(failure.error) },
+        }
+    }
+    Outcome { output: state.output, error: None }
+}
+
+fn fail(state: State, error: TinyError) -> Failure {
+    Failure { output: state.output, error: error }
+}
+
+fn proceed(state: State) -> Result[Done, Failure] {
+    Ok(Done { state: state, flow: Normal })
+}
+
+fn replace_at[T](xs: List[T], i: Int, x: T) -> List[T] {
+    xs.take(i).push(x) + xs.drop(i + 1)
+}
+
+fn find_scope(scopes: List[Map[Str, Value]], name: Str) -> Option[Int] {
+    let mut i = scopes.len() - 1
+    while i >= 0 {
+        if scopes[i].has_key(name) {
+            return Some(i)
+        }
+        i -= 1
+    }
+    None
+}
+
+fn exec_block(functions: Map[Str, Function], state: State, body: List[Stmt], depth: Int) -> Result[Done, Failure] {
+    let mut current = state
+    current.scopes = current.scopes.push(empty_map())
+    let mut flow = Normal
+    for statement in body {
+        let done = exec_stmt(functions, current, statement, depth)?
+        current = done.state
+        if done.flow != Normal {
+            flow = done.flow
+            break
+        }
+    }
+    current.scopes = current.scopes.take(current.scopes.len() - 1)
+    Ok(Done { state: current, flow: flow })
+}
+
+fn exec_stmt(functions: Map[Str, Function], state: State, statement: Stmt, depth: Int) -> Result[Done, Failure] {
+    if state.steps >= MAX_STEPS {
+        return Err(fail(state, StepLimit))
+    }
+    let mut state = state
+    state.steps += 1
+    match statement {
+        Let { name, value } => {
+            let e = eval(functions, state, value, depth)?
+            let mut next = e.state
+            let last = next.scopes.len() - 1
+            next.scopes = replace_at(next.scopes, last, next.scopes[last].insert(name, e.value))
+            proceed(next)
+        }
+        Assign { name, pos, path, value } => {
+            let e = eval(functions, state, value, depth)?
+            let mut next = e.state
+            let i = match find_scope(next.scopes, name) {
+                None => return Err(fail(next, UnknownVariable { pos: pos, name: name })),
+                Some(i) => i,
+            }
+            if path.len() == 0 {
+                next.scopes = replace_at(next.scopes, i, next.scopes[i].insert(name, e.value))
+                return proceed(next)
+            }
+            let mut container = next.scopes[i].get(name).unwrap_or(Num(0))
+            for suffix in path.take(path.len() - 1) {
+                let slot = locate(functions, next, container, suffix, depth)?
+                next = slot.state
+                container = next.heap[slot.id][slot.index]
+            }
+            let slot = locate(functions, next, container, path[path.len() - 1], depth)?
+            next = slot.state
+            next.heap = replace_at(next.heap, slot.id, replace_at(next.heap[slot.id], slot.index, e.value))
+            proceed(next)
+        }
+        Print(value) => {
+            let e = eval(functions, state, value, depth)?
+            let mut next = e.state
+            next.output = next.output.push(show(next.heap, e.value, []))
+            proceed(next)
+        }
+        If { pos, cond, then, otherwise } => {
+            let c = eval(functions, state, cond, depth)?
+            match c.value {
+                Flag(true) => exec_block(functions, c.state, then, depth),
+                Flag(false) => exec_block(functions, c.state, otherwise, depth),
+                _ => Err(fail(c.state, TypeMismatch { pos: pos })),
+            }
+        }
+        While { pos, cond, body } => {
+            let mut current = state
+            while true {
+                let c = eval(functions, current, cond, depth)?
+                match c.value {
+                    Flag(true) => {}
+                    Flag(false) => return proceed(c.state),
+                    _ => return Err(fail(c.state, TypeMismatch { pos: pos })),
+                }
+                let done = exec_block(functions, c.state, body, depth)?
+                match done.flow {
+                    Returned(_) => return Ok(done),
+                    Broke => return proceed(done.state),
+                    _ => {}
+                }
+                current = done.state
+            }
+            unreachable("a while loop ends by returning")
+        }
+        Return(value) => {
+            let e = eval(functions, state, value, depth)?
+            Ok(Done { state: e.state, flow: Returned(e.value) })
+        }
+        Break => Ok(Done { state: state, flow: Broke }),
+        Continue => Ok(Done { state: state, flow: Continued }),
+        ExprStmt(value) => {
+            let e = eval(functions, state, value, depth)?
+            proceed(e.state)
+        }
+    }
+}
+
+fn show(heap: List[List[Value]], value: Value, enclosing: List[Int]) -> Str {
+    match value {
+        Num(n) => to_str(n),
+        Flag(b) => to_str(b),
+        Arr(id) if enclosing.contains(id) => "[...]",
+        Arr(id) => {
+            let inner = enclosing.push(id)
+            "[" + heap[id].map(fn(v) { show(heap, v, inner) }).join(", ") + "]"
+        }
+    }
+}
+
+fn locate(
+    functions: Map[Str, Function],
+    state: State,
+    container: Value,
+    suffix: Suffix,
+    depth: Int,
+) -> Result[Slot, Failure] {
+    let e = eval(functions, state, suffix.index, depth)?
+    match [container, e.value] {
+        [Arr(id), Num(i)] => {
+            let length = e.state.heap[id].len()
+            if i < 0 || i >= length {
+                Err(fail(e.state, IndexOutOfRange { pos: suffix.pos, index: i, length: length }))
+            } else {
+                Ok(Slot { state: e.state, id: id, index: i })
+            }
+        }
+        _ => Err(fail(e.state, TypeMismatch { pos: suffix.pos })),
+    }
+}
+
+fn eval(functions: Map[Str, Function], state: State, expr: Expr, depth: Int) -> Result[Evaluated, Failure] {
+    match expr {
+        Lit(value) => Ok(Evaluated { state: state, value: value }),
+        Var { name, pos } => match find_scope(state.scopes, name) {
+            Some(i) => Ok(Evaluated { state: state, value: state.scopes[i].get(name).unwrap_or(Num(0)) }),
+            None => Err(fail(state, UnknownVariable { pos: pos, name: name })),
+        },
+        Unary { op, pos, operand } => {
+            let e = eval(functions, state, operand, depth)?
+            match e.value {
+                Num(n) if op == "-" => Ok(Evaluated { state: e.state, value: Num(-n) }),
+                Flag(b) if op == "!" => Ok(Evaluated { state: e.state, value: Flag(!b) }),
+                _ => Err(fail(e.state, TypeMismatch { pos: pos })),
+            }
+        }
+        Binary { op, pos, left, right } => {
+            let l = eval(functions, state, left, depth)?
+            if (op == "&&" && l.value == Flag(false)) || (op == "||" && l.value == Flag(true)) {
+                return Ok(l)
+            }
+            let r = eval(functions, l.state, right, depth)?
+            match apply(op, pos, l.value, r.value) {
+                Ok(value) => Ok(Evaluated { state: r.state, value: value }),
+                Err(error) => Err(fail(r.state, error)),
+            }
+        }
+        Call { name, pos, args } => call(functions, state, name, pos, args, depth),
+        Index { base, at } => {
+            let b = eval(functions, state, base, depth)?
+            let slot = locate(functions, b.state, b.value, at, depth)?
+            Ok(Evaluated { state: slot.state, value: slot.state.heap[slot.id][slot.index] })
+        }
+        Array(items) => {
+            let mut current = state
+            let mut values: List[Value] = []
+            for item in items {
+                let e = eval(functions, current, item, depth)?
+                current = e.state
+                values = values.push(e.value)
+            }
+            let id = current.heap.len()
+            current.heap = current.heap.push(values)
+            Ok(Evaluated { state: current, value: Arr(id) })
+        }
+    }
+}
+
+fn apply(op: Str, pos: Int, left: Value, right: Value) -> Result[Value, TinyError] {
+    match [left, right] {
+        [Num(a), Num(b)] if op != "&&" && op != "||" => arithmetic(op, pos, a, b),
+        [Flag(a), Flag(b)] => match op {
+            "==" => Ok(Flag(a == b)),
+            "!=" => Ok(Flag(a != b)),
+            "&&" => Ok(Flag(a && b)),
+            "||" => Ok(Flag(a || b)),
+            _ => Err(TypeMismatch { pos: pos }),
+        },
+        [Arr(a), Arr(b)] if op == "==" => Ok(Flag(a == b)),
+        [Arr(a), Arr(b)] if op == "!=" => Ok(Flag(a != b)),
+        _ => Err(TypeMismatch { pos: pos }),
+    }
+}
+
+fn arithmetic(op: Str, pos: Int, a: Int, b: Int) -> Result[Value, TinyError] {
+    match op {
+        "+" => Ok(Num(a + b)),
+        "-" => Ok(Num(a - b)),
+        "*" => Ok(Num(a * b)),
+        "/" if b == 0 => Err(DivisionByZero { pos: pos }),
+        "%" if b == 0 => Err(DivisionByZero { pos: pos }),
+        "/" => Ok(Num(a / b)),
+        "%" => Ok(Num(a % b)),
+        "<" => Ok(Flag(a < b)),
+        "<=" => Ok(Flag(a <= b)),
+        ">" => Ok(Flag(a > b)),
+        ">=" => Ok(Flag(a >= b)),
+        "==" => Ok(Flag(a == b)),
+        _ => Ok(Flag(a != b)),
+    }
+}
+
+fn call(
+    functions: Map[Str, Function],
+    state: State,
+    name: Str,
+    pos: Int,
+    args: List[Expr],
+    depth: Int,
+) -> Result[Evaluated, Failure] {
+    if name == "len" || name == "push" {
+        return call_builtin(functions, state, name, pos, args, depth)
+    }
+    let f = match functions.get(name) {
+        Some(f) => f,
+        None => return Err(fail(state, UnknownFunction { pos: pos, name: name })),
+    }
+    if f.params.len() != args.len() {
+        return Err(fail(state, WrongArity { pos: pos, expected: f.params.len(), given: args.len() }))
+    }
+    let mut current = state
+    let mut frame: Map[Str, Value] = empty_map()
+    for i in range(0, args.len()) {
+        let e = eval(functions, current, args[i], depth)?
+        current = e.state
+        frame = frame.insert(f.params[i], e.value)
+    }
+    if depth >= MAX_DEPTH {
+        return Err(fail(current, StackOverflow { pos: pos }))
+    }
+    let callee = State { output: current.output, steps: current.steps, scopes: [frame], heap: current.heap }
+    let done = exec_block(functions, callee, f.body, depth + 1)?
+    let after = State {
+        output: done.state.output,
+        steps: done.state.steps,
+        scopes: current.scopes,
+        heap: done.state.heap,
+    }
+    let value = match done.flow {
+        Returned(v) => v,
+        _ => Num(0),
+    }
+    Ok(Evaluated { state: after, value: value })
+}
+
+fn call_builtin(
+    functions: Map[Str, Function],
+    state: State,
+    name: Str,
+    pos: Int,
+    args: List[Expr],
+    depth: Int,
+) -> Result[Evaluated, Failure] {
+    let expected = if name == "len" { 1 } else { 2 }
+    if args.len() != expected {
+        return Err(fail(state, WrongArity { pos: pos, expected: expected, given: args.len() }))
+    }
+    let mut current = state
+    let mut values: List[Value] = []
+    for arg in args {
+        let e = eval(functions, current, arg, depth)?
+        current = e.state
+        values = values.push(e.value)
+    }
+    match values[0] {
+        Arr(id) => {
+            if name == "push" {
+                current.heap = replace_at(current.heap, id, current.heap[id].push(values[1]))
+            }
+            Ok(Evaluated { state: current, value: Num(current.heap[id].len()) })
+        }
+        _ => Err(fail(current, TypeMismatch { pos: pos })),
+    }
+}

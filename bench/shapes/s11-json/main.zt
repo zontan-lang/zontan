@@ -1,0 +1,53 @@
+module main
+
+import std.io (print, read_all)
+import std.json (Json, parse_json, json_pretty_ordered, field, as_str, as_int, as_list)
+
+fn line_total(item: Json) -> Option[Int] {
+    let price = field(item, "price").and_then(as_int)?
+    let qty = field(item, "qty").and_then(as_int)?
+    Some(price * qty)
+}
+
+fn order_total(order: Json) -> Result[Int, Str] {
+    let items = field(order, "items").and_then(as_list).ok_or("items is not a list")?
+    let mut total = 0
+    for item in items.enumerate() {
+        total += line_total(item.item).ok_or("item ${item.index} needs integer price and qty")?
+    }
+    Ok(total)
+}
+
+fn summary(order: Json) -> Result[Option[Json], Str] {
+    let id = field(order, "id").and_then(as_str).ok_or("missing id")?
+    let status = field(order, "status").and_then(as_str).ok_or("${id}: missing status")?
+    if status != "paid" {
+        return Ok(None)
+    }
+    let total = order_total(order).map_err(fn(reason) { "${id}: ${reason}" })?
+    let mut out: Map[Str, Json] = empty_map()
+    out["id"] = JsonStr(id)
+    out["total"] = JsonInt(total)
+    Ok(Some(JsonMap(out)))
+}
+
+fn main() -> Result[Unit, Str] uses io {
+    let orders = parse_json(read_all()).map_err(fn(e) { "bad JSON: ${e}" })?
+    let list = as_list(orders).ok_or("the input must be a JSON list")?
+    let mut paid: List[Json] = []
+    let mut invalid: List[Json] = []
+    let mut skipped = 0
+    for order in list.enumerate() {
+        match summary(order.item) {
+            Ok(Some(row)) => paid = paid.push(row),
+            Ok(None) => skipped += 1,
+            Err(reason) => invalid = invalid.push(JsonStr("order ${order.index}: ${reason}")),
+        }
+    }
+    let mut report: Map[Str, Json] = empty_map()
+    report["paid"] = JsonList(paid)
+    report["skipped"] = JsonInt(skipped)
+    report["invalid"] = JsonList(invalid)
+    print(json_pretty_ordered(JsonMap(report), ["paid", "skipped", "invalid"]))
+    Ok(())
+}

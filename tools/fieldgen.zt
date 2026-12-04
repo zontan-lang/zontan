@@ -1,0 +1,3480 @@
+module fieldgen
+
+import std.io (print, eprint)
+import std.env (args)
+import std.fs (read_file, write_file, FsError)
+import std.crypto (sha256, hex)
+
+const OUTPUT_PATH: Str = "lib/std/tls_ec_curves.zt"
+const F25519_OUTPUT_PATH: Str = "lib/std/tls_f25519.zt"
+const DIGIT_BITS: Int = 30
+const DIGIT_BASE: Int = 0x4000_0000
+const DIGIT_MASK: Int = 0x3fff_ffff
+const SELF_CHECK_INPUTS: Int = 1000
+const EDGE_LIMB_INPUTS: Int = 400
+const MERSENNE_FOLDS: Int = 2
+
+struct Nat {
+    digits: List[Int],
+}
+
+struct DivMod {
+    quotient: Nat,
+    remainder: Nat,
+}
+
+enum Reduction {
+    Montgomery,
+    Mersenne,
+}
+
+struct Curve {
+    name: Str,
+    title: Str,
+    type_prefix: Str,
+    p: Nat,
+    n: Nat,
+    b: Nat,
+    gx: Nat,
+    gy: Nat,
+    limbs: Int,
+    field_plan: Reduction,
+}
+
+enum Op {
+    Input { arg: Int, limb: Int },
+    Const(Int),
+    Mul { x: Int, y: Int },
+    MulHigh { x: Int, y: Int },
+    AddC { x: Int, y: Int, c: Int },
+    SubB { x: Int, y: Int, c: Int },
+    CarryOf(Int),
+    Add { x: Int, y: Int },
+    Mask(Int),
+    Select { mask: Int, x: Int, y: Int },
+    And { x: Int, k: Int },
+    Shl { x: Int, k: Int },
+    Ushr { x: Int, k: Int },
+    Funnel { lo: Int, hi: Int, k: Int },
+}
+
+enum Claim {
+    DroppedZero { value: Int, bound: Nat, width: Int },
+    Below { what: Str, bound: Nat, limit: Nat },
+    WrapsBorrow { carry: Int, borrow: Int },
+    IntervalBelow { value: Int, limit: Nat },
+    CarryZero { carry: Int },
+}
+
+struct Builder {
+    ops: List[Op],
+    claims: List[Claim],
+    zero: Int,
+}
+
+struct Carried {
+    value: Int,
+    carry: Int,
+}
+
+struct Chain {
+    words: List[Int],
+    carry: Int,
+}
+
+struct Product {
+    words: List[Int],
+    bound: Nat,
+}
+
+struct Term {
+    i: Int,
+    j: Int,
+}
+
+enum Kind {
+    MontMul,
+    MontSqr,
+    PlainMul,
+    PlainSqr,
+    ModAdd,
+    ModSub,
+    Negate,
+    Reduce,
+    Loose(LooseOp),
+}
+
+enum LooseOp {
+    FieldMul,
+    FieldSqr,
+    FieldAdd,
+    FieldSub,
+    FieldMulSmall,
+    FieldCanonical,
+    FieldLadderStep,
+}
+
+struct FieldFn {
+    name: Str,
+    type_name: Str,
+    kind: Kind,
+    arity: Int,
+    limbs: Int,
+    modulus: Nat,
+    input_bound: Nat,
+    limb_bits: Int,
+    limb_bounds: List[Nat],
+    ops: List[Op],
+    claims: List[Claim],
+    outputs: List[Int],
+}
+
+struct Interval {
+    lo: Nat,
+    hi: Nat,
+}
+
+struct Step {
+    value: Interval,
+    carry: Interval,
+}
+
+struct Rng {
+    state: Int,
+}
+
+fn nat_trimmed(digits: List[Int]) -> Nat {
+    let mut count = digits.len()
+    while count > 0 && digits[count - 1] == 0 {
+        count -= 1
+    }
+    Nat { digits: digits.take(count) }
+}
+
+fn nat(small: Int) -> Nat
+    requires small >= 0
+{
+    let mut digits: List[Int] = []
+    let mut rest = small
+    while rest > 0 {
+        digits = digits.push(band(rest, DIGIT_MASK))
+        rest = ushr(rest, DIGIT_BITS)
+    }
+    Nat { digits: digits }
+}
+
+fn nat_of_word(word: Int) -> Nat {
+    nat_trimmed([band(word, DIGIT_MASK), band(ushr(word, DIGIT_BITS), DIGIT_MASK), ushr(word, 2 * DIGIT_BITS)])
+}
+
+fn nat_is_zero(a: Nat) -> Bool {
+    a.digits.len() == 0
+}
+
+fn digit_of(a: Nat, index: Int) -> Int {
+    a.digits.get(index).unwrap_or(0)
+}
+
+fn nat_compare(a: Nat, b: Nat) -> Int {
+    if a.digits.len() != b.digits.len() {
+        return if a.digits.len() < b.digits.len() { -1 } else { 1 }
+    }
+    let mut index = a.digits.len() - 1
+    while index >= 0 {
+        if a.digits[index] != b.digits[index] {
+            return if a.digits[index] < b.digits[index] { -1 } else { 1 }
+        }
+        index -= 1
+    }
+    0
+}
+
+fn nat_less(a: Nat, b: Nat) -> Bool {
+    nat_compare(a, b) < 0
+}
+
+fn nat_min(a: Nat, b: Nat) -> Nat {
+    if nat_less(a, b) { a } else { b }
+}
+
+fn nat_max(a: Nat, b: Nat) -> Nat {
+    if nat_less(a, b) { b } else { a }
+}
+
+fn nat_add(a: Nat, b: Nat) -> Nat {
+    let mut digits: List[Int] = []
+    let mut carry = 0
+    for index in range(0, max(a.digits.len(), b.digits.len())) {
+        let sum = digit_of(a, index) + digit_of(b, index) + carry
+        digits = digits.push(band(sum, DIGIT_MASK))
+        carry = ushr(sum, DIGIT_BITS)
+    }
+    nat_trimmed(digits.push(carry))
+}
+
+fn nat_sub(a: Nat, b: Nat) -> Nat
+    requires nat_compare(a, b) >= 0
+{
+    let mut digits: List[Int] = []
+    let mut borrow = 0
+    for index in range(0, a.digits.len()) {
+        let diff = a.digits[index] - digit_of(b, index) - borrow
+        borrow = if diff < 0 { 1 } else { 0 }
+        digits = digits.push(diff + borrow * DIGIT_BASE)
+    }
+    nat_trimmed(digits)
+}
+
+fn nat_mul(a: Nat, b: Nat) -> Nat {
+    if nat_is_zero(a) || nat_is_zero(b) {
+        return nat(0)
+    }
+    let mut digits: List[Int] = range(0, a.digits.len() + b.digits.len()).map(fn(_) { 0 })
+    for i in range(0, a.digits.len()) {
+        let mut carry = 0
+        for j in range(0, b.digits.len()) {
+            let t = digits[i + j] + a.digits[i] * b.digits[j] + carry
+            digits[i + j] = band(t, DIGIT_MASK)
+            carry = ushr(t, DIGIT_BITS)
+        }
+        digits[i + b.digits.len()] = carry
+    }
+    nat_trimmed(digits)
+}
+
+fn nat_shl(a: Nat, bits: Int) -> Nat {
+    if nat_is_zero(a) {
+        return a
+    }
+    let part = bits % DIGIT_BITS
+    let mut digits: List[Int] = range(0, bits / DIGIT_BITS).map(fn(_) { 0 })
+    let mut carry = 0
+    for digit in a.digits {
+        let shifted = shl(digit, part) + carry
+        digits = digits.push(band(shifted, DIGIT_MASK))
+        carry = ushr(shifted, DIGIT_BITS)
+    }
+    nat_trimmed(digits.push(carry))
+}
+
+fn nat_shr(a: Nat, bits: Int) -> Nat {
+    let part = bits % DIGIT_BITS
+    let mut digits: List[Int] = []
+    for index in range(bits / DIGIT_BITS, a.digits.len()) {
+        let high = band(shl(digit_of(a, index + 1), DIGIT_BITS - part), DIGIT_MASK)
+        digits = digits.push(bor(ushr(a.digits[index], part), high))
+    }
+    nat_trimmed(digits)
+}
+
+fn nat_low_bits(a: Nat, bits: Int) -> Nat {
+    let part = bits % DIGIT_BITS
+    let mut digits = a.digits.take(bits / DIGIT_BITS)
+    if part > 0 {
+        digits = digits.push(band(digit_of(a, bits / DIGIT_BITS), shl(1, part) - 1))
+    }
+    nat_trimmed(digits)
+}
+
+fn power_of_two(bits: Int) -> Nat {
+    nat_shl(nat(1), bits)
+}
+
+fn nat_bit_len(a: Nat) -> Int {
+    if nat_is_zero(a) {
+        return 0
+    }
+    let top = a.digits.len() - 1
+    top * DIGIT_BITS + 64 - leading_zeros(a.digits[top])
+}
+
+fn nat_bit(a: Nat, index: Int) -> Int {
+    band(ushr(digit_of(a, index / DIGIT_BITS), index % DIGIT_BITS), 1)
+}
+
+fn short_divmod(u: Nat, divisor: Int) -> DivMod {
+    let mut quotient: List[Int] = range(0, u.digits.len()).map(fn(_) { 0 })
+    let mut rest = 0
+    let mut index = u.digits.len() - 1
+    while index >= 0 {
+        let current = rest * DIGIT_BASE + u.digits[index]
+        quotient[index] = current / divisor
+        rest = current % divisor
+        index -= 1
+    }
+    DivMod { quotient: nat_trimmed(quotient), remainder: nat(rest) }
+}
+
+fn nat_divmod(u: Nat, v: Nat) -> DivMod
+    requires !nat_is_zero(v)
+{
+    if nat_less(u, v) {
+        return DivMod { quotient: nat(0), remainder: u }
+    }
+    if v.digits.len() == 1 {
+        return short_divmod(u, v.digits[0])
+    }
+    let shift = leading_zeros(v.digits[v.digits.len() - 1]) - (64 - DIGIT_BITS)
+    let divisor = nat_shl(v, shift).digits
+    let mut rest = nat_shl(u, shift).digits
+    while rest.len() < u.digits.len() + 1 {
+        rest = rest.push(0)
+    }
+    let size = divisor.len()
+    let top = divisor[size - 1]
+    let second = divisor[size - 2]
+    let mut quotient: List[Int] = range(0, rest.len() - size).map(fn(_) { 0 })
+    let mut j = rest.len() - size - 1
+    while j >= 0 {
+        let numerator = rest[j + size] * DIGIT_BASE + rest[j + size - 1]
+        let mut guess = numerator / top
+        let mut remainder = numerator % top
+        while guess >= DIGIT_BASE || (remainder < DIGIT_BASE && guess * second > remainder * DIGIT_BASE + rest[j + size - 2]) {
+            guess -= 1
+            remainder += top
+        }
+        let mut borrow = 0
+        let mut carry = 0
+        for i in range(0, size) {
+            let product = guess * divisor[i] + carry
+            carry = ushr(product, DIGIT_BITS)
+            let diff = rest[i + j] - band(product, DIGIT_MASK) - borrow
+            borrow = if diff < 0 { 1 } else { 0 }
+            rest[i + j] = diff + borrow * DIGIT_BASE
+        }
+        let top_diff = rest[j + size] - carry - borrow
+        if top_diff < 0 {
+            guess -= 1
+            let mut back = 0
+            for i in range(0, size) {
+                let sum = rest[i + j] + divisor[i] + back
+                rest[i + j] = band(sum, DIGIT_MASK)
+                back = ushr(sum, DIGIT_BITS)
+            }
+            rest[j + size] = band(top_diff + DIGIT_BASE + back, DIGIT_MASK)
+        } else {
+            rest[j + size] = top_diff
+        }
+        quotient[j] = guess
+        j -= 1
+    }
+    DivMod { quotient: nat_trimmed(quotient), remainder: nat_shr(nat_trimmed(rest.take(size)), shift) }
+}
+
+fn nat_mod(a: Nat, m: Nat) -> Nat {
+    nat_divmod(a, m).remainder
+}
+
+fn nat_mul_mod(a: Nat, b: Nat, m: Nat) -> Nat {
+    nat_mod(nat_mul(a, b), m)
+}
+
+fn nat_pow_mod(base: Nat, exponent: Nat, m: Nat) -> Nat {
+    let mut result = nat(1)
+    let mut index = nat_bit_len(exponent) - 1
+    while index >= 0 {
+        result = nat_mul_mod(result, result, m)
+        if nat_bit(exponent, index) == 1 {
+            result = nat_mul_mod(result, base, m)
+        }
+        index -= 1
+    }
+    result
+}
+
+fn nat_inverse_mod_prime(a: Nat, prime: Nat) -> Nat {
+    nat_pow_mod(a, nat_sub(prime, nat(2)), prime)
+}
+
+fn nat_sub_mod(a: Nat, b: Nat, m: Nat) -> Nat {
+    nat_mod(nat_sub(nat_add(a, m), nat_mod(b, m)), m)
+}
+
+fn nat_from_hex(text: Str) -> Nat {
+    let mut value = nat(0)
+    for c in text.chars() {
+        match "0123456789abcdef".index_of(c) {
+            Some(digit) => value = nat_add(nat_shl(value, 4), nat(digit)),
+            None => {}
+        }
+    }
+    value
+}
+
+fn nat_word(a: Nat, index: Int) -> Int {
+    let shifted = nat_shr(a, 64 * index)
+    bor(bor(digit_of(shifted, 0), shl(digit_of(shifted, 1), DIGIT_BITS)), shl(digit_of(shifted, 2), 2 * DIGIT_BITS))
+}
+
+fn nat_words(a: Nat, count: Int) -> List[Int] {
+    range(0, count).map(fn(index) { nat_word(a, index) })
+}
+
+fn nat_from_words(words: List[Int]) -> Nat {
+    let mut value = nat(0)
+    for word in words.reverse() {
+        value = nat_add(nat_shl(value, 64), nat_of_word(word))
+    }
+    value
+}
+
+fn nat_hex(a: Nat) -> Str {
+    if nat_is_zero(a) {
+        return "0"
+    }
+    let digits = "0123456789abcdef"
+    let mut text = ""
+    let mut index = (nat_bit_len(a) + 3) / 4 - 1
+    while index >= 0 {
+        let nibble = band(ushr(digit_of(nat_shr(a, 4 * index), 0), 0), 15)
+        text = text + digits.slice(nibble, nibble + 1)
+        index -= 1
+    }
+    text
+}
+
+fn word_max() -> Nat {
+    nat_sub(power_of_two(64), nat(1))
+}
+
+fn word_literal(word: Int) -> Str {
+    if word >= 0 && word < 1024 {
+        return to_str(word)
+    }
+    let digits = "0123456789abcdef"
+    let mut text = ""
+    let mut started = false
+    let mut shift = 60
+    while shift >= 0 {
+        let nibble = band(ushr(word, shift), 15)
+        if nibble != 0 || started {
+            text = text + digits.slice(nibble, nibble + 1)
+            started = true
+        }
+        shift -= 4
+    }
+    "0x${text}"
+}
+
+fn mul_high_word(x: Int, y: Int) -> Int {
+    let x0 = band(x, 0xffff_ffff)
+    let x1 = ushr(x, 32)
+    let y0 = band(y, 0xffff_ffff)
+    let y1 = ushr(y, 32)
+    let p00 = wrapping_mul(x0, y0)
+    let p01 = wrapping_mul(x0, y1)
+    let p10 = wrapping_mul(x1, y0)
+    let p11 = wrapping_mul(x1, y1)
+    let middle = ushr(p00, 32) + band(p01, 0xffff_ffff) + band(p10, 0xffff_ffff)
+    wrapping_add(wrapping_add(wrapping_add(p11, ushr(p01, 32)), ushr(p10, 32)), ushr(middle, 32))
+}
+
+fn add_carry_word(x: Int, y: Int, sum: Int) -> Int {
+    ushr(bor(band(x, y), band(bor(x, y), bnot(sum))), 63)
+}
+
+fn sub_borrow_word(x: Int, y: Int, diff: Int) -> Int {
+    ushr(bor(band(bnot(x), y), band(bnot(bxor(x, y)), diff)), 63)
+}
+
+fn negated_inverse_word(odd: Int) -> Int {
+    let mut inverse = odd
+    for _ in range(0, 6) {
+        inverse = wrapping_mul(inverse, wrapping_sub(2, wrapping_mul(odd, inverse)))
+    }
+    wrapping_sub(0, inverse)
+}
+
+fn curves() -> List[Curve] {
+    [
+        Curve {
+            name: "p256",
+            title: "P-256",
+            type_prefix: "P256",
+            p: nat_from_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"),
+            n: nat_from_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"),
+            b: nat_from_hex("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"),
+            gx: nat_from_hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"),
+            gy: nat_from_hex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"),
+            limbs: 4,
+            field_plan: Montgomery,
+        },
+        Curve {
+            name: "p384",
+            title: "P-384",
+            type_prefix: "P384",
+            p: nat_from_hex("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff"),
+            n: nat_from_hex("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"),
+            b: nat_from_hex("b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef"),
+            gx: nat_from_hex("aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7"),
+            gy: nat_from_hex("3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f"),
+            limbs: 6,
+            field_plan: Montgomery,
+        },
+        Curve {
+            name: "p521",
+            title: "P-521",
+            type_prefix: "P521",
+            p: nat_sub(power_of_two(521), nat(1)),
+            n: nat_from_hex("01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409"),
+            b: nat_from_hex("0051953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00"),
+            gx: nat_from_hex("00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66"),
+            gy: nat_from_hex("011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650"),
+            limbs: 9,
+            field_plan: Mersenne,
+        },
+    ]
+}
+
+struct NatPoint {
+    x: Nat,
+    y: Nat,
+    z: Nat,
+}
+
+fn infinity() -> NatPoint {
+    NatPoint { x: nat(1), y: nat(1), z: nat(0) }
+}
+
+fn affine_point(x: Nat, y: Nat) -> NatPoint {
+    NatPoint { x: x, y: y, z: nat(1) }
+}
+
+fn nat_point_double(curve: Curve, a: NatPoint) -> NatPoint {
+    if nat_is_zero(a.z) {
+        return a
+    }
+    let p = curve.p
+    let delta = nat_mul_mod(a.z, a.z, p)
+    let gamma = nat_mul_mod(a.y, a.y, p)
+    let beta = nat_mul_mod(a.x, gamma, p)
+    let alpha = nat_mul_mod(nat(3), nat_mul_mod(nat_sub_mod(a.x, delta, p), nat_add(a.x, delta), p), p)
+    let x = nat_sub_mod(nat_mul_mod(alpha, alpha, p), nat_mul(nat(8), beta), p)
+    let yz = nat_add(a.y, a.z)
+    let z = nat_sub_mod(nat_sub_mod(nat_mul_mod(yz, yz, p), gamma, p), delta, p)
+    let y = nat_sub_mod(nat_mul_mod(alpha, nat_sub_mod(nat_mul(nat(4), beta), x, p), p), nat_mul(nat(8), nat_mul_mod(gamma, gamma, p)), p)
+    NatPoint { x: x, y: y, z: z }
+}
+
+fn nat_point_add(curve: Curve, a: NatPoint, b: NatPoint) -> NatPoint {
+    if nat_is_zero(a.z) {
+        return b
+    }
+    if nat_is_zero(b.z) {
+        return a
+    }
+    let p = curve.p
+    let za2 = nat_mul_mod(a.z, a.z, p)
+    let zb2 = nat_mul_mod(b.z, b.z, p)
+    let u1 = nat_mul_mod(a.x, zb2, p)
+    let u2 = nat_mul_mod(b.x, za2, p)
+    let s1 = nat_mul_mod(a.y, nat_mul_mod(zb2, b.z, p), p)
+    let s2 = nat_mul_mod(b.y, nat_mul_mod(za2, a.z, p), p)
+    let h = nat_sub_mod(u2, u1, p)
+    let r = nat_sub_mod(s2, s1, p)
+    if nat_is_zero(h) {
+        return if nat_is_zero(r) { nat_point_double(curve, a) } else { infinity() }
+    }
+    let h2 = nat_mul_mod(h, h, p)
+    let h3 = nat_mul_mod(h2, h, p)
+    let v = nat_mul_mod(u1, h2, p)
+    let x = nat_sub_mod(nat_sub_mod(nat_mul_mod(r, r, p), h3, p), nat_mul(nat(2), v), p)
+    let y = nat_sub_mod(nat_mul_mod(r, nat_sub_mod(v, x, p), p), nat_mul_mod(s1, h3, p), p)
+    NatPoint { x: x, y: y, z: nat_mul_mod(h, nat_mul_mod(a.z, b.z, p), p) }
+}
+
+fn nat_point_mult(curve: Curve, k: Nat, a: NatPoint) -> NatPoint {
+    let mut acc = infinity()
+    let mut index = nat_bit_len(k) - 1
+    while index >= 0 {
+        acc = nat_point_double(curve, acc)
+        if nat_bit(k, index) == 1 {
+            acc = nat_point_add(curve, acc, a)
+        }
+        index -= 1
+    }
+    acc
+}
+
+fn nat_point_affine(curve: Curve, a: NatPoint) -> NatPoint {
+    let p = curve.p
+    let zi = nat_inverse_mod_prime(a.z, p)
+    let zi2 = nat_mul_mod(zi, zi, p)
+    affine_point(nat_mul_mod(a.x, zi2, p), nat_mul_mod(a.y, nat_mul_mod(zi2, zi, p), p))
+}
+
+fn generator(curve: Curve) -> NatPoint {
+    affine_point(curve.gx, curve.gy)
+}
+
+fn new_builder(arity: Int, limbs: Int) -> Builder {
+    let mut ops: List[Op] = [Const(0)]
+    for arg in range(0, arity) {
+        for limb in range(0, limbs) {
+            ops = ops.push(Input { arg: arg, limb: limb })
+        }
+    }
+    Builder { ops: ops, claims: [], zero: 0 }
+}
+
+fn input_ids(arg: Int, limbs: Int) -> List[Int] {
+    range(0, limbs).map(fn(limb) { 1 + arg * limbs + limb })
+}
+
+fn emit(b: mut Builder, op: Op) -> Int {
+    b.ops = b.ops.push(op)
+    b.ops.len() - 1
+}
+
+fn constant(b: mut Builder, word: Int) -> Int {
+    if word == 0 {
+        return b.zero
+    }
+    emit(mut b, Const(word))
+}
+
+fn add_c(b: mut Builder, x: Int, y: Int, c: Int) -> Carried {
+    if x == b.zero && y == b.zero {
+        return Carried { value: c, carry: b.zero }
+    }
+    if c == b.zero && (x == b.zero || y == b.zero) {
+        return Carried { value: if x == b.zero { y } else { x }, carry: b.zero }
+    }
+    let value = emit(mut b, AddC { x: x, y: y, c: c })
+    Carried { value: value, carry: emit(mut b, CarryOf(value)) }
+}
+
+fn sub_b(b: mut Builder, x: Int, y: Int, c: Int) -> Carried {
+    if y == b.zero && c == b.zero {
+        return Carried { value: x, carry: b.zero }
+    }
+    let value = emit(mut b, SubB { x: x, y: y, c: c })
+    Carried { value: value, carry: emit(mut b, CarryOf(value)) }
+}
+
+fn add_word(b: mut Builder, x: Int, y: Int) -> Int {
+    if x == b.zero {
+        return y
+    }
+    if y == b.zero {
+        return x
+    }
+    emit(mut b, Add { x: x, y: y })
+}
+
+fn and_const(b: mut Builder, x: Int, k: Int) -> Int {
+    if k == 0 {
+        return b.zero
+    }
+    if k == -1 {
+        return x
+    }
+    emit(mut b, And { x: x, k: k })
+}
+
+fn claim(b: mut Builder, found: Claim) -> Unit {
+    b.claims = b.claims.push(found)
+}
+
+fn drop_carry(b: mut Builder, carry: Int, bound: Nat, width: Int) -> Unit {
+    if carry != b.zero {
+        claim(mut b, DroppedZero { value: carry, bound: bound, width: width })
+    }
+}
+
+fn chain_add(b: mut Builder, xs: List[Int], ys: List[Int]) -> Chain {
+    let mut words: List[Int] = []
+    let mut carry = b.zero
+    for index in range(0, xs.len()) {
+        let step = add_c(mut b, xs[index], ys[index], carry)
+        words = words.push(step.value)
+        carry = step.carry
+    }
+    Chain { words: words, carry: carry }
+}
+
+fn chain_sub(b: mut Builder, xs: List[Int], ys: List[Int]) -> Chain {
+    let mut words: List[Int] = []
+    let mut borrow = b.zero
+    for index in range(0, xs.len()) {
+        let step = sub_b(mut b, xs[index], ys[index], borrow)
+        words = words.push(step.value)
+        borrow = step.carry
+    }
+    Chain { words: words, carry: borrow }
+}
+
+fn product_columns(limbs: Int, cross_only: Bool) -> List[List[Term]] {
+    range(0, 2 * limbs - 1).map(fn(column) {
+        range(max(0, column - limbs + 1), min(limbs, column + 1))
+            .filter(fn(i) { !cross_only || i < column - i })
+            .map(fn(i) { Term { i: i, j: column - i } })
+    })
+}
+
+fn comba(b: mut Builder, xs: List[Int], ys: List[Int], columns: List[List[Term]], bound: Nat) -> List[Int] {
+    let mut low = b.zero
+    let mut middle = b.zero
+    let mut high = b.zero
+    let mut words: List[Int] = []
+    for column in columns {
+        for term in column {
+            let lo = emit(mut b, Mul { x: xs[term.i], y: ys[term.j] })
+            let hi = emit(mut b, MulHigh { x: xs[term.i], y: ys[term.j] })
+            let first = add_c(mut b, low, lo, b.zero)
+            let second = add_c(mut b, middle, hi, first.carry)
+            low = first.value
+            middle = second.value
+            high = add_word(mut b, high, second.carry)
+        }
+        words = words.push(low)
+        low = middle
+        middle = high
+        high = b.zero
+    }
+    words = words.push(low)
+    drop_carry(mut b, middle, bound, words.len())
+    words
+}
+
+fn plan_product(b: mut Builder, xs: List[Int], ys: List[Int], limbs: Int, bound_x: Nat, bound_y: Nat) -> Product {
+    let bound = nat_mul(bound_x, bound_y)
+    Product { words: comba(mut b, xs, ys, product_columns(limbs, false), bound), bound: bound }
+}
+
+fn plan_square(b: mut Builder, xs: List[Int], limbs: Int, bound_x: Nat) -> Product {
+    let bound = nat_mul(bound_x, bound_x)
+    let cross_bound = nat_shr(bound, 1)
+    let cross = comba(mut b, xs, xs, product_columns(limbs, true), cross_bound)
+    let doubled = chain_add(mut b, cross, cross)
+    drop_carry(mut b, doubled.carry, nat_shl(cross_bound, 1), 2 * limbs)
+    let mut diagonal: List[Int] = []
+    for i in range(0, limbs) {
+        diagonal = diagonal.push(emit(mut b, Mul { x: xs[i], y: xs[i] }))
+        diagonal = diagonal.push(emit(mut b, MulHigh { x: xs[i], y: xs[i] }))
+    }
+    let sum = chain_add(mut b, doubled.words, diagonal)
+    drop_carry(mut b, sum.carry, bound, 2 * limbs)
+    Product { words: sum.words, bound: bound }
+}
+
+fn final_subtract(b: mut Builder, xs: List[Int], top: Int, bound: Nat, modulus: Nat) -> List[Int] {
+    claim(mut b, Below { what: "the final step's input may be >= 2 * modulus", bound: bound, limit: nat_shl(modulus, 1) })
+    let modulus_words = nat_words(modulus, xs.len())
+    let mut diffs: List[Int] = []
+    let mut borrow = b.zero
+    for index in range(0, xs.len()) {
+        let step = sub_b(mut b, xs[index], constant(mut b, modulus_words[index]), borrow)
+        diffs = diffs.push(step.value)
+        borrow = step.carry
+    }
+    if top != b.zero {
+        borrow = sub_b(mut b, top, b.zero, borrow).carry
+    }
+    let mask = emit(mut b, Mask(borrow))
+    let mut selected: List[Int] = []
+    for index in range(0, xs.len()) {
+        selected = selected.push(emit(mut b, Select { mask: mask, x: diffs[index], y: xs[index] }))
+    }
+    selected
+}
+
+fn power_of_two_exponent(word: Int) -> Int {
+    if word <= 1 || band(word, word - 1) != 0 {
+        return 0
+    }
+    63 - leading_zeros(word)
+}
+
+fn row_products(b: mut Builder, digit: Int, row_words: List[Int]) -> List[List[Int]] {
+    let mut lows: List[Int] = []
+    let mut highs: List[Int] = []
+    for word in row_words {
+        let shift = power_of_two_exponent(word)
+        if word == 0 {
+            lows = lows.push(b.zero)
+            highs = highs.push(b.zero)
+        } else if shift > 0 {
+            lows = lows.push(emit(mut b, Shl { x: digit, k: shift }))
+            highs = highs.push(emit(mut b, Ushr { x: digit, k: 64 - shift }))
+        } else {
+            let limb = constant(mut b, word)
+            lows = lows.push(emit(mut b, Mul { x: digit, y: limb }))
+            highs = highs.push(emit(mut b, MulHigh { x: digit, y: limb }))
+        }
+    }
+    [lows, highs]
+}
+
+fn plan_montgomery(b: mut Builder, product: Product, modulus: Nat, limbs: Int) -> List[Int] {
+    let modulus_words = nat_words(modulus, limbs)
+    let n0 = negated_inverse_word(modulus_words[0])
+    let low_word_cancels = n0 == 1 && modulus_words[0] == -1
+    let row_words = if low_word_cancels { nat_words(nat_add(modulus, nat(1)), limbs) } else { modulus_words }
+    let first = if low_word_cancels { 1 } else { 0 }
+    let mut words = product.words
+    let mut pending = b.zero
+    let mut total = product.bound
+    for i in range(0, limbs) {
+        let digit = if n0 == 1 { words[i] } else { emit(mut b, Mul { x: words[i], y: constant(mut b, n0) }) }
+        let row = row_products(mut b, digit, row_words)
+        let lows = row[0]
+        let highs = row[1]
+        let mut carry = b.zero
+        for j in range(first, limbs) {
+            let step = add_c(mut b, words[i + j], lows[j], carry)
+            words[i + j] = step.value
+            carry = step.carry
+        }
+        let last = add_c(mut b, words[i + limbs], pending, carry)
+        words[i + limbs] = last.value
+        carry = b.zero
+        for j in range(0, limbs) {
+            let step = add_c(mut b, words[i + 1 + j], highs[j], carry)
+            words[i + 1 + j] = step.value
+            carry = step.carry
+        }
+        pending = add_word(mut b, last.carry, carry)
+        total = nat_add(total, nat_shl(nat_mul(word_max(), modulus), 64 * i))
+    }
+    final_subtract(mut b, words.slice(limbs, 2 * limbs), pending, nat_shr(total, 64 * limbs), modulus)
+}
+
+fn fold_mersenne(b: mut Builder, xs: List[Int], high: List[Int], bound: Nat, bits: Int) -> Product {
+    let top_bits = bits % 64
+    let limbs = xs.len()
+    let mut low = xs
+    low[limbs - 1] = and_const(mut b, xs[limbs - 1], shl(1, top_bits) - 1)
+    let sum = chain_add(mut b, low, high)
+    let folded = nat_add(nat_sub(power_of_two(bits), nat(1)), nat_shr(bound, bits))
+    drop_carry(mut b, sum.carry, folded, limbs)
+    Product { words: sum.words, bound: folded }
+}
+
+fn plan_mersenne(b: mut Builder, product: Product, modulus: Nat, limbs: Int, folds: Int) -> List[Int] {
+    let bits = nat_bit_len(modulus)
+    let top_bits = bits % 64
+    let words = product.words
+    let mut high: List[Int] = []
+    for j in range(0, limbs) {
+        high = high.push(emit(mut b, Funnel { lo: words[limbs - 1 + j], hi: words[limbs + j], k: top_bits }))
+    }
+    let mut current = fold_mersenne(mut b, words.take(limbs), high, product.bound, bits)
+    for _ in range(1, folds) {
+        let carried = emit(mut b, Ushr { x: current.words[limbs - 1], k: top_bits })
+        let addend = range(0, limbs).map(fn(j) { if j == 0 { carried } else { b.zero } })
+        current = fold_mersenne(mut b, current.words, addend, current.bound, bits)
+    }
+    claim(mut b, Below { what: "a Mersenne fold may leave a value above 2^${bits}", bound: current.bound, limit: nat_add(power_of_two(bits), nat(1)) })
+    final_subtract(mut b, current.words, b.zero, current.bound, modulus)
+}
+
+fn plan_add(b: mut Builder, xs: List[Int], ys: List[Int], bound: Nat, modulus: Nat) -> List[Int] {
+    let sum = chain_add(mut b, xs, ys)
+    final_subtract(mut b, sum.words, sum.carry, nat_add(bound, bound), modulus)
+}
+
+fn plan_sub(b: mut Builder, xs: List[Int], ys: List[Int], modulus: Nat) -> List[Int] {
+    let diff = chain_sub(mut b, xs, ys)
+    let mask = emit(mut b, Mask(diff.carry))
+    let modulus_words = nat_words(modulus, xs.len())
+    let mut addend: List[Int] = []
+    for j in range(0, xs.len()) {
+        addend = addend.push(and_const(mut b, mask, modulus_words[j]))
+    }
+    let sum = chain_add(mut b, diff.words, addend)
+    claim(mut b, WrapsBorrow { carry: sum.carry, borrow: diff.carry })
+    sum.words
+}
+
+fn arity_of(kind: Kind) -> Int {
+    match kind {
+        MontSqr => 1,
+        PlainSqr => 1,
+        Negate => 1,
+        Reduce => 1,
+        Loose(FieldSqr) => 1,
+        Loose(FieldMulSmall) => 1,
+        Loose(FieldCanonical) => 1,
+        _ => 2,
+    }
+}
+
+fn input_bound_of(kind: Kind, modulus: Nat) -> Nat {
+    match kind {
+        Reduce => nat_sub(power_of_two(nat_bit_len(modulus)), nat(1)),
+        _ => nat_sub(modulus, nat(1)),
+    }
+}
+
+fn build_fn(name: Str, type_name: Str, kind: Kind, limbs: Int, modulus: Nat, folds: Int) -> FieldFn {
+    let arity = arity_of(kind)
+    let bound = input_bound_of(kind, modulus)
+    let mut b = new_builder(arity, limbs)
+    let xs = input_ids(0, limbs)
+    let ys = input_ids(1, limbs)
+    let outputs = match kind {
+        MontMul => {
+            let product = plan_product(mut b, xs, ys, limbs, bound, bound)
+            plan_montgomery(mut b, product, modulus, limbs)
+        }
+        MontSqr => {
+            let product = plan_square(mut b, xs, limbs, bound)
+            plan_montgomery(mut b, product, modulus, limbs)
+        }
+        PlainMul => {
+            let product = plan_product(mut b, xs, ys, limbs, bound, bound)
+            plan_mersenne(mut b, product, modulus, limbs, folds)
+        }
+        PlainSqr => {
+            let product = plan_square(mut b, xs, limbs, bound)
+            plan_mersenne(mut b, product, modulus, limbs, folds)
+        }
+        ModAdd => plan_add(mut b, xs, ys, bound, modulus),
+        ModSub => plan_sub(mut b, xs, ys, modulus),
+        Negate => plan_sub(mut b, xs.map(fn(_) { b.zero }), xs, modulus),
+        Reduce => final_subtract(mut b, xs, b.zero, bound, modulus),
+        Loose(_) => unreachable("build_fn builds the saturated plans; build_loose builds Loose ones"),
+    }
+    FieldFn {
+        name: name,
+        type_name: type_name,
+        kind: kind,
+        arity: arity,
+        limbs: limbs,
+        modulus: modulus,
+        input_bound: bound,
+        limb_bits: 64,
+        limb_bounds: range(0, limbs).map(fn(limb) { nat_min(word_max(), nat_shr(bound, 64 * limb)) }),
+        ops: b.ops,
+        claims: b.claims,
+        outputs: outputs,
+    }
+}
+
+fn exact(value: Nat) -> Interval {
+    Interval { lo: value, hi: value }
+}
+
+fn full_word() -> Interval {
+    Interval { lo: nat(0), hi: word_max() }
+}
+
+fn is_bit(found: Interval) -> Bool {
+    nat_less(found.hi, nat(2))
+}
+
+fn wrap_down(found: Nat) -> Nat {
+    nat_sub(found, power_of_two(64))
+}
+
+fn add_interval(x: Interval, y: Interval, c: Interval) -> Step {
+    let lo = nat_add(nat_add(x.lo, y.lo), c.lo)
+    let hi = nat_add(nat_add(x.hi, y.hi), c.hi)
+    if !nat_less(word_max(), hi) {
+        return Step { value: Interval { lo: lo, hi: hi }, carry: exact(nat(0)) }
+    }
+    if nat_less(word_max(), lo) {
+        return Step { value: Interval { lo: wrap_down(lo), hi: wrap_down(hi) }, carry: exact(nat(1)) }
+    }
+    Step { value: full_word(), carry: Interval { lo: nat(0), hi: nat(1) } }
+}
+
+fn sub_interval(x: Interval, y: Interval, c: Interval) -> Step {
+    let most_subtracted = nat_add(y.hi, c.hi)
+    let least_subtracted = nat_add(y.lo, c.lo)
+    if !nat_less(x.lo, most_subtracted) {
+        return Step { value: Interval { lo: nat_sub(x.lo, most_subtracted), hi: nat_sub(x.hi, least_subtracted) }, carry: exact(nat(0)) }
+    }
+    if nat_less(x.hi, least_subtracted) {
+        let base = power_of_two(64)
+        let lo = nat_sub(nat_add(base, x.lo), most_subtracted)
+        let hi = nat_sub(nat_add(base, x.hi), least_subtracted)
+        return Step { value: Interval { lo: lo, hi: hi }, carry: exact(nat(1)) }
+    }
+    Step { value: full_word(), carry: Interval { lo: nat(0), hi: nat(1) } }
+}
+
+fn scaled_interval(x: Interval, factor: Nat) -> Interval {
+    let hi = nat_mul(x.hi, factor)
+    if nat_less(word_max(), hi) { full_word() } else { Interval { lo: nat_mul(x.lo, factor), hi: hi } }
+}
+
+fn refuse(f: FieldFn, index: Int, reason: Str) -> Result[Step, Str] {
+    Err("fieldgen: ${f.name}: v${index}: ${reason}")
+}
+
+fn op_interval(f: FieldFn, values: List[Interval], carries: List[Interval], index: Int) -> Result[Step, Str] {
+    let none = exact(nat(0))
+    let value = match f.ops[index] {
+        Input { arg, limb } => Interval { lo: nat(0), hi: f.limb_bounds[limb] },
+        Const(word) => exact(nat_of_word(word)),
+        Mul { x, y } => {
+            let hi = nat_mul(values[x].hi, values[y].hi)
+            if nat_less(word_max(), hi) { full_word() } else { Interval { lo: nat_mul(values[x].lo, values[y].lo), hi: hi } }
+        }
+        MulHigh { x, y } => Interval { lo: nat_shr(nat_mul(values[x].lo, values[y].lo), 64), hi: nat_shr(nat_mul(values[x].hi, values[y].hi), 64) },
+        AddC { x, y, c } => {
+            if !is_bit(values[c]) {
+                return refuse(f, index, "carry input not in {0, 1}")
+            }
+            return Ok(add_interval(values[x], values[y], values[c]))
+        }
+        SubB { x, y, c } => {
+            if !is_bit(values[c]) {
+                return refuse(f, index, "borrow input not in {0, 1}")
+            }
+            return Ok(sub_interval(values[x], values[y], values[c]))
+        }
+        CarryOf(source) => carries[source],
+        Add { x, y } => {
+            let hi = nat_add(values[x].hi, values[y].hi)
+            if nat_less(word_max(), hi) {
+                return refuse(f, index, "high word may exceed 2^64 - 1")
+            }
+            Interval { lo: nat_add(values[x].lo, values[y].lo), hi: hi }
+        }
+        Mask(c) => {
+            if !is_bit(values[c]) {
+                return refuse(f, index, "mask of a value not in {0, 1}")
+            }
+            Interval { lo: if nat_is_zero(values[c].lo) { nat(0) } else { word_max() }, hi: if nat_is_zero(values[c].hi) { nat(0) } else { word_max() } }
+        }
+        Select { mask, x, y } => {
+            match f.ops[mask] {
+                Mask(_) => {}
+                _ => return refuse(f, index, "select without a mask"),
+            }
+            Interval { lo: nat_min(values[x].lo, values[y].lo), hi: nat_max(values[x].hi, values[y].hi) }
+        }
+        And { x, k } => Interval { lo: nat(0), hi: nat_min(values[x].hi, nat_of_word(k)) },
+        Shl { x, k } => scaled_interval(values[x], power_of_two(k)),
+        Ushr { x, k } => Interval { lo: nat_shr(values[x].lo, k), hi: nat_shr(values[x].hi, k) },
+        Funnel { lo, hi, k } => {
+            let upper = scaled_interval(values[hi], power_of_two(64 - k))
+            if nat_less(word_max(), nat_mul(values[hi].hi, power_of_two(64 - k))) {
+                full_word()
+            } else {
+                Interval { lo: nat_add(nat_shr(values[lo].lo, k), upper.lo), hi: nat_add(nat_shr(values[lo].hi, k), upper.hi) }
+            }
+        }
+    }
+    Ok(Step { value: value, carry: none })
+}
+
+fn use_counts(f: FieldFn) -> List[Int] {
+    let mut counts: List[Int] = f.ops.map(fn(_) { 0 })
+    for op in f.ops {
+        for used in operands(op) {
+            counts[used] += 1
+        }
+    }
+    for output in f.outputs {
+        counts[output] += 1
+    }
+    counts
+}
+
+fn operands(op: Op) -> List[Int] {
+    match op {
+        Input { .. } => [],
+        Const(_) => [],
+        Mul { x, y } => [x, y],
+        MulHigh { x, y } => [x, y],
+        AddC { x, y, c } => [x, y, c],
+        SubB { x, y, c } => [x, y, c],
+        CarryOf(source) => [],
+        Add { x, y } => [x, y],
+        Mask(c) => [c],
+        Select { mask, x, y } => [mask, x, y],
+        And { x, .. } => [x],
+        Shl { x, .. } => [x],
+        Ushr { x, .. } => [x],
+        Funnel { lo, hi, .. } => [lo, hi],
+    }
+}
+
+fn is_dropped_by_claim(f: FieldFn, index: Int) -> Bool {
+    f.claims.any(fn(found) {
+        match found {
+            DroppedZero { value, .. } => value == index,
+            WrapsBorrow { carry, .. } => carry == index,
+            CarryZero { carry } => carry == index,
+            Below { .. } => false,
+            IntervalBelow { .. } => false,
+        }
+    })
+}
+
+fn is_carry_of(f: FieldFn, index: Int, adds: Bool) -> Bool {
+    match f.ops[index] {
+        CarryOf(source) => match f.ops[source] {
+            AddC { .. } => adds,
+            SubB { .. } => !adds,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn prove(f: FieldFn) -> Result[Unit, Str] {
+    let mut values: List[Interval] = []
+    let mut carries: List[Interval] = []
+    for index in range(0, f.ops.len()) {
+        let step = op_interval(f, values, carries, index)?
+        values = values.push(step.value)
+        carries = carries.push(step.carry)
+    }
+    for found in f.claims {
+        match found {
+            DroppedZero { value, bound, width } => {
+                if !nat_less(bound, power_of_two(64 * width)) {
+                    return Err("fieldgen: ${f.name}: v${value}: a dropped carry is not proven 0: bound of ${nat_bit_len(bound)} bits over ${width} words")
+                }
+            }
+            Below { what, bound, limit } => {
+                if !nat_less(bound, limit) {
+                    return Err("fieldgen: ${f.name}: ${what}")
+                }
+            }
+            WrapsBorrow { carry, borrow } => {
+                if !is_carry_of(f, carry, true) || !is_carry_of(f, borrow, false) {
+                    return Err("fieldgen: ${f.name}: v${carry}: a modular wrap must pair an addition's carry with a borrow")
+                }
+            }
+            IntervalBelow { value, limit } => {
+                if !nat_less(values[value].hi, limit) {
+                    return Err("fieldgen: ${f.name}: v${value}: may reach 0x${nat_hex(values[value].hi)}, not below 0x${nat_hex(limit)}")
+                }
+            }
+            CarryZero { carry } => {
+                if !nat_is_zero(values[carry].hi) {
+                    return Err("fieldgen: ${f.name}: v${carry}: a dropped carry or borrow is not proven 0")
+                }
+            }
+        }
+    }
+    let counts = use_counts(f)
+    for index in range(0, f.ops.len()) {
+        let droppable = match f.ops[index] {
+            CarryOf(_) => true,
+            Add { .. } => true,
+            _ => false,
+        }
+        if droppable && counts[index] == 0 && !is_dropped_by_claim(f, index) {
+            return Err("fieldgen: ${f.name}: v${index}: a carry is dropped without a bound")
+        }
+    }
+    Ok(())
+}
+
+fn evaluate(f: FieldFn, inputs: List[List[Int]]) -> List[Int] {
+    let mut values: List[Int] = []
+    let mut carries: List[Int] = []
+    for op in f.ops {
+        let mut carry = 0
+        let value = match op {
+            Input { arg, limb } => inputs[arg][limb],
+            Const(word) => word,
+            Mul { x, y } => wrapping_mul(values[x], values[y]),
+            MulHigh { x, y } => mul_high_word(values[x], values[y]),
+            AddC { x, y, c } => {
+                let sum = wrapping_add(wrapping_add(values[x], values[y]), values[c])
+                carry = add_carry_word(values[x], values[y], sum)
+                sum
+            }
+            SubB { x, y, c } => {
+                let diff = wrapping_sub(wrapping_sub(values[x], values[y]), values[c])
+                carry = sub_borrow_word(values[x], values[y], diff)
+                diff
+            }
+            CarryOf(source) => carries[source],
+            Add { x, y } => wrapping_add(values[x], values[y]),
+            Mask(c) => wrapping_sub(0, values[c]),
+            Select { mask, x, y } => bxor(values[x], band(bxor(values[x], values[y]), values[mask])),
+            And { x, k } => band(values[x], k),
+            Shl { x, k } => shl(values[x], k),
+            Ushr { x, k } => ushr(values[x], k),
+            Funnel { lo, hi, k } => bor(ushr(values[lo], k), shl(values[hi], 64 - k)),
+        }
+        values = values.push(value)
+        carries = carries.push(carry)
+    }
+    f.outputs.map(fn(output) { values[output] })
+}
+
+fn expected(f: FieldFn, x: Nat, y: Nat, r_inverse: Nat) -> Nat {
+    let m = f.modulus
+    match f.kind {
+        MontMul => nat_mul_mod(nat_mul_mod(x, y, m), r_inverse, m),
+        MontSqr => nat_mul_mod(nat_mul_mod(x, x, m), r_inverse, m),
+        PlainMul => nat_mul_mod(x, y, m),
+        PlainSqr => nat_mul_mod(x, x, m),
+        ModAdd => nat_mod(nat_add(x, y), m),
+        ModSub => nat_sub_mod(x, y, m),
+        Negate => nat_sub_mod(nat(0), x, m),
+        Reduce => nat_mod(x, m),
+        Loose(op) => loose_expected(op, x, y, m),
+    }
+}
+
+fn next_word(rng: mut Rng) -> Int {
+    let mut s = rng.state
+    s = bxor(s, shl(s, 13))
+    s = bxor(s, ushr(s, 7))
+    s = bxor(s, shl(s, 17))
+    rng.state = s
+    s
+}
+
+fn edge_values(f: FieldFn) -> List[Nat] {
+    let m = f.modulus
+    let top = f.input_bound
+    [
+        nat(0),
+        nat(1),
+        nat(2),
+        nat_sub(m, nat(1)),
+        nat_sub(m, nat(2)),
+        nat_shr(m, 1),
+        nat_add(nat_shr(m, 1), nat(1)),
+        top,
+        nat_sub(top, nat(1)),
+        word_max(),
+        power_of_two(64),
+        nat_sub(power_of_two(64 * (f.limbs - 1)), nat(1)),
+        nat_mod(power_of_two(64 * f.limbs), m),
+    ].map(fn(value) { nat_mod(value, nat_add(top, nat(1))) })
+}
+
+fn edge_limbs(f: FieldFn) -> List[Int] {
+    [0, 1, shl(1, 63), -1, shl(1, 32), 0xffff_ffff].concat(nat_words(f.modulus, f.limbs)).concat(nat_words(nat_sub(f.modulus, nat(1)), f.limbs))
+}
+
+fn sample(f: FieldFn, index: Int, edges: List[Nat], limbs: List[Int], rng: mut Rng) -> Nat {
+    let width = edges.len()
+    if index < width * width {
+        return edges[index % width]
+    }
+    let mut words: List[Int] = []
+    for _ in range(0, f.limbs) {
+        let random = next_word(mut rng)
+        words = words.push(if index < width * width + EDGE_LIMB_INPUTS { limbs[band(random, 0xffff) % limbs.len()] } else { random })
+    }
+    nat_mod(nat_from_words(words), nat_add(f.input_bound, nat(1)))
+}
+
+fn paired_sample(f: FieldFn, index: Int, edges: List[Nat], limbs: List[Int], rng: mut Rng) -> Nat {
+    let width = edges.len()
+    if index < width * width {
+        return edges[index / width]
+    }
+    sample(f, index, edges, limbs, mut rng)
+}
+
+fn self_check(f: FieldFn) -> Result[Unit, Str] {
+    match f.kind {
+        Loose(_) => return loose_self_check(f),
+        _ => {}
+    }
+    let r_inverse = nat_inverse_mod_prime(nat_mod(power_of_two(64 * f.limbs), f.modulus), f.modulus)
+    let edges = edge_values(f)
+    let limbs = edge_limbs(f)
+    let mut rng = Rng { state: 0x9e37_79b9_7f4a_7c15 }
+    for index in range(0, SELF_CHECK_INPUTS) {
+        let x = paired_sample(f, index, edges, limbs, mut rng)
+        let y = sample(f, index, edges, limbs, mut rng)
+        let got = nat_from_words(evaluate(f, [nat_words(x, f.limbs), nat_words(y, f.limbs)]))
+        let want = expected(f, x, y, r_inverse)
+        if got != want {
+            return Err("fieldgen: ${f.name}: self-check failed for 0x${nat_hex(x)}, 0x${nat_hex(y)}: got 0x${nat_hex(got)}, want 0x${nat_hex(want)}")
+        }
+    }
+    Ok(())
+}
+
+fn operand_names(f: FieldFn, names: List[Str], op: Op) -> List[Str] {
+    operands(op).map(fn(used) { names[used] })
+}
+
+struct Spelling {
+    add: Str,
+    sub: Str,
+    field: Str,
+}
+
+fn saturated_spelling() -> Spelling {
+    Spelling { add: "add64", sub: "sub64", field: "value" }
+}
+
+struct Printed {
+    lines: List[Str],
+    names: List[Str],
+}
+
+fn printed_ops(f: FieldFn, spelling: Spelling, inputs: List[List[Str]], indent: Str) -> Printed {
+    let counts = use_counts(f)
+    let mut lines: List[Str] = []
+    let mut names: List[Str] = []
+    for index in range(0, f.ops.len()) {
+        let op = f.ops[index]
+        let own = "v${index}"
+        let carry_used = index + 1 < f.ops.len() && counts[index + 1] > 0
+        let given = operand_names(f, names, op)
+        let line = match op {
+            Input { arg, limb } => "",
+            Const(_) => "",
+            CarryOf(_) => "",
+            Mul { .. } => "wrapping_mul(${given[0]}, ${given[1]})",
+            MulHigh { .. } => "mul_high(${given[0]}, ${given[1]})",
+            AddC { c, .. } => if carry_used {
+                "${spelling.add}(${given[0]}, ${given[1]}, ${given[2]})"
+            } else if c == 0 {
+                "wrapping_add(${given[0]}, ${given[1]})"
+            } else {
+                "wrapping_add(wrapping_add(${given[0]}, ${given[1]}), ${given[2]})"
+            },
+            SubB { c, .. } => if carry_used {
+                "${spelling.sub}(${given[0]}, ${given[1]}, ${given[2]})"
+            } else if c == 0 {
+                "wrapping_sub(${given[0]}, ${given[1]})"
+            } else {
+                "wrapping_sub(wrapping_sub(${given[0]}, ${given[1]}), ${given[2]})"
+            },
+            Add { .. } => "wrapping_add(${given[0]}, ${given[1]})",
+            Mask(_) => "wrapping_sub(0, ${given[0]})",
+            Select { .. } => "bxor(${given[1]}, band(bxor(${given[1]}, ${given[2]}), ${given[0]}))",
+            And { k, .. } => "band(${given[0]}, ${word_literal(k)})",
+            Shl { k, .. } => "shl(${given[0]}, ${k})",
+            Ushr { k, .. } => "ushr(${given[0]}, ${k})",
+            Funnel { k, .. } => "bor(ushr(${given[0]}, ${k}), shl(${given[1]}, ${64 - k}))",
+        }
+        if line != "" {
+            lines = lines.push("${indent}let ${own} = ${line}")
+        }
+        let name = match op {
+            Input { arg, limb } => inputs[arg][limb],
+            Const(word) => word_literal(word),
+            CarryOf(source) => "v${source}.carry",
+            AddC { .. } => if carry_used { "${own}.${spelling.field}" } else { own },
+            SubB { .. } => if carry_used { "${own}.${spelling.field}" } else { own },
+            _ => own,
+        }
+        names = names.push(name)
+    }
+    Printed { lines: lines, names: names }
+}
+
+fn print_fn(f: FieldFn, spelling: Spelling) -> Str {
+    let params = if f.arity == 2 { "a: ${f.type_name}, b: ${f.type_name}" } else { "a: ${f.type_name}" }
+    let inputs = ["a", "b"].map(fn(arg) { range(0, f.limbs).map(fn(limb) { "${arg}.l${limb}" }) })
+    let printed = printed_ops(f, spelling, inputs, "    ")
+    let mut lines: List[Str] = ["pub fn ${f.name}(out: mut ${f.type_name}, ${params}) -> Unit {"].concat(printed.lines)
+    for limb in range(0, f.outputs.len()) {
+        lines = lines.push("    out.l${limb} = ${printed.names[f.outputs[limb]]}")
+    }
+    lines.push("}").join("\n") + "\n"
+}
+
+fn struct_of(name: Str, fields: List[Str], type_name: Str) -> Str {
+    "pub struct ${name} {\n${fields.map(fn(field) { "    ${field}: ${type_name},\n" }).join("")}}\n"
+}
+
+fn struct_text(name: Str, limbs: Int) -> Str {
+    struct_of(name, range(0, limbs).map(fn(limb) { "l${limb}" }), "Int")
+}
+
+const HELPERS: Str = "struct Carried {\n    value: Int,\n    carry: Int,\n}\n\nfn add64(x: Int, y: Int, carry: Int) -> Carried {\n    let sum = wrapping_add(wrapping_add(x, y), carry)\n    Carried { value: sum, carry: ushr(bor(band(x, y), band(bor(x, y), bnot(sum))), 63) }\n}\n\nfn sub64(x: Int, y: Int, borrow: Int) -> Carried {\n    let diff = wrapping_sub(wrapping_sub(x, y), borrow)\n    Carried { value: diff, carry: ushr(bor(band(bnot(x), y), band(bnot(bxor(x, y)), diff)), 63) }\n}\n"
+
+fn curve_fns(curve: Curve, folds: Int) -> List[FieldFn] {
+    let fe = "${curve.type_prefix}Fe"
+    let scalar = "${curve.type_prefix}Scalar"
+    let field_mul = match curve.field_plan {
+        Montgomery => MontMul,
+        Mersenne => PlainMul,
+    }
+    let field_sqr = match curve.field_plan {
+        Montgomery => MontSqr,
+        Mersenne => PlainSqr,
+    }
+    let limbs = curve.limbs
+    [
+        build_fn("${curve.name}_fe_mul", fe, field_mul, limbs, curve.p, folds),
+        build_fn("${curve.name}_fe_sqr", fe, field_sqr, limbs, curve.p, folds),
+        build_fn("${curve.name}_fe_add", fe, ModAdd, limbs, curve.p, folds),
+        build_fn("${curve.name}_fe_sub", fe, ModSub, limbs, curve.p, folds),
+        build_fn("${curve.name}_fe_neg", fe, Negate, limbs, curve.p, folds),
+        build_fn("${curve.name}_scalar_mul", scalar, MontMul, limbs, curve.n, folds),
+        build_fn("${curve.name}_scalar_sqr", scalar, MontSqr, limbs, curve.n, folds),
+        build_fn("${curve.name}_scalar_reduce", scalar, Reduce, limbs, curve.n, folds),
+    ]
+}
+
+struct Domain {
+    prefix: Str,
+    type_name: Str,
+    modulus: Nat,
+    limbs: Int,
+    montgomery: Bool,
+    decodes_into_domain: Bool,
+}
+
+fn field_domain(curve: Curve) -> Domain {
+    Domain {
+        prefix: "${curve.name}_fe",
+        type_name: "${curve.type_prefix}Fe",
+        modulus: curve.p,
+        limbs: curve.limbs,
+        montgomery: match curve.field_plan {
+            Montgomery => true,
+            Mersenne => false,
+        },
+        decodes_into_domain: true,
+    }
+}
+
+fn scalar_domain(curve: Curve) -> Domain {
+    Domain { prefix: "${curve.name}_scalar", type_name: "${curve.type_prefix}Scalar", modulus: curve.n, limbs: curve.limbs, montgomery: true, decodes_into_domain: false }
+}
+
+fn to_domain(d: Domain, value: Nat) -> Nat {
+    if d.montgomery { nat_mul_mod(value, power_of_two(64 * d.limbs), d.modulus) } else { nat_mod(value, d.modulus) }
+}
+
+fn decoded(d: Domain, value: Nat) -> Nat {
+    if d.decodes_into_domain { to_domain(d, value) } else { value }
+}
+
+fn byte_len_of(d: Domain) -> Int {
+    (nat_bit_len(d.modulus) + 7) / 8
+}
+
+fn struct_literal(type_name: Str, limbs: Int, value: Nat) -> Str {
+    let fields = nat_words(value, limbs).enumerate().map(fn(word) { "l${word.index}: ${word_literal(word.item)}" })
+    "${type_name} { ${fields.join(", ")} }"
+}
+
+fn literal_of(d: Domain, value: Nat) -> Str {
+    struct_literal(d.type_name, d.limbs, value)
+}
+
+fn constant_fn(d: Domain, name: Str, value: Nat) -> Str {
+    "pub fn ${d.prefix}_${name}() -> ${d.type_name} {\n    ${literal_of(d, value)}\n}\n"
+}
+
+fn limb_read(d: Domain, limb: Int) -> Str {
+    let total = byte_len_of(d)
+    let end = total - 8 * limb
+    if end >= 8 {
+        return "be64(data, at + ${end - 8})"
+    }
+    match end {
+        2 => "be16(data, at)",
+        4 => "be32(data, at)",
+        _ => unreachable("fieldgen: no reader for a ${end}-byte top limb"),
+    }
+}
+
+fn decode_fn(d: Domain) -> Str {
+    let modulus_words = nat_words(d.modulus, d.limbs)
+    let reads = range(0, d.limbs).map(fn(limb) { "l${limb}: ${limb_read(d, limb)}" })
+    let mut lines: List[Str] = [
+        "pub fn ${d.prefix}_decode(out: mut ${d.type_name}, data: Bytes, at: Int) -> Bool {",
+        "    let a = ${d.type_name} { ${reads.join(", ")} }",
+    ]
+    for limb in range(0, d.limbs) {
+        let borrow = if limb == 0 { "0" } else { "d${limb - 1}.carry" }
+        lines = lines.push("    let d${limb} = sub64(a.l${limb}, ${word_literal(modulus_words[limb])}, ${borrow})")
+    }
+    lines = lines.push("    if d${d.limbs - 1}.carry == 0 {").push("        return false").push("    }")
+    if d.montgomery && d.decodes_into_domain {
+        lines = lines.push("    ${d.prefix}_mul(mut out, a, ${literal_of(d, nat_mod(power_of_two(128 * d.limbs), d.modulus))})")
+    } else {
+        lines = lines.push("    out = a")
+    }
+    lines.push("    true").push("}").join("\n") + "\n"
+}
+
+fn compare_fns(d: Domain) -> Str {
+    let t = d.type_name
+    let zero_tests = range(0, d.limbs).map(fn(limb) { "a.l${limb} == 0" }).join(" && ")
+    let equal_tests = range(0, d.limbs).map(fn(limb) { "a.l${limb} == b.l${limb}" }).join(" && ")
+    "pub fn ${d.prefix}_is_zero(a: ${t}) -> Bool {\n    ${zero_tests}\n}\n\npub fn ${d.prefix}_equal(a: ${t}, b: ${t}) -> Bool {\n    ${equal_tests}\n}\n"
+}
+
+fn exponent_windows(exponent: Nat) -> List[Int] {
+    let count = (nat_bit_len(exponent) + 3) / 4
+    range(0, count).map(fn(index) { band(digit_of(nat_shr(exponent, 4 * (count - 1 - index)), 0), 15) })
+}
+
+fn bytes_literal(values: List[Int]) -> Str {
+    let digits = "0123456789abcdef"
+    "b\"${values.map(fn(value) { "\\x${digits.slice(value / 16, value / 16 + 1)}${digits.slice(value % 16, value % 16 + 1)}" }).join("")}\""
+}
+
+fn inverse_fn(d: Domain) -> Str {
+    let windows = "${d.prefix.upper()}_INV_WINDOWS"
+    let t = d.type_name
+    [
+        "const ${windows}: Bytes = ${bytes_literal(exponent_windows(nat_sub(d.modulus, nat(2))))}",
+        "",
+        "pub fn ${d.prefix}_inv(out: mut ${t}, a: ${t}) -> Unit {",
+        "    let mut x = a",
+        "    let mut powers: List[${t}] = [${d.prefix}_one(), a]",
+        "    for _ in range(2, 16) {",
+        "        ${d.prefix}_mul(mut x, x, a)",
+        "        powers = powers.push(x)",
+        "    }",
+        "    let mut acc = powers[${windows}[0]]",
+        "    for index in range(1, ${windows}.len()) {",
+        "        ${d.prefix}_sqr(mut acc, acc)",
+        "        ${d.prefix}_sqr(mut acc, acc)",
+        "        ${d.prefix}_sqr(mut acc, acc)",
+        "        ${d.prefix}_sqr(mut acc, acc)",
+        "        let window = ${windows}[index]",
+        "        if window != 0 {",
+        "            ${d.prefix}_mul(mut acc, acc, powers[window])",
+        "        }",
+        "    }",
+        "    out = acc",
+        "}",
+    ].join("\n") + "\n"
+}
+
+fn conversion_fns(d: Domain) -> Str {
+    let t = d.type_name
+    let r2 = literal_of(d, nat_mod(power_of_two(128 * d.limbs), d.modulus))
+    let to_mont = if d.decodes_into_domain { "" } else { "pub fn ${d.prefix}_to_mont(out: mut ${t}, a: ${t}) -> Unit {\n    ${d.prefix}_mul(mut out, a, ${r2})\n}\n\n" }
+    "${to_mont}pub fn ${d.prefix}_from_mont(out: mut ${t}, a: ${t}) -> Unit {\n    ${d.prefix}_mul(mut out, a, ${literal_of(d, nat(1))})\n}\n"
+}
+
+fn domain_fns(d: Domain) -> List[Str] {
+    let mut parts = [constant_fn(d, "one", to_domain(d, nat(1))), decode_fn(d), compare_fns(d), inverse_fn(d)]
+    if d.montgomery {
+        parts = parts.push(conversion_fns(d))
+    }
+    parts
+}
+
+fn inverse_test(curve: Curve, d: Domain, sample: Nat) -> Str {
+    [
+        "test \"${curve.title} ${d.prefix} inverse times the value is one\" {",
+        "    let a = ${literal_of(d, to_domain(d, sample))}",
+        "    let mut inverse = a",
+        "    ${d.prefix}_inv(mut inverse, a)",
+        "    let mut product = a",
+        "    ${d.prefix}_mul(mut product, inverse, a)",
+        "    assert ${d.prefix}_equal(product, ${d.prefix}_one())",
+        "    assert !${d.prefix}_is_zero(inverse)",
+        "}",
+    ].join("\n") + "\n"
+}
+
+fn decode_test(curve: Curve, d: Domain) -> Str {
+    let width = byte_len_of(d)
+    let mut lines = [
+        "test \"${curve.title} ${d.prefix} decode accepts below the modulus and refuses the modulus\" {",
+        "    let mut a = ${d.prefix}_one()",
+        "    assert !${d.prefix}_decode(mut a, ${bytes_literal(be_bytes(d.modulus, width))}, 0)",
+        "    assert ${d.prefix}_decode(mut a, ${bytes_literal([7].concat(be_bytes(nat(1), width)))}, 1)",
+        "    assert ${d.prefix}_equal(a, ${literal_of(d, decoded(d, nat(1)))})",
+    ]
+    for limb in range(0, d.limbs) {
+        let step = power_of_two(64 * limb)
+        let below = nat_sub(d.modulus, step)
+        lines = lines.push("    assert ${d.prefix}_decode(mut a, ${bytes_literal(be_bytes(below, width))}, 0)")
+            .push("    assert ${d.prefix}_equal(a, ${literal_of(d, decoded(d, below))})")
+        let above = nat_add(d.modulus, step)
+        if nat_less(above, power_of_two(8 * width)) {
+            lines = lines.push("    assert !${d.prefix}_decode(mut a, ${bytes_literal(be_bytes(above, width))}, 0)")
+        }
+    }
+    lines.push("}").join("\n") + "\n"
+}
+
+fn with_word(words: List[Int], limb: Int, word: Int) -> Nat {
+    let mut changed = words
+    changed[limb] = word
+    nat_from_words(changed)
+}
+
+fn compare_test(curve: Curve, d: Domain) -> Str {
+    let words = nat_words(to_domain(d, curve.b), d.limbs)
+    let a = literal_of(d, nat_from_words(words))
+    let mut lines = [
+        "test \"${curve.title} ${d.prefix} equal and is_zero read every limb\" {",
+        "    assert ${d.prefix}_equal(${a}, ${a})",
+        "    assert ${d.prefix}_is_zero(${literal_of(d, nat(0))})",
+    ]
+    for limb in range(0, d.limbs) {
+        lines = lines.push("    assert !${d.prefix}_equal(${a}, ${literal_of(d, with_word(words, limb, bxor(words[limb], 1)))})")
+        lines = lines.push("    assert !${d.prefix}_is_zero(${literal_of(d, with_word(nat_words(nat(0), d.limbs), limb, 1))})")
+    }
+    lines.push("}").join("\n") + "\n"
+}
+
+fn below_test(curve: Curve) -> Str {
+    let scalar = scalar_domain(curve)
+    let name = "${curve.name}_r_below_p_minus_n"
+    let bound = nat_sub(curve.p, curve.n)
+    let values = [nat_sub(bound, nat(1)), bound, nat_add(bound, nat(1)), nat_sub(curve.n, nat(1))]
+        .concat(range(0, curve.limbs).map(fn(limb) { power_of_two(64 * limb) }))
+    let checks = values.map(fn(value) { "    assert ${if nat_less(value, bound) { "" } else { "!" }}${name}(${literal_of(scalar, value)})" })
+    ["test \"${curve.title} ${name} at its bound and on single limbs\" {"].concat(checks).push("}").join("\n") + "\n"
+}
+
+const STORED_EDGE_CASES: Int = 256
+const STORED_EDGE_SEED: Int = 300
+
+fn edge_helpers() -> Str {
+    [
+        "fn edge_limb(seed: Int, index: Int, edges: List[Int]) -> Int {",
+        "    let w = sweep_word(seed, index)",
+        "    if band(w, 7) == 0 { sweep_word(seed + 1, index) } else { edges[ushr(w, 3) % edges.len()] }",
+        "}",
+        "",
+        "fn edge_words(seed: Int, salt: Int, edges: List[Int], bound: List[Int], mask: Int) -> List[Int] {",
+        "    let mut words: List[Int] = []",
+        "    for limb in range(0, bound.len()) {",
+        "        words = words.push(edge_limb(seed, salt + limb, edges))",
+        "    }",
+        "    words[bound.len() - 1] = band(words[bound.len() - 1], mask)",
+        "    let mut reduced = words",
+        "    let mut borrow = 0",
+        "    for limb in range(0, words.len()) {",
+        "        let d = sub64(words[limb], bound[limb], borrow)",
+        "        reduced[limb] = d.value",
+        "        borrow = d.carry",
+        "    }",
+        "    if borrow == 0 { reduced } else { words }",
+        "}",
+    ].join("\n") + "\n"
+}
+
+fn sweep_word(seed: Int, index: Int) -> Int {
+    let mut z = wrapping_add(wrapping_mul(seed, 0xbf58476d1ce4e5b9), wrapping_mul(index + 1, 0x9e3779b97f4a7c15))
+    z = wrapping_mul(bxor(z, ushr(z, 30)), 0xbf58476d1ce4e5b9)
+    z = wrapping_mul(bxor(z, ushr(z, 27)), 0x94d049bb133111eb)
+    bxor(z, ushr(z, 31))
+}
+
+fn edge_limb(seed: Int, index: Int, edges: List[Int]) -> Int {
+    let w = sweep_word(seed, index)
+    if band(w, 7) == 0 { sweep_word(seed + 1, index) } else { edges[ushr(w, 3) % edges.len()] }
+}
+
+fn top_mask(modulus: Nat) -> Int {
+    let top_bits = nat_bit_len(modulus) % 64
+    if top_bits == 0 { -1 } else { shl(1, top_bits) - 1 }
+}
+
+fn stored_edge_value(f: FieldFn, seed: Int, salt: Int, edges: List[Int]) -> Nat {
+    let mut words = range(0, f.limbs).map(fn(limb) { edge_limb(seed, salt + limb, edges) })
+    words[f.limbs - 1] = band(words[f.limbs - 1], top_mask(f.modulus))
+    nat_mod(nat_from_words(words), nat_add(f.input_bound, nat(1)))
+}
+
+fn limb_bytes(words: List[Int]) -> Bytes {
+    let mut out = b""
+    for word in words {
+        out = out + be64(word)
+    }
+    out
+}
+
+fn struct_fields(source: Str, limbs: Int) -> Str {
+    range(0, limbs).map(fn(limb) { "l${limb}: ${source}[${limb}]" }).join(", ")
+}
+
+fn stored_edge_test(curve: Curve, f: FieldFn, seed: Int) -> Str {
+    let r_inverse = nat_inverse_mod_prime(nat_mod(power_of_two(64 * f.limbs), f.modulus), f.modulus)
+    let edges = edge_limbs(f)
+    let mask = word_literal(top_mask(f.modulus))
+    let mut digest = b""
+    for c in range(0, STORED_EDGE_CASES) {
+        let x = stored_edge_value(f, seed, c * 32, edges)
+        let y = stored_edge_value(f, seed, c * 32 + 16, edges)
+        digest = sha256(digest + limb_bytes(nat_words(expected(f, x, y, r_inverse), f.limbs)))
+    }
+    let second = if f.arity == 2 {
+        ["        let ys = edge_words(${seed}, c * 32 + 16, edges, bound, ${mask})", "        let y = ${f.type_name} { ${struct_fields("ys", f.limbs)} }"]
+    } else {
+        []
+    }
+    let call = if f.arity == 2 { "${f.name}(mut r, x, y)" } else { "${f.name}(mut r, x)" }
+    [
+        "test \"${curve.title} ${f.name} matches exact arithmetic on edge limbs of the stored form\" {",
+        "    let edges = [${edges.map(fn(word) { word_literal(word) }).join(", ")}]",
+        "    let bound = [${nat_words(nat_add(f.input_bound, nat(1)), f.limbs).map(fn(word) { word_literal(word) }).join(", ")}]",
+        "    let mut digest = b\"\"",
+        "    for c in range(0, ${STORED_EDGE_CASES}) {",
+        "        let xs = edge_words(${seed}, c * 32, edges, bound, ${mask})",
+        "        let x = ${f.type_name} { ${struct_fields("xs", f.limbs)} }",
+    ].concat(second).concat([
+        "        let mut r = x",
+        "        ${call}",
+        "        digest = sha256(digest + ${range(0, f.limbs).map(fn(limb) { "be64(r.l${limb})" }).join(" + ")})",
+        "    }",
+        "    assert hex(digest) == \"${hex(digest)}\"",
+        "}",
+    ]).join("\n") + "\n"
+}
+
+const OUTPUT_EDGE_TRIES: Int = 32
+
+fn output_edge_families(f: FieldFn) -> List[List[Nat]] {
+    let mut families: List[List[Nat]] = []
+    for limb in range(0, f.limbs) {
+        let step = power_of_two(64 * limb)
+        let ones_below = range(0, OUTPUT_EDGE_TRIES).map(fn(j) { nat_add(nat_sub(step, nat(1)), nat_mul(step, nat(j))) })
+        let modulus_below = range(0, OUTPUT_EDGE_TRIES).map(fn(j) { nat_sub(f.modulus, nat_mul(step, nat(j + 1))) })
+        families = families.push(modulus_below)
+        if limb > 0 {
+            families = families.push(ones_below)
+        }
+    }
+    families
+}
+
+fn output_edge_reached(f: FieldFn, target: Nat, r_inverse: Nat) -> Bool {
+    let inputs = output_edge_inputs(f, target)
+    !nat_less(f.input_bound, inputs[0]) && nat_compare(expected(f, inputs[0], inputs[1], r_inverse), target) == 0
+}
+
+fn square_root_candidate(value: Nat, prime: Nat) -> Nat {
+    nat_pow_mod(value, nat_shr(nat_add(prime, nat(1)), 2), prime)
+}
+
+fn output_edge_inputs(f: FieldFn, target: Nat) -> List[Nat] {
+    let m = f.modulus
+    let r = nat_mod(power_of_two(64 * f.limbs), m)
+    match f.kind {
+        MontMul => [target, r],
+        PlainMul => [target, nat(1)],
+        MontSqr => [square_root_candidate(nat_mul_mod(target, r, m), m), nat(0)],
+        PlainSqr => [square_root_candidate(target, m), nat(0)],
+        ModAdd => [target, nat(0)],
+        ModSub => [target, nat(0)],
+        Negate => [nat_sub_mod(nat(0), target, m), nat(0)],
+        Reduce => [nat_add(target, m), nat(0)],
+        Loose(_) => [target, nat(0)],
+    }
+}
+
+fn output_edge_test(curve: Curve, f: FieldFn) -> Str {
+    let r_inverse = nat_inverse_mod_prime(nat_mod(power_of_two(64 * f.limbs), f.modulus), f.modulus)
+    let mut lines = [
+        "test \"${curve.title} ${f.name} on inputs whose result has runs of all-ones or modulus limbs\" {",
+        "    let mut r = ${struct_literal(f.type_name, f.limbs, nat(0))}",
+    ]
+    for family in output_edge_families(f) {
+        let reached = family.filter(fn(target) { output_edge_reached(f, target, r_inverse) })
+        if reached.len() > 0 {
+            let inputs = output_edge_inputs(f, reached[0])
+            let x = struct_literal(f.type_name, f.limbs, inputs[0])
+            let call = if f.arity == 2 { "${f.name}(mut r, ${x}, ${struct_literal(f.type_name, f.limbs, inputs[1])})" } else { "${f.name}(mut r, ${x})" }
+            let checks = nat_words(reached[0], f.limbs).enumerate().map(fn(word) { "r.l${word.index} == ${word_literal(word.item)}" })
+            lines = lines.push("    ${call}").push("    assert ${checks.join(" && ")}")
+        }
+    }
+    lines.push("}").join("\n") + "\n"
+}
+
+fn be_bytes(value: Nat, width: Int) -> List[Int] {
+    range(0, width).map(fn(index) { band(digit_of(nat_shr(value, 8 * (width - 1 - index)), 0), 255) })
+}
+
+const G_TABLE_POINTS: Int = 32
+const SCRATCH_FIELDS: Int = 7
+const RANDOM_MULTIPLES: Int = 3
+
+struct Names {
+    curve: Str,
+    fe: Str,
+    field_type: Str,
+    jacobian: Str,
+    cached: Str,
+    scratch: Str,
+    table: Str,
+}
+
+fn names_of(curve: Curve) -> Names {
+    let t = curve.type_prefix
+    Names {
+        curve: curve.name,
+        fe: "${curve.name}_fe",
+        field_type: "${t}Fe",
+        jacobian: "${t}Jacobian",
+        cached: "${t}Cached",
+        scratch: "${t}Scratch",
+        table: "${t.upper()}_G_TABLE",
+    }
+}
+
+fn formula(fe: Str, indent: Str, steps: List[Str]) -> List[Str] {
+    steps.map(fn(step) {
+        let words = step.split(" ")
+        "${indent}${fe}_${words[0]}(mut ${words[1]}, ${words.slice(2, words.len()).join(", ")})"
+    })
+}
+
+fn function_text(header: Str, body: List[Str]) -> Str {
+    [header].concat(body).push("}").join("\n") + "\n"
+}
+
+fn point_types(n: Names) -> List[Str] {
+    [
+        struct_of(n.jacobian, ["x", "y", "z"], n.field_type),
+        struct_of(n.cached, ["x", "y", "z", "zz", "zzz"], n.field_type),
+        struct_of(n.scratch, range(0, SCRATCH_FIELDS).map(fn(index) { "t${index}" }), n.field_type),
+    ]
+}
+
+fn scratch_fn(n: Names) -> Str {
+    let fields = range(0, SCRATCH_FIELDS).map(fn(index) { "t${index}: ${n.fe}_zero()" }).join(", ")
+    function_text("pub fn ${n.curve}_scratch() -> ${n.scratch} {", ["    ${n.scratch} { ${fields} }"])
+}
+
+fn double_steps() -> List[Str] {
+    [
+        "sqr s.t0 p.z",
+        "sqr s.t1 p.y",
+        "mul s.t2 p.x s.t1",
+        "sub s.t3 p.x s.t0",
+        "add s.t4 p.x s.t0",
+        "mul s.t5 s.t3 s.t4",
+        "add s.t3 s.t5 s.t5",
+        "add s.t4 s.t3 s.t5",
+        "mul s.t0 p.y p.z",
+        "add p.z s.t0 s.t0",
+        "add s.t3 s.t2 s.t2",
+        "add s.t2 s.t3 s.t3",
+        "sqr s.t5 s.t4",
+        "sub s.t3 s.t5 s.t2",
+        "sub p.x s.t3 s.t2",
+        "sub s.t3 s.t2 p.x",
+        "mul s.t5 s.t4 s.t3",
+        "sqr s.t0 s.t1",
+        "add s.t1 s.t0 s.t0",
+        "add s.t0 s.t1 s.t1",
+        "add s.t1 s.t0 s.t0",
+        "sub p.y s.t5 s.t1",
+    ]
+}
+
+fn cached_differences() -> List[Str] {
+    [
+        "sqr s.t0 p.z",
+        "mul s.t1 p.x q.zz",
+        "mul s.t2 q.x s.t0",
+        "mul s.t3 p.y q.zzz",
+        "mul s.t4 s.t0 p.z",
+        "mul s.t5 q.y s.t4",
+    ]
+}
+
+fn cached_sum() -> List[Str] {
+    [
+        "add s.t0 s.t4 s.t4",
+        "add s.t2 s.t6 s.t6",
+        "mul s.t5 p.z q.z",
+        "mul p.z s.t5 s.t2",
+        "sqr s.t5 s.t2",
+        "mul s.t2 s.t6 s.t5",
+        "mul s.t6 s.t1 s.t5",
+        "sqr s.t1 s.t0",
+        "sub s.t5 s.t1 s.t2",
+        "sub s.t1 s.t5 s.t6",
+        "sub p.x s.t1 s.t6",
+        "sub s.t1 s.t6 p.x",
+        "mul s.t5 s.t0 s.t1",
+        "mul s.t1 s.t3 s.t2",
+        "add s.t3 s.t1 s.t1",
+        "sub p.y s.t5 s.t3",
+    ]
+}
+
+fn affine_differences() -> List[Str] {
+    [
+        "sqr s.t0 p.z",
+        "mul s.t1 x s.t0",
+        "mul s.t2 s.t0 p.z",
+        "mul s.t3 y s.t2",
+    ]
+}
+
+fn affine_sum() -> List[Str] {
+    [
+        "add s.t0 s.t4 s.t4",
+        "add s.t1 s.t5 s.t5",
+        "add s.t2 p.z p.z",
+        "mul p.z s.t2 s.t5",
+        "sqr s.t2 s.t1",
+        "mul s.t1 s.t5 s.t2",
+        "mul s.t5 p.x s.t2",
+        "sqr s.t2 s.t0",
+        "sub s.t3 s.t2 s.t1",
+        "sub s.t2 s.t3 s.t5",
+        "sub p.x s.t2 s.t5",
+        "sub s.t2 s.t5 p.x",
+        "mul s.t3 s.t0 s.t2",
+        "mul s.t2 p.y s.t1",
+        "add s.t0 s.t2 s.t2",
+        "sub p.y s.t3 s.t0",
+    ]
+}
+
+fn signed_difference(n: Names, positive: Str, spare: Str, subtrahend: Str, out: Str) -> List[Str] {
+    ["    if negate {"]
+        .concat(formula(n.fe, "        ", ["neg ${spare} ${positive}", "sub ${out} ${spare} ${subtrahend}"]))
+        .push("    } else {")
+        .concat(formula(n.fe, "        ", ["sub ${out} ${positive} ${subtrahend}"]))
+        .push("    }")
+}
+
+fn into_infinity(n: Names, x: Str, y: Str, z: Str) -> List[Str] {
+    ["    if ${n.fe}_is_zero(p.z) {", "        p.x = ${x}", "        p.z = ${z}", "        if negate {"]
+        .concat(formula(n.fe, "            ", ["neg p.y ${y}"]))
+        .concat(["        } else {", "            p.y = ${y}", "        }", "        return", "    }"])
+}
+
+fn equal_or_opposite(n: Names, h: Str, r: Str) -> List[Str] {
+    [
+        "    if ${n.fe}_is_zero(${h}) {",
+        "        if ${n.fe}_is_zero(${r}) {",
+        "            ${n.curve}_dbl(mut p, mut s)",
+        "        } else {",
+        "            p.z = ${n.fe}_zero()",
+        "        }",
+        "        return",
+        "    }",
+    ]
+}
+
+fn double_fn(n: Names) -> Str {
+    function_text("pub fn ${n.curve}_dbl(p: mut ${n.jacobian}, s: mut ${n.scratch}) -> Unit {", formula(n.fe, "    ", double_steps()))
+}
+
+fn add_cached_fn(n: Names) -> Str {
+    let body = into_infinity(n, "q.x", "q.y", "q.z")
+        .concat(formula(n.fe, "    ", cached_differences()))
+        .concat(signed_difference(n, "s.t5", "s.t0", "s.t3", "s.t4"))
+        .concat(formula(n.fe, "    ", ["sub s.t6 s.t2 s.t1"]))
+        .concat(equal_or_opposite(n, "s.t6", "s.t4"))
+        .concat(formula(n.fe, "    ", cached_sum()))
+    function_text("pub fn ${n.curve}_add_cached(p: mut ${n.jacobian}, q: ${n.cached}, negate: Bool, s: mut ${n.scratch}) -> Unit {", body)
+}
+
+fn add_affine_fn(n: Names) -> Str {
+    let body = into_infinity(n, "x", "y", "${n.fe}_one()")
+        .concat(formula(n.fe, "    ", affine_differences()))
+        .concat(signed_difference(n, "s.t3", "s.t2", "p.y", "s.t4"))
+        .concat(formula(n.fe, "    ", ["sub s.t5 s.t1 p.x"]))
+        .concat(equal_or_opposite(n, "s.t5", "s.t4"))
+        .concat(formula(n.fe, "    ", affine_sum()))
+    function_text("pub fn ${n.curve}_add_affine(p: mut ${n.jacobian}, x: ${n.field_type}, y: ${n.field_type}, negate: Bool, s: mut ${n.scratch}) -> Unit {", body)
+}
+
+fn to_cached_steps() -> List[Str] {
+    ["sqr out.zz p.z", "mul out.zzz out.zz p.z"]
+}
+
+fn to_cached_fn(n: Names) -> Str {
+    let body = ["    out.x = p.x", "    out.y = p.y", "    out.z = p.z"].concat(formula(n.fe, "    ", to_cached_steps()))
+    function_text("pub fn ${n.curve}_to_cached(out: mut ${n.cached}, p: ${n.jacobian}) -> Unit {", body)
+}
+
+fn on_curve_steps() -> List[Str] {
+    ["sqr lhs y", "sqr square x", "mul rhs square x", "add twice x x", "add thrice twice x", "sub square rhs thrice", "add rhs square b"]
+}
+
+fn on_curve_fn(n: Names) -> Str {
+    let lets = ["lhs", "rhs", "square", "twice", "thrice"].map(fn(name) { "    let mut ${name} = ${n.fe}_zero()" })
+    let body = lets.push("    let b = ${n.fe}_b()").concat(formula(n.fe, "    ", on_curve_steps())).push("    ${n.fe}_equal(lhs, rhs)")
+    function_text("pub fn ${n.curve}_on_curve(x: ${n.field_type}, y: ${n.field_type}) -> Bool {", body)
+}
+
+fn to_affine_steps() -> List[Str] {
+    ["inv zi p.z", "sqr zi2 zi", "mul x p.x zi2", "mul zi3 zi2 zi", "mul y p.y zi3"]
+}
+
+fn to_affine_fn(n: Names) -> Str {
+    let lets = ["zi", "zi2", "zi3"].map(fn(name) { "    let mut ${name} = ${n.fe}_zero()" })
+    function_text("pub fn ${n.curve}_to_affine(x: mut ${n.field_type}, y: mut ${n.field_type}, p: ${n.jacobian}) -> Unit {", lets.concat(formula(n.fe, "    ", to_affine_steps())))
+}
+
+fn template_steps() -> List[List[Str]] {
+    [double_steps(), cached_differences(), cached_sum(), affine_differences(), affine_sum(), to_cached_steps(), on_curve_steps(), to_affine_steps()]
+}
+
+fn check_steps(steps: List[Str]) -> Result[Unit, Str] {
+    for step in steps {
+        let words = step.split(" ")
+        if words.slice(2, words.len()).contains(words[1]) {
+            return Err("fieldgen: step `${step}` writes one of its inputs: the shared block would be copied on every call")
+        }
+    }
+    Ok(())
+}
+
+fn le_bytes(words: List[Int]) -> List[Int] {
+    let mut bytes: List[Int] = []
+    for word in words {
+        for index in range(0, 8) {
+            bytes = bytes.push(band(ushr(word, 8 * index), 255))
+        }
+    }
+    bytes
+}
+
+fn odd_multiples(curve: Curve, count: Int) -> List[NatPoint] {
+    let g = generator(curve)
+    let twice = nat_point_double(curve, g)
+    let mut current = g
+    let mut points: List[NatPoint] = []
+    for _ in range(0, count) {
+        points = points.push(nat_point_affine(curve, current))
+        current = nat_point_add(curve, current, twice)
+    }
+    points
+}
+
+fn nat_on_curve(curve: Curve, x: Nat, y: Nat) -> Bool {
+    nat_mul_mod(y, y, curve.p) == nat_curve_rhs(curve, x)
+}
+
+fn g_table_fns(curve: Curve, n: Names) -> Result[Str, Str] {
+    let d = field_domain(curve)
+    let mut bytes: List[Int] = []
+    for point in odd_multiples(curve, G_TABLE_POINTS) {
+        if !nat_on_curve(curve, point.x, point.y) {
+            return Err("fieldgen: ${curve.title}: a generator table point is not on the curve")
+        }
+        bytes = bytes.concat(le_bytes(nat_words(to_domain(d, point.x), curve.limbs))).concat(le_bytes(nat_words(to_domain(d, point.y), curve.limbs)))
+    }
+    let stride = 16 * curve.limbs
+    let writes = fn(target: Str, start: Int) { range(0, curve.limbs).map(fn(limb) { "    ${target}.l${limb} = le64(${n.table}, at + ${start + 8 * limb})" }) }
+    let body = ["    let at = index * ${stride}"].concat(writes("x", 0)).concat(writes("y", 8 * curve.limbs))
+    Ok("const ${n.table}: Bytes = ${bytes_literal(bytes)}\n\n" + function_text("pub fn ${n.curve}_g_load(x: mut ${n.field_type}, y: mut ${n.field_type}, index: Int) -> Unit {", body))
+}
+
+fn point_fns(curve: Curve) -> Result[List[Str], Str] {
+    let n = names_of(curve)
+    let d = field_domain(curve)
+    for steps in template_steps() {
+        check_steps(steps)?
+    }
+    Ok(point_types(n).concat([
+        constant_fn(d, "zero", nat(0)),
+        constant_fn(d, "b", to_domain(d, curve.b)),
+        scratch_fn(n),
+        double_fn(n),
+        add_cached_fn(n),
+        add_affine_fn(n),
+        to_cached_fn(n),
+        on_curve_fn(n),
+        to_affine_fn(n),
+        g_table_fns(curve, n)?,
+    ]))
+}
+
+const G_WNAF_WIDTH: Int = 7
+const Q_WNAF_WIDTH: Int = 5
+
+fn verify_helpers() -> Str {
+    [
+        "pub enum EcStatus {",
+        "    Valid,",
+        "    KeyShape,",
+        "    KeyRange,",
+        "    KeyOffCurve,",
+        "    RRange,",
+        "    SRange,",
+        "    Mismatch,",
+        "}",
+        "",
+        "fn wnaf_window(limbs: List[Int], at: Int, width: Int) -> Int {",
+        "    let limb = at / 64",
+        "    let offset = at % 64",
+        "    let low = if limb < limbs.len() { ushr(limbs[limb], offset) } else { 0 }",
+        "    let high = if offset > 0 && limb + 1 < limbs.len() { shl(limbs[limb + 1], 64 - offset) } else { 0 }",
+        "    band(bor(low, high), shl(1, width) - 1)",
+        "}",
+        "",
+        "pub fn wnaf(limbs: List[Int], width: Int, length: Int) -> List[Int] {",
+        "    let mut digits: List[Int] = []",
+        "    let mut carry = 0",
+        "    while digits.len() < length {",
+        "        let window = wnaf_window(limbs, digits.len(), width)",
+        "        if band(window, 1) == carry {",
+        "            digits = digits.push(0)",
+        "            continue",
+        "        }",
+        "        let v = window + carry",
+        "        if v < shl(1, width - 1) {",
+        "            digits = digits.push(v)",
+        "            carry = 0",
+        "        } else {",
+        "            digits = digits.push(v - shl(1, width))",
+        "            carry = 1",
+        "        }",
+        "        for _ in range(1, width) {",
+        "            if digits.len() < length {",
+        "                digits = digits.push(0)",
+        "            }",
+        "        }",
+        "    }",
+        "    digits",
+        "}",
+    ].join("\n") + "\n"
+}
+
+fn verify_template() -> List[Str] {
+    [
+        "pub fn @curve_decode_key(x: mut @Fe, y: mut @Fe, key: Bytes) -> EcStatus {",
+        "    if key.len() != 1 + 2 * @len || key[0] != 4 {",
+        "        return KeyShape",
+        "    }",
+        "    if !@curve_fe_decode(mut x, key, 1) || !@curve_fe_decode(mut y, key, 1 + @len) {",
+        "        return KeyRange",
+        "    }",
+        "    if !@curve_on_curve(x, y) {",
+        "        return KeyOffCurve",
+        "    }",
+        "    Valid",
+        "}",
+        "",
+        "pub fn @curve_key_status(key: Bytes) -> EcStatus {",
+        "    let mut x = @curve_fe_zero()",
+        "    let mut y = @curve_fe_zero()",
+        "    @curve_decode_key(mut x, mut y, key)",
+        "}",
+        "",
+        "fn @curve_scalar_in_range(out: mut @Scalar, data: Bytes) -> Bool {",
+        "    data.len() == @len && @curve_scalar_decode(mut out, data, 0) && !@curve_scalar_is_zero(out)",
+        "}",
+        "",
+        "fn @curve_cached_zero() -> @Cached {",
+        "    @Cached { x: @curve_fe_zero(), y: @curve_fe_zero(), z: @curve_fe_zero(), zz: @curve_fe_zero(), zzz: @curve_fe_zero() }",
+        "}",
+        "",
+        "fn @curve_q_table(q: @Jacobian, s: mut @Scratch) -> List[@Cached] {",
+        "    let mut twice = q",
+        "    @curve_dbl(mut twice, mut s)",
+        "    let mut step = @curve_cached_zero()",
+        "    @curve_to_cached(mut step, twice)",
+        "    let mut acc = q",
+        "    let mut entry = @curve_cached_zero()",
+        "    @curve_to_cached(mut entry, acc)",
+        "    let mut table: List[@Cached] = [entry]",
+        "    for _ in range(1, @qpoints) {",
+        "        @curve_add_cached(mut acc, step, false, mut s)",
+        "        @curve_to_cached(mut entry, acc)",
+        "        table = table.push(entry)",
+        "    }",
+        "    table",
+        "}",
+        "",
+        "fn @curve_x_matches(x: @Fe, z: @Fe, r: Bytes, rs: @Scalar) -> Bool {",
+        "    let mut zz = @curve_fe_zero()",
+        "    @curve_fe_sqr(mut zz, z)",
+        "    let mut rf = @curve_fe_zero()",
+        "    if !@curve_fe_decode(mut rf, r, 0) {",
+        "        return false",
+        "    }",
+        "    let mut expected = @curve_fe_zero()",
+        "    @curve_fe_mul(mut expected, rf, zz)",
+        "    if @curve_fe_equal(expected, x) {",
+        "        return true",
+        "    }",
+        "    if !@curve_r_below_p_minus_n(rs) {",
+        "        return false",
+        "    }",
+        "    let mut shifted = @curve_fe_zero()",
+        "    @curve_fe_add(mut shifted, rf, @curve_fe_order())",
+        "    @curve_fe_mul(mut expected, shifted, zz)",
+        "    @curve_fe_equal(expected, x)",
+        "}",
+        "",
+        "pub fn @curve_verify(key: Bytes, e: Bytes, r: Bytes, s: Bytes) -> EcStatus {",
+        "    let mut qx = @curve_fe_zero()",
+        "    let mut qy = @curve_fe_zero()",
+        "    let key_status = @curve_decode_key(mut qx, mut qy, key)",
+        "    if key_status != Valid {",
+        "        return key_status",
+        "    }",
+        "    let mut rs = @curve_scalar_zero()",
+        "    if !@curve_scalar_in_range(mut rs, r) {",
+        "        return RRange",
+        "    }",
+        "    let mut ss = @curve_scalar_zero()",
+        "    if !@curve_scalar_in_range(mut ss, s) {",
+        "        return SRange",
+        "    }",
+        "    if e.len() != @len {",
+        "        return Mismatch",
+        "    }",
+        "    let mut es = @curve_scalar_zero()",
+        "    @curve_scalar_decode_reduced(mut es, e, 0)",
+        "    let mut sm = @curve_scalar_zero()",
+        "    @curve_scalar_to_mont(mut sm, ss)",
+        "    let mut w = @curve_scalar_zero()",
+        "    @curve_scalar_inv(mut w, sm)",
+        "    let mut u1 = @curve_scalar_zero()",
+        "    @curve_scalar_mul(mut u1, es, w)",
+        "    let mut u2 = @curve_scalar_zero()",
+        "    @curve_scalar_mul(mut u2, rs, w)",
+        "    let d1 = wnaf(@curve_scalar_limbs(u1), @gwidth, @digits)",
+        "    let d2 = wnaf(@curve_scalar_limbs(u2), @qwidth, @digits)",
+        "    let mut t = @curve_scratch()",
+        "    let table = @curve_q_table(@Jacobian { x: qx, y: qy, z: @curve_fe_one() }, mut t)",
+        "    let mut acc = @Jacobian { x: @curve_fe_one(), y: @curve_fe_one(), z: @curve_fe_zero() }",
+        "    let mut gx = @curve_fe_zero()",
+        "    let mut gy = @curve_fe_zero()",
+        "    let mut i = @digits - 1",
+        "    while i >= 0 {",
+        "        if !@curve_fe_is_zero(acc.z) {",
+        "            @curve_dbl(mut acc, mut t)",
+        "        }",
+        "        let g = d1[i]",
+        "        if g != 0 {",
+        "            @curve_g_load(mut gx, mut gy, abs(g) / 2)",
+        "            @curve_add_affine(mut acc, gx, gy, g < 0, mut t)",
+        "        }",
+        "        let h = d2[i]",
+        "        if h != 0 {",
+        "            @curve_add_cached(mut acc, table[abs(h) / 2], h < 0, mut t)",
+        "        }",
+        "        i -= 1",
+        "    }",
+        "    if @curve_fe_is_zero(acc.z) || !@curve_x_matches(acc.x, acc.z, r, rs) {",
+        "        return Mismatch",
+        "    }",
+        "    Valid",
+        "}",
+    ]
+}
+
+fn filled_template(lines: List[Str], substitutions: List[List[Str]]) -> Str {
+    let mut text = lines.join("\n") + "\n"
+    for pair in substitutions {
+        text = text.replace(pair[0], pair[1])
+    }
+    text
+}
+
+fn scalar_reduced_fn(d: Domain) -> Str {
+    let top_bits = nat_bit_len(d.modulus) % 64
+    let reads = range(0, d.limbs).map(fn(limb) {
+        let read = limb_read(d, limb)
+        if limb == d.limbs - 1 && top_bits != 0 { "l${limb}: band(${read}, ${word_literal(shl(1, top_bits) - 1)})" } else { "l${limb}: ${read}" }
+    })
+    function_text("pub fn ${d.prefix}_decode_reduced(out: mut ${d.type_name}, data: Bytes, at: Int) -> Unit {", [
+        "    let a = ${d.type_name} { ${reads.join(", ")} }",
+        "    ${d.prefix}_reduce(mut out, a)",
+    ])
+}
+
+fn below_fn(name: Str, d: Domain, bound: Nat) -> Str {
+    let words = nat_words(bound, d.limbs)
+    let mut body: List[Str] = []
+    for limb in range(0, d.limbs) {
+        let borrow = if limb == 0 { "0" } else { "d${limb - 1}.carry" }
+        body = body.push("    let d${limb} = sub64(a.l${limb}, ${word_literal(words[limb])}, ${borrow})")
+    }
+    function_text("pub fn ${name}(a: ${d.type_name}) -> Bool {", body.push("    d${d.limbs - 1}.carry == 1"))
+}
+
+fn limbs_fn(d: Domain) -> Str {
+    function_text("pub fn ${d.prefix}_limbs(a: ${d.type_name}) -> List[Int] {", ["    [${range(0, d.limbs).map(fn(limb) { "a.l${limb}" }).join(", ")}]"])
+}
+
+fn verify_fns(curve: Curve) -> Result[Str, Str] {
+    let field = field_domain(curve)
+    let scalar = scalar_domain(curve)
+    if byte_len_of(field) != byte_len_of(scalar) {
+        return Err("fieldgen: ${curve.title}: the verify template needs len(n) == len(p)")
+    }
+    if !nat_less(curve.n, curve.p) {
+        return Err("fieldgen: ${curve.title}: the final check needs n < p")
+    }
+    let n = names_of(curve)
+    let substitutions = [
+        ["@curve", curve.name],
+        ["@Fe", n.field_type],
+        ["@Scalar", scalar.type_name],
+        ["@Jacobian", n.jacobian],
+        ["@Cached", n.cached],
+        ["@Scratch", n.scratch],
+        ["@len", to_str(byte_len_of(scalar))],
+        ["@digits", to_str(nat_bit_len(curve.n) + 1)],
+        ["@gwidth", to_str(G_WNAF_WIDTH)],
+        ["@qwidth", to_str(Q_WNAF_WIDTH)],
+        ["@qpoints", to_str(shl(1, Q_WNAF_WIDTH - 2))],
+    ]
+    Ok([
+        constant_fn(scalar, "zero", nat(0)),
+        constant_fn(field, "order", to_domain(field, curve.n)),
+        limbs_fn(scalar),
+        scalar_reduced_fn(scalar),
+        below_fn("${curve.name}_r_below_p_minus_n", scalar, nat_sub(curve.p, curve.n)),
+        filled_template(verify_template(), substitutions),
+    ].join("\n"))
+}
+
+fn nat_point_negate(curve: Curve, a: NatPoint) -> NatPoint {
+    NatPoint { x: a.x, y: nat_sub_mod(nat(0), a.y, curve.p), z: a.z }
+}
+
+fn with_z(curve: Curve, affine: NatPoint, z: Nat) -> NatPoint {
+    let p = curve.p
+    let z2 = nat_mul_mod(z, z, p)
+    NatPoint { x: nat_mul_mod(affine.x, z2, p), y: nat_mul_mod(affine.y, nat_mul_mod(z2, z, p), p), z: z }
+}
+
+fn random_below(rng: mut Rng, limbs: Int, bound: Nat) -> Nat {
+    let mut words: List[Int] = []
+    for _ in range(0, limbs) {
+        words = words.push(next_word(mut rng))
+    }
+    nat_add(nat_mod(nat_from_words(words), nat_sub(bound, nat(1))), nat(1))
+}
+
+fn jacobian_literal(curve: Curve, n: Names, a: NatPoint) -> Str {
+    let d = field_domain(curve)
+    "${n.jacobian} { x: ${literal_of(d, to_domain(d, a.x))}, y: ${literal_of(d, to_domain(d, a.y))}, z: ${literal_of(d, to_domain(d, a.z))} }"
+}
+
+fn affine_check(curve: Curve, n: Names, expected: NatPoint) -> Str {
+    if nat_is_zero(expected.z) {
+        return "    assert ${n.fe}_is_zero(r.z)"
+    }
+    let d = field_domain(curve)
+    let a = nat_point_affine(curve, expected)
+    "    assert ${n.curve}_affine_is(r, ${literal_of(d, to_domain(d, a.x))}, ${literal_of(d, to_domain(d, a.y))})"
+}
+
+fn affine_is_fn(n: Names) -> Str {
+    let body = ["    let mut ax = x", "    let mut ay = y", "    ${n.curve}_to_affine(mut ax, mut ay, p)", "    ${n.fe}_equal(ax, x) && ${n.fe}_equal(ay, y)"]
+    function_text("fn ${n.curve}_affine_is(p: ${n.jacobian}, x: ${n.field_type}, y: ${n.field_type}) -> Bool {", body)
+}
+
+struct Case {
+    start: Str,
+    call: Str,
+    expected: NatPoint,
+}
+
+fn point_cases_test(curve: Curve, n: Names) -> Str {
+    let d = field_domain(curve)
+    let mut rng = Rng { state: 0x2545_f491_4f6c_dd1d + curve.limbs }
+    let g = generator(curve)
+    let a = nat_point_affine(curve, nat_point_mult(curve, random_below(mut rng, curve.limbs, curve.n), g))
+    let b = nat_point_affine(curve, nat_point_mult(curve, random_below(mut rng, curve.limbs, curve.n), g))
+    let za = random_below(mut rng, curve.limbs, curve.p)
+    let za2 = random_below(mut rng, curve.limbs, curve.p)
+    let zb = random_below(mut rng, curve.limbs, curve.p)
+    let minus_b = nat_point_negate(curve, b)
+    let twice_a = nat_point_double(curve, a)
+    let sum = nat_point_add(curve, a, b)
+    let difference = nat_point_add(curve, a, minus_b)
+    let cases = [
+        Case { start: "a", call: "${n.curve}_dbl(mut r, mut s)", expected: twice_a },
+        Case { start: "infinity", call: "${n.curve}_dbl(mut r, mut s)", expected: infinity() },
+        Case { start: "a", call: "${n.curve}_add_cached(mut r, cb, false, mut s)", expected: sum },
+        Case { start: "a", call: "${n.curve}_add_cached(mut r, cb, true, mut s)", expected: difference },
+        Case { start: "a", call: "${n.curve}_add_cached(mut r, ca, false, mut s)", expected: twice_a },
+        Case { start: "a", call: "${n.curve}_add_cached(mut r, ca, true, mut s)", expected: infinity() },
+        Case { start: "infinity", call: "${n.curve}_add_cached(mut r, cb, false, mut s)", expected: b },
+        Case { start: "infinity", call: "${n.curve}_add_cached(mut r, cb, true, mut s)", expected: minus_b },
+        Case { start: "a", call: "${n.curve}_add_affine(mut r, bx, by, false, mut s)", expected: sum },
+        Case { start: "a", call: "${n.curve}_add_affine(mut r, bx, by, true, mut s)", expected: difference },
+        Case { start: "a", call: "${n.curve}_add_affine(mut r, ax, ay, false, mut s)", expected: twice_a },
+        Case { start: "a", call: "${n.curve}_add_affine(mut r, ax, ay, true, mut s)", expected: infinity() },
+        Case { start: "infinity", call: "${n.curve}_add_affine(mut r, bx, by, false, mut s)", expected: b },
+        Case { start: "infinity", call: "${n.curve}_add_affine(mut r, bx, by, true, mut s)", expected: minus_b },
+    ]
+    let cached_zero = "${n.cached} { x: s.t0, y: s.t0, z: s.t0, zz: s.t0, zzz: s.t0 }"
+    let mut lines: List[Str] = [
+        "test \"${curve.title} point formulas agree with exact arithmetic, exceptional cases included\" {",
+        "    let mut s = ${n.curve}_scratch()",
+        "    let a = ${jacobian_literal(curve, n, with_z(curve, a, za))}",
+        "    let infinity = ${jacobian_literal(curve, n, infinity())}",
+        "    let ax = ${literal_of(d, to_domain(d, a.x))}",
+        "    let ay = ${literal_of(d, to_domain(d, a.y))}",
+        "    let bx = ${literal_of(d, to_domain(d, b.x))}",
+        "    let by = ${literal_of(d, to_domain(d, b.y))}",
+        "    let mut ca = ${cached_zero}",
+        "    ${n.curve}_to_cached(mut ca, ${jacobian_literal(curve, n, with_z(curve, a, za2))})",
+        "    let mut cb = ${cached_zero}",
+        "    ${n.curve}_to_cached(mut cb, ${jacobian_literal(curve, n, with_z(curve, b, zb))})",
+        "    let mut r = a",
+    ]
+    for c in cases {
+        lines = lines.push("    r = ${c.start}").push("    ${c.call}").push(affine_check(curve, n, c.expected))
+    }
+    lines.push("}").join("\n") + "\n"
+}
+
+fn multiples_test(curve: Curve, n: Names) -> Str {
+    let d = field_domain(curve)
+    let mut rng = Rng { state: 0x6a09_e667_f3bc_c908 + curve.limbs }
+    let width = byte_len_of(scalar_domain(curve))
+    let mut lines: List[Str] = [
+        "test \"${curve.title} random multiples of G are on the curve and match exact arithmetic\" {",
+        "    let mut s = ${n.curve}_scratch()",
+        "    let gx = ${literal_of(d, to_domain(d, curve.gx))}",
+        "    let gy = ${literal_of(d, to_domain(d, curve.gy))}",
+        "    assert ${n.curve}_on_curve(gx, gy)",
+        "    assert !${n.curve}_on_curve(gx, ${literal_of(d, to_domain(d, nat_add(curve.gy, nat(1))))})",
+        "    let mut x = gx",
+        "    let mut y = gy",
+    ]
+    for _ in range(0, RANDOM_MULTIPLES) {
+        let k = random_below(mut rng, curve.limbs, curve.n)
+        let expected = nat_point_affine(curve, nat_point_mult(curve, k, generator(curve)))
+        lines = lines.concat([
+            "    let mut r = ${jacobian_literal(curve, n, infinity())}",
+            "    for byte in ${bytes_literal(be_bytes(k, width))} {",
+            "        for bit in range(0, 8) {",
+            "            ${n.curve}_dbl(mut r, mut s)",
+            "            if band(ushr(byte, 7 - bit), 1) == 1 {",
+            "                ${n.curve}_add_affine(mut r, gx, gy, false, mut s)",
+            "            }",
+            "        }",
+            "    }",
+            "    ${n.curve}_to_affine(mut x, mut y, r)",
+            "    assert ${n.curve}_on_curve(x, y)",
+            "    assert ${n.fe}_equal(x, ${literal_of(d, to_domain(d, expected.x))})",
+            "    assert ${n.fe}_equal(y, ${literal_of(d, to_domain(d, expected.y))})",
+        ])
+    }
+    lines.push("}").join("\n") + "\n"
+}
+
+fn table_test(curve: Curve, n: Names) -> Str {
+    let d = field_domain(curve)
+    let g = "${n.jacobian} { x: ${literal_of(d, to_domain(d, curve.gx))}, y: ${literal_of(d, to_domain(d, curve.gy))}, z: ${n.fe}_one() }"
+    [
+        "test \"${curve.title} the generator table matches the point code\" {",
+        "    let mut s = ${n.curve}_scratch()",
+        "    let g = ${g}",
+        "    let mut twice = g",
+        "    ${n.curve}_dbl(mut twice, mut s)",
+        "    let mut step = ${n.cached} { x: s.t0, y: s.t0, z: s.t0, zz: s.t0, zzz: s.t0 }",
+        "    ${n.curve}_to_cached(mut step, twice)",
+        "    let mut acc = g",
+        "    let mut x = g.x",
+        "    let mut y = g.y",
+        "    let mut tx = g.x",
+        "    let mut ty = g.y",
+        "    for index in range(0, ${G_TABLE_POINTS}) {",
+        "        if index > 0 {",
+        "            ${n.curve}_add_cached(mut acc, step, false, mut s)",
+        "        }",
+        "        ${n.curve}_to_affine(mut x, mut y, acc)",
+        "        ${n.curve}_g_load(mut tx, mut ty, index)",
+        "        assert ${n.fe}_equal(x, tx) && ${n.fe}_equal(y, ty)",
+        "        assert ${n.curve}_on_curve(tx, ty)",
+        "    }",
+        "}",
+    ].join("\n") + "\n"
+}
+
+const SWEEP_CASES: Int = 512
+
+struct SweepRow {
+    prefix: Str,
+    seed: Int,
+    digest: Str,
+}
+
+fn sweep_rows() -> List[SweepRow] {
+    [
+        SweepRow { prefix: "p256_fe", seed: 120, digest: "2076c97abc181d65e49f086dc8fd43fba2d8143b88d568289c82f85a207f8f32" },
+        SweepRow { prefix: "p256_scalar", seed: 121, digest: "090dfac9dd4fa8004f678c65147750f1ccde98370167506a43a340939db58ddf" },
+        SweepRow { prefix: "p384_fe", seed: 122, digest: "860c463404ec66e09b995f34f1320f53185300eca756054cfb46e78b0de24dde" },
+        SweepRow { prefix: "p384_scalar", seed: 123, digest: "3e33af4514979af8ee6b59494ba78d8a67b204a807276dbfa7acf2dd68dad4f5" },
+        SweepRow { prefix: "p521_fe", seed: 124, digest: "714235e0d76e0396e46295c30e07e471f6e739a98447ee1045a03b57d948f783" },
+        SweepRow { prefix: "p521_scalar", seed: 125, digest: "f0d900c8d3e323b77cb6a9143548a3d6286684c9621cb563053c26150bc2d710" },
+    ]
+}
+
+const SWEEP_HELPERS: Str = "pub fn sweep_word(seed: Int, index: Int) -> Int {\n    let mut z = wrapping_add(wrapping_mul(seed, 0xbf58476d1ce4e5b9), wrapping_mul(index + 1, 0x9e3779b97f4a7c15))\n    z = wrapping_mul(bxor(z, ushr(z, 30)), 0xbf58476d1ce4e5b9)\n    z = wrapping_mul(bxor(z, ushr(z, 27)), 0x94d049bb133111eb)\n    bxor(z, ushr(z, 31))\n}\n\nfn sweep_limb(seed: Int, salt: Int, limb: Int, own: Int, below: Int, mask: Int) -> Int {\n    let w = sweep_word(seed, salt + limb)\n    let edges = [0, 1, shl(1, 63), -1, shl(1, 32), 0xffffffff, own, below]\n    let word = if band(w, 3) == 0 { edges[band(ushr(w, 2), 7)] } else { sweep_word(seed, salt + 16 + limb) }\n    band(word, mask)\n}\n"
+
+fn sweep_fns(d: Domain) -> Str {
+    let t = d.type_name
+    let width = byte_len_of(d)
+    let own = nat_words(d.modulus, d.limbs)
+    let below = nat_words(nat_sub(d.modulus, nat(1)), d.limbs)
+    let top_bits = nat_bit_len(d.modulus) % 64
+    let top_mask = if top_bits == 0 { -1 } else { shl(1, top_bits) - 1 }
+    let limbs = range(0, d.limbs).map(fn(limb) {
+        "l${limb}: sweep_limb(seed, salt, ${limb}, ${word_literal(own[limb])}, ${word_literal(below[limb])}, ${word_literal(if limb == d.limbs - 1 { top_mask } else { -1 })})"
+    })
+    let words = range(0, d.limbs).reverse().map(fn(limb) { "be64(a.l${limb})" }).join(" + ")
+    let into_domain = if d.montgomery && !d.decodes_into_domain { ["    ${d.prefix}_to_mont(mut v, decoded)", "    v"] } else { ["    decoded"] }
+    let out_of_domain = if d.montgomery { ["    let mut plain = a", "    ${d.prefix}_from_mont(mut plain, a)", "    ${d.prefix}_sweep_bytes(plain)"] } else { ["    ${d.prefix}_sweep_bytes(a)"] }
+    [
+        function_text("fn ${d.prefix}_sweep_raw(seed: Int, salt: Int) -> ${t} {", ["    ${t} { ${limbs.join(", ")} }"]),
+        function_text("fn ${d.prefix}_sweep_bytes(a: ${t}) -> Bytes {", ["    (${words}).slice(${8 * d.limbs - width}, ${8 * d.limbs})"]),
+        function_text("fn ${d.prefix}_sweep_value(raw: ${t}) -> ${t} {", [
+            "    let mut decoded = raw",
+            "    if !${d.prefix}_decode(mut decoded, ${d.prefix}_sweep_bytes(raw), 0) {",
+            "        assert ${d.prefix}_decode(mut decoded, ${bytes_literal(be_bytes(nat_sub(d.modulus, nat(1)), width))}, 0)",
+            "    }",
+            "    let mut v = decoded",
+        ].concat(into_domain)),
+        function_text("fn ${d.prefix}_sweep_out(a: ${t}) -> Bytes {", out_of_domain),
+    ].join("\n")
+}
+
+fn sweep_test(curve: Curve, d: Domain, row: SweepRow) -> Str {
+    let zero = literal_of(d, nat(0))
+    let field_outputs = [
+        "        ${d.prefix}_add(mut r, a, b)",
+        "        out = out + ${d.prefix}_sweep_out(r)",
+        "        ${d.prefix}_sub(mut r, a, b)",
+        "        out = out + ${d.prefix}_sweep_out(r)",
+        "        ${d.prefix}_neg(mut r, a)",
+        "        out = out + ${d.prefix}_sweep_out(r)",
+        "        ${d.prefix}_inv(mut r, a)",
+        "        out = out + ${d.prefix}_sweep_out(r)",
+    ]
+    let scalar_outputs = [
+        "        ${d.prefix}_inv(mut r, a)",
+        "        out = out + ${d.prefix}_sweep_out(r)",
+        "        ${d.prefix}_reduce(mut r, raw_a)",
+        "        out = out + ${d.prefix}_sweep_bytes(r)",
+    ]
+    [
+        "test \"${curve.title} ${d.prefix} agrees with math/big on edge limbs (tests/tls/sweep ec_${d.prefix.replace("_fe", "_field")})\" {",
+        "    let last = ${literal_of(d, nat_sub(d.modulus, nat(1)))}",
+        "    let mut digest = b\"\"",
+        "    for c in range(0, ${SWEEP_CASES}) {",
+        "        let mut raw_a = ${d.prefix}_sweep_raw(${row.seed}, c * 256)",
+        "        let mut raw_b = ${d.prefix}_sweep_raw(${row.seed}, c * 256 + 128)",
+        "        let kind = c % 8",
+        "        if kind == 1 {",
+        "            raw_a = ${zero}",
+        "        } else if kind == 2 {",
+        "            raw_a = ${literal_of(d, nat(1))}",
+        "        } else if kind == 3 {",
+        "            raw_a = last",
+        "        } else if kind == 4 {",
+        "            raw_a = last",
+        "            raw_b = last",
+        "        } else if kind == 5 {",
+        "            raw_b = ${zero}",
+        "        }",
+        "        let a = ${d.prefix}_sweep_value(raw_a)",
+        "        let b = ${d.prefix}_sweep_value(raw_b)",
+        "        let mut r = ${zero}",
+        "        ${d.prefix}_mul(mut r, a, b)",
+        "        let mut out = ${d.prefix}_sweep_out(r)",
+        "        ${d.prefix}_sqr(mut r, a)",
+        "        out = out + ${d.prefix}_sweep_out(r)",
+    ].concat(if d.decodes_into_domain { field_outputs } else { scalar_outputs }).concat([
+        "        digest = sha256(digest + out)",
+        "    }",
+        "    assert hex(digest) == \"${row.digest}\"",
+        "}",
+    ]).join("\n") + "\n"
+}
+
+fn signing_template() -> List[Str] {
+    [
+        "pub fn @curve_sweep_mult(k1: Bytes, p1: Bytes, k2: Bytes, p2: Bytes) -> Bytes {",
+        "    let mut x1 = @fe_zero()",
+        "    let mut y1 = @fe_zero()",
+        "    let mut x2 = @fe_zero()",
+        "    let mut y2 = @fe_zero()",
+        "    assert @curve_decode_key(mut x1, mut y1, p1) == Valid",
+        "    assert @curve_decode_key(mut x2, mut y2, p2) == Valid",
+        "    let mut s = @curve_scratch()",
+        "    let mut r = @Jacobian { x: @fe_one(), y: @fe_one(), z: @fe_zero() }",
+        "    for i in range(0, @len) {",
+        "        for bit in range(0, 8) {",
+        "            @curve_dbl(mut r, mut s)",
+        "            if band(ushr(k1[i], 7 - bit), 1) == 1 {",
+        "                @curve_add_affine(mut r, x1, y1, false, mut s)",
+        "            }",
+        "            if band(ushr(k2[i], 7 - bit), 1) == 1 {",
+        "                @curve_add_affine(mut r, x2, y2, false, mut s)",
+        "            }",
+        "        }",
+        "    }",
+        "    if @fe_is_zero(r.z) {",
+        "        return b\"\"",
+        "    }",
+        "    @curve_to_affine(mut x1, mut y1, r)",
+        "    b\"\\x04\" + @fe_sweep_out(x1) + @fe_sweep_out(y1)",
+        "}",
+        "",
+        "pub fn @curve_sweep_mul(a: Bytes, b: Bytes) -> Bytes {",
+        "    let mut x = @scalar_zero()",
+        "    let mut y = @scalar_zero()",
+        "    @scalar_decode_reduced(mut x, a, 0)",
+        "    @scalar_decode_reduced(mut y, b, 0)",
+        "    let mut m = @scalar_zero()",
+        "    @scalar_to_mont(mut m, x)",
+        "    @scalar_mul(mut x, m, y)",
+        "    @scalar_sweep_bytes(x)",
+        "}",
+        "",
+        "pub fn @curve_sweep_inv(a: Bytes) -> Bytes {",
+        "    let mut x = @scalar_zero()",
+        "    @scalar_decode_reduced(mut x, a, 0)",
+        "    let mut m = @scalar_zero()",
+        "    @scalar_to_mont(mut m, x)",
+        "    @scalar_inv(mut x, m)",
+        "    @scalar_sweep_out(x)",
+        "}",
+        "",
+        "pub fn @curve_sweep_points() -> List[Bytes] {",
+        "    [@points]",
+        "}",
+    ]
+}
+
+fn signing_fns(curve: Curve) -> Str {
+    let n = names_of(curve)
+    let g = generator(curve)
+    let points = [g, nat_point_negate(curve, g), point_with_x_at_least_n(curve)].map(fn(point) { bytes_literal(key_bytes(curve, point)) })
+    filled_template(signing_template(), [
+        ["@curve", curve.name],
+        ["@fe", n.fe],
+        ["@scalar", scalar_domain(curve).prefix],
+        ["@Jacobian", n.jacobian],
+        ["@len", to_str(byte_len_of(scalar_domain(curve)))],
+        ["@points", points.join(", ")],
+    ])
+}
+
+fn sweep_parts(curve: Curve) -> List[Str] {
+    let mut parts: List[Str] = []
+    for d in [field_domain(curve), scalar_domain(curve)] {
+        match sweep_rows().find(fn(row) { row.prefix == d.prefix }) {
+            Some(row) => parts = parts.push(sweep_fns(d)).push(sweep_test(curve, d, row)),
+            None => {}
+        }
+    }
+    parts.push(signing_fns(curve))
+}
+
+fn nat_sqrt_mod(curve: Curve, a: Nat) -> Option[Nat] {
+    let root = nat_pow_mod(a, nat_shr(nat_add(curve.p, nat(1)), 2), curve.p)
+    if nat_mul_mod(root, root, curve.p) == nat_mod(a, curve.p) { Some(root) } else { None }
+}
+
+fn nat_curve_rhs(curve: Curve, x: Nat) -> Nat {
+    let p = curve.p
+    nat_mod(nat_add(nat_sub_mod(nat_mul_mod(nat_mul_mod(x, x, p), x, p), nat_mul_mod(nat(3), x, p), p), curve.b), p)
+}
+
+fn point_with_x_at_least_n(curve: Curve) -> NatPoint {
+    let mut x = nat_add(curve.n, nat(1))
+    while nat_less(x, curve.p) {
+        match nat_sqrt_mod(curve, nat_curve_rhs(curve, x)) {
+            Some(y) => return affine_point(x, y),
+            None => x = nat_add(x, nat(1)),
+        }
+    }
+    unreachable("fieldgen: ${curve.title} has no point with n <= x < p")
+}
+
+fn scalar_div(curve: Curve, a: Nat, b: Nat) -> Nat {
+    nat_mul_mod(a, nat_inverse_mod_prime(b, curve.n), curve.n)
+}
+
+fn key_bytes(curve: Curve, q: NatPoint) -> List[Int] {
+    let width = byte_len_of(field_domain(curve))
+    let a = nat_point_affine(curve, q)
+    [4].concat(be_bytes(a.x, width)).concat(be_bytes(a.y, width))
+}
+
+struct VerifyCase {
+    key: NatPoint,
+    e: Nat,
+    r: Nat,
+    s: Nat,
+    status: Str,
+}
+
+fn verify_case_line(curve: Curve, c: VerifyCase, e: List[Int]) -> Str {
+    let width = byte_len_of(scalar_domain(curve))
+    let args = [bytes_literal(key_bytes(curve, c.key)), bytes_literal(e), bytes_literal(be_bytes(c.r, width)), bytes_literal(be_bytes(c.s, width))]
+    "    assert ${curve.name}_verify(${args.join(", ")}) == ${c.status}"
+}
+
+fn verify_cases_test(curve: Curve) -> Str {
+    let mut rng = Rng { state: 0x3c6e_f372_fe94_f82b + curve.limbs }
+    let g = generator(curve)
+    let n = curve.n
+    let big = point_with_x_at_least_n(curve)
+    let big_r = nat_sub(big.x, n)
+    let big_s = random_below(mut rng, curve.limbs, n)
+    let big_e = random_below(mut rng, curve.limbs, n)
+    let sr = nat_point_mult(curve, big_s, big)
+    let minus_eg = nat_point_negate(curve, nat_point_mult(curve, big_e, g))
+    let big_q = nat_point_mult(curve, nat_inverse_mod_prime(big_r, n), nat_point_add(curve, sr, minus_eg))
+    let k = random_below(mut rng, curve.limbs, n)
+    let twice_r = nat_mod(nat_point_affine(curve, nat_point_mult(curve, k, g)).x, n)
+    let half_k = scalar_div(curve, k, nat(2))
+    let opposite_r = random_below(mut rng, curve.limbs, n)
+    let opposite_s = random_below(mut rng, curve.limbs, n)
+    let zero_k = random_below(mut rng, curve.limbs, n)
+    let zero_point = nat_point_mult(curve, zero_k, g)
+    let zero_r = nat_mod(nat_point_affine(curve, zero_point).x, n)
+    let zero_s = random_below(mut rng, curve.limbs, n)
+    let zero_q = nat_point_mult(curve, scalar_div(curve, zero_s, zero_r), zero_point)
+    let cases = [
+        VerifyCase { key: big_q, e: big_e, r: big_r, s: big_s, status: "Valid" },
+        VerifyCase { key: big_q, e: big_e, r: nat_add(big_r, nat(1)), s: big_s, status: "Mismatch" },
+        VerifyCase { key: g, e: twice_r, r: twice_r, s: scalar_div(curve, twice_r, half_k), status: "Valid" },
+        VerifyCase { key: nat_point_negate(curve, g), e: twice_r, r: twice_r, s: scalar_div(curve, twice_r, half_k), status: "Mismatch" },
+        VerifyCase { key: g, e: nat_sub(n, opposite_r), r: opposite_r, s: opposite_s, status: "Mismatch" },
+        VerifyCase { key: zero_q, e: nat(0), r: zero_r, s: zero_s, status: "Valid" },
+        VerifyCase { key: zero_q, e: n, r: zero_r, s: zero_s, status: "Valid" },
+    ]
+    let width = byte_len_of(scalar_domain(curve))
+    let short_e = VerifyCase { key: big_q, e: big_e, r: big_r, s: big_s, status: "Mismatch" }
+    ["test \"${curve.title} verify: x(R) above n, equal and opposite additions, R at infinity, u1 = 0, short e\" {"]
+        .concat(cases.map(fn(c) { verify_case_line(curve, c, be_bytes(c.e, width)) }))
+        .push(verify_case_line(curve, short_e, be_bytes(big_e, width).slice(1, width)))
+        .push("}")
+        .join("\n") + "\n"
+}
+
+fn point_tests(curve: Curve) -> List[Str] {
+    let n = names_of(curve)
+    [affine_is_fn(n), point_cases_test(curve, n), multiples_test(curve, n), table_test(curve, n), verify_cases_test(curve)]
+}
+
+fn checked_fn(f: FieldFn) -> Result[Str, Str] {
+    prove(f)?
+    self_check(f)?
+    Ok(print_fn(f, saturated_spelling()))
+}
+
+fn generate() -> Result[Str, Str] {
+    let mut parts: List[Str] = ["module tls_ec_curves\n\nimport std.native (mul_high)\nimport std.crypto (sha256, hex)\n", HELPERS, verify_helpers()]
+    for curve in curves() {
+        parts = parts.push(struct_text("${curve.type_prefix}Fe", curve.limbs))
+        parts = parts.push(struct_text("${curve.type_prefix}Scalar", curve.limbs))
+        for f in curve_fns(curve, MERSENNE_FOLDS) {
+            parts = parts.push(checked_fn(f)?)
+        }
+        for d in [field_domain(curve), scalar_domain(curve)] {
+            parts = parts.concat(domain_fns(d))
+        }
+        parts = parts.concat(point_fns(curve)?).push(verify_fns(curve)?)
+    }
+    parts = parts.push(SWEEP_HELPERS).push(edge_helpers())
+    let mut seed = STORED_EDGE_SEED
+    for curve in curves() {
+        for d in [field_domain(curve), scalar_domain(curve)] {
+            parts = parts.push(inverse_test(curve, d, curve.b)).push(decode_test(curve, d)).push(compare_test(curve, d))
+        }
+        for f in curve_fns(curve, MERSENNE_FOLDS) {
+            parts = parts.push(stored_edge_test(curve, f, seed)).push(output_edge_test(curve, f))
+            seed += 2
+        }
+        parts = parts.push(below_test(curve))
+        parts = parts.concat(point_tests(curve)).concat(sweep_parts(curve))
+    }
+    Ok(parts.join("\n"))
+}
+
+const LOOSE_LIMBS: Int = 5
+const LOOSE_BITS: Int = 51
+const LOOSE_MASK: Int = 0x7_ffff_ffff_ffff
+const LOOSE_FOLD: Int = 19
+const LADDER_A24: Int = 121665
+const LOOSE_EDGE_INPUTS: Int = 400
+const LOOSE_STORED_CASES: Int = 24
+
+struct Column {
+    low: Int,
+    high: Int,
+}
+
+struct LoosePlan {
+    name: Str,
+    op: LooseOp,
+    input_bits: Int,
+    output_limit: Nat,
+}
+
+fn f25519_prime() -> Nat {
+    nat_sub(power_of_two(255), nat(LOOSE_FOLD))
+}
+
+fn product_limit() -> Nat {
+    nat_add(power_of_two(LOOSE_BITS), power_of_two(15))
+}
+
+fn loose_plans() -> List[LoosePlan] {
+    let multiply_input = 54
+    let sum_input = nat_bit_len(product_limit())
+    [
+        LoosePlan { name: "f25519_mul", op: FieldMul, input_bits: multiply_input, output_limit: product_limit() },
+        LoosePlan { name: "f25519_sqr", op: FieldSqr, input_bits: multiply_input, output_limit: product_limit() },
+        LoosePlan { name: "f25519_mul_a24", op: FieldMulSmall, input_bits: multiply_input, output_limit: product_limit() },
+        LoosePlan { name: "f25519_add", op: FieldAdd, input_bits: sum_input, output_limit: power_of_two(multiply_input) },
+        LoosePlan { name: "f25519_sub", op: FieldSub, input_bits: sum_input, output_limit: power_of_two(multiply_input) },
+        LoosePlan { name: "f25519_canonical", op: FieldCanonical, input_bits: multiply_input, output_limit: power_of_two(LOOSE_BITS) },
+    ]
+}
+
+fn sum_input_limit(plan: LoosePlan) -> Nat {
+    match plan.op {
+        FieldAdd => product_limit(),
+        FieldSub => product_limit(),
+        _ => power_of_two(plan.input_bits),
+    }
+}
+
+fn loose_columns(b: mut Builder, terms: List[List[List[Int]]], starts: List[Int]) -> List[Column] {
+    let mut columns: List[Column] = []
+    for k in range(0, terms.len()) {
+        let column = terms[k]
+        let mut low = starts[k]
+        let mut high = b.zero
+        for term in column {
+            let product_low = emit(mut b, Mul { x: term[0], y: term[1] })
+            let product_high = emit(mut b, MulHigh { x: term[0], y: term[1] })
+            let sum = add_c(mut b, low, product_low, b.zero)
+            low = sum.value
+            high = add_word(mut b, add_word(mut b, high, product_high), sum.carry)
+        }
+        columns = columns.push(Column { low: low, high: high })
+    }
+    columns
+}
+
+fn loose_carry(b: mut Builder, columns: List[Column]) -> List[Int] {
+    let mut limbs: List[Int] = []
+    let mut carry = b.zero
+    for column in columns {
+        let low = add_c(mut b, column.low, carry, b.zero)
+        let high = add_word(mut b, column.high, low.carry)
+        limbs = limbs.push(and_const(mut b, low.value, LOOSE_MASK))
+        carry = emit(mut b, Funnel { lo: low.value, hi: high, k: LOOSE_BITS })
+    }
+    let folded = add_word(mut b, limbs[0], emit(mut b, Mul { x: carry, y: constant(mut b, LOOSE_FOLD) }))
+    limbs[1] = add_word(mut b, limbs[1], emit(mut b, Ushr { x: folded, k: LOOSE_BITS }))
+    limbs[0] = and_const(mut b, folded, LOOSE_MASK)
+    limbs
+}
+
+fn no_starts(b: Builder) -> List[Int] {
+    range(0, LOOSE_LIMBS).map(fn(_) { b.zero })
+}
+
+fn loose_product(b: mut Builder, xs: List[Int], ys: List[Int]) -> List[Int] {
+    let terms = mul_terms(mut b, xs, ys)
+    loose_carry(mut b, loose_columns(mut b, terms, no_starts(b)))
+}
+
+fn loose_square(b: mut Builder, xs: List[Int]) -> List[Int] {
+    let terms = sqr_terms(mut b, xs)
+    loose_carry(mut b, loose_columns(mut b, terms, no_starts(b)))
+}
+
+fn loose_plus_a24_times(b: mut Builder, xs: List[Int], ys: List[Int]) -> List[Int] {
+    let terms = small_terms(mut b, ys)
+    loose_carry(mut b, loose_columns(mut b, terms, xs))
+}
+
+fn folded_limbs(b: mut Builder, xs: List[Int], first_used: Int) -> List[Int] {
+    let nineteen = constant(mut b, LOOSE_FOLD)
+    let mut folded: List[Int] = []
+    for j in range(0, LOOSE_LIMBS) {
+        folded = folded.push(if j < first_used { b.zero } else { emit(mut b, Mul { x: xs[j], y: nineteen }) })
+    }
+    folded
+}
+
+fn mul_terms(b: mut Builder, xs: List[Int], ys: List[Int]) -> List[List[List[Int]]] {
+    let folded = folded_limbs(mut b, ys, 1)
+    range(0, LOOSE_LIMBS).map(fn(k) {
+        range(0, LOOSE_LIMBS).map(fn(i) { if k >= i { [xs[i], ys[k - i]] } else { [xs[i], folded[k - i + LOOSE_LIMBS]] } })
+    })
+}
+
+fn sqr_terms(b: mut Builder, xs: List[Int]) -> List[List[List[Int]]] {
+    let mut doubled: List[Int] = []
+    for i in range(0, LOOSE_LIMBS - 1) {
+        doubled = doubled.push(emit(mut b, Shl { x: xs[i], k: 1 }))
+    }
+    let first_folded_in_square = (LOOSE_LIMBS + 1) / 2
+    let folded = folded_limbs(mut b, xs, first_folded_in_square)
+    range(0, LOOSE_LIMBS).map(fn(k) {
+        range(0, LOOSE_LIMBS).filter(fn(i) { i <= (k - i + LOOSE_LIMBS) % LOOSE_LIMBS }).map(fn(i) {
+            let j = (k - i + LOOSE_LIMBS) % LOOSE_LIMBS
+            let other = if k >= i { xs[j] } else { folded[j] }
+            [if i == j { xs[i] } else { doubled[i] }, other]
+        })
+    })
+}
+
+fn small_terms(b: mut Builder, xs: List[Int]) -> List[List[List[Int]]] {
+    let factor = constant(mut b, LADDER_A24)
+    xs.map(fn(x) { [[x, factor]] })
+}
+
+fn loose_add(b: mut Builder, xs: List[Int], ys: List[Int]) -> List[Int] {
+    let mut sums: List[Int] = []
+    for i in range(0, LOOSE_LIMBS) {
+        sums = sums.push(add_word(mut b, xs[i], ys[i]))
+    }
+    sums
+}
+
+fn loose_sub(b: mut Builder, xs: List[Int], ys: List[Int]) -> List[Int] {
+    let twice = nat_words_of_width(f25519_prime(), LOOSE_LIMBS, LOOSE_BITS).map(fn(limb) { 2 * limb })
+    let mut diffs: List[Int] = []
+    for i in range(0, LOOSE_LIMBS) {
+        let raised = add_word(mut b, xs[i], constant(mut b, twice[i]))
+        let diff = sub_b(mut b, raised, ys[i], b.zero)
+        claim(mut b, CarryZero { carry: diff.carry })
+        diffs = diffs.push(diff.value)
+    }
+    diffs
+}
+
+fn nat_words_of_width(value: Nat, count: Int, bits: Int) -> List[Int] {
+    let spread = range(0, count).map(fn(i) { nat_word(nat_low_bits(nat_shr(value, bits * i), bits), 0) })
+    let mut words = spread
+    words[count - 1] = nat_word(nat_shr(value, bits * (count - 1)), 0)
+    words
+}
+
+fn carry_words(b: mut Builder, xs: List[Int]) -> List[Int] {
+    let mut limbs = xs
+    for i in range(0, LOOSE_LIMBS - 1) {
+        limbs[i + 1] = add_word(mut b, limbs[i + 1], emit(mut b, Ushr { x: limbs[i], k: LOOSE_BITS }))
+        limbs[i] = and_const(mut b, limbs[i], LOOSE_MASK)
+    }
+    let top = emit(mut b, Ushr { x: limbs[LOOSE_LIMBS - 1], k: LOOSE_BITS })
+    limbs[LOOSE_LIMBS - 1] = and_const(mut b, limbs[LOOSE_LIMBS - 1], LOOSE_MASK)
+    limbs[0] = add_word(mut b, limbs[0], emit(mut b, Mul { x: top, y: constant(mut b, LOOSE_FOLD) }))
+    limbs
+}
+
+fn loose_canonical(b: mut Builder, xs: List[Int]) -> List[Int] {
+    let mut limbs = carry_words(mut b, carry_words(mut b, xs))
+    let mut above = constant(mut b, LOOSE_FOLD)
+    for i in range(0, LOOSE_LIMBS) {
+        above = emit(mut b, Ushr { x: add_word(mut b, limbs[i], above), k: LOOSE_BITS })
+    }
+    limbs[0] = add_word(mut b, limbs[0], emit(mut b, Mul { x: above, y: constant(mut b, LOOSE_FOLD) }))
+    for i in range(0, LOOSE_LIMBS - 1) {
+        limbs[i + 1] = add_word(mut b, limbs[i + 1], emit(mut b, Ushr { x: limbs[i], k: LOOSE_BITS }))
+        limbs[i] = and_const(mut b, limbs[i], LOOSE_MASK)
+    }
+    limbs[LOOSE_LIMBS - 1] = and_const(mut b, limbs[LOOSE_LIMBS - 1], LOOSE_MASK)
+    limbs
+}
+
+fn build_loose(plan: LoosePlan) -> FieldFn {
+    let kind = Loose(plan.op)
+    let arity = arity_of(kind)
+    let limb_bound = nat_sub(sum_input_limit(plan), nat(1))
+    let mut b = new_builder(arity, LOOSE_LIMBS)
+    let xs = input_ids(0, LOOSE_LIMBS)
+    let ys = input_ids(1, LOOSE_LIMBS)
+    let outputs = match plan.op {
+        FieldMul => {
+            let terms = mul_terms(mut b, xs, ys)
+            loose_carry(mut b, loose_columns(mut b, terms, no_starts(b)))
+        }
+        FieldSqr => {
+            let terms = sqr_terms(mut b, xs)
+            loose_carry(mut b, loose_columns(mut b, terms, no_starts(b)))
+        }
+        FieldMulSmall => {
+            let terms = small_terms(mut b, xs)
+            loose_carry(mut b, loose_columns(mut b, terms, no_starts(b)))
+        }
+        FieldAdd => loose_add(mut b, xs, ys),
+        FieldSub => loose_sub(mut b, xs, ys),
+        FieldCanonical => loose_canonical(mut b, xs),
+        FieldLadderStep => unreachable("ladder_step_fn builds the ladder step"),
+    }
+    for output in outputs {
+        claim(mut b, IntervalBelow { value: output, limit: plan.output_limit })
+    }
+    FieldFn {
+        name: plan.name,
+        type_name: "F25519",
+        kind: kind,
+        arity: arity,
+        limbs: LOOSE_LIMBS,
+        modulus: f25519_prime(),
+        input_bound: limb_bound,
+        limb_bits: LOOSE_BITS,
+        limb_bounds: range(0, LOOSE_LIMBS).map(fn(_) { limb_bound }),
+        ops: b.ops,
+        claims: b.claims,
+        outputs: outputs,
+    }
+}
+
+fn loose_expected(op: LooseOp, x: Nat, y: Nat, m: Nat) -> Nat {
+    match op {
+        FieldMul => nat_mul_mod(x, y, m),
+        FieldSqr => nat_mul_mod(x, x, m),
+        FieldAdd => nat_mod(nat_add(x, y), m),
+        FieldSub => nat_sub_mod(nat_mod(x, m), nat_mod(y, m), m),
+        FieldMulSmall => nat_mul_mod(x, nat(LADDER_A24), m),
+        FieldCanonical => nat_mod(x, m),
+        FieldLadderStep => unreachable("the ladder step has five inputs; ladder_self_check checks it"),
+    }
+}
+
+fn loose_value(limbs: List[Int]) -> Nat {
+    let mut value = nat(0)
+    for i in range(0, limbs.len()) {
+        value = nat_add(value, nat_shl(nat_of_word(limbs[i]), LOOSE_BITS * i))
+    }
+    value
+}
+
+fn loose_edges(limb_bound: Nat) -> List[Nat] {
+    let radix = power_of_two(LOOSE_BITS)
+    [
+        nat(0),
+        nat(1),
+        nat(2),
+        nat(LOOSE_FOLD),
+        nat_sub(radix, nat(20)),
+        nat_sub(radix, nat(LOOSE_FOLD)),
+        nat_sub(radix, nat(1)),
+        radix,
+        nat_sub(nat_shl(radix, 1), nat(1)),
+        nat_shr(limb_bound, 1),
+        nat_sub(limb_bound, nat(1)),
+        limb_bound,
+    ].filter(fn(value) { !nat_less(limb_bound, value) })
+}
+
+fn loose_sample(f: FieldFn, index: Int, edges: List[Nat], rng: mut Rng) -> List[Int] {
+    let bound = f.limb_bounds[0]
+    let mut limbs: List[Int] = []
+    for _ in range(0, LOOSE_LIMBS) {
+        let random = next_word(mut rng)
+        let limb = if index == 0 {
+            bound
+        } else if index == 1 {
+            nat(0)
+        } else if index < LOOSE_EDGE_INPUTS {
+            edges[band(random, 0xffff) % edges.len()]
+        } else {
+            nat_mod(nat_of_word(random), nat_add(bound, nat(1)))
+        }
+        limbs = limbs.push(nat_word(limb, 0))
+    }
+    limbs
+}
+
+fn loose_result(f: FieldFn, x: List[Int], y: List[Int]) -> Result[Nat, Str] {
+    let got = loose_value(evaluate(f, [x, y]))
+    let want = expected(f, loose_value(x), loose_value(y), nat(0))
+    let matches = match f.kind {
+        Loose(FieldCanonical) => got == want,
+        _ => nat_mod(got, f.modulus) == want,
+    }
+    if !matches {
+        return Err("fieldgen: ${f.name}: self-check failed for 0x${nat_hex(loose_value(x))}, 0x${nat_hex(loose_value(y))}: got 0x${nat_hex(got)}, want 0x${nat_hex(want)}")
+    }
+    Ok(want)
+}
+
+fn loose_self_check(f: FieldFn) -> Result[Unit, Str] {
+    let edges = loose_edges(f.limb_bounds[0])
+    let mut rng = Rng { state: 0x9e37_79b9_7f4a_7c15 }
+    for index in range(0, SELF_CHECK_INPUTS) {
+        let x = loose_sample(f, index, edges, mut rng)
+        let y = loose_sample(f, index, edges, mut rng)
+        let _ = loose_result(f, x, y)?
+    }
+    Ok(())
+}
+
+const LOOSE_HELPERS: Str = "struct WordSum {\n    word: Int,\n    carry: Int,\n}\n\nfn add_words(x: Int, y: Int, carry: Int) -> WordSum {\n    let sum = wrapping_add(wrapping_add(x, y), carry)\n    WordSum { word: sum, carry: ushr(bor(band(x, y), band(bor(x, y), bnot(sum))), 63) }\n}\n"
+
+fn loose_spelling() -> Spelling {
+    Spelling { add: "add_words", sub: "sub_words", field: "word" }
+}
+
+fn limbs_literal(limbs: List[Int]) -> Str {
+    "F25519 { ${range(0, LOOSE_LIMBS).map(fn(i) { "l${i}: ${word_literal(limbs[i])}" }).join(", ")} }"
+}
+
+fn loose_row(f: FieldFn, x: List[Int], y: List[Int]) -> Result[Str, Str] {
+    let want = loose_result(f, x, y)?
+    let args = if f.arity == 2 { x.concat(y) } else { x }
+    let all = args.concat(nat_words_of_width(want, LOOSE_LIMBS, LOOSE_BITS))
+    Ok("        [${all.map(fn(word) { word_literal(word) }).join(", ")}],")
+}
+
+fn loose_carry_chain_inputs(f: FieldFn) -> List[List[Int]] {
+    match f.kind {
+        Loose(FieldMulSmall) => [
+            products_next_to_word_multiple(f.limb_bounds[0], LADDER_A24, false),
+            products_next_to_word_multiple(f.limb_bounds[0], LADDER_A24, true),
+        ],
+        Loose(FieldCanonical) => canonical_carry_chain_inputs(),
+        _ => [],
+    }
+}
+
+fn products_next_to_word_multiple(limb_bound: Nat, factor: Int, above: Bool) -> List[Int] {
+    let high_word = nat_shr(nat_mul(limb_bound, nat(factor)), 64)
+    let split = nat_divmod(nat_shl(high_word, 64), nat(factor))
+    let limb = if above { nat_add(split.quotient, nat(1)) } else { split.quotient }
+    range(0, LOOSE_LIMBS).map(fn(_) { nat_word(limb, 0) })
+}
+
+fn canonical_carry_chain_inputs() -> List[List[Int]] {
+    let radix = power_of_two(LOOSE_BITS)
+    let all_ones = range(0, LOOSE_LIMBS - 1).map(fn(_) { nat_word(nat_sub(radix, nat(1)), 0) })
+    [
+        nat_words_of_width(nat_sub(f25519_prime(), nat(1)), LOOSE_LIMBS, LOOSE_BITS),
+        nat_words_of_width(f25519_prime(), LOOSE_LIMBS, LOOSE_BITS),
+        all_ones.push(nat_word(nat_sub(nat_shl(radix, 1), nat(1)), 0)),
+    ]
+}
+
+fn loose_stored_test(f: FieldFn, seed: Int) -> Result[Str, Str] {
+    let edges = loose_edges(f.limb_bounds[0])
+    let mut rng = Rng { state: seed }
+    let mut rows: List[Str] = []
+    for x in loose_carry_chain_inputs(f) {
+        rows = rows.push(loose_row(f, x, x)?)
+    }
+    for index in range(0, LOOSE_STORED_CASES) {
+        let sample_index = if index < 2 { index } else { 2 + band(next_word(mut rng), 0xffff) % (2 * LOOSE_EDGE_INPUTS) }
+        let x = loose_sample(f, sample_index, edges, mut rng)
+        let y = loose_sample(f, sample_index, edges, mut rng)
+        rows = rows.push(loose_row(f, x, y)?)
+    }
+    let width = f.arity * LOOSE_LIMBS
+    let a = "F25519 { l0: row[0], l1: row[1], l2: row[2], l3: row[3], l4: row[4] }"
+    let call = if f.arity == 2 {
+        "${f.name}(mut out, ${a}, F25519 { l0: row[5], l1: row[6], l2: row[7], l3: row[8], l4: row[9] })"
+    } else {
+        "${f.name}(mut out, ${a})"
+    }
+    let lines = [
+        "test \"${f.name} agrees with the generator's big integers on edge and random limbs\" {",
+        "    let rows = [",
+    ].concat(rows).concat([
+        "    ]",
+        "    for row in rows {",
+        "        let mut out = F25519 { l0: 0, l1: 0, l2: 0, l3: 0, l4: 0 }",
+        "        ${call}",
+        "        let mut reduced = F25519 { l0: 0, l1: 0, l2: 0, l3: 0, l4: 0 }",
+        "        f25519_canonical(mut reduced, out)",
+        "        assert [reduced.l0, reduced.l1, reduced.l2, reduced.l3, reduced.l4] == row.slice(${width}, ${width + LOOSE_LIMBS})",
+        "    }",
+        "}",
+    ])
+    Ok(lines.join("\n") + "\n")
+}
+
+fn ladder_names() -> List[Str] {
+    ["u", "x2", "z2", "x3", "z3"]
+}
+const LADDER_TOP_BIT: Int = 254
+
+fn ladder_step_fn() -> FieldFn {
+    let arity = ladder_names().len()
+    let mut b = new_builder(arity, LOOSE_LIMBS)
+    let x1 = input_ids(0, LOOSE_LIMBS)
+    let x2 = input_ids(1, LOOSE_LIMBS)
+    let z2 = input_ids(2, LOOSE_LIMBS)
+    let x3 = input_ids(3, LOOSE_LIMBS)
+    let z3 = input_ids(4, LOOSE_LIMBS)
+    let a = loose_add(mut b, x2, z2)
+    let d_b = loose_sub(mut b, x2, z2)
+    let c = loose_add(mut b, x3, z3)
+    let d = loose_sub(mut b, x3, z3)
+    let da = loose_product(mut b, d, a)
+    let cb = loose_product(mut b, c, d_b)
+    let aa = loose_square(mut b, a)
+    let bb = loose_square(mut b, d_b)
+    let da_plus_cb = loose_add(mut b, da, cb)
+    let da_minus_cb = loose_sub(mut b, da, cb)
+    let next_x3 = loose_square(mut b, da_plus_cb)
+    let squared_difference = loose_square(mut b, da_minus_cb)
+    let next_z3 = loose_product(mut b, x1, squared_difference)
+    let next_x2 = loose_product(mut b, aa, bb)
+    let e = loose_sub(mut b, aa, bb)
+    let next_z2 = loose_product(mut b, e, loose_plus_a24_times(mut b, aa, e))
+    let outputs = next_x2.concat(next_z2).concat(next_x3).concat(next_z3)
+    for output in outputs {
+        claim(mut b, IntervalBelow { value: output, limit: product_limit() })
+    }
+    let limb_bound = nat_sub(product_limit(), nat(1))
+    FieldFn {
+        name: "f25519_ladder",
+        type_name: "F25519",
+        kind: Loose(FieldLadderStep),
+        arity: arity,
+        limbs: LOOSE_LIMBS,
+        modulus: f25519_prime(),
+        input_bound: limb_bound,
+        limb_bits: LOOSE_BITS,
+        limb_bounds: range(0, LOOSE_LIMBS).map(fn(_) { limb_bound }),
+        ops: b.ops,
+        claims: b.claims,
+        outputs: outputs,
+    }
+}
+
+fn nat_ladder_step(v: List[Nat]) -> List[Nat] {
+    let p = f25519_prime()
+    let a = nat_mod(nat_add(v[1], v[2]), p)
+    let d_b = nat_sub_mod(nat_mod(v[1], p), nat_mod(v[2], p), p)
+    let c = nat_mod(nat_add(v[3], v[4]), p)
+    let d = nat_sub_mod(nat_mod(v[3], p), nat_mod(v[4], p), p)
+    let aa = nat_mul_mod(a, a, p)
+    let bb = nat_mul_mod(d_b, d_b, p)
+    let e = nat_sub_mod(aa, bb, p)
+    let da = nat_mul_mod(d, a, p)
+    let cb = nat_mul_mod(c, d_b, p)
+    let sum = nat_mod(nat_add(da, cb), p)
+    let diff = nat_sub_mod(da, cb, p)
+    [
+        nat_mul_mod(aa, bb, p),
+        nat_mul_mod(e, nat_mod(nat_add(aa, nat_mul(nat(LADDER_A24), e)), p), p),
+        nat_mul_mod(sum, sum, p),
+        nat_mul_mod(nat_mod(v[0], p), nat_mul_mod(diff, diff, p), p),
+    ]
+}
+
+fn ladder_self_check(f: FieldFn) -> Result[Unit, Str] {
+    let edges = loose_edges(f.limb_bounds[0])
+    let mut rng = Rng { state: 0x9e37_79b9_7f4a_7c15 }
+    for index in range(0, SELF_CHECK_INPUTS) {
+        let mut args: List[List[Int]] = []
+        for _ in range(0, f.arity) {
+            args = args.push(loose_sample(f, index, edges, mut rng))
+        }
+        let got = evaluate(f, args)
+        let want = nat_ladder_step(args.map(fn(limbs) { loose_value(limbs) }))
+        for k in range(0, want.len()) {
+            let found = nat_mod(loose_value(got.slice(k * LOOSE_LIMBS, (k + 1) * LOOSE_LIMBS)), f.modulus)
+            if found != want[k] {
+                return Err("fieldgen: ${f.name}: self-check failed for output ${k} of ${args.map(fn(limbs) { "0x${nat_hex(loose_value(limbs))}" }).join(", ")}")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn limb_names(name: Str) -> List[Str] {
+    range(0, LOOSE_LIMBS).map(fn(limb) { "${name}_${limb}" })
+}
+
+fn masked_swap_lines(x: Str, y: Str, indent: Str) -> List[Str] {
+    let mut lines: List[Str] = []
+    for limb in range(0, LOOSE_LIMBS) {
+        let t = "${x}${y}_${limb}"
+        lines = lines.concat([
+            "${indent}let ${t} = band(mask, bxor(${x}_${limb}, ${y}_${limb}))",
+            "${indent}${x}_${limb} = bxor(${x}_${limb}, ${t})",
+            "${indent}${y}_${limb} = bxor(${y}_${limb}, ${t})",
+        ])
+    }
+    lines
+}
+
+fn masked_select_lines(x: Str, y: Str, indent: Str) -> List[Str] {
+    let mut lines: List[Str] = []
+    for limb in range(0, LOOSE_LIMBS) {
+        let t = "${x}${y}_${limb}"
+        lines = lines.concat([
+            "${indent}let ${t} = band(mask, bxor(${x}_${limb}, ${y}_${limb}))",
+            "${indent}${x}_${limb} = bxor(${x}_${limb}, ${t})",
+        ])
+    }
+    lines
+}
+
+fn print_ladder(f: FieldFn) -> Str {
+    let inputs = [range(0, LOOSE_LIMBS).map(fn(limb) { "u.l${limb}" })].concat(ladder_names().slice(1, f.arity).map(fn(name) { limb_names(name) }))
+    let printed = printed_ops(f, loose_spelling(), inputs, "        ")
+    let start = [["1", "0", "0", "0", "0"], ["0", "0", "0", "0", "0"], inputs[0], ["1", "0", "0", "0", "0"]]
+    let mut lines: List[Str] = ["pub fn ${f.name}(x: mut F25519, z: mut F25519, u: F25519, k0: Int, k1: Int, k2: Int, k3: Int) -> Unit {"]
+    for state in range(1, f.arity) {
+        for limb in range(0, LOOSE_LIMBS) {
+            lines = lines.push("    let mut ${ladder_names()[state]}_${limb} = ${start[state - 1][limb]}")
+        }
+    }
+    lines = lines.concat([
+        "    let mut swap = 0",
+        "    let mut bit_at = ${LADDER_TOP_BIT}",
+        "    while bit_at >= 0 {",
+        "        let word = if bit_at >= 192 { k3 } else if bit_at >= 128 { k2 } else if bit_at >= 64 { k1 } else { k0 }",
+        "        let bit = band(ushr(word, band(bit_at, 63)), 1)",
+        "        let mask = wrapping_sub(0, bxor(swap, bit))",
+        "        swap = bit",
+    ]).concat(masked_swap_lines("x2", "x3", "        ")).concat(masked_swap_lines("z2", "z3", "        ")).concat(printed.lines)
+    for state in range(1, f.arity) {
+        for limb in range(0, LOOSE_LIMBS) {
+            lines = lines.push("        ${ladder_names()[state]}_${limb} = ${printed.names[f.outputs[(state - 1) * LOOSE_LIMBS + limb]]}")
+        }
+    }
+    lines = lines.concat(["        bit_at -= 1", "    }", "    let mask = wrapping_sub(0, swap)"])
+    lines = lines.concat(masked_select_lines("x2", "x3", "    ")).concat(masked_select_lines("z2", "z3", "    "))
+    for limb in range(0, LOOSE_LIMBS) {
+        lines = lines.push("    x.l${limb} = x2_${limb}")
+    }
+    for limb in range(0, LOOSE_LIMBS) {
+        lines = lines.push("    z.l${limb} = z2_${limb}")
+    }
+    lines.push("}").join("\n") + "\n"
+}
+
+fn generate_f25519() -> Result[Str, Str] {
+    let mut parts: List[Str] = ["module tls_f25519\n\nimport std.native (mul_high)\n", LOOSE_HELPERS, struct_text("F25519", LOOSE_LIMBS)]
+    let fns = loose_plans().map(fn(plan) { build_loose(plan) })
+    for f in fns {
+        prove(f)?
+        loose_self_check(f)?
+        parts = parts.push(print_fn(f, loose_spelling()))
+    }
+    let ladder = ladder_step_fn()
+    prove(ladder)?
+    ladder_self_check(ladder)?
+    parts = parts.push(print_ladder(ladder))
+    let mut seed = STORED_EDGE_SEED
+    for f in fns {
+        parts = parts.push(loose_stored_test(f, seed)?)
+        seed += 2
+    }
+    Ok(parts.join("\n"))
+}
+
+struct Output {
+    path: Str,
+    text: Str,
+}
+
+fn outputs() -> Result[List[Output], Str] {
+    Ok([Output { path: OUTPUT_PATH, text: generate()? }, Output { path: F25519_OUTPUT_PATH, text: generate_f25519()? }])
+}
+
+fn describe(error: FsError) -> Str {
+    match error {
+        NotFound(path) => "not found: ${path}",
+        PermissionDenied(path) => "permission denied: ${path}",
+        Other(message) => message,
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io, fs, env {
+    let check_only = args().contains("--check")
+    for output in outputs()? {
+        if check_only {
+            let current = read_file(output.path).map_err(describe)?
+            if current != output.text {
+                return Err("${output.path} differs from what tools/fieldgen.zt generates; run: bin/zontan run tools/fieldgen.zt")
+            }
+            print("${output.path} is current")
+        } else {
+            write_file(output.path, output.text).map_err(describe)?
+            print("wrote ${output.path}")
+        }
+    }
+    Ok(())
+}
+
+test "the big-integer code agrees with small arithmetic" {
+    let a = nat_from_hex("123456789abcdef0fedcba9876543210")
+    let b = nat_from_hex("fedcba98765432100123456789abcdef")
+    let product = nat_mul(a, b)
+    let split = nat_divmod(product, b)
+    assert split.quotient == a
+    assert nat_is_zero(split.remainder)
+    let odd = nat_add(product, nat(12345))
+    assert nat_divmod(odd, a).remainder == nat(12345)
+    assert nat_hex(nat_from_words(nat_words(product, 4))) == nat_hex(product)
+    assert mul_high_word(-1, -1) == -2
+    assert mul_high_word(shl(1, 63), 2) == 1
+    assert wrapping_mul(negated_inverse_word(0xffff_ffff), 0xffff_ffff) == -1
+}
+
+test "the curve parameters hold" {
+    for curve in curves() {
+        assert nat_on_curve(curve, curve.gx, curve.gy)
+        assert !nat_on_curve(curve, curve.gx, nat_add(curve.gy, nat(1)))
+        assert nat_bit(curve.p, 0) == 1 && nat_bit(curve.n, 0) == 1
+    }
+}
+
+test "n times G is infinity and n - 1 times G is -G" {
+    for curve in curves() {
+        let g = generator(curve)
+        assert nat_is_zero(nat_point_mult(curve, curve.n, g).z)
+        let last = nat_point_affine(curve, nat_point_mult(curve, nat_sub(curve.n, nat(1)), g))
+        assert last.x == curve.gx
+        assert last.y == nat_sub(curve.p, curve.gy)
+        let three = nat_point_affine(curve, nat_point_add(curve, nat_point_double(curve, g), g))
+        assert three == nat_point_affine(curve, nat_point_mult(curve, nat(3), g))
+    }
+}
+
+test "a plan that folds P-521 once is refused" {
+    let curve = curves()[2]
+    let f = build_fn("p521_fe_mul", "P521Fe", PlainMul, curve.limbs, curve.p, 1)
+    match prove(f) {
+        Ok(_) => assert false,
+        Err(message) => assert message.contains("a Mersenne fold may leave a value above 2^521"),
+    }
+}
+
+test "a template step that writes one of its inputs is refused" {
+    assert check_steps(["mul s.t1 s.t0 s.t2"]) == Ok(())
+    match check_steps(["mul s.t1 s.t0 s.t1"]) {
+        Ok(_) => assert false,
+        Err(message) => assert message.contains("writes one of its inputs"),
+    }
+    for steps in template_steps() {
+        assert check_steps(steps) == Ok(())
+    }
+}
+
+test "every generated function proves and passes the self-check" {
+    for curve in curves() {
+        for f in curve_fns(curve, MERSENNE_FOLDS) {
+            assert prove(f) == Ok(())
+        }
+    }
+}
+
+test "every f25519 function proves and passes the self-check" {
+    for plan in loose_plans() {
+        let f = build_loose(plan)
+        assert prove(f) == Ok(())
+        assert loose_self_check(f) == Ok(())
+    }
+}
+
+test "the f25519 ladder step proves its own input bounds and passes the self-check" {
+    let ladder = ladder_step_fn()
+    assert prove(ladder) == Ok(())
+    assert ladder_self_check(ladder) == Ok(())
+}
+
+test "an f25519 multiply whose inputs may reach 2^58 is refused" {
+    let wide = LoosePlan { name: "f25519_mul", op: FieldMul, input_bits: 58, output_limit: product_limit() }
+    match prove(build_loose(wide)) {
+        Ok(_) => assert false,
+        Err(message) => assert message.contains("f25519_mul"),
+    }
+}

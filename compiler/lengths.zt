@@ -1,0 +1,207 @@
+module lengths
+
+import types (Ty)
+import ir (Op, Target, Term, Func, IrProgram, entry_funcs, func_params, term_edges)
+
+const INT_MAX: Int = 9223372036854775807
+
+pub enum Len {
+    Unset,
+    Known(Int),
+    Varying,
+}
+
+struct Summaries {
+    params: Map[Str, Len],
+    results: Map[Str, Len],
+}
+
+fn meet(a: Len, b: Len) -> Len {
+    match a {
+        Unset => b,
+        Known(x) => match b {
+            Unset => a,
+            Known(y) if x == y => a,
+            _ => Varying,
+        },
+        Varying => Varying,
+    }
+}
+
+fn grown(len: Len) -> Len {
+    match len {
+        Known(n) => if n == INT_MAX { Varying } else { Known(n + 1) },
+        other => other,
+    }
+}
+
+fn slot_key(f: Int, index: Int) -> Str {
+    "${f}:${index}"
+}
+
+fn meet_into(map: mut Map[Str, Len], key: Str, incoming: Len) -> Bool {
+    let entry = map.get(key).unwrap_or(Unset)
+    let merged = meet(entry, incoming)
+    map = map.insert(key, merged)
+    merged != entry
+}
+
+pub fn propagate_list_lengths(program: mut IrProgram) -> Unit {
+    let solved = solve(program)
+    for f in range(0, program.funcs.len()) {
+        let known = solved[f]
+        for b in range(0, program.funcs[f].blocks.len()) {
+            for i in range(0, program.funcs[f].blocks[b].insts.len()) {
+                match program.funcs[f].blocks[b].insts[i].op {
+                    OBuiltin { name, args, .. } if name == "len" && args.len() == 1 => match known[args[0]] {
+                        Known(n) => program.funcs[f].blocks[b].insts[i].op = OInt(n),
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+pub fn solve(program: IrProgram) -> List[List[Len]] {
+    let mut summaries = Summaries { params: empty_map(), results: empty_map() }
+    for f in opaque_entries(program) {
+        for index in range(0, func_params(program.funcs[f]).len()) {
+            summaries.params = summaries.params.insert(slot_key(f, index), Varying)
+        }
+    }
+    let count = program.funcs.len()
+    let callees = program.funcs.map(direct_callees)
+    let mut lengths: List[List[Len]] = range(0, count).map(fn(_) { [] })
+    let mut stale = range(0, count).map(fn(_) { true })
+    let mut changed = true
+    while changed {
+        changed = false
+        let round_start = summaries
+        let mut params_changed = stale.map(fn(_) { false })
+        let mut results_changed = stale.map(fn(_) { false })
+        for f in range(0, count) {
+            if !stale[f] {
+                continue
+            }
+            lengths[f] = func_lengths(program, f, round_start)
+            for block in program.funcs[f].blocks {
+                match block.term {
+                    TReturn(values) => for index in range(0, values.len()) {
+                        if meet_into(mut summaries.results, slot_key(f, index), lengths[f][values[index]]) {
+                            results_changed[f] = true
+                            changed = true
+                        }
+                    },
+                    _ => {}
+                }
+                for inst in block.insts {
+                    match inst.op {
+                        OCall { func, args, .. } => for index in range(0, args.len()) {
+                            if meet_into(mut summaries.params, slot_key(func, index), lengths[f][args[index]]) {
+                                if func < count {
+                                    params_changed[func] = true
+                                }
+                                changed = true
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+            }
+        }
+        stale = range(0, count).map(fn(f) { params_changed[f] || callees[f].any(fn(callee) { callee < count && results_changed[callee] }) })
+    }
+    lengths
+}
+
+fn direct_callees(func: Func) -> List[Int] {
+    let mut found: List[Int] = []
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OCall { func: callee, .. } => found = found.push(callee),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+fn opaque_entries(program: IrProgram) -> List[Int] {
+    let mut found: List[Int] = []
+    for func in program.funcs {
+        for block in func.blocks {
+            for inst in block.insts {
+                match inst.op {
+                    OClosure { target: TargetFunc(target), .. } => found = found.push(target),
+                    OParallel { unit, .. } => found = found.push(unit),
+                    _ => {}
+                }
+            }
+        }
+    }
+    found.concat(entry_funcs(program))
+}
+
+fn is_list(ty: Ty) -> Bool {
+    match ty {
+        TyList(_) => true,
+        _ => false,
+    }
+}
+
+fn update(lengths: mut List[Len], value: Int, incoming: Len) -> Bool {
+    let merged = meet(lengths[value], incoming)
+    if merged == lengths[value] {
+        return false
+    }
+    lengths[value] = merged
+    true
+}
+
+fn func_lengths(program: IrProgram, f: Int, summaries: Summaries) -> List[Len] {
+    let func = program.funcs[f]
+    let mut lengths = func.value_types.map(fn(ty) { if is_list(ty) { Unset } else { Varying } })
+    let params = func_params(func)
+    for index in range(0, params.len()) {
+        let param = params[index]
+        lengths[param] = meet(summaries.params.get(slot_key(f, index)).unwrap_or(Unset), lengths[param])
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        for block in func.blocks {
+            for inst in block.insts {
+                for index in range(0, inst.results.len()) {
+                    let result = inst.results[index]
+                    if !is_list(func.value_types[result]) {
+                        continue
+                    }
+                    let produced = match inst.op {
+                        OList(items) => Known(items.len()),
+                        OConstList { words, .. } => Known(words.len()),
+                        OSetIndex { base, .. } => lengths[base],
+                        OSetItemFields { base, .. } => lengths[base],
+                        OBuiltin { name, args, .. } if name == "push" || name == "push_fields" => grown(lengths[args[0]]),
+                        OCall { func, .. } => summaries.results.get(slot_key(func, index)).unwrap_or(Unset),
+                        _ => Varying,
+                    }
+                    if update(mut lengths, result, produced) {
+                        changed = true
+                    }
+                }
+            }
+            for edge in term_edges(block.term) {
+                let target_params = func.blocks[edge.target].params
+                for position in range(0, min(target_params.len(), edge.args.len())) {
+                    if update(mut lengths, target_params[position], lengths[edge.args[position]]) {
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    lengths
+}

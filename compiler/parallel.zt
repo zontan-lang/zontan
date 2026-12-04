@@ -1,0 +1,251 @@
+module parallel
+
+import types (Ty, walkable, nests_lists_at_most)
+import ir (Op, Inst, Func, IrProgram, Target, func_params, static_constant_lists, inline_words, inline_item_words)
+import rc (is_heap, REGION_ADOPT)
+import sort_keys (closure_sort_keys)
+import words (word_builtins)
+import legalize (no_site, deep_comparisons)
+
+pub const UNIT_STORE: Str = "unit_store"
+pub const UNIT_RECORD: Str = "unit_record"
+pub const REGION_END: Str = "region_end"
+pub const REGION_TOTAL: Str = "region_total"
+pub const REGION_LOW: Str = "region_low"
+pub const REGION_HIGH: Str = "region_high"
+
+pub const PARALLEL_OFF: Int = 0
+pub const PARALLEL_GATED: Int = 1
+pub const PARALLEL_ALWAYS: Int = 2
+const WALKED_LIST_LEVELS_PER_ITEM: Int = 1
+
+pub const SORT_SEQUENTIAL: Int = 0
+pub const SORT_GENERAL: Int = 1
+pub const SORT_TOTAL: Int = 2
+
+pub fn region_records() -> List[Str] {
+    [REGION_END, REGION_TOTAL, REGION_LOW, REGION_HIGH]
+}
+
+pub fn pure_funcs(program: IrProgram) -> List[Bool] {
+    let mut pure = program.funcs.map(fn(func) { func.effects == 0 && !calls_through_values(func) })
+    let callees = program.funcs.map(direct_callees)
+    let mut changed = true
+    while changed {
+        changed = false
+        for f in range(0, program.funcs.len()) {
+            if pure[f] && callees[f].any(fn(callee) { !pure[callee] }) {
+                pure[f] = false
+                changed = true
+            }
+        }
+    }
+    pure
+}
+
+fn calls_through_values(func: Func) -> Bool {
+    func.blocks.any(fn(block) { block.insts.any(fn(inst) {
+        match inst.op {
+            OCallClosure { .. } => true,
+            _ => false,
+        }
+    }) })
+}
+
+fn direct_callees(func: Func) -> List[Int] {
+    let mut found: List[Int] = []
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OCall { func: callee, .. } => found = found.push(callee),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+pub fn settle_parallel_sites(program: mut IrProgram) -> Unit {
+    if program.parallel == PARALLEL_OFF {
+        return
+    }
+    let level_a = level_a_funcs(program)
+    let mut level_b = program.funcs.map(fn(func) { false })
+    for f in range(0, program.funcs.len()) {
+        for b in range(0, program.funcs[f].blocks.len()) {
+            let insts = program.funcs[f].blocks[b].insts
+            for at in range(0, insts.len()) {
+                match insts[at].op {
+                    OParallel { unit, .. } if !borrows_every_heap_param(program.funcs[unit]) => program.funcs[f].blocks[b].insts[at].op = OInt(0),
+                    OParallel { unit, .. } if level_a[unit] => {}
+                    OParallel { unit, .. } if !program.guard_heap && walks_every_param(program, unit) => level_b[unit] = true,
+                    OParallel { .. } => program.funcs[f].blocks[b].insts[at].op = OInt(0),
+                    _ => {}
+                }
+            }
+        }
+    }
+    program.level_b_units = level_b
+}
+
+fn walks_every_param(program: IrProgram, unit: Int) -> Bool {
+    let func = program.funcs[unit]
+    func_params(func).all(fn(param) { walkable(program.adts, func.value_types[param]) && walk_per_item_is_bounded(program, func.value_types[param]) })
+}
+
+fn walk_per_item_is_bounded(program: IrProgram, ty: Ty) -> Bool {
+    let item = match ty {
+        TyList(item) => item,
+        _ => ty,
+    }
+    nests_lists_at_most(program.adts, item, WALKED_LIST_LEVELS_PER_ITEM)
+}
+
+pub fn sort_comparators(program: IrProgram) -> List[Bool] {
+    if program.parallel == PARALLEL_OFF {
+        return program.funcs.map(fn(func) { false })
+    }
+    let pure = pure_funcs(program)
+    let level_a = level_a_funcs(program)
+    range(0, program.funcs.len()).map(fn(f) { pure[f] && level_a[f] && borrows_every_heap_param(program.funcs[f]) })
+}
+
+pub fn sort_mode(program: IrProgram, comparators: List[Bool], func: Func, name: Str, args: List[Int]) -> Int {
+    if program.parallel == PARALLEL_OFF {
+        return SORT_SEQUENTIAL
+    }
+    if name == "sort" && args.len() == 1 {
+        let list = func.value_types[args[0]]
+        return if list == TyList(TyInt) || list == TyList(TyStr) { SORT_TOTAL } else { SORT_SEQUENTIAL }
+    }
+    if name == "sort_by" && args.len() == 2 {
+        return comparator_mode(program, comparators, func, args[0], args[1])
+    }
+    SORT_SEQUENTIAL
+}
+
+pub fn has_parallel_sort(program: IrProgram) -> Bool {
+    if program.parallel == PARALLEL_OFF {
+        return false
+    }
+    let comparators = sort_comparators(program)
+    program.funcs.any(fn(func) { func.blocks.any(fn(block) { block.insts.any(fn(inst) {
+        match inst.op {
+            OBuiltin { name, args, .. } => sort_mode(program, comparators, func, name, args) != SORT_SEQUENTIAL,
+            _ => false,
+        }
+    }) }) })
+}
+
+fn comparator_mode(program: IrProgram, comparators: List[Bool], func: Func, list: Int, closure: Int) -> Int {
+    let element = match func.value_types[list] {
+        TyList(element) => element,
+        _ => return SORT_SEQUENTIAL,
+    }
+    if closure_sort_keys(program, func, closure) != None {
+        return SORT_TOTAL
+    }
+    let target = match closure_target(func, closure) {
+        Some(target) => target,
+        None => return SORT_SEQUENTIAL,
+    }
+    let borrows = program.funcs[target].borrowed_params.len() > 0
+    let inline = inline_item_words(program.adts, func.value_types[list]) > 0
+    let counted = is_heap(element) && inline_words(program.adts, element) == 0
+    let owned = if inline { !borrows } else { counted && !borrows }
+    if comparators[target] && !owned { SORT_GENERAL } else { SORT_SEQUENTIAL }
+}
+
+fn closure_target(func: Func, closure: Int) -> Option[Int] {
+    for block in func.blocks {
+        for inst in block.insts {
+            if inst.results.len() > 0 && inst.results[0] == closure {
+                return match inst.op {
+                    OClosure { target: TargetFunc(target), .. } => Some(target),
+                    _ => None,
+                }
+            }
+        }
+    }
+    None
+}
+
+fn borrows_every_heap_param(func: Func) -> Bool {
+    func_params(func).all(fn(param) { !is_heap(func.value_types[param]) || func.borrowed_params.contains(param) })
+}
+
+fn level_a_funcs(program: IrProgram) -> List[Bool] {
+    let mut level_a = program.funcs.map(level_a_body)
+    let callees = program.funcs.map(direct_callees)
+    let mut changed = true
+    while changed {
+        changed = false
+        for f in range(0, program.funcs.len()) {
+            if level_a[f] && callees[f].any(fn(callee) { !level_a[callee] }) {
+                level_a[f] = false
+                changed = true
+            }
+        }
+    }
+    level_a
+}
+
+fn level_a_body(func: Func) -> Bool {
+    let static_lists = static_constant_lists(func)
+    func.blocks.all(fn(block) { block.insts.all(fn(inst) { level_a_inst(inst, static_lists) }) })
+}
+
+fn level_a_inst(inst: Inst, static_lists: Map[Int, Bool]) -> Bool {
+    match inst.op {
+        OConstList { .. } => static_lists.has_key(inst.results[0]),
+        ODup(value) => static_lists.has_key(value),
+        ODrop(value) => static_lists.has_key(value),
+        other => level_a_op(other),
+    }
+}
+
+fn level_a_op(op: Op) -> Bool {
+    match op {
+        OInt(_) => true,
+        OFloat(_) => true,
+        OBool(_) => true,
+        OStr(_) => true,
+        OUnit => true,
+        OUndef => true,
+        OArith { .. } => true,
+        ONeg { .. } => true,
+        ONot(_) => true,
+        OCompare { .. } => true,
+        OField { .. } => true,
+        OTag(_) => true,
+        OVariantField { .. } => true,
+        OIndex { .. } => true,
+        OCall { .. } => true,
+        OInlined(_) => true,
+        OPack(_, _) => true,
+        OLane { .. } => true,
+        OPairSum(_) => true,
+        OSelect { .. } => true,
+        OAddOverflows { .. } => true,
+        OBuiltin { name, .. } => level_a_builtins().contains(name) || word_builtins().contains(name),
+        _ => false,
+    }
+}
+
+fn level_a_builtins() -> List[Str] {
+    [UNIT_STORE, UNIT_RECORD, "len", "byte_len", "to_float", "max", "min", "is_some", "is_none", "is_ok", "is_err", "sqrt", "floor", "ceil", "float_bits",
+        "wrapping_add", "wrapping_sub", "wrapping_mul", "band", "bor", "bxor", "bnot", "shl", "shr", "ushr", "mul_high", "crc32_word", "crc32_byte"] + deep_comparisons()
+}
+
+test "level A units neither allocate nor count" {
+    assert level_a_op(OBuiltin { name: "wrapping_add", args: [], site: no_site() })
+    assert level_a_op(OBuiltin { name: UNIT_STORE, args: [], site: no_site() })
+    assert level_a_op(OBuiltin { name: UNIT_RECORD, args: [], site: no_site() })
+    assert !level_a_op(OBuiltin { name: REGION_ADOPT, args: [], site: no_site() })
+    assert !level_a_op(OBuiltin { name: "push", args: [], site: no_site() })
+    assert !level_a_op(OList([]))
+    assert !level_a_op(ODup(0))
+    assert !level_a_op(ODrop(0))
+    assert !level_a_op(OConcat { lhs: 0, rhs: 1 })
+    assert !level_a_op(OCallClosure { callee: 0, args: [], site: no_site() })
+}

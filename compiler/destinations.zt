@@ -1,0 +1,536 @@
+module destinations
+
+import ast (BinaryOp)
+import types (Ty)
+import ir (Site, Target, Op, Edge, Term, Inst, Func, IrProgram, op_operands, term_edges, term_uses, with_edges, new_value)
+import legalize (Builder, no_site, add_block, switch_to, add_inst, add_builtin, increment, finish)
+
+enum Piece {
+    Literal(Str),
+    Plain(Int),
+    Twin { at: Int, func: Int, args: List[Int], site: Site },
+    Each { at: Int, list: Int, func: Int, captures: List[Int], sep: Int, sep_text: Str, site: Site },
+}
+
+enum Consumer {
+    Returned,
+    Passed { edge: Int, position: Int },
+}
+
+struct Chain {
+    consumer: Consumer,
+    pieces: List[Piece],
+    anchors: List[Int],
+    removed: List[Int],
+}
+
+struct Facts {
+    counts: List[Int],
+    def_block: List[Int],
+    def_index: List[Int],
+}
+
+struct Sites {
+    loops: Bool,
+    callees: List[Int],
+}
+
+struct Replaced {
+    chain: Int,
+    piece: Int,
+}
+
+const NONE: Int = -1
+
+pub fn write_text_into_callers(program: mut IrProgram) -> Unit {
+    let count = program.funcs.len()
+    let mut candidates: List[Int] = []
+    for f in range(0, count) {
+        candidates = candidates.push(if writes_text(program.funcs[f]) { f } else { NONE })
+    }
+    let mut sites: List[Sites] = []
+    for f in range(0, count) {
+        sites = sites.push(if candidates[f] == NONE { Sites { loops: false, callees: [] } } else { sites_of(program.funcs[f], candidates) })
+    }
+    let fresh = fresh_writers(sites)
+    let twinned = twinned_writers(sites, fresh, candidates)
+    let mut twins = range(0, count).map(fn(_) { NONE })
+    let mut order: List[Int] = []
+    for f in range(0, count) {
+        if twinned[f] {
+            twins[f] = count + order.len()
+            order = order.push(f)
+        }
+    }
+    let mut added: List[Func] = []
+    for f in order {
+        added = added.push(rewritten(program.funcs[f], twins, true))
+    }
+    for f in range(0, count) {
+        if fresh[f] {
+            program.funcs[f] = rewritten(program.funcs[f], twins, false)
+        }
+    }
+    program.funcs = program.funcs + added
+}
+
+fn writes_text(func: Func) -> Bool {
+    func.results == [TyStr] && func.blocks.len() > 0 && !func.transparent && !func.blocks.any(fn(block) { term_edges(block.term).any(fn(edge) { edge.target == 0 }) })
+}
+
+fn sites_of(func: Func, candidates: List[Int]) -> Sites {
+    let mut found = Sites { loops: false, callees: [] }
+    for chains in chains_of(func, facts_of(func), candidates) {
+        for chain in chains {
+            for piece in chain.pieces {
+                match piece {
+                    Twin { func, .. } => found.callees = found.callees.push(func),
+                    Each { func, .. } => {
+                        found.loops = true
+                        found.callees = found.callees.push(func)
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    found
+}
+
+fn fresh_writers(sites: List[Sites]) -> List[Bool] {
+    let mut fresh = sites.map(fn(s) { s.loops })
+    let mut changed = true
+    while changed {
+        changed = false
+        for f in range(0, sites.len()) {
+            if !fresh[f] && sites[f].callees.any(fn(g) { fresh[g] }) {
+                fresh[f] = true
+                changed = true
+            }
+        }
+    }
+    fresh
+}
+
+fn twinned_writers(sites: List[Sites], fresh: List[Bool], candidates: List[Int]) -> List[Bool] {
+    let mut twinned = fresh.map(fn(_) { false })
+    let mut pending = range(0, sites.len()).filter(fn(f) { fresh[f] })
+    while pending.len() > 0 {
+        let f = pending[pending.len() - 1]
+        pending = pending.take(pending.len() - 1)
+        for g in sites[f].callees {
+            if candidates[g] != NONE && !twinned[g] {
+                twinned[g] = true
+                pending = pending.push(g)
+            }
+        }
+    }
+    twinned
+}
+
+fn facts_of(func: Func) -> Facts {
+    let mut counts = func.value_types.map(fn(_) { 0 })
+    let mut def_block = func.value_types.map(fn(_) { NONE })
+    let mut def_index = func.value_types.map(fn(_) { NONE })
+    for b in range(0, func.blocks.len()) {
+        let insts = func.blocks[b].insts
+        for i in range(0, insts.len()) {
+            for result in insts[i].results {
+                def_block[result] = b
+                def_index[result] = i
+            }
+            for value in op_operands(insts[i].op) {
+                counts[value] += 1
+            }
+        }
+        for value in term_uses(func.blocks[b].term) {
+            counts[value] += 1
+        }
+    }
+    Facts { counts: counts, def_block: def_block, def_index: def_index }
+}
+
+fn cyclic_blocks(func: Func) -> List[Bool] {
+    let successors = func.blocks.map(fn(block) { term_edges(block.term).map(fn(edge) { edge.target }) })
+    let mut cyclic = func.blocks.map(fn(_) { false })
+    for start in range(0, func.blocks.len()) {
+        let mut seen = func.blocks.map(fn(_) { false })
+        let mut pending = successors[start]
+        while pending.len() > 0 && !cyclic[start] {
+            let b = pending[pending.len() - 1]
+            pending = pending.take(pending.len() - 1)
+            if b == start {
+                cyclic[start] = true
+            } else if !seen[b] {
+                seen[b] = true
+                pending = pending + successors[b]
+            }
+        }
+    }
+    cyclic
+}
+
+fn return_web(func: Func) -> List[Bool] {
+    let cyclic = cyclic_blocks(func)
+    let mut web = func.value_types.map(fn(_) { false })
+    for b in range(1, func.blocks.len()) {
+        if !cyclic[b] {
+            for param in func.blocks[b].params {
+                web[param] = func.value_types[param] == TyStr
+            }
+        }
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        for block in func.blocks {
+            for inst in block.insts {
+                for value in op_operands(inst.op) {
+                    if web[value] {
+                        web[value] = false
+                        changed = true
+                    }
+                }
+            }
+            let jumps = match block.term {
+                TJump(_) => true,
+                _ => false,
+            }
+            match block.term {
+                TAbort { message, .. } => if web[message] {
+                    web[message] = false
+                    changed = true
+                },
+                _ => {}
+            }
+            for edge in term_edges(block.term) {
+                for position in range(0, edge.args.len()) {
+                    let arg = edge.args[position]
+                    let param = func.blocks[edge.target].params[position]
+                    if web[arg] && !web[param] {
+                        web[arg] = false
+                        changed = true
+                    }
+                    if !jumps && !web[arg] && web[param] {
+                        web[param] = false
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    web
+}
+
+fn chains_of(func: Func, facts: Facts, twins: List[Int]) -> List[List[Chain]] {
+    let web = return_web(func)
+    let mut all: List[List[Chain]] = []
+    for b in range(0, func.blocks.len()) {
+        let mut chains: List[Chain] = []
+        match func.blocks[b].term {
+            TReturn(values) if values.len() == 1 && !web[values[0]] => chains = chains.push(chain_for(func, facts, twins, b, values[0], Returned)),
+            TJump(edge) => {
+                for position in range(0, edge.args.len()) {
+                    if web[func.blocks[edge.target].params[position]] && !web[edge.args[position]] {
+                        chains = chains.push(chain_for(func, facts, twins, b, edge.args[position], Passed { edge: 0, position: position }))
+                    }
+                }
+            }
+            _ => {}
+        }
+        all = all.push(chains)
+    }
+    all
+}
+
+fn chain_for(func: Func, facts: Facts, twins: List[Int], block: Int, root: Int, consumer: Consumer) -> Chain {
+    let mut removed: List[Int] = []
+    let pieces = pieces_of(func, facts, twins, block, root, mut removed)
+    match anchors_of(facts, block, pieces) {
+        Some(anchors) => Chain { consumer: consumer, pieces: pieces, anchors: anchors, removed: removed },
+        None => {
+            let alone = [loose_piece(func, facts, root)]
+            Chain { consumer: consumer, pieces: alone, anchors: anchors_of(facts, block, alone).unwrap_or([NONE]), removed: [] }
+        }
+    }
+}
+
+fn loose_piece(func: Func, facts: Facts, value: Int) -> Piece {
+    match defining_op(func, facts, value) {
+        Some(OStr(text)) => Literal(text),
+        _ => Plain(value),
+    }
+}
+
+fn defining_op(func: Func, facts: Facts, value: Int) -> Option[Op] {
+    let b = facts.def_block[value]
+    if b == NONE {
+        return None
+    }
+    Some(func.blocks[b].insts[facts.def_index[value]].op)
+}
+
+fn pieces_of(func: Func, facts: Facts, twins: List[Int], block: Int, value: Int, removed: mut List[Int]) -> List[Piece] {
+    if facts.def_block[value] != block || facts.counts[value] != 1 {
+        return text_pieces(loose_piece(func, facts, value))
+    }
+    let at = facts.def_index[value]
+    match func.blocks[block].insts[at].op {
+        OConcat { lhs, rhs } if func.value_types[value] == TyStr => {
+            removed = removed.push(value)
+            let left = pieces_of(func, facts, twins, block, lhs, mut removed)
+            left + pieces_of(func, facts, twins, block, rhs, mut removed)
+        }
+        OBuiltin { name, args, .. } if name == "join_wrapped" => match each_piece(func, facts, block, args[1], args[2], mut removed) {
+            Some(each) => {
+                removed = removed.push(value)
+                let before = pieces_of(func, facts, twins, block, args[0], mut removed)
+                before.push(each) + pieces_of(func, facts, twins, block, args[3], mut removed)
+            }
+            None => [Plain(value)],
+        },
+        OBuiltin { name, args, .. } if name == "join" => match each_piece(func, facts, block, args[0], args[1], mut removed) {
+            Some(each) => {
+                removed = removed.push(value)
+                [each]
+            }
+            None => [Plain(value)],
+        },
+        OCall { func: callee, args, site } if twins[callee] != NONE => [Twin { at: at, func: callee, args: args, site: site }],
+        OStr(text) => text_pieces(Literal(text)),
+        _ => [Plain(value)],
+    }
+}
+
+fn text_pieces(piece: Piece) -> List[Piece] {
+    match piece {
+        Literal(text) if text == "" => [],
+        _ => [piece],
+    }
+}
+
+fn each_piece(func: Func, facts: Facts, block: Int, items: Int, sep: Int, removed: mut List[Int]) -> Option[Piece] {
+    if facts.def_block[items] != block || facts.counts[items] != 1 || func.value_types[items] != TyList(TyStr) {
+        return None
+    }
+    let at = facts.def_index[items]
+    match func.blocks[block].insts[at].op {
+        OBuiltin { name, args, site } if name == "map" && args.len() == 2 => match defining_op(func, facts, args[1]) {
+            Some(OClosure { target: TargetFunc(target), captures }) => {
+                let each = Each { at: at, list: args[0], func: target, captures: captures, sep: sep, sep_text: "", site: site }
+                mapped_piece(func, facts, block, each, items, args[1], mut removed)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn mapped_piece(func: Func, facts: Facts, block: Int, each: Piece, items: Int, closure: Int, removed: mut List[Int]) -> Option[Piece] {
+    let piece = match each {
+        Each { at, list, func: target, captures, sep, site, .. } => match defining_op(func, facts, sep) {
+            Some(OStr(text)) => Each { at: at, list: list, func: target, captures: captures, sep: NONE, sep_text: text, site: site },
+            _ => if facts.def_block[sep] == block && facts.def_index[sep] > at {
+                return None
+            } else {
+                each
+            },
+        },
+        _ => return None,
+    }
+    removed = removed.push(items)
+    if facts.counts[closure] == 1 {
+        removed = removed.push(closure)
+    }
+    Some(piece)
+}
+
+fn anchors_of(facts: Facts, block: Int, pieces: List[Piece]) -> Option[List[Int]] {
+    let mut at_most = NONE
+    let mut anchors: List[Int] = []
+    for piece in pieces {
+        match piece {
+            Literal(_) => {}
+            Plain(value) => if facts.def_block[value] == block {
+                at_most = max(at_most, facts.def_index[value])
+            },
+            Twin { at, .. } => {
+                if at <= at_most {
+                    return None
+                }
+                at_most = at
+            }
+            Each { at, .. } => {
+                if at <= at_most {
+                    return None
+                }
+                at_most = at
+            }
+        }
+        anchors = anchors.push(at_most)
+    }
+    Some(anchors)
+}
+
+fn writes_somewhere(chain: Chain) -> Bool {
+    chain.pieces.any(fn(piece) { replaces(piece) })
+}
+
+fn replaces(piece: Piece) -> Bool {
+    match piece {
+        Twin { .. } => true,
+        Each { .. } => true,
+        _ => false,
+    }
+}
+
+fn rewritten(start: Func, twins: List[Int], into: Bool) -> Func {
+    let facts = facts_of(start)
+    let all = chains_of(start, facts, twins).map(fn(chains) { chains.filter(fn(chain) { into || writes_somewhere(chain) }) })
+    let mut b = Builder { func: start, current: 0 }
+    let mut out = NONE
+    if into {
+        out = new_value(mut b.func, TyStr)
+        b.func.blocks[0].params = b.func.blocks[0].params.push(out)
+        b.func.name = "${start.name}.into"
+    }
+    let mut removed = b.func.value_types.map(fn(_) { false })
+    for chains in all {
+        for chain in chains {
+            for value in chain.removed {
+                removed[value] = true
+            }
+        }
+    }
+    let block_count = b.func.blocks.len()
+    for block in range(0, block_count) {
+        emit_block(mut b, block, all[block], out, removed, twins)
+    }
+    b.func
+}
+
+fn emit_block(b: mut Builder, block: Int, chains: List[Chain], out: Int, removed: List[Bool], twins: List[Int]) -> Unit {
+    let insts = b.func.blocks[block].insts
+    let term = b.func.blocks[block].term
+    b.func.blocks[block].insts = []
+    b.switch_to(block)
+    let mut texts = chains.map(fn(_) { out })
+    emit_anchored(mut b, chains, NONE, mut texts, twins)
+    for at in range(0, insts.len()) {
+        let inst = insts[at]
+        match replaced_at(chains, at) {
+            Some(r) => texts[r.chain] = emit_piece(mut b, chains[r.chain].pieces[r.piece], texts[r.chain], twins),
+            None => if inst.results.len() == 0 || !removed[inst.results[0]] {
+                b.func.blocks[b.current].insts = b.func.blocks[b.current].insts.push(inst)
+            },
+        }
+        emit_anchored(mut b, chains, at, mut texts, twins)
+    }
+    b.finish(consumed(term, chains, texts))
+}
+
+fn replaced_at(chains: List[Chain], at: Int) -> Option[Replaced] {
+    for c in range(0, chains.len()) {
+        let pieces = chains[c].pieces
+        for p in range(0, pieces.len()) {
+            if replaces(pieces[p]) && chains[c].anchors[p] == at {
+                return Some(Replaced { chain: c, piece: p })
+            }
+        }
+    }
+    None
+}
+
+fn emit_anchored(b: mut Builder, chains: List[Chain], at: Int, texts: mut List[Int], twins: List[Int]) -> Unit {
+    for c in range(0, chains.len()) {
+        let pieces = chains[c].pieces
+        for p in range(0, pieces.len()) {
+            if !replaces(pieces[p]) && chains[c].anchors[p] == at {
+                texts[c] = emit_piece(mut b, pieces[p], texts[c], twins)
+            }
+        }
+    }
+}
+
+fn consumed(term: Term, chains: List[Chain], texts: List[Int]) -> Term {
+    let mut result = term
+    for c in range(0, chains.len()) {
+        let text = if texts[c] == NONE { empty_text_placeholder() } else { texts[c] }
+        result = match chains[c].consumer {
+            Returned => TReturn([text]),
+            Passed { edge, position } => {
+                let mut edges = term_edges(result)
+                edges[edge].args[position] = text
+                with_edges(result, edges)
+            }
+        }
+    }
+    result
+}
+
+fn empty_text_placeholder() -> Int {
+    unreachable("a chain written into a fresh text has at least one piece")
+}
+
+fn emit_piece(b: mut Builder, piece: Piece, text: Int, twins: List[Int]) -> Int {
+    if text == NONE {
+        match piece {
+            Literal(literal) => return b.add_inst(OStr(literal), TyStr),
+            Plain(value) => return value,
+            _ => {}
+        }
+    }
+    let start = if text == NONE { b.add_inst(OStr(""), TyStr) } else { text }
+    match piece {
+        Literal(literal) => {
+            let piece_text = b.add_inst(OStr(literal), TyStr)
+            b.add_inst(OConcat { lhs: start, rhs: piece_text }, TyStr)
+        }
+        Plain(value) => b.add_inst(OConcat { lhs: start, rhs: value }, TyStr),
+        Twin { func, args, site, .. } => b.add_inst(OCall { func: twins[func], args: args.push(start), site: site }, TyStr),
+        Each { list, func, captures, sep, sep_text, site, .. } => each_loop(mut b, list, func, captures, sep, sep_text, site, start, twins),
+    }
+}
+
+fn each_loop(b: mut Builder, list: Int, func: Int, captures: List[Int], sep: Int, sep_text: Str, site: Site, start: Int, twins: List[Int]) -> Int {
+    let element = match b.func.value_types[list] {
+        TyList(element) => element,
+        _ => unreachable("map walks a list"),
+    }
+    let count = b.add_builtin("len", [list], TyInt)
+    let zero = b.add_inst(OInt(0), TyInt)
+    let head = b.add_block([TyInt, TyStr])
+    let body = b.add_block([])
+    let done = b.add_block([TyStr])
+    b.finish(TJump(Edge { target: head, args: [zero, start] }))
+    b.switch_to(head)
+    let index = b.func.blocks[head].params[0]
+    let text = b.func.blocks[head].params[1]
+    let more = b.add_inst(OCompare { op: OpLt, lhs: index, rhs: count }, TyBool)
+    b.finish(TBranch { cond: more, then_edge: Edge { target: body, args: [] }, else_edge: Edge { target: done, args: [text] } })
+    b.switch_to(body)
+    let mut before = text
+    if sep != NONE || sep_text != "" {
+        let item = b.add_block([TyStr])
+        let separated = b.add_block([])
+        let first = b.add_inst(OCompare { op: OpEq, lhs: index, rhs: zero }, TyBool)
+        b.finish(TBranch { cond: first, then_edge: Edge { target: item, args: [text] }, else_edge: Edge { target: separated, args: [] } })
+        b.switch_to(separated)
+        let sep_value = if sep == NONE { b.add_inst(OStr(sep_text), TyStr) } else { sep }
+        let joined = b.add_inst(OConcat { lhs: text, rhs: sep_value }, TyStr)
+        b.finish(TJump(Edge { target: item, args: [joined] }))
+        b.switch_to(item)
+        before = b.func.blocks[item].params[0]
+    }
+    let value = b.add_inst(OIndex { base: list, index: index, site: no_site() }, element)
+    let after = if twins[func] != NONE {
+        b.add_inst(OCall { func: twins[func], args: captures + [value, before], site: site }, TyStr)
+    } else {
+        let piece = b.add_inst(OCall { func: func, args: captures.push(value), site: site }, TyStr)
+        b.add_inst(OConcat { lhs: before, rhs: piece }, TyStr)
+    }
+    let next = b.increment(index)
+    b.finish(TJump(Edge { target: head, args: [next, after] }))
+    b.switch_to(done)
+    b.func.blocks[done].params[0]
+}

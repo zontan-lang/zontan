@@ -1,0 +1,585 @@
+module tasks
+
+import ast (BinaryOp)
+import types (Ty, AdtDef, type_key)
+import ir (Op, Target, Term, Edge, Inst, Func, IrProgram, Site, new_value)
+import legalize (Builder, new_builder, reserved_body, add_block, switch_to, add_inst, add_builtin, finish, branch_to)
+import rc (is_heap, SHARED_SET_ROOT, SHARED_DISCARD, SHARED_WAIT_KEEP, SHARED_WAIT_REPLY)
+
+pub const FLOAT_FROM_BITS: Str = "float_from_bits"
+pub const TASK_SPAWN: Str = "task_spawn"
+pub const TASK_JOIN: Str = "task_join"
+pub const TASK_TAKE: Str = "task_take"
+pub const TASK_REPORT: Str = "task_report"
+pub const TASK_FAILURE_TEXT: Str = "task_failure_text"
+pub const TASK_STOP_THREAD: Str = "task_stop_thread"
+pub const SHARED_MAKE: Str = "shared_make"
+pub const SHARED_LOCK: Str = "shared_lock"
+pub const SHARED_UNLOCK: Str = "shared_unlock"
+pub const SHARED_ENTER: Str = "shared_enter"
+pub const SHARED_ROOT: Str = "shared_root"
+pub const SHARED_COPY: Str = "shared_copy"
+pub const SHARED_PASS: Str = "shared_pass"
+pub const SHARED_WAITER: Str = "shared_waiter"
+pub const SHARED_SLEEP: Str = "shared_sleep"
+pub const SHARED_WAIT_STEP: Str = "shared_wait_step"
+pub const SHARED_WAIT_TAKE: Str = "shared_wait_take"
+pub const SHARED_DELIVER: Str = "shared_deliver"
+
+const SPAWN: Str = "spawn"
+const SERVE: Str = "serve"
+const WAIT: Str = "wait"
+const SHARE: Str = "share"
+const INSPECT: Str = "inspect"
+const CHANGE: Str = "change"
+const WAIT_UNTIL: Str = "wait_until"
+const WAIT_WITHIN: Str = "wait_within"
+const WAIT_FOREVER: Int = -1
+const SOME_VARIANT: Int = 0
+const NONE_VARIANT: Int = 1
+const CHANGE_STATE: Int = 0
+const CHANGE_REPLY: Int = 1
+const MOST_PASSED_CAPTURES: Int = 7
+const OK_VARIANT: Int = 0
+const ERR_VARIANT: Int = 1
+
+struct TaskGen {
+    adts: List[AdtDef],
+    spawned: Bool,
+    shares: Bool,
+    waits: Bool,
+    side_funcs: List[Int],
+    first_new: Int,
+    made: Map[Str, Int],
+    funcs: List[Option[Func]],
+}
+
+pub fn task_builtins() -> List[Str] {
+    [FLOAT_FROM_BITS, TASK_SPAWN, TASK_JOIN, TASK_TAKE, TASK_REPORT, TASK_FAILURE_TEXT, TASK_STOP_THREAD] + shared_builtins()
+}
+
+pub fn shared_builtins() -> List[Str] {
+    [SHARED_MAKE, SHARED_LOCK, SHARED_UNLOCK, SHARED_ENTER, SHARED_DISCARD, SHARED_ROOT, SHARED_SET_ROOT, SHARED_COPY, SHARED_PASS, SHARED_WAITER, SHARED_SLEEP, SHARED_WAIT_STEP, SHARED_WAIT_TAKE, SHARED_WAIT_KEEP, SHARED_WAIT_REPLY, SHARED_DELIVER]
+}
+
+pub fn expand_tasks(program: mut IrProgram) -> Unit {
+    let mut g = TaskGen { adts: program.adts, spawned: false, shares: false, waits: program.funcs.any(calls_wait), side_funcs: [], first_new: program.funcs.len(), made: empty_map(), funcs: [] }
+    for f in range(0, program.funcs.len()) {
+        program.funcs[f] = rewrite(mut g, program.funcs[f])
+    }
+    program.funcs = program.funcs + g.funcs.map(reserved_body)
+    program.called_from_outside = program.called_from_outside + g.side_funcs
+    program.threads = g.spawned || g.shares || program.funcs.any(calls_serve)
+    program.shares = g.shares
+    program.waits = g.shares && g.waits
+}
+
+fn calls_wait(func: Func) -> Bool {
+    func.blocks.any(fn(block) {
+        block.insts.any(fn(inst) {
+            match inst.op {
+                OBuiltin { name, .. } => name == WAIT_UNTIL || name == WAIT_WITHIN,
+                _ => false,
+            }
+        })
+    })
+}
+
+fn calls_serve(func: Func) -> Bool {
+    func.blocks.any(fn(block) {
+        block.insts.any(fn(inst) {
+            match inst.op {
+                OBuiltin { name, .. } => name == SERVE,
+                _ => false,
+            }
+        })
+    })
+}
+
+fn rewrite(g: mut TaskGen, start: Func) -> Func {
+    let mut func = start
+    for b in range(0, func.blocks.len()) {
+        let insts = func.blocks[b].insts
+        let mut out: List[Inst] = []
+        for inst in insts {
+            if !rewrite_shared(mut g, mut func, inst, mut out) {
+                rewrite_inst(mut g, mut func, inst, mut out)
+            }
+        }
+        func.blocks[b].insts = out
+    }
+    func
+}
+
+fn adt_args(ty: Ty) -> List[Ty] {
+    match ty {
+        TyAdt(_, args) => args,
+        _ => [],
+    }
+}
+
+fn adt_id(ty: Ty) -> Int {
+    match ty {
+        TyAdt(id, _) => id,
+        _ => unreachable("task values are structs and enums"),
+    }
+}
+
+fn is_task_call(g: TaskGen, func: Func, name: Str, args: List[Int]) -> Bool {
+    if args.len() != 1 {
+        return false
+    }
+    match func.value_types[args[0]] {
+        TyAdt(id, _) => g.adts[id].name == "Task",
+        TyFn(_, _) => name == SPAWN,
+        _ => false,
+    }
+}
+
+fn task_pid(func: mut Func, task: Int, out: mut List[Inst]) -> Int {
+    let pid = new_value(mut func, TyInt)
+    out = out.push(Inst { results: [pid], op: OField { base: task, index: 0 } })
+    pid
+}
+
+fn rewrite_inst(g: mut TaskGen, func: mut Func, inst: Inst, out: mut List[Inst]) -> Unit {
+    match inst.op {
+        OBuiltin { name, args, site } if name == SPAWN && is_task_call(g, func, name, args) => {
+            g.spawned = true
+            let tid = new_value(mut func, TyInt)
+            out = out.push(Inst { results: [tid], op: OBuiltin { name: TASK_SPAWN, args: args, site: site } })
+            let task_adt = adt_id(func.value_types[inst.results[0]])
+            out = out.push(Inst { results: inst.results, op: OMake { adt: task_adt, variant: 0, fields: [tid] } })
+        }
+        OBuiltin { name, args, site } if name == WAIT && is_task_call(g, func, name, args) => {
+            let result_ty = func.value_types[inst.results[0]]
+            let pid = task_pid(mut func, args[0], mut out)
+            let status = new_value(mut func, TyInt)
+            out = out.push(Inst { results: [status], op: OBuiltin { name: TASK_JOIN, args: [pid], site: site } })
+            let callee = wait_helper(mut g, result_ty)
+            out = out.push(Inst { results: inst.results, op: OCall { func: callee, args: [pid, status], site: site } })
+        }
+        OBuiltin { name, args, site } if name == "stop" && is_task_call(g, func, name, args) => {
+            let pid = task_pid(mut func, args[0], mut out)
+            out = out.push(Inst { results: inst.results, op: OBuiltin { name: TASK_STOP_THREAD, args: [pid], site: site } })
+        }
+        _ => out = out.push(inst),
+    }
+}
+
+fn reserve(g: mut TaskGen, key: Str) -> Option[Int] {
+    if g.made.has_key(key) {
+        return None
+    }
+    let id = g.first_new + g.funcs.len()
+    g.made = g.made.insert(key, id)
+    g.funcs = g.funcs.push(None)
+    Some(id)
+}
+
+fn wait_helper(g: mut TaskGen, ty: Ty) -> Int {
+    let key = "${WAIT}:${type_key(ty)}"
+    let id = match reserve(mut g, key) {
+        Some(id) => id,
+        None => return g.made[key],
+    }
+    g.funcs[id - g.first_new] = Some(wait_thread_func(ty))
+    id
+}
+
+fn wait_thread_func(result_ty: Ty) -> Func {
+    let value_ty = adt_args(result_ty)[0]
+    let result_adt = adt_id(result_ty)
+    let mut b = new_builder("wait", [TyInt, TyInt], result_ty)
+    let pid = b.func.blocks[0].params[0]
+    let status = b.func.blocks[0].params[1]
+    let zero = b.add_inst(OInt(0), TyInt)
+    let finished = b.add_inst(OCompare { op: OpEq, lhs: status, rhs: zero }, TyBool)
+    let done = b.add_block([])
+    let failed = b.add_block([])
+    b.branch_to(finished, done, [], failed)
+    b.switch_to(done)
+    let value = b.add_builtin(TASK_TAKE, [pid], value_ty)
+    let ok = b.add_inst(OMake { adt: result_adt, variant: OK_VARIANT, fields: [value] }, result_ty)
+    b.finish(TReturn([ok]))
+    b.switch_to(failed)
+    let report = b.add_builtin(TASK_REPORT, [pid], TyStr)
+    let text = b.add_builtin(TASK_FAILURE_TEXT, [status, report], TyStr)
+    let err = b.add_inst(OMake { adt: result_adt, variant: ERR_VARIANT, fields: [text] }, result_ty)
+    b.finish(TReturn([err]))
+    b.func
+}
+
+fn is_shared_call(g: TaskGen, func: Func, args: List[Int]) -> Bool {
+    if args.len() == 0 {
+        return false
+    }
+    match func.value_types[args[0]] {
+        TyAdt(id, _) => g.adts[id].name == "Shared",
+        _ => false,
+    }
+}
+
+fn rewrite_shared(g: mut TaskGen, func: mut Func, inst: Inst, out: mut List[Inst]) -> Bool {
+    match inst.op {
+        OBuiltin { name, args, site } if name == SHARE && args.len() == 1 && result_is_shared(g, func, inst) => {
+            share_code(mut g, mut func, inst, args[0], site, mut out)
+            true
+        }
+        OBuiltin { name, args, site } if (name == CHANGE || name == INSPECT) && args.len() == 2 && is_shared_call(g, func, args) => {
+            step_code(mut g, mut func, inst, name == CHANGE, args, site, mut out)
+            true
+        }
+        OBuiltin { name, args, site } if name == WAIT_UNTIL && args.len() == 2 && is_shared_call(g, func, args) => {
+            wait_code(mut g, mut func, inst, args[0], None, args[1], site, mut out)
+            true
+        }
+        OBuiltin { name, args, site } if name == WAIT_WITHIN && args.len() == 3 && is_shared_call(g, func, args) => {
+            wait_code(mut g, mut func, inst, args[0], Some(args[1]), args[2], site, mut out)
+            true
+        }
+        _ => false,
+    }
+}
+
+fn result_is_shared(g: TaskGen, func: Func, inst: Inst) -> Bool {
+    match func.value_types[inst.results[0]] {
+        TyAdt(id, _) => g.adts[id].name == "Shared",
+        _ => false,
+    }
+}
+
+fn needs_copy(ty: Ty) -> Bool {
+    is_heap(ty) || ty == TyBytes
+}
+
+fn emit_value(func: mut Func, op: Op, ty: Ty, out: mut List[Inst]) -> Int {
+    let value = new_value(mut func, ty)
+    out = out.push(Inst { results: [value], op: op })
+    value
+}
+
+fn emit_unit(func: mut Func, op: Op, out: mut List[Inst]) -> Unit {
+    let value = new_value(mut func, TyUnit)
+    out = out.push(Inst { results: [value], op: op })
+}
+
+fn add_unit_builtin(b: mut Builder, name: Str, args: List[Int]) -> Unit {
+    let value = b.add_builtin(name, args, TyUnit)
+}
+
+fn share_code(g: mut TaskGen, func: mut Func, inst: Inst, value: Int, site: Site, out: mut List[Inst]) -> Unit {
+    g.shares = true
+    let state_ty = func.value_types[value]
+    let record = emit_value(mut func, OBuiltin { name: SHARED_MAKE, args: [], site: site }, TyInt, mut out)
+    let seed = add_side_func(mut g, seed_func(state_ty))
+    let seed_id = emit_value(mut func, OInt(seed), TyInt, mut out)
+    emit_unit(mut func, OBuiltin { name: SHARED_ENTER, args: [record, seed_id, value], site: site }, mut out)
+    let shared_adt = adt_id(func.value_types[inst.results[0]])
+    out = out.push(Inst { results: inst.results, op: OMake { adt: shared_adt, variant: 0, fields: [record] } })
+}
+
+fn add_side_func(g: mut TaskGen, side: Func) -> Int {
+    let id = g.first_new + g.funcs.len()
+    g.funcs = g.funcs.push(Some(side))
+    g.side_funcs = g.side_funcs.push(id)
+    id
+}
+
+fn copied(b: mut Builder, value: Int, ty: Ty) -> Int {
+    if needs_copy(ty) { b.add_builtin(SHARED_COPY, [value], ty) } else { value }
+}
+
+fn borrow_every_param(b: mut Builder) -> Unit {
+    b.func.borrowed_params = b.func.blocks[0].params.filter(fn(param) { needs_copy(b.func.value_types[param]) })
+}
+
+fn seed_func(state_ty: Ty) -> Func {
+    let mut b = new_builder("share.seed", [TyInt, state_ty], TyUnit)
+    borrow_every_param(mut b)
+    let record = b.func.blocks[0].params[0]
+    let value = b.func.blocks[0].params[1]
+    let root = copied(mut b, value, state_ty)
+    add_unit_builtin(mut b, SHARED_SET_ROOT, [record, root])
+    let unit = b.add_inst(OUnit, TyUnit)
+    b.finish(TReturn([unit]))
+    b.func
+}
+
+struct StepTarget {
+    target: Int,
+    captures: List[Int],
+}
+
+fn step_target(func: Func, step: Int) -> StepTarget {
+    for block in func.blocks {
+        for inst in block.insts {
+            if inst.results.contains(step) {
+                match inst.op {
+                    OClosure { target: TargetFunc(target), captures } => return StepTarget { target: target, captures: captures },
+                    _ => {}
+                }
+            }
+        }
+    }
+    unreachable("a step is a lambda or a named function (E0249)")
+}
+
+fn step_code(g: mut TaskGen, func: mut Func, inst: Inst, changes: Bool, args: List[Int], site: Site, out: mut List[Inst]) -> Unit {
+    let found = step_target(func, args[1])
+    let state_ty = adt_args(func.value_types[args[0]])[0]
+    let reply_ty = func.value_types[inst.results[0]]
+    let capture_types = found.captures.map(fn(capture) { func.value_types[capture] })
+    let made_ty = match func.value_types[args[1]] {
+        TyFn(_, made) => made,
+        _ => unreachable("a step is a function"),
+    }
+    let packed = found.captures.len() > MOST_PASSED_CAPTURES
+    let side = add_side_func(mut g, step_func(found.target, changes, g.waits, state_ty, made_ty, reply_ty, capture_types, packed, site))
+    let passed = if packed { [emit_value(mut func, OTuple(found.captures), TyTuple(capture_types), mut out)] } else { found.captures }
+    let record = emit_value(mut func, OField { base: args[0], index: 0 }, TyInt, mut out)
+    emit_unit(mut func, OBuiltin { name: SHARED_LOCK, args: [record], site: site }, mut out)
+    let side_id = emit_value(mut func, OInt(side), TyInt, mut out)
+    let enter_args = [record, side_id] + passed
+    if needs_copy(reply_ty) {
+        let held = emit_value(mut func, OBuiltin { name: SHARED_ENTER, args: enter_args, site: site }, reply_ty, mut out)
+        out = out.push(Inst { results: inst.results, op: OBuiltin { name: SHARED_COPY, args: [held], site: site } })
+        let drop_id = emit_value(mut func, OInt(add_side_func(mut g, discard_func(reply_ty))), TyInt, mut out)
+        emit_unit(mut func, OBuiltin { name: SHARED_DISCARD, args: [record, drop_id, held], site: site }, mut out)
+    } else {
+        out = out.push(Inst { results: inst.results, op: OBuiltin { name: SHARED_ENTER, args: enter_args, site: site } })
+    }
+    emit_unit(mut func, OBuiltin { name: SHARED_UNLOCK, args: [record], site: site }, mut out)
+}
+
+fn unpacked(b: mut Builder, pack: Int, capture_types: List[Ty]) -> List[Int] {
+    let mut captures: List[Int] = []
+    for index in range(0, capture_types.len()) {
+        captures = captures.push(b.add_inst(OField { base: pack, index: index }, capture_types[index]))
+    }
+    captures
+}
+
+fn step_func(target: Int, changes: Bool, waits: Bool, state_ty: Ty, made_ty: Ty, reply_ty: Ty, capture_types: List[Ty], packed: Bool, site: Site) -> Func {
+    let passed_types = if packed { [TyTuple(capture_types)] } else { capture_types }
+    let mut b = new_builder(if changes { "change.step" } else { "inspect.step" }, [TyInt] + passed_types, reply_ty)
+    borrow_every_param(mut b)
+    let record = b.func.blocks[0].params[0]
+    let captures = if packed { unpacked(mut b, b.func.blocks[0].params[1], capture_types) } else { b.func.blocks[0].params.drop(1) }
+    let mut call_args: List[Int] = []
+    for index in range(0, captures.len()) {
+        call_args = call_args.push(copied(mut b, captures[index], capture_types[index]))
+    }
+    let root = b.add_builtin(SHARED_ROOT, [record], state_ty)
+    if !changes {
+        let reply = b.add_inst(OCall { func: target, args: call_args.push(root), site: site }, reply_ty)
+        add_unit_builtin(mut b, SHARED_SET_ROOT, [record, root])
+        b.finish(TReturn([reply]))
+        return b.func
+    }
+    let made = b.add_inst(OCall { func: target, args: call_args.push(root), site: site }, made_ty)
+    let next = b.add_inst(OField { base: made, index: CHANGE_STATE }, state_ty)
+    let reply = b.add_inst(OField { base: made, index: CHANGE_REPLY }, reply_ty)
+    add_unit_builtin(mut b, SHARED_SET_ROOT, [record, next])
+    if waits {
+        let passed = b.add_inst(OBuiltin { name: SHARED_PASS, args: [record], site: site }, TyUnit)
+    }
+    b.finish(TReturn([reply]))
+    b.func
+}
+
+fn discard_func(reply_ty: Ty) -> Func {
+    let mut b = new_builder("change.discard", [TyInt, reply_ty], TyUnit)
+    let unit = b.add_inst(OUnit, TyUnit)
+    b.finish(TReturn([unit]))
+    b.func
+}
+
+struct WaitShape {
+    target: Int,
+    state_ty: Ty,
+    made_ty: Ty,
+    change_ty: Ty,
+    reply_ty: Ty,
+    result_ty: Ty,
+    capture_types: List[Ty],
+    timed: Bool,
+    site: Site,
+}
+
+struct WaitSides {
+    begin: Int,
+    attempt: Int,
+    give_up: Int,
+}
+
+fn pack_type(shape: WaitShape) -> Ty {
+    TyTuple(shape.capture_types)
+}
+
+fn has_pack(shape: WaitShape) -> Bool {
+    shape.capture_types.len() > 0
+}
+
+fn wait_code(g: mut TaskGen, func: mut Func, inst: Inst, shared: Int, millis: Option[Int], step: Int, site: Site, out: mut List[Inst]) -> Unit {
+    let found = step_target(func, step)
+    let made_ty = match func.value_types[step] {
+        TyFn(_, made) => made,
+        _ => unreachable("a step is a function"),
+    }
+    let change_ty = adt_args(made_ty)[0]
+    let shape = WaitShape {
+        target: found.target,
+        state_ty: adt_args(func.value_types[shared])[0],
+        made_ty: made_ty,
+        change_ty: change_ty,
+        reply_ty: adt_args(change_ty)[CHANGE_REPLY],
+        result_ty: func.value_types[inst.results[0]],
+        capture_types: found.captures.map(fn(capture) { func.value_types[capture] }),
+        timed: millis.is_some(),
+        site: site,
+    }
+    let attempt = add_side_func(mut g, attempt_func(shape))
+    let sides = WaitSides {
+        begin: add_side_func(mut g, begin_func(shape, attempt)),
+        attempt: attempt,
+        give_up: add_side_func(mut g, give_up_func(shape)),
+    }
+    let helper = g.first_new + g.funcs.len()
+    g.funcs = g.funcs.push(Some(wait_helper_func(shape, sides)))
+    let record = emit_value(mut func, OField { base: shared, index: 0 }, TyInt, mut out)
+    let waited = match millis {
+        Some(value) => value,
+        None => emit_value(mut func, OInt(WAIT_FOREVER), TyInt, mut out),
+    }
+    let packed = if has_pack(shape) { [emit_value(mut func, OTuple(found.captures), pack_type(shape), mut out)] } else { [] }
+    out = out.push(Inst { results: inst.results, op: OCall { func: helper, args: [record, waited] + packed, site: site } })
+}
+
+fn add_sited(b: mut Builder, name: Str, args: List[Int], ty: Ty, site: Site) -> Int {
+    b.add_inst(OBuiltin { name: name, args: args, site: site }, ty)
+}
+
+fn is_nonzero(b: mut Builder, value: Int) -> Int {
+    let zero = b.add_inst(OInt(0), TyInt)
+    b.add_inst(OCompare { op: OpNotEq, lhs: value, rhs: zero }, TyBool)
+}
+
+fn wait_helper_func(shape: WaitShape, sides: WaitSides) -> Func {
+    let pack_params = if has_pack(shape) { [pack_type(shape)] } else { [] }
+    let mut b = new_builder(if shape.timed { WAIT_WITHIN } else { WAIT_UNTIL }, [TyInt, TyInt] + pack_params, shape.result_ty)
+    let record = b.func.blocks[0].params[0]
+    let millis = b.func.blocks[0].params[1]
+    let pack = b.func.blocks[0].params.drop(2)
+    let site = shape.site
+    let waiter = b.add_builtin(SHARED_WAITER, [], TyInt)
+    let locked = add_sited(mut b, SHARED_LOCK, [record], TyUnit, site)
+    let begin_id = b.add_inst(OInt(sides.begin), TyInt)
+    let got = add_sited(mut b, SHARED_ENTER, [record, begin_id, waiter] + pack, TyInt, site)
+    let tried = b.add_block([])
+    let sleep = b.add_block([])
+    let slept = b.add_block([])
+    let missed = b.add_block([])
+    b.branch_to(is_nonzero(mut b, got), tried, [], sleep)
+    b.switch_to(sleep)
+    let attempt_id = b.add_inst(OInt(sides.attempt), TyInt)
+    let timed = b.add_inst(OInt(if shape.timed { 1 } else { 0 }), TyInt)
+    let status = add_sited(mut b, SHARED_SLEEP, [record, waiter, millis, attempt_id, timed], TyInt, site)
+    b.branch_to(is_nonzero(mut b, status), slept, [], missed)
+    b.switch_to(tried)
+    let unlocked = add_sited(mut b, SHARED_UNLOCK, [record], TyUnit, site)
+    return_delivered(mut b, shape, waiter)
+    b.switch_to(slept)
+    return_delivered(mut b, shape, waiter)
+    b.switch_to(missed)
+    let give_up_id = b.add_inst(OInt(sides.give_up), TyInt)
+    let gave_up = add_sited(mut b, SHARED_ENTER, [record, give_up_id, waiter], TyUnit, site)
+    let released = add_sited(mut b, SHARED_UNLOCK, [record], TyUnit, site)
+    if shape.timed {
+        let none = b.add_inst(OMake { adt: adt_id(shape.result_ty), variant: NONE_VARIANT, fields: [] }, shape.result_ty)
+        b.finish(TReturn([none]))
+    } else {
+        b.finish(TUnreachable)
+    }
+    b.func
+}
+
+fn return_delivered(b: mut Builder, shape: WaitShape, waiter: Int) -> Unit {
+    let reply = b.add_builtin(SHARED_WAIT_TAKE, [waiter], shape.reply_ty)
+    if shape.timed {
+        let some = b.add_inst(OMake { adt: adt_id(shape.result_ty), variant: SOME_VARIANT, fields: [reply] }, shape.result_ty)
+        b.finish(TReturn([some]))
+    } else {
+        b.finish(TReturn([reply]))
+    }
+}
+
+fn begin_func(shape: WaitShape, attempt: Int) -> Func {
+    let pack_params = if has_pack(shape) { [pack_type(shape)] } else { [] }
+    let mut b = new_builder("wait.begin", [TyInt, TyInt] + pack_params, TyInt)
+    borrow_every_param(mut b)
+    let record = b.func.blocks[0].params[0]
+    let waiter = b.func.blocks[0].params[1]
+    if has_pack(shape) {
+        let kept = copied(mut b, b.func.blocks[0].params[2], pack_type(shape))
+        add_unit_builtin(mut b, SHARED_WAIT_KEEP, [waiter, kept])
+    }
+    let got = b.add_inst(OCall { func: attempt, args: [record, waiter], site: shape.site }, TyInt)
+    let applied = b.add_block([])
+    let tried = b.add_block([])
+    b.branch_to(is_nonzero(mut b, got), applied, [], tried)
+    b.switch_to(applied)
+    let passed = b.add_inst(OBuiltin { name: SHARED_PASS, args: [record], site: shape.site }, TyUnit)
+    b.finish(TReturn([got]))
+    b.switch_to(tried)
+    b.finish(TReturn([got]))
+    b.func
+}
+
+fn attempt_func(shape: WaitShape) -> Func {
+    let mut b = new_builder("wait.step", [TyInt, TyInt], TyInt)
+    let record = b.func.blocks[0].params[0]
+    let waiter = b.func.blocks[0].params[1]
+    let mut call_args: List[Int] = []
+    let pack = if has_pack(shape) { Some(b.add_builtin(SHARED_WAIT_STEP, [waiter], pack_type(shape))) } else { None }
+    match pack {
+        Some(kept) => call_args = unpacked(mut b, kept, shape.capture_types),
+        None => {}
+    }
+    let root = b.add_builtin(SHARED_ROOT, [record], shape.state_ty)
+    let made = b.add_inst(OCall { func: shape.target, args: call_args.push(root), site: shape.site }, shape.made_ty)
+    let tag = b.add_inst(OTag(made), TyInt)
+    let expected = b.add_inst(OInt(SOME_VARIANT), TyInt)
+    let is_some = b.add_inst(OCompare { op: OpEq, lhs: tag, rhs: expected }, TyBool)
+    let applied = b.add_block([])
+    let unchanged = b.add_block([])
+    b.branch_to(is_some, applied, [], unchanged)
+    b.switch_to(applied)
+    let made_change = b.add_inst(OVariantField { base: made, variant: SOME_VARIANT, index: 0 }, shape.change_ty)
+    let next = b.add_inst(OField { base: made_change, index: CHANGE_STATE }, shape.state_ty)
+    let reply = b.add_inst(OField { base: made_change, index: CHANGE_REPLY }, shape.reply_ty)
+    add_unit_builtin(mut b, SHARED_SET_ROOT, [record, next])
+    add_unit_builtin(mut b, if needs_copy(shape.reply_ty) { SHARED_DELIVER } else { SHARED_WAIT_REPLY }, [waiter, reply])
+    let one = b.add_inst(OInt(1), TyInt)
+    b.finish(TReturn([one]))
+    b.switch_to(unchanged)
+    match pack {
+        Some(kept) => add_unit_builtin(mut b, SHARED_WAIT_KEEP, [waiter, kept]),
+        None => {}
+    }
+    add_unit_builtin(mut b, SHARED_SET_ROOT, [record, root])
+    let zero = b.add_inst(OInt(0), TyInt)
+    b.finish(TReturn([zero]))
+    b.func
+}
+
+fn give_up_func(shape: WaitShape) -> Func {
+    let mut b = new_builder("wait.give_up", [TyInt, TyInt], TyUnit)
+    let waiter = b.func.blocks[0].params[1]
+    if has_pack(shape) {
+        let pack = b.add_builtin(SHARED_WAIT_STEP, [waiter], pack_type(shape))
+    }
+    let unit = b.add_inst(OUnit, TyUnit)
+    b.finish(TReturn([unit]))
+    b.func
+}

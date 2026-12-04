@@ -1,0 +1,260 @@
+module parsing
+
+import lexer (tokenize)
+import nodes (Expr, FnDecl, Item, LOWEST_BINARY_LEVEL, NameToken, Param, Pos, Program, Stmt, Token, TokenKind, UNARY_LEVEL, at)
+
+struct Parser {
+    tokens: List[Token],
+    at: Int,
+}
+
+pub fn parse(source: Str) -> Result[Program, Str] {
+    let mut p = Parser { tokens: tokenize(source)?, at: 0 }
+    let mut items: List[Item] = []
+    while p.at < p.tokens.len() {
+        if p.keyword_at() == "fn" {
+            items = items.push(Function(p.function()?))
+        } else {
+            items = items.push(Statement(p.statement()?))
+        }
+    }
+    Ok(Program { items: items })
+}
+
+fn advance(p: mut Parser) -> Result[Token, Str] {
+    match p.tokens.get(p.at) {
+        Some(token) => {
+            p.at += 1
+            Ok(token)
+        }
+        None => Err("unexpected end"),
+    }
+}
+
+fn skip(p: mut Parser) -> Unit {
+    p.at += 1
+}
+
+fn fail(token: Token) -> Str {
+    at(token.pos, "unexpected token")
+}
+
+fn symbol_at(p: Parser) -> Str {
+    match p.tokens.get(p.at) {
+        Some(Token { kind: Symbol(s), .. }) => s,
+        _ => "",
+    }
+}
+
+fn keyword_at(p: Parser) -> Str {
+    match p.tokens.get(p.at) {
+        Some(Token { kind: Keyword(word), .. }) => word,
+        _ => "",
+    }
+}
+
+fn expect_symbol(p: mut Parser, text: Str) -> Result[Unit, Str] {
+    let token = p.advance()?
+    match token.kind {
+        Symbol(s) if s == text => Ok(()),
+        _ => Err(fail(token)),
+    }
+}
+
+fn expect_name(p: mut Parser) -> Result[NameToken, Str] {
+    let token = p.advance()?
+    match token.kind {
+        Name(name) => Ok(NameToken { name: name, pos: token.pos }),
+        _ => Err(fail(token)),
+    }
+}
+
+fn function(p: mut Parser) -> Result[FnDecl, Str] {
+    p.skip()
+    let name = p.expect_name()?
+    p.expect_symbol("(")?
+    let mut params: List[Param] = []
+    if p.symbol_at() == ")" {
+        p.skip()
+    } else {
+        let mut more = true
+        while more {
+            let param = p.expect_name()?
+            params = params.push(Param { name: param.name, pos: param.pos })
+            let token = p.advance()?
+            match token.kind {
+                Symbol(")") => more = false,
+                Symbol(",") => {}
+                _ => return Err(fail(token)),
+            }
+        }
+    }
+    let body = p.block()?
+    Ok(FnDecl { name: name.name, params: params, body: body, pos: name.pos })
+}
+
+fn block(p: mut Parser) -> Result[List[Stmt], Str] {
+    p.expect_symbol("{")?
+    let mut statements: List[Stmt] = []
+    while p.symbol_at() != "}" {
+        statements = statements.push(p.statement()?)
+    }
+    p.skip()
+    Ok(statements)
+}
+
+fn statement(p: mut Parser) -> Result[Stmt, Str] {
+    let token = p.advance()?
+    match token.kind {
+        Keyword("let") => {
+            let name = p.expect_name()?
+            p.expect_symbol("=")?
+            let value = p.expr()?
+            p.expect_symbol(";")?
+            Ok(Let { name: name.name, value: value, pos: token.pos, name_pos: name.pos })
+        }
+        Keyword("print") => {
+            let value = p.expr()?
+            p.expect_symbol(";")?
+            Ok(Print { value: value, pos: token.pos })
+        }
+        Keyword("return") => {
+            let value = p.expr()?
+            p.expect_symbol(";")?
+            Ok(Return { value: value, pos: token.pos })
+        }
+        Keyword("if") => p.if_statement(token.pos),
+        Keyword("while") => {
+            let condition = p.expr()?
+            let body = p.block()?
+            Ok(While { condition: condition, body: body, pos: token.pos })
+        }
+        Name(name) => {
+            if p.symbol_at() == "=" {
+                p.skip()
+                let value = p.expr()?
+                p.expect_symbol(";")?
+                return Ok(Assign { name: name, value: value, pos: token.pos })
+            }
+            if p.symbol_at() == "(" {
+                let call = p.call(name, token.pos)?
+                p.expect_symbol(";")?
+                return Ok(CallStmt { call: call, pos: token.pos })
+            }
+            Err(fail(p.advance()?))
+        }
+        _ => Err(fail(token)),
+    }
+}
+
+fn if_statement(p: mut Parser, pos: Pos) -> Result[Stmt, Str] {
+    let condition = p.expr()?
+    let then_body = p.block()?
+    if p.keyword_at() != "else" {
+        return Ok(If { condition: condition, then_body: then_body, else_body: None, pos: pos })
+    }
+    p.skip()
+    let else_body = if p.keyword_at() == "if" {
+        let keyword = p.advance()?
+        [p.if_statement(keyword.pos)?]
+    } else {
+        p.block()?
+    }
+    Ok(If { condition: condition, then_body: then_body, else_body: Some(else_body), pos: pos })
+}
+
+pub fn precedence(op: Str) -> Int {
+    match op {
+        "||" => 1,
+        "&&" => 2,
+        "==" => 3,
+        "!=" => 3,
+        "<" => 4,
+        "<=" => 4,
+        ">" => 4,
+        ">=" => 4,
+        "+" => 5,
+        "-" => 5,
+        "*" => 6,
+        "/" => 6,
+        "%" => 6,
+        _ => 0,
+    }
+}
+
+fn expr(p: mut Parser) -> Result[Expr, Str] {
+    let condition = p.binary(LOWEST_BINARY_LEVEL)?
+    if p.symbol_at() != "?" {
+        return Ok(condition)
+    }
+    let pos = p.tokens[p.at].pos
+    p.skip()
+    let then = p.expr()?
+    p.expect_symbol(":")?
+    let otherwise = p.expr()?
+    Ok(Cond { condition: condition, then: then, otherwise: otherwise, pos: pos })
+}
+
+fn binary(p: mut Parser, level: Int) -> Result[Expr, Str] {
+    if level == UNARY_LEVEL {
+        return p.unary()
+    }
+    let mut left = p.binary(level + 1)?
+    while precedence(p.symbol_at()) == level {
+        let op = p.symbol_at()
+        let pos = p.tokens[p.at].pos
+        p.skip()
+        let right = p.binary(level + 1)?
+        left = Binary { op: op, left: left, right: right, pos: pos }
+    }
+    Ok(left)
+}
+
+fn unary(p: mut Parser) -> Result[Expr, Str] {
+    let op = p.symbol_at()
+    if op == "-" || op == "!" {
+        p.skip()
+        return Ok(Unary { op: op, operand: p.unary()? })
+    }
+    p.primary()
+}
+
+fn primary(p: mut Parser) -> Result[Expr, Str] {
+    let token = p.advance()?
+    match token.kind {
+        Number(value) => Ok(Num(value)),
+        Name(name) => {
+            if p.symbol_at() == "(" {
+                p.call(name, token.pos)
+            } else {
+                Ok(Var { name: name, pos: token.pos })
+            }
+        }
+        Symbol("(") => {
+            let inner = p.expr()?
+            p.expect_symbol(")")?
+            Ok(inner)
+        }
+        _ => Err(fail(token)),
+    }
+}
+
+fn call(p: mut Parser, name: Str, pos: Pos) -> Result[Expr, Str] {
+    p.expect_symbol("(")?
+    let mut args: List[Expr] = []
+    if p.symbol_at() == ")" {
+        p.skip()
+        return Ok(Call { name: name, args: args, pos: pos })
+    }
+    let mut more = true
+    while more {
+        args = args.push(p.expr()?)
+        let token = p.advance()?
+        match token.kind {
+            Symbol(")") => more = false,
+            Symbol(",") => {}
+            _ => return Err(fail(token)),
+        }
+    }
+    Ok(Call { name: name, args: args, pos: pos })
+}

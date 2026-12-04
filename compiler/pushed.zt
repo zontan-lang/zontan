@@ -1,0 +1,232 @@
+module pushed
+
+import ast (BinaryOp)
+import types (Ty)
+import ir (Site, Op, Edge, Term, Inst, Func, IrProgram, term_edges, with_edges)
+import unroll (natural_loop, predecessors, checked_sub)
+import dominance (dominators_of, dominates)
+import version (EdgeAt, INT_MIN, edge_arg, push_edge_arg)
+import elements (substitute_aliases, is_scalar)
+import min_chain (carry_last_min_max)
+import counted_push (reserve_counted_pushes)
+
+const READ_LAST: Int = -1
+
+struct Plan {
+    header: Int,
+    entry: EdgeAt,
+    latch: EdgeAt,
+    initial: Int,
+    count: Int,
+    first: Int,
+    pushed: Int,
+    reads: List[Int],
+    element: Ty,
+}
+
+struct Loop {
+    func: Func,
+    defs: Map[Int, Op],
+    header: Int,
+    entry: EdgeAt,
+    latch: EdgeAt,
+    blocks: List[Int],
+}
+
+pub fn forward_pushed_elements(program: mut IrProgram) -> Unit {
+    let adts = program.adts
+    program.funcs = program.funcs.map(fn(func) { reserve_counted_pushes(carry_last_min_max(forward_all(func)), adts) })
+}
+
+fn forward_all(start: Func) -> Func {
+    let mut func = start
+    let mut planning = true
+    while planning {
+        match next_plan(func) {
+            Some(plan) => func = forward(func, plan),
+            None => planning = false,
+        }
+    }
+    func
+}
+
+fn int_value(lp: Loop, value: Int) -> Option[Int] {
+    match lp.defs.get(value) {
+        Some(OInt(n)) => Some(n),
+        _ => None,
+    }
+}
+
+fn negated(value: Option[Int]) -> Option[Int] {
+    match value {
+        Some(n) if n != INT_MIN => Some(-n),
+        _ => None,
+    }
+}
+
+fn offset_from(lp: Loop, value: Int, counter: Int) -> Option[Int] {
+    if value == counter {
+        return Some(0)
+    }
+    match lp.defs.get(value) {
+        Some(OArith { op: OpAdd, lhs, rhs, .. }) if lhs == counter => int_value(lp, rhs),
+        Some(OArith { op: OpAdd, lhs, rhs, .. }) if rhs == counter => int_value(lp, lhs),
+        Some(OArith { op: OpSub, lhs, rhs, .. }) if lhs == counter => negated(int_value(lp, rhs)),
+        _ => None,
+    }
+}
+
+fn pushed_onto(lp: Loop, position: Int, list: Int) -> Option[Int] {
+    match lp.defs.get(edge_arg(lp.func, lp.latch, position)) {
+        Some(OBuiltin { name, args, .. }) if name == "push" && args[0] == list => Some(args[1]),
+        _ => None,
+    }
+}
+
+fn plan_for(lp: Loop, position: Int, list: Int) -> Option[Plan] {
+    let element = match lp.func.value_types[list] {
+        TyList(inner) => inner,
+        _ => return None,
+    }
+    if !is_scalar(element) {
+        return None
+    }
+    let pushed = pushed_onto(lp, position, list)?
+    let initial = edge_arg(lp.func, lp.entry, position)
+    let count = match lp.defs.get(initial) {
+        Some(OList(found)) => found.len(),
+        Some(OConstList { words, .. }) => words.len(),
+        _ => return None,
+    }
+    if count == 0 {
+        return None
+    }
+    let first = match lp.defs.get(initial) {
+        Some(OList(found)) => found[count - 1],
+        _ => READ_LAST,
+    }
+    let params = lp.func.blocks[lp.header].params
+    for at in range(0, params.len()) {
+        let counter = params[at]
+        if lp.func.value_types[counter] != TyInt || offset_from(lp, edge_arg(lp.func, lp.latch, at), counter) != Some(1) {
+            continue
+        }
+        let start = match int_value(lp, edge_arg(lp.func, lp.entry, at)) {
+            Some(n) => n,
+            None => continue,
+        }
+        let last_offset = match checked_sub(count - 1, start) {
+            Some(n) => n,
+            None => continue,
+        }
+        let reads = reads_at(lp, list, counter, last_offset)
+        if reads.len() > 0 {
+            return Some(Plan { header: lp.header, entry: lp.entry, latch: lp.latch, initial: initial, count: count, first: first, pushed: pushed, reads: reads, element: element })
+        }
+    }
+    None
+}
+
+fn reads_at(lp: Loop, list: Int, counter: Int, offset: Int) -> List[Int] {
+    let mut reads: List[Int] = []
+    for block in lp.blocks {
+        for inst in lp.func.blocks[block].insts {
+            match inst.op {
+                OIndex { base, index, .. } if base == list && offset_from(lp, index, counter) == Some(offset) => reads = reads.push(inst.results[0]),
+                _ => {}
+            }
+        }
+    }
+    reads
+}
+
+fn definitions(func: Func) -> Map[Int, Op] {
+    let mut defs: Map[Int, Op] = empty_map()
+    for block in func.blocks {
+        for inst in block.insts {
+            if inst.results.len() == 1 {
+                defs = defs.insert(inst.results[0], inst.op)
+            }
+        }
+    }
+    defs
+}
+
+fn next_plan(func: Func) -> Option[Plan] {
+    let preds = predecessors(func)
+    let doms = dominators_of(func, preds)
+    let defs = definitions(func)
+    for header in range(0, func.blocks.len()) {
+        let mut back: List[EdgeAt] = []
+        let mut entry: List[EdgeAt] = []
+        for source in range(0, func.blocks.len()) {
+            let edges = term_edges(func.blocks[source].term)
+            for at in range(0, edges.len()) {
+                if edges[at].target == header {
+                    if dominates(doms, header, source) {
+                        back = back.push(EdgeAt { block: source, at: at })
+                    } else {
+                        entry = entry.push(EdgeAt { block: source, at: at })
+                    }
+                }
+            }
+        }
+        if back.len() != 1 || entry.len() != 1 {
+            continue
+        }
+        let lp = Loop { func: func, defs: defs, header: header, entry: entry[0], latch: back[0], blocks: natural_loop(preds, header, back[0].block) }
+        let params = func.blocks[header].params
+        for at in range(0, params.len()) {
+            match plan_for(lp, at, params[at]) {
+                Some(plan) => return Some(plan),
+                None => {}
+            }
+        }
+    }
+    None
+}
+
+fn read_site(func: Func, read: Int) -> Option[Site] {
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OIndex { site, .. } if inst.results.contains(read) => return Some(site),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn read_last(func: mut Func, plan: Plan) -> Int {
+    let site = match read_site(func, plan.reads[0]) {
+        Some(found) => found,
+        None => unreachable("a forwarded read is an index"),
+    }
+    func.value_types = func.value_types.push(TyInt)
+    let index = func.value_types.len() - 1
+    func.value_types = func.value_types.push(plan.element)
+    let item = func.value_types.len() - 1
+    let reads = [Inst { results: [index], op: OInt(plan.count - 1) }, Inst { results: [item], op: OIndex { base: plan.initial, index: index, site: site } }]
+    func.blocks[plan.entry.block].insts = func.blocks[plan.entry.block].insts + reads
+    item
+}
+
+fn forward(start: Func, plan: Plan) -> Func {
+    let mut func = start
+    let first = if plan.first == READ_LAST { read_last(mut func, plan) } else { plan.first }
+    func.value_types = func.value_types.push(plan.element)
+    let last = func.value_types.len() - 1
+    func.blocks[plan.header].params = func.blocks[plan.header].params.push(last)
+    func.blocks[plan.entry.block].term = push_edge_arg(func.blocks[plan.entry.block].term, plan.entry.at, first)
+    func.blocks[plan.latch.block].term = push_edge_arg(func.blocks[plan.latch.block].term, plan.latch.at, plan.pushed)
+    let reads = plan.reads
+    for b in range(0, func.blocks.len()) {
+        func.blocks[b].insts = func.blocks[b].insts.filter(fn(inst) { !(inst.results.len() == 1 && reads.contains(inst.results[0])) })
+    }
+    let mut alias: Map[Int, Int] = empty_map()
+    for read in reads {
+        alias = alias.insert(read, last)
+    }
+    substitute_aliases(func, alias)
+}

@@ -1,0 +1,986 @@
+module wasm_load
+
+import std.fs (text_of_bytes)
+import wasm_encode (I32, I64, F64, UNREACHABLE, ELSE, END, RETURN, DROP, SELECT, I32_EQZ, I32_EQ, I32_LE_S, I32_GE_U, I32_ADD, I32_AND, I32_OR, I32_SHL, I64_EQZ, I64_EQ, I64_NE, I64_LT_S, I64_LT_U, I64_GT_S, I64_GT_U, I64_LE_S, I64_LE_U, I64_GE_S, I64_GE_U, F64_EQ, F64_NE, F64_LT, F64_GT, F64_LE, F64_GE, I64_CLZ, I64_CTZ, I64_POPCNT, I64_ADD, I64_SUB, I64_MUL, I64_DIV_S, I64_REM_S, I64_AND, I64_OR, I64_XOR, I64_SHL, I64_SHR_S, I64_SHR_U, I64_ROTL, F64_ABS, F64_NEG, F64_CEIL, F64_FLOOR, F64_TRUNC, F64_SQRT, F64_ADD, F64_SUB, F64_MUL, F64_DIV, F64_COPYSIGN, I32_WRAP_I64, I64_EXTEND_I32_S, I64_EXTEND_I32_U, I64_TRUNC_F64_S, F64_CONVERT_I64_S, I64_REINTERPRET_F64, F64_REINTERPRET_I64, FuncType, WasmModule, type_of, sleb, func_type, new_module, import_func, reserve, define, export_func, export_memory, new_body, new_local, emit, next_call_at, finish, local_get, local_set, local_tee, global_get, global_set, call, call_indirect, i32_const, i64_const, f64_const, load, store, load8, store8, load_as, store_as, memory_grow, memory_copy, memory_fill, begin_block, begin_loop, begin_if, begin_if_result, br, br_if, uleb, text_bytes, custom_section, Global, Segment, FuncName)
+
+pub const OP_BLOCK: Int = 2
+pub const OP_LOOP: Int = 3
+pub const OP_IF: Int = 4
+pub const OP_BR: Int = 12
+pub const OP_BR_IF: Int = 13
+pub const OP_CALL: Int = 16
+pub const OP_CALL_INDIRECT: Int = 17
+pub const OP_LOCAL_GET: Int = 32
+pub const OP_LOCAL_SET: Int = 33
+pub const OP_LOCAL_TEE: Int = 34
+pub const OP_GLOBAL_GET: Int = 35
+pub const OP_GLOBAL_SET: Int = 36
+pub const OP_I64_LOAD: Int = 41
+pub const OP_F64_LOAD: Int = 43
+pub const OP_I64_LOAD8_U: Int = 49
+pub const OP_I64_STORE: Int = 55
+pub const OP_F64_STORE: Int = 57
+pub const OP_I64_STORE8: Int = 60
+pub const OP_MEMORY_GROW: Int = 64
+pub const OP_I32_CONST: Int = 65
+pub const OP_I64_CONST: Int = 66
+pub const OP_F64_CONST: Int = 68
+pub const OP_MEMORY_COPY: Int = 64_522
+pub const OP_MEMORY_FILL: Int = 64_523
+pub const VOID: Int = 64
+pub const UNKNOWN: Int = 0
+
+const PREFIX_FC: Int = 252
+const LOW_32: Int = 4_294_967_295
+const MAX_LOCALS: Int = 1_000_000
+const FRAME_FUNC: Int = 0
+const FRAME_BLOCK: Int = 1
+const FRAME_LOOP: Int = 2
+const FRAME_IF: Int = 3
+const FRAME_ELSE: Int = 4
+
+pub struct Instr {
+    op: Int,
+    a: Int,
+    at: Int,
+}
+
+pub struct WasmFunc {
+    name: Str,
+    ty: Int,
+    params: Int,
+    locals: List[Int],
+    body: List[Instr],
+    max_height: Int,
+}
+
+pub struct WasmImport {
+    field: Str,
+    ty: Int,
+}
+
+pub struct WasmExport {
+    name: Str,
+    kind: Int,
+    index: Int,
+}
+
+pub struct WasmData {
+    offset: Int,
+    bytes: List[Int],
+}
+
+pub struct SiteEntry {
+    at: Int,
+    site: Int,
+}
+
+pub struct Loaded {
+    types: List[FuncType],
+    imports: List[WasmImport],
+    funcs: List[WasmFunc],
+    table: List[Int],
+    globals: List[Global],
+    exports: List[WasmExport],
+    memory_pages: Int,
+    data: List[WasmData],
+    call_sites: List[SiteEntry],
+    manifest: List[Int],
+}
+
+struct Reader {
+    bytes: List[Int],
+    at: Int,
+    end: Int,
+    func: Str,
+}
+
+struct Frame {
+    kind: Int,
+    results: List[Int],
+    height: Int,
+    dead: Bool,
+}
+
+struct Checker {
+    stack: List[Int],
+    frames: List[Frame],
+    max_height: Int,
+}
+
+struct Effect {
+    pops: List[Int],
+    pushes: List[Int],
+}
+
+fn failure(r: Reader, what: Str) -> Str {
+    let place = if r.func == "" { "" } else { " in ${r.func}" }
+    "wasm: ${what}${place} at offset ${r.at}"
+}
+
+fn read_byte(r: mut Reader) -> Result[Int, Str] {
+    if r.at >= r.end {
+        return Err(failure(r, "unexpected end"))
+    }
+    let value = r.bytes[r.at]
+    r.at += 1
+    Ok(value)
+}
+
+fn read_uleb(r: mut Reader) -> Result[Int, Str] {
+    let mut value = 0
+    let mut shift = 0
+    while true {
+        let byte = read_byte(mut r)?
+        if shift > 28 {
+            return Err(failure(r, "LEB128 value over 32 bits"))
+        }
+        value = bor(value, shl(band(byte, 127), shift))
+        if byte < 128 {
+            return Ok(value)
+        }
+        shift += 7
+    }
+}
+
+fn read_sleb(r: mut Reader) -> Result[Int, Str] {
+    let mut value = 0
+    let mut shift = 0
+    while true {
+        let byte = read_byte(mut r)?
+        if shift > 63 {
+            return Err(failure(r, "LEB128 value over 64 bits"))
+        }
+        value = bor(value, shl(band(byte, 127), shift))
+        shift += 7
+        if byte < 128 {
+            if shift < 64 && band(byte, 64) != 0 {
+                value = bor(value, shl(-1, shift))
+            }
+            return Ok(value)
+        }
+    }
+}
+
+fn read_u32(r: mut Reader) -> Result[Int, Str] {
+    let mut value = 0
+    for index in range(0, 4) {
+        value = bor(value, shl(read_byte(mut r)?, 8 * index))
+    }
+    Ok(value)
+}
+
+fn read_bytes(r: mut Reader, count: Int) -> Result[List[Int], Str] {
+    if count > r.end - r.at {
+        return Err(failure(r, "unexpected end"))
+    }
+    let mut out: List[Int] = []
+    for at in range(r.at, r.at + count) {
+        out = out.push(r.bytes[at])
+    }
+    r.at += count
+    Ok(out)
+}
+
+fn read_name(r: mut Reader) -> Result[Str, Str] {
+    let count = read_uleb(mut r)?
+    let bytes = read_bytes(mut r, count)?
+    text_of_bytes(bytes).ok_or(failure(r, "name is not UTF-8"))
+}
+
+fn expect_byte(r: mut Reader, wanted: Int, what: Str) -> Result[Unit, Str] {
+    let found = read_byte(mut r)?
+    if found != wanted {
+        r.at -= 1
+        return Err(failure(r, "${what}: expected ${hex_byte(wanted)}, found ${hex_byte(found)}"))
+    }
+    Ok(())
+}
+
+fn hex_byte(value: Int) -> Str {
+    let digits = "0123456789abcdef"
+    "0x${digits.byte_slice(shr(value, 4), shr(value, 4) + 1)}${digits.byte_slice(band(value, 15), band(value, 15) + 1)}"
+}
+
+fn read_value_type(r: mut Reader) -> Result[Int, Str] {
+    let ty = read_byte(mut r)?
+    if ty != I32 && ty != I64 && ty != F64 {
+        r.at -= 1
+        return Err(failure(r, "unsupported value type ${hex_byte(ty)}"))
+    }
+    Ok(ty)
+}
+
+pub fn type_name(ty: Int) -> Str {
+    if ty == I32 {
+        "i32"
+    } else if ty == I64 {
+        "i64"
+    } else if ty == F64 {
+        "f64"
+    } else {
+        "unknown"
+    }
+}
+
+fn empty_loaded() -> Loaded {
+    Loaded { types: [], imports: [], funcs: [], table: [], globals: [], exports: [], memory_pages: 0, data: [], call_sites: [], manifest: [] }
+}
+
+pub fn load_module(bytes: List[Int]) -> Result[Loaded, Str] {
+    let mut r = Reader { bytes: bytes, at: 0, end: bytes.len(), func: "" }
+    for wanted in [0, 97, 115, 109, 1, 0, 0, 0] {
+        expect_byte(mut r, wanted, "module header")?
+    }
+    let names = function_names(r)?
+    let mut m = empty_loaded()
+    let mut func_types: List[Int] = []
+    let mut last_id = 0
+    let mut saw_code = false
+    while r.at < r.end {
+        let id = read_byte(mut r)?
+        let size = read_uleb(mut r)?
+        if size > r.end - r.at {
+            return Err(failure(r, "section ${id} runs past the end"))
+        }
+        let end = r.at + size
+        if id != 0 {
+            if id <= last_id {
+                return Err(failure(r, "section ${id} out of order"))
+            }
+            last_id = id
+        }
+        let mut s = Reader { bytes: r.bytes, at: r.at, end: end, func: "" }
+        if id == 0 {
+            custom_section_into(mut s, mut m)?
+        } else if id == 1 {
+            m.types = type_section(mut s)?
+        } else if id == 2 {
+            m.imports = import_section(mut s, m.types.len())?
+        } else if id == 3 {
+            func_types = function_section(mut s, m.types.len())?
+        } else if id == 4 {
+            table_section(mut s)?
+        } else if id == 5 {
+            m.memory_pages = memory_section(mut s)?
+        } else if id == 6 {
+            m.globals = global_section(mut s)?
+        } else if id == 7 {
+            m.exports = export_section(mut s, m.imports.len() + func_types.len())?
+        } else if id == 9 {
+            m.table = element_section(mut s, m.imports.len() + func_types.len())?
+        } else if id == 10 {
+            m.funcs = code_section(mut s, m, func_types, names)?
+            saw_code = true
+        } else if id == 11 {
+            m.data = data_section(mut s)?
+        } else {
+            r.at -= 1
+            return Err(failure(r, "unsupported section ${id}"))
+        }
+        if s.at != end {
+            return Err(failure(s, "section ${id} has trailing bytes"))
+        }
+        r.at = end
+    }
+    if !saw_code && func_types.len() > 0 {
+        return Err(failure(r, "function section without a code section"))
+    }
+    Ok(m)
+}
+
+fn function_names(start: Reader) -> Result[Map[Int, Str], Str] {
+    let mut r = start
+    let mut names: Map[Int, Str] = empty_map()
+    while r.at < r.end {
+        let id = read_byte(mut r)?
+        let size = read_uleb(mut r)?
+        if size > r.end - r.at {
+            return Err(failure(r, "section ${id} runs past the end"))
+        }
+        let end = r.at + size
+        if id == 0 {
+            let mut s = Reader { bytes: r.bytes, at: r.at, end: end, func: "" }
+            if read_name(mut s)? == "name" {
+                while s.at < end {
+                    let sub = read_byte(mut s)?
+                    let sub_size = read_uleb(mut s)?
+                    let sub_end = s.at + sub_size
+                    if sub == 1 {
+                        let count = read_uleb(mut s)?
+                        for _ in range(0, count) {
+                            let index = read_uleb(mut s)?
+                            names[index] = read_name(mut s)?
+                        }
+                    }
+                    s.at = sub_end
+                }
+            }
+        }
+        r.at = end
+    }
+    Ok(names)
+}
+
+fn custom_section_into(s: mut Reader, m: mut Loaded) -> Result[Unit, Str] {
+    let title = read_name(mut s)?
+    if title == "zontan.call_sites" {
+        while s.at < s.end {
+            let at = read_u32(mut s)?
+            let site = read_u32(mut s)?
+            m.call_sites = m.call_sites.push(SiteEntry { at: at, site: site })
+        }
+    } else if title == "zontan.manifest" {
+        m.manifest = read_bytes(mut s, s.end - s.at)?
+    }
+    s.at = s.end
+    Ok(())
+}
+
+fn type_section(s: mut Reader) -> Result[List[FuncType], Str] {
+    let count = read_uleb(mut s)?
+    let mut types: List[FuncType] = []
+    for _ in range(0, count) {
+        expect_byte(mut s, 96, "function type")?
+        let params = value_types(mut s)?
+        let results = value_types(mut s)?
+        types = types.push(func_type(params, results))
+    }
+    Ok(types)
+}
+
+fn value_types(s: mut Reader) -> Result[List[Int], Str] {
+    let count = read_uleb(mut s)?
+    let mut out: List[Int] = []
+    for _ in range(0, count) {
+        out = out.push(read_value_type(mut s)?)
+    }
+    Ok(out)
+}
+
+fn type_index(s: mut Reader, types: Int) -> Result[Int, Str] {
+    let index = read_uleb(mut s)?
+    if index >= types {
+        return Err(failure(s, "type index ${index} out of range"))
+    }
+    Ok(index)
+}
+
+fn import_section(s: mut Reader, types: Int) -> Result[List[WasmImport], Str] {
+    let count = read_uleb(mut s)?
+    let mut out: List[WasmImport] = []
+    for _ in range(0, count) {
+        let from = read_name(mut s)?
+        let field = read_name(mut s)?
+        if from != "env" {
+            return Err(failure(s, "import from module `${from}`"))
+        }
+        expect_byte(mut s, 0, "import kind")?
+        out = out.push(WasmImport { field: field, ty: type_index(mut s, types)? })
+    }
+    Ok(out)
+}
+
+fn function_section(s: mut Reader, types: Int) -> Result[List[Int], Str] {
+    let count = read_uleb(mut s)?
+    let mut out: List[Int] = []
+    for _ in range(0, count) {
+        out = out.push(type_index(mut s, types)?)
+    }
+    Ok(out)
+}
+
+fn table_section(s: mut Reader) -> Result[Unit, Str] {
+    expect_byte(mut s, 1, "table count")?
+    expect_byte(mut s, 112, "table element type")?
+    expect_byte(mut s, 0, "table limits")?
+    let _ = read_uleb(mut s)?
+    Ok(())
+}
+
+fn memory_section(s: mut Reader) -> Result[Int, Str] {
+    expect_byte(mut s, 1, "memory count")?
+    expect_byte(mut s, 0, "memory limits")?
+    read_uleb(mut s)
+}
+
+fn global_section(s: mut Reader) -> Result[List[Global], Str] {
+    let count = read_uleb(mut s)?
+    let mut out: List[Global] = []
+    for _ in range(0, count) {
+        let ty = read_value_type(mut s)?
+        let mutable = read_byte(mut s)?
+        if mutable > 1 {
+            return Err(failure(s, "global mutability ${mutable}"))
+        }
+        let init = if ty == I32 {
+            expect_byte(mut s, OP_I32_CONST, "global initialiser")?
+            band(read_sleb(mut s)?, LOW_32)
+        } else if ty == I64 {
+            expect_byte(mut s, OP_I64_CONST, "global initialiser")?
+            read_sleb(mut s)?
+        } else {
+            return Err(failure(s, "f64 global"))
+        }
+        expect_byte(mut s, END, "global initialiser end")?
+        out = out.push(Global { ty: ty, init: init })
+    }
+    Ok(out)
+}
+
+fn export_section(s: mut Reader, funcs: Int) -> Result[List[WasmExport], Str] {
+    let count = read_uleb(mut s)?
+    let mut out: List[WasmExport] = []
+    for _ in range(0, count) {
+        let name = read_name(mut s)?
+        let kind = read_byte(mut s)?
+        let index = read_uleb(mut s)?
+        if kind == 0 && index >= funcs {
+            return Err(failure(s, "export `${name}` names function ${index}"))
+        }
+        if kind != 0 && (kind != 2 || index != 0) {
+            return Err(failure(s, "export `${name}` of kind ${kind}"))
+        }
+        out = out.push(WasmExport { name: name, kind: kind, index: index })
+    }
+    Ok(out)
+}
+
+fn constant_offset(s: mut Reader) -> Result[Int, Str] {
+    expect_byte(mut s, OP_I32_CONST, "segment offset")?
+    let offset = band(read_sleb(mut s)?, LOW_32)
+    expect_byte(mut s, END, "segment offset end")?
+    Ok(offset)
+}
+
+fn element_section(s: mut Reader, funcs: Int) -> Result[List[Int], Str] {
+    expect_byte(mut s, 1, "element segment count")?
+    expect_byte(mut s, 0, "element segment kind")?
+    if constant_offset(mut s)? != 0 {
+        return Err(failure(s, "element segment offset is not 0"))
+    }
+    let count = read_uleb(mut s)?
+    let mut out: List[Int] = []
+    for _ in range(0, count) {
+        let func = read_uleb(mut s)?
+        if func >= funcs {
+            return Err(failure(s, "table entry names function ${func}"))
+        }
+        out = out.push(func)
+    }
+    Ok(out)
+}
+
+fn data_section(s: mut Reader) -> Result[List[WasmData], Str] {
+    let count = read_uleb(mut s)?
+    let mut out: List[WasmData] = []
+    for _ in range(0, count) {
+        expect_byte(mut s, 0, "data segment kind")?
+        let offset = constant_offset(mut s)?
+        let size = read_uleb(mut s)?
+        out = out.push(WasmData { offset: offset, bytes: read_bytes(mut s, size)? })
+    }
+    Ok(out)
+}
+
+fn code_section(s: mut Reader, m: Loaded, func_types: List[Int], names: Map[Int, Str]) -> Result[List[WasmFunc], Str] {
+    let count = read_uleb(mut s)?
+    if count != func_types.len() {
+        return Err(failure(s, "${count} bodies for ${func_types.len()} functions"))
+    }
+    let mut out: List[WasmFunc] = []
+    for index in range(0, count) {
+        let module_index = m.imports.len() + index
+        let name = names.get(module_index).unwrap_or("function ${module_index}")
+        let size = read_uleb(mut s)?
+        if size > s.end - s.at {
+            return Err(failure(s, "body of ${name} runs past the end"))
+        }
+        let mut body = Reader { bytes: s.bytes, at: s.at, end: s.at + size, func: name }
+        out = out.push(function_body(mut body, m, func_types, func_types[index])?)
+        s.at = body.end
+    }
+    Ok(out)
+}
+
+fn function_body(r: mut Reader, m: Loaded, func_types: List[Int], ty: Int) -> Result[WasmFunc, Str] {
+    let signature = m.types[ty]
+    let mut locals = signature.params
+    let groups = read_uleb(mut r)?
+    for _ in range(0, groups) {
+        let count = read_uleb(mut r)?
+        let local_ty = read_value_type(mut r)?
+        if locals.len() + count > MAX_LOCALS {
+            return Err(failure(r, "more than ${MAX_LOCALS} locals"))
+        }
+        for _ in range(0, count) {
+            locals = locals.push(local_ty)
+        }
+    }
+    let mut f = WasmFunc { name: r.func, ty: ty, params: signature.params.len(), locals: locals, body: [], max_height: 0 }
+    let mut c = Checker { stack: [], frames: [Frame { kind: FRAME_FUNC, results: signature.results, height: 0, dead: false }], max_height: 0 }
+    while c.frames.len() > 0 {
+        let instr = read_instr(mut r)?
+        check_instr(mut c, r, m, func_types, f, instr)?
+        f.body = f.body.push(instr)
+    }
+    if r.at != r.end {
+        return Err(failure(r, "bytes after the end of the body"))
+    }
+    f.max_height = c.max_height
+    Ok(f)
+}
+
+pub fn body_instrs(code: List[Int]) -> Result[List[Instr], Str] {
+    let mut r = Reader { bytes: code, at: 0, end: code.len(), func: "" }
+    let mut instrs: List[Instr] = []
+    while r.at < r.end {
+        instrs = instrs.push(read_instr(mut r)?)
+    }
+    Ok(instrs)
+}
+
+fn read_instr(r: mut Reader) -> Result[Instr, Str] {
+    let at = r.at
+    let op = read_byte(mut r)?
+    if op == OP_BLOCK || op == OP_LOOP || op == OP_IF {
+        let block_ty = read_byte(mut r)?
+        if block_ty != VOID && block_ty != I32 && block_ty != I64 && block_ty != F64 {
+            r.at -= 1
+            return Err(failure(r, "unsupported block type ${hex_byte(block_ty)}"))
+        }
+        return Ok(Instr { op: op, a: block_ty, at: at })
+    }
+    if op == OP_BR || op == OP_BR_IF || op == OP_CALL || (op >= OP_LOCAL_GET && op <= OP_GLOBAL_SET) {
+        return Ok(Instr { op: op, a: read_uleb(mut r)?, at: at })
+    }
+    if op == OP_CALL_INDIRECT {
+        let ty = read_uleb(mut r)?
+        expect_byte(mut r, 0, "call_indirect table")?
+        return Ok(Instr { op: op, a: ty, at: at })
+    }
+    if op == OP_I64_LOAD || op == OP_F64_LOAD || op == OP_I64_LOAD8_U || op == OP_I64_STORE || op == OP_F64_STORE || op == OP_I64_STORE8 {
+        let _ = read_uleb(mut r)?
+        return Ok(Instr { op: op, a: read_uleb(mut r)?, at: at })
+    }
+    if op == OP_MEMORY_GROW {
+        expect_byte(mut r, 0, "memory index")?
+        return Ok(Instr { op: op, a: 0, at: at })
+    }
+    if op == OP_I32_CONST {
+        return Ok(Instr { op: op, a: band(read_sleb(mut r)?, LOW_32), at: at })
+    }
+    if op == OP_I64_CONST {
+        return Ok(Instr { op: op, a: read_sleb(mut r)?, at: at })
+    }
+    if op == OP_F64_CONST {
+        let mut bits = 0
+        for index in range(0, 8) {
+            bits = bor(bits, shl(read_byte(mut r)?, 8 * index))
+        }
+        return Ok(Instr { op: op, a: bits, at: at })
+    }
+    if op == PREFIX_FC {
+        let sub = read_uleb(mut r)?
+        if sub == 10 {
+            expect_byte(mut r, 0, "memory index")?
+            expect_byte(mut r, 0, "memory index")?
+            return Ok(Instr { op: OP_MEMORY_COPY, a: 0, at: at })
+        }
+        if sub == 11 {
+            expect_byte(mut r, 0, "memory index")?
+            return Ok(Instr { op: OP_MEMORY_FILL, a: 0, at: at })
+        }
+        r.at = at
+        return Err(failure(r, "unknown opcode 0xfc ${sub}"))
+    }
+    if op == UNREACHABLE || op == ELSE || op == END || op == RETURN || op == DROP || op == SELECT || simple_effect(op).is_some() {
+        return Ok(Instr { op: op, a: 0, at: at })
+    }
+    r.at = at
+    Err(failure(r, "unknown opcode ${hex_byte(op)}"))
+}
+
+fn effect(pops: List[Int], pushes: List[Int]) -> Option[Effect] {
+    Some(Effect { pops: pops, pushes: pushes })
+}
+
+pub fn i32_binary_ops() -> List[Int] {
+    [I32_EQ, I32_LE_S, I32_GE_U, I32_ADD, I32_AND, I32_OR, I32_SHL]
+}
+
+pub fn i64_compare_ops() -> List[Int] {
+    [I64_EQ, I64_NE, I64_LT_S, I64_LT_U, I64_GT_S, I64_GT_U, I64_LE_S, I64_LE_U, I64_GE_S, I64_GE_U]
+}
+
+pub fn f64_compare_ops() -> List[Int] {
+    [F64_EQ, F64_NE, F64_LT, F64_GT, F64_LE, F64_GE]
+}
+
+pub fn i64_binary_ops() -> List[Int] {
+    [I64_ADD, I64_SUB, I64_MUL, I64_DIV_S, I64_REM_S, I64_AND, I64_OR, I64_XOR, I64_SHL, I64_SHR_S, I64_SHR_U, I64_ROTL]
+}
+
+pub fn f64_unary_ops() -> List[Int] {
+    [F64_ABS, F64_NEG, F64_CEIL, F64_FLOOR, F64_TRUNC, F64_SQRT]
+}
+
+pub fn f64_binary_ops() -> List[Int] {
+    [F64_ADD, F64_SUB, F64_MUL, F64_DIV, F64_COPYSIGN]
+}
+
+fn simple_effect(op: Int) -> Option[Effect] {
+    if i32_binary_ops().contains(op) {
+        effect([I32, I32], [I32])
+    } else if op == I32_EQZ {
+        effect([I32], [I32])
+    } else if op == I64_EQZ || op == I32_WRAP_I64 {
+        effect([I64], [I32])
+    } else if i64_compare_ops().contains(op) {
+        effect([I64, I64], [I32])
+    } else if f64_compare_ops().contains(op) {
+        effect([F64, F64], [I32])
+    } else if op == I64_CLZ || op == I64_CTZ || op == I64_POPCNT {
+        effect([I64], [I64])
+    } else if i64_binary_ops().contains(op) {
+        effect([I64, I64], [I64])
+    } else if f64_unary_ops().contains(op) {
+        effect([F64], [F64])
+    } else if f64_binary_ops().contains(op) {
+        effect([F64, F64], [F64])
+    } else if op == I64_EXTEND_I32_S || op == I64_EXTEND_I32_U {
+        effect([I32], [I64])
+    } else if op == I64_TRUNC_F64_S || op == I64_REINTERPRET_F64 {
+        effect([F64], [I64])
+    } else if op == F64_CONVERT_I64_S || op == F64_REINTERPRET_I64 {
+        effect([I64], [F64])
+    } else if op == OP_I64_LOAD || op == OP_I64_LOAD8_U {
+        effect([I32], [I64])
+    } else if op == OP_F64_LOAD {
+        effect([I32], [F64])
+    } else if op == OP_I64_STORE || op == OP_I64_STORE8 {
+        effect([I32, I64], [])
+    } else if op == OP_F64_STORE {
+        effect([I32, F64], [])
+    } else if op == OP_MEMORY_GROW {
+        effect([I32], [I32])
+    } else if op == OP_MEMORY_COPY || op == OP_MEMORY_FILL {
+        effect([I32, I32, I32], [])
+    } else if op == OP_I32_CONST {
+        effect([], [I32])
+    } else if op == OP_I64_CONST {
+        effect([], [I64])
+    } else if op == OP_F64_CONST {
+        effect([], [F64])
+    } else {
+        None
+    }
+}
+
+fn push_type(c: mut Checker, ty: Int) -> Unit {
+    c.stack = c.stack.push(ty)
+    if c.stack.len() > c.max_height {
+        c.max_height = c.stack.len()
+    }
+}
+
+fn pop_type(c: mut Checker, r: Reader, at: Int, expected: Int) -> Result[Int, Str] {
+    let frame = c.frames[c.frames.len() - 1]
+    if c.stack.len() == frame.height {
+        if frame.dead {
+            return Ok(expected)
+        }
+        return Err(failure(Reader { bytes: [], at: at, end: 0, func: r.func }, "stack underflow"))
+    }
+    let found = c.stack[c.stack.len() - 1]
+    c.stack = c.stack.take(c.stack.len() - 1)
+    if expected != UNKNOWN && found != UNKNOWN && found != expected {
+        return Err(failure(Reader { bytes: [], at: at, end: 0, func: r.func }, "type mismatch: expected ${type_name(expected)}, found ${type_name(found)}"))
+    }
+    Ok(if found == UNKNOWN { expected } else { found })
+}
+
+fn pop_types(c: mut Checker, r: Reader, at: Int, types: List[Int]) -> Result[Unit, Str] {
+    let mut index = types.len()
+    while index > 0 {
+        index -= 1
+        let _ = pop_type(mut c, r, at, types[index])?
+    }
+    Ok(())
+}
+
+fn push_types(c: mut Checker, types: List[Int]) -> Unit {
+    for ty in types {
+        push_type(mut c, ty)
+    }
+}
+
+fn block_results(block_ty: Int) -> List[Int] {
+    if block_ty == VOID { [] } else { [block_ty] }
+}
+
+fn label_types(frame: Frame) -> List[Int] {
+    if frame.kind == FRAME_LOOP { [] } else { frame.results }
+}
+
+fn mark_dead(c: mut Checker) -> Unit {
+    let last = c.frames.len() - 1
+    c.stack = c.stack.take(c.frames[last].height)
+    c.frames[last].dead = true
+}
+
+fn branch_frame(c: Checker, r: Reader, at: Int, depth: Int) -> Result[Frame, Str] {
+    if depth >= c.frames.len() {
+        return Err(failure(Reader { bytes: [], at: at, end: 0, func: r.func }, "branch depth ${depth} out of range"))
+    }
+    Ok(c.frames[c.frames.len() - 1 - depth])
+}
+
+fn local_type(f: WasmFunc, r: Reader, at: Int, index: Int) -> Result[Int, Str] {
+    if index >= f.locals.len() {
+        return Err(failure(Reader { bytes: [], at: at, end: 0, func: r.func }, "local ${index} out of range"))
+    }
+    Ok(f.locals[index])
+}
+
+fn check_end(c: mut Checker, r: Reader, at: Int) -> Result[Unit, Str] {
+    let frame = c.frames[c.frames.len() - 1]
+    if frame.kind == FRAME_IF && frame.results.len() > 0 {
+        return Err(failure(Reader { bytes: [], at: at, end: 0, func: r.func }, "if with a result needs an else"))
+    }
+    pop_types(mut c, r, at, frame.results)?
+    if c.stack.len() != frame.height {
+        return Err(failure(Reader { bytes: [], at: at, end: 0, func: r.func }, "values left on the stack at end"))
+    }
+    c.frames = c.frames.take(c.frames.len() - 1)
+    push_types(mut c, frame.results)
+    Ok(())
+}
+
+fn check_instr(c: mut Checker, r: Reader, m: Loaded, func_types: List[Int], f: WasmFunc, instr: Instr) -> Result[Unit, Str] {
+    let op = instr.op
+    let at = instr.at
+    let here = Reader { bytes: [], at: at, end: 0, func: r.func }
+    match simple_effect(op) {
+        Some(found) => {
+            pop_types(mut c, r, at, found.pops)?
+            push_types(mut c, found.pushes)
+            return Ok(())
+        }
+        None => {}
+    }
+    if op == OP_BLOCK || op == OP_LOOP || op == OP_IF {
+        if op == OP_IF {
+            let _ = pop_type(mut c, r, at, I32)?
+        }
+        if op == OP_LOOP && instr.a != VOID {
+            return Err(failure(here, "loop with a result"))
+        }
+        let kind = if op == OP_BLOCK { FRAME_BLOCK } else if op == OP_LOOP { FRAME_LOOP } else { FRAME_IF }
+        c.frames = c.frames.push(Frame { kind: kind, results: block_results(instr.a), height: c.stack.len(), dead: false })
+    } else if op == ELSE {
+        let last = c.frames.len() - 1
+        if c.frames[last].kind != FRAME_IF {
+            return Err(failure(here, "else outside an if"))
+        }
+        pop_types(mut c, r, at, c.frames[last].results)?
+        if c.stack.len() != c.frames[last].height {
+            return Err(failure(here, "values left on the stack at else"))
+        }
+        c.frames[last].kind = FRAME_ELSE
+        c.frames[last].dead = false
+    } else if op == END {
+        check_end(mut c, r, at)?
+    } else if op == OP_BR {
+        let target = branch_frame(c, r, at, instr.a)?
+        pop_types(mut c, r, at, label_types(target))?
+        mark_dead(mut c)
+    } else if op == OP_BR_IF {
+        let target = branch_frame(c, r, at, instr.a)?
+        let _ = pop_type(mut c, r, at, I32)?
+        pop_types(mut c, r, at, label_types(target))?
+        push_types(mut c, label_types(target))
+    } else if op == RETURN {
+        pop_types(mut c, r, at, c.frames[0].results)?
+        mark_dead(mut c)
+    } else if op == UNREACHABLE {
+        mark_dead(mut c)
+    } else if op == DROP {
+        let _ = pop_type(mut c, r, at, UNKNOWN)?
+    } else if op == SELECT {
+        let _ = pop_type(mut c, r, at, I32)?
+        let second = pop_type(mut c, r, at, UNKNOWN)?
+        let first = pop_type(mut c, r, at, second)?
+        push_type(mut c, first)
+    } else if op == OP_LOCAL_GET {
+        push_type(mut c, local_type(f, r, at, instr.a)?)
+    } else if op == OP_LOCAL_SET {
+        let _ = pop_type(mut c, r, at, local_type(f, r, at, instr.a)?)?
+    } else if op == OP_LOCAL_TEE {
+        let ty = local_type(f, r, at, instr.a)?
+        let _ = pop_type(mut c, r, at, ty)?
+        push_type(mut c, ty)
+    } else if op == OP_GLOBAL_GET || op == OP_GLOBAL_SET {
+        if instr.a >= m.globals.len() {
+            return Err(failure(here, "global ${instr.a} out of range"))
+        }
+        let ty = m.globals[instr.a].ty
+        if op == OP_GLOBAL_GET {
+            push_type(mut c, ty)
+        } else {
+            let _ = pop_type(mut c, r, at, ty)?
+        }
+    } else if op == OP_CALL {
+        let callee = callee_type(m, func_types, instr.a).ok_or(failure(here, "call of function ${instr.a} out of range"))?
+        pop_types(mut c, r, at, m.types[callee].params)?
+        push_types(mut c, m.types[callee].results)
+    } else if op == OP_CALL_INDIRECT {
+        if instr.a >= m.types.len() {
+            return Err(failure(here, "type index ${instr.a} out of range"))
+        }
+        let _ = pop_type(mut c, r, at, I32)?
+        pop_types(mut c, r, at, m.types[instr.a].params)?
+        push_types(mut c, m.types[instr.a].results)
+    } else {
+        return Err(failure(here, "unknown opcode ${hex_byte(op)}"))
+    }
+    Ok(())
+}
+
+fn callee_type(m: Loaded, func_types: List[Int], index: Int) -> Option[Int] {
+    if index < m.imports.len() {
+        return Some(m.imports[index].ty)
+    }
+    func_types.get(index - m.imports.len())
+}
+
+pub fn opcode_sample_module() -> List[Int] {
+    let mut m = new_module()
+    let write = import_func(mut m, "env", "write", func_type([I64, I64, I64], [I64]))
+    let sample = reserve(mut m)
+    let helper = reserve(mut m)
+    m.globals = m.globals.push(Global { ty: I64, init: -5 }).push(Global { ty: I32, init: 7 })
+    m.table = [helper, sample]
+    m.memory_pages = 2
+    m.data = m.data.push(Segment { offset: 16, bytes: [1, 2, 3] })
+    let mut b = new_body([I64, I64])
+    let f = new_local(mut b, F64)
+    let w = new_local(mut b, I32)
+    for op in i64_binary_ops() {
+        emit(mut b, local_get(0) + local_get(1) + [op, DROP])
+    }
+    for op in i64_compare_ops() {
+        emit(mut b, local_get(0) + local_get(1) + [op, DROP])
+    }
+    for op in [I64_EQZ, I64_CLZ, I64_CTZ, I64_POPCNT, I32_WRAP_I64, F64_CONVERT_I64_S, F64_REINTERPRET_I64] {
+        emit(mut b, local_get(0) + [op, DROP])
+    }
+    for op in f64_binary_ops() + f64_compare_ops() {
+        emit(mut b, local_get(f) + local_get(f) + [op, DROP])
+    }
+    for op in f64_unary_ops() + [I64_TRUNC_F64_S, I64_REINTERPRET_F64] {
+        emit(mut b, local_get(f) + [op, DROP])
+    }
+    for op in i32_binary_ops() {
+        emit(mut b, local_get(w) + local_get(w) + [op, DROP])
+    }
+    for op in [I32_EQZ, I64_EXTEND_I32_S, I64_EXTEND_I32_U] {
+        emit(mut b, local_get(w) + [op, DROP])
+    }
+    emit(mut b, i32_const(-1) + local_set(w) + f64_const(1.5) + local_tee(f) + [DROP])
+    emit(mut b, local_get(0) + [I32_WRAP_I64] + load(8) + [DROP] + i32_const(0) + load_as(F64, 0) + [DROP] + i32_const(3) + load8(1) + [DROP])
+    emit(mut b, i32_const(8) + local_get(1) + store(8) + i32_const(0) + local_get(f) + store_as(F64, 0) + i32_const(1) + local_get(1) + store8(2))
+    emit(mut b, i32_const(1) + memory_grow() + [DROP] + i32_const(0) + i32_const(8) + i32_const(16) + memory_copy() + i32_const(0) + i32_const(0) + i32_const(4) + memory_fill())
+    emit(mut b, global_get(0) + global_set(0) + global_get(1) + global_set(1))
+    emit(mut b, begin_block() + begin_loop() + local_get(w) + br_if(1) + br(0) + [END, END])
+    emit(mut b, local_get(w) + begin_if() + local_get(0) + local_get(1) + i64_const(2) + call(write) + [DROP] + [ELSE, UNREACHABLE, END])
+    emit(mut b, local_get(0) + local_get(1) + local_get(w) + [SELECT, DROP])
+    emit(mut b, local_get(w) + begin_if_result(I64) + i64_const(1) + [ELSE] + i64_const(2) + [END, DROP])
+    emit(mut b, begin_block_result(I64) + i64_const(9) + local_get(w) + br_if(0) + [DROP] + i64_const(4) + [END, DROP])
+    emit(mut b, local_get(0) + i32_const(0) + call_indirect(type_of_helper(mut m)) + [DROP])
+    emit(mut b, local_get(0))
+    next_call_at(mut b, 42)
+    emit(mut b, call(helper) + [RETURN])
+    define(mut m, sample, func_type([I64, I64], [I64]), b)
+    let mut h = new_body([I64])
+    emit(mut h, local_get(0))
+    define(mut m, helper, func_type([I64], [I64]), h)
+    export_func(mut m, "start", sample)
+    export_memory(mut m, "memory")
+    m.names = [FuncName { index: sample, name: "sample" }, FuncName { index: helper, name: "helper" }]
+    finish(m)
+}
+
+fn begin_block_result(ty: Int) -> List[Int] {
+    [OP_BLOCK, ty]
+}
+
+fn type_of_helper(m: mut WasmModule) -> Int {
+    type_of(mut m, func_type([I64], [I64]))
+}
+
+fn module_with_body(params: List[Int], results: List[Int], code: List[Int]) -> List[Int] {
+    let mut m = new_module()
+    let index = reserve(mut m)
+    let mut b = new_body(params)
+    emit(mut b, code)
+    define(mut m, index, func_type(params, results), b)
+    m.names = [FuncName { index: index, name: "probe" }]
+    finish(m)
+}
+
+fn load_error(bytes: List[Int]) -> Str {
+    match load_module(bytes) {
+        Ok(_) => "loaded",
+        Err(message) => message,
+    }
+}
+
+test "the opcode sample decodes with every opcode, global, segment and call site" {
+    let loaded = load_module(opcode_sample_module())?
+    assert loaded.imports == [WasmImport { field: "write", ty: 0 }]
+    assert loaded.funcs.len() == 2
+    assert loaded.funcs[0].name == "sample"
+    assert loaded.funcs[0].locals == [I64, I64, F64, I32]
+    assert loaded.globals == [Global { ty: I64, init: -5 }, Global { ty: I32, init: 7 }]
+    assert loaded.table == [2, 1]
+    assert loaded.memory_pages == 2
+    assert loaded.data == [WasmData { offset: 16, bytes: [1, 2, 3] }]
+    assert loaded.exports.map(fn(e) { e.name }) == ["start", "memory"]
+    let ops = loaded.funcs[0].body.map(fn(i) { i.op })
+    for op in i64_binary_ops() + i64_compare_ops() + f64_binary_ops() + f64_compare_ops() + f64_unary_ops() + i32_binary_ops() {
+        assert ops.contains(op)
+    }
+    for op in [OP_MEMORY_COPY, OP_MEMORY_FILL, OP_MEMORY_GROW, OP_CALL_INDIRECT, SELECT, UNREACHABLE, OP_F64_CONST, OP_I64_STORE8, OP_I64_LOAD8_U] {
+        assert ops.contains(op)
+    }
+    let consts = loaded.funcs[0].body.filter(fn(i) { i.op == OP_I32_CONST }).map(fn(i) { i.a })
+    assert consts[0] == 4_294_967_295
+    assert loaded.call_sites.len() == 1
+    assert loaded.call_sites[0].site == 42
+    let call_at = loaded.call_sites[0].at
+    assert loaded.funcs[0].body.any(fn(i) { i.op == OP_CALL && i.at == call_at && i.a == 2 })
+    assert loaded.funcs[0].max_height == 3
+}
+
+test "validation errors name the function and the offset" {
+    assert load_error(module_with_body([], [I64], [210])).starts_with("wasm: unknown opcode 0xd2 in probe at offset ")
+    assert load_error(module_with_body([], [I64], i32_const(1))).starts_with("wasm: type mismatch: expected i64, found i32 in probe at offset ")
+    assert load_error(module_with_body([], [], [I64_ADD])).starts_with("wasm: stack underflow in probe")
+    assert load_error(module_with_body([], [], local_get(3))).starts_with("wasm: local 3 out of range in probe")
+    assert load_error(module_with_body([], [], br(0) + br(1))).starts_with("wasm: branch depth 1 out of range in probe")
+    assert load_error(module_with_body([], [], i64_const(1))).starts_with("wasm: values left on the stack at end in probe")
+    assert load_error(module_with_body([], [], [252, 12])).starts_with("wasm: unknown opcode 0xfc 12 in probe")
+    assert load_error([0, 97, 115, 109, 2, 0, 0, 0]).starts_with("wasm: module header: expected 0x01, found 0x02 at offset 4")
+    assert load_error(module_with_body([], [I64], [UNREACHABLE, I64_ADD])) == "loaded"
+    assert load_error(module_with_body([I32], [I64], local_get(0) + begin_if_result(I64) + i64_const(1) + [END])).starts_with("wasm: if with a result needs an else in probe")
+}
+
+test "leb128 decoding handles sign extension and the widest values" {
+    let mut r = Reader { bytes: sleb(-9_223_372_036_854_775_807 - 1) + sleb(-65) + sleb(64) + uleb(624_485), at: 0, end: 0, func: "" }
+    r.end = r.bytes.len()
+    assert read_sleb(mut r)? == -9_223_372_036_854_775_807 - 1
+    assert read_sleb(mut r)? == -65
+    assert read_sleb(mut r)? == 64
+    assert read_uleb(mut r)? == 624_485
+}

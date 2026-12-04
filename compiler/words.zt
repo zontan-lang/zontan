@@ -1,0 +1,655 @@
+module words
+
+import types (Ty)
+import ir (Site, Target, Op, Term, Inst, Func, IrProgram, entry_funcs, term_edges, term_uses, op_operands)
+import unroll (IntConstants, int_constants, constant_of)
+import elements (substitute_aliases)
+
+pub const WORD_ADD: Str = "word_add"
+pub const WORD_SUB: Str = "word_sub"
+pub const WORD_MUL: Str = "word_mul"
+pub const WORD_ROTR: Str = "word_rotr"
+pub const FUNNEL_SHR: Str = "funnel_shr"
+pub const ADD_CARRY: Str = "add_carry"
+pub const CARRY_OUT: Str = "carry_out"
+pub const SUB_BORROW: Str = "sub_borrow"
+pub const BORROW_OUT: Str = "borrow_out"
+
+const WORD_MASK: Int = 4_294_967_295
+
+pub fn word_builtins() -> List[Str] {
+    [WORD_ADD, WORD_SUB, WORD_MUL, WORD_ROTR, FUNNEL_SHR] + carry_builtins()
+}
+
+pub fn carry_builtins() -> List[Str] {
+    [ADD_CARRY, CARRY_OUT, SUB_BORROW, BORROW_OUT]
+}
+
+pub fn carry_valued(name: Str) -> Bool {
+    name == CARRY_OUT || name == BORROW_OUT
+}
+
+pub fn word_valued(name: Str) -> Bool {
+    [WORD_ADD, WORD_SUB, WORD_MUL, WORD_ROTR].contains(name)
+}
+
+struct Shift {
+    source: Int,
+    amount: Int,
+}
+
+struct Rewrite {
+    op: Op,
+    amount: Option[Int],
+    at: Int,
+}
+
+struct Triple {
+    x: Int,
+    y: Int,
+    c: Int,
+}
+
+pub fn canonicalize_words(program: mut IrProgram) -> Unit {
+    let known = word_summaries(program)
+    for f in range(0, program.funcs.len()) {
+        if has_word_idiom(program.funcs[f]) {
+            program.funcs[f] = without_dead_bits(canonical_words(program.funcs[f], f, known))
+        }
+    }
+}
+
+struct Summaries {
+    params: List[List[Bool]],
+    returns: List[List[Bool]],
+}
+
+fn word_summaries(program: IrProgram) -> Summaries {
+    let masked = program.funcs.map(has_word_mask)
+    let mut entered: List[Bool] = program.funcs.map(fn(_) { false })
+    for func in program.funcs {
+        for block in func.blocks {
+            for inst in block.insts {
+                match inst.op {
+                    OClosure { target: TargetFunc(target), .. } => entered[target] = true,
+                    OParallel { unit, .. } => entered[unit] = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    for entry in entry_funcs(program) {
+        entered[entry] = true
+    }
+    let calls_masked = program.funcs.map(fn(func) { calls_any(func, masked) })
+    let optimistic = range(0, program.funcs.len()).map(fn(f) { (masked[f] || calls_masked[f]) && !entered[f] })
+    let tracked = range(0, program.funcs.len()).filter(fn(f) { masked[f] || optimistic[f] || calls_any(program.funcs[f], optimistic) })
+    let mut known = Summaries { params: [], returns: [] }
+    for f in range(0, program.funcs.len()) {
+        let func = program.funcs[f]
+        known.params = known.params.push(func.blocks[0].params.map(fn(param) { optimistic[f] && func.value_types[param] == TyInt }))
+        known.returns = known.returns.push(func.results.map(fn(ty) { masked[f] && ty == TyInt }))
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        for f in tracked {
+            let func = program.funcs[f]
+            let mut constants = int_constants(func)
+            let clean = clean_words(func, f, known, mut constants)
+            for block in func.blocks {
+                for inst in block.insts {
+                    match inst.op {
+                        OCall { func: callee, args, .. } => for i in range(0, args.len()) {
+                            if known.params[callee][i] && !clean.has_key(args[i]) {
+                                known.params[callee][i] = false
+                                changed = true
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+                match block.term {
+                    TReturn(values) => for i in range(0, values.len()) {
+                        if known.returns[f][i] && !clean.has_key(values[i]) {
+                            known.returns[f][i] = false
+                            changed = true
+                        }
+                    },
+                    _ => {}
+                }
+            }
+        }
+    }
+    known
+}
+
+fn calls_any(func: Func, wanted: List[Bool]) -> Bool {
+    func.blocks.any(fn(block) {
+        block.insts.any(fn(inst) {
+            match inst.op {
+                OCall { func, .. } => wanted[func],
+                _ => false,
+            }
+        })
+    })
+}
+
+fn has_word_mask(func: Func) -> Bool {
+    func.blocks.any(fn(block) { block.insts.any(fn(inst) { is_word_mask(inst.op) }) })
+}
+
+fn has_word_idiom(func: Func) -> Bool {
+    func.blocks.any(fn(block) { block.insts.any(fn(inst) { is_word_mask(inst.op) || is_builtin(inst.op, "bor") }) })
+}
+
+fn is_word_mask(op: Op) -> Bool {
+    match op {
+        OInt(n) => n == WORD_MASK,
+        _ => false,
+    }
+}
+
+fn is_builtin(op: Op, wanted: Str) -> Bool {
+    match op {
+        OBuiltin { name, .. } => name == wanted,
+        _ => false,
+    }
+}
+
+fn canonical_words(start: Func, f: Int, known: Summaries) -> Func {
+    let mut func = start
+    let mut changed = true
+    while changed {
+        changed = false
+        let mut constants = int_constants(func)
+        let clean = clean_words(func, f, known, mut constants)
+        let mut alias: Map[Int, Int] = empty_map()
+        for b in range(0, func.blocks.len()) {
+            let mut insts: List[Inst] = []
+            for inst in func.blocks[b].insts {
+                match unmasked(inst, clean, mut constants) {
+                    Some(kept) => {
+                        alias[inst.results[0]] = kept
+                        changed = true
+                        continue
+                    }
+                    None => {}
+                }
+                match rewritten(inst, clean, mut constants) {
+                    Some(found) => {
+                        let mut op = found.op
+                        match found.amount {
+                            Some(amount) => {
+                                let value = func.value_types.len()
+                                func.value_types = func.value_types.push(TyInt)
+                                insts = insts.push(Inst { results: [value], op: OInt(amount) })
+                                op = with_amount(op, value, found.at)
+                            }
+                            None => {}
+                        }
+                        insts = insts.push(Inst { results: inst.results, op: op })
+                        changed = true
+                    }
+                    None => insts = insts.push(inst),
+                }
+            }
+            func.blocks[b].insts = insts
+        }
+        func = substitute_aliases(func, alias)
+    }
+    func
+}
+
+fn with_amount(op: Op, value: Int, at: Int) -> Op {
+    match op {
+        OBuiltin { name, args, site } => {
+            let mut placed: List[Int] = []
+            for i in range(0, args.len()) {
+                if i == at {
+                    placed = placed.push(value)
+                }
+                placed = placed.push(args[i])
+            }
+            if at >= args.len() {
+                placed = placed.push(value)
+            }
+            OBuiltin { name: name, args: placed, site: site }
+        }
+        other => other,
+    }
+}
+
+fn builtin_args(op: Op, wanted: Str) -> Option[List[Int]] {
+    match op {
+        OBuiltin { name, args, .. } => if name == wanted && args.len() == 2 { Some(args) } else { None },
+        _ => None,
+    }
+}
+
+fn def_of(constants: IntConstants, value: Int) -> Option[Op] {
+    constants.defs.get(value)
+}
+
+fn masked_operand(op: Op, constants: mut IntConstants) -> Option[Int] {
+    let args = builtin_args(op, "band")?
+    if constant_of(mut constants, args[1]) == Some(WORD_MASK) {
+        Some(args[0])
+    } else if constant_of(mut constants, args[0]) == Some(WORD_MASK) {
+        Some(args[1])
+    } else {
+        None
+    }
+}
+
+fn unmasked(inst: Inst, clean: Map[Int, Bool], constants: mut IntConstants) -> Option[Int] {
+    let operand = masked_operand(inst.op, mut constants)?
+    if clean.has_key(operand) { Some(operand) } else { None }
+}
+
+fn shift_of(constants: mut IntConstants, value: Int, wanted: Str) -> Option[Shift] {
+    let args = builtin_args(def_of(constants, value)?, wanted)?
+    let amount = constant_of(mut constants, args[1])?
+    Some(Shift { source: args[0], amount: amount })
+}
+
+fn site_of(op: Op) -> Site {
+    match op {
+        OBuiltin { site, .. } => site,
+        _ => unreachable("bit idioms start at a builtin"),
+    }
+}
+
+fn rewritten(inst: Inst, clean: Map[Int, Bool], constants: mut IntConstants) -> Option[Rewrite] {
+    if inst.results.len() != 1 {
+        return None
+    }
+    match constant_shift(inst.op, mut constants) {
+        Some(found) => return Some(found),
+        None => {}
+    }
+    match masked_operand(inst.op, mut constants) {
+        Some(operand) => if !clean.has_key(operand) {
+            return masked_rewrite(operand, site_of(inst.op), clean, mut constants)
+        },
+        None => {}
+    }
+    match carry_rewrite(inst.op, mut constants) {
+        Some(found) => return Some(found),
+        None => {}
+    }
+    funnel_rewrite(inst.op, mut constants)
+}
+
+fn constant_shift(op: Op, constants: mut IntConstants) -> Option[Rewrite] {
+    match op {
+        OBuiltin { name, args, site } => {
+            if !["shl", "shr", "ushr"].contains(name) || args.len() != 2 {
+                return None
+            }
+            match def_of(constants, args[1]) {
+                Some(OInt(_)) => return None,
+                _ => {}
+            }
+            let amount = constant_of(mut constants, args[1])?
+            Some(Rewrite { op: OBuiltin { name: name, args: [args[0]], site: site }, amount: Some(amount), at: 1 })
+        }
+        _ => None,
+    }
+}
+
+fn masked_rewrite(operand: Int, site: Site, clean: Map[Int, Bool], constants: mut IntConstants) -> Option[Rewrite] {
+    let def = def_of(constants, operand)?
+    match def {
+        OBuiltin { name, args, .. } => {
+            if args.len() != 2 {
+                return None
+            }
+            if name == "wrapping_add" || name == "wrapping_sub" || name == "wrapping_mul" {
+                let word = if name == "wrapping_add" { WORD_ADD } else if name == "wrapping_sub" { WORD_SUB } else { WORD_MUL }
+                return Some(Rewrite { op: OBuiltin { name: word, args: args, site: site }, amount: None, at: 2 })
+            }
+            if name != "bor" {
+                return None
+            }
+            let rotation = match left_rotation(mut constants, args[0], args[1]) {
+                Some(found) => Some(found),
+                None => left_rotation(mut constants, args[1], args[0]),
+            }
+            let found = rotation?
+            if !clean.has_key(found.source) {
+                return None
+            }
+            Some(Rewrite { op: OBuiltin { name: WORD_ROTR, args: [found.source, found.source], site: site }, amount: Some(32 - found.amount), at: 2 })
+        }
+        _ => None,
+    }
+}
+
+fn left_rotation(constants: mut IntConstants, left: Int, right: Int) -> Option[Shift] {
+    let up = shift_of(mut constants, left, "shl")?
+    let down = shift_of(mut constants, right, "ushr")?
+    if up.source == down.source && up.amount > 0 && up.amount < 32 && up.amount + down.amount == 32 { Some(up) } else { None }
+}
+
+fn funnel_rewrite(op: Op, constants: mut IntConstants) -> Option[Rewrite] {
+    let args = builtin_args(op, "bor")?
+    let found = match funnel_halves(mut constants, args[0], args[1]) {
+        Some(halves) => Some(halves),
+        None => funnel_halves(mut constants, args[1], args[0]),
+    }
+    let halves = found?
+    Some(Rewrite { op: OBuiltin { name: FUNNEL_SHR, args: [halves.high, halves.low], site: site_of(op) }, amount: Some(halves.amount), at: 2 })
+}
+
+fn carry_rewrite(op: Op, constants: mut IntConstants) -> Option[Rewrite] {
+    let site = match op {
+        OBuiltin { site, .. } => site,
+        _ => return None,
+    }
+    let plain = fn(name: Str, found: Triple) -> Option[Rewrite] { Some(Rewrite { op: OBuiltin { name: name, args: [found.x, found.y, found.c], site: site }, amount: None, at: 3 }) }
+    match sum_triple(op, mut constants) {
+        Some(found) => return plain(ADD_CARRY, found),
+        None => {}
+    }
+    match difference_triple(op, mut constants) {
+        Some(found) => return plain(SUB_BORROW, found),
+        None => {}
+    }
+    match carry_formula(op, mut constants) {
+        Some(found) => return plain(CARRY_OUT, found),
+        None => {}
+    }
+    match borrow_formula(op, mut constants) {
+        Some(found) => return plain(BORROW_OUT, found),
+        None => {}
+    }
+    let args = builtin_args(op, "wrapping_add")?
+    let carried = if is_carry_result(constants, args[1], CARRY_OUT) { 1 } else if is_carry_result(constants, args[0], CARRY_OUT) { 0 } else { -1 }
+    if carried < 0 {
+        return None
+    }
+    Some(Rewrite { op: OBuiltin { name: ADD_CARRY, args: [args[1 - carried], args[carried]], site: site }, amount: Some(0), at: 1 })
+}
+
+fn is_carry_result(constants: IntConstants, value: Int, wanted: Str) -> Bool {
+    match def_of(constants, value) {
+        Some(def) => is_builtin(def, wanted),
+        None => false,
+    }
+}
+
+fn is_carry_in(constants: mut IntConstants, value: Int) -> Bool {
+    if constant_of(mut constants, value) == Some(0) {
+        return true
+    }
+    let def = match def_of(constants, value) {
+        Some(found) => found,
+        None => return false,
+    }
+    match def {
+        OBuiltin { name, args, .. } => carry_valued(name) || (name == "ushr" && args.len() == 2 && constant_of(mut constants, args[1]) == Some(63)),
+        _ => false,
+    }
+}
+
+fn nested_triple(constants: mut IntConstants, inner: Int, carry: Int, wanted: Str) -> Option[Triple] {
+    if !is_carry_in(mut constants, carry) {
+        return None
+    }
+    let pair = builtin_args(def_of(constants, inner)?, wanted)?
+    Some(Triple { x: pair[0], y: pair[1], c: carry })
+}
+
+fn sum_triple(op: Op, constants: mut IntConstants) -> Option[Triple] {
+    let args = builtin_args(op, "wrapping_add")?
+    match nested_triple(mut constants, args[0], args[1], "wrapping_add") {
+        Some(found) => Some(found),
+        None => nested_triple(mut constants, args[1], args[0], "wrapping_add"),
+    }
+}
+
+fn difference_triple(op: Op, constants: mut IntConstants) -> Option[Triple] {
+    let args = builtin_args(op, "wrapping_sub")?
+    nested_triple(mut constants, args[0], args[1], "wrapping_sub")
+}
+
+fn triple_of(constants: mut IntConstants, value: Int, plain: Str, wanted: Str) -> Option[Triple] {
+    let def = def_of(constants, value)?
+    match def {
+        OBuiltin { name, args, .. } => if name == plain && args.len() == 3 {
+            Some(Triple { x: args[0], y: args[1], c: args[2] })
+        } else if wanted == "wrapping_add" {
+            sum_triple(def, mut constants)
+        } else {
+            difference_triple(def, mut constants)
+        },
+        _ => None,
+    }
+}
+
+fn same_pair(args: List[Int], x: Int, y: Int) -> Bool {
+    (args[0] == x && args[1] == y) || (args[0] == y && args[1] == x)
+}
+
+fn operand_of(constants: IntConstants, value: Int, wanted: Str) -> Option[Int] {
+    match def_of(constants, value)? {
+        OBuiltin { name, args, .. } => if name == wanted && args.len() == 1 { Some(args[0]) } else { None },
+        _ => None,
+    }
+}
+
+fn operands_of(constants: IntConstants, value: Int, wanted: Str) -> Option[List[Int]] {
+    builtin_args(def_of(constants, value)?, wanted)
+}
+
+fn sign_bit_halves(op: Op, constants: mut IntConstants) -> Option[List[Int]] {
+    let args = builtin_args(op, "ushr")?
+    if constant_of(mut constants, args[1]) != Some(63) {
+        return None
+    }
+    operands_of(constants, args[0], "bor")
+}
+
+fn carry_formula(op: Op, constants: mut IntConstants) -> Option[Triple] {
+    let halves = sign_bit_halves(op, mut constants)?
+    match carry_halves(mut constants, halves[0], halves[1]) {
+        Some(found) => Some(found),
+        None => carry_halves(mut constants, halves[1], halves[0]),
+    }
+}
+
+fn carry_halves(constants: mut IntConstants, both: Int, either: Int) -> Option[Triple] {
+    let pair = operands_of(constants, both, "band")?
+    let parts = operands_of(constants, either, "band")?
+    let found = match carry_sum_half(mut constants, parts[0], parts[1]) {
+        Some(found) => found,
+        None => carry_sum_half(mut constants, parts[1], parts[0])?,
+    }
+    if same_pair(pair, found.x, found.y) { Some(found) } else { None }
+}
+
+fn carry_sum_half(constants: mut IntConstants, any: Int, inverted: Int) -> Option[Triple] {
+    let ors = operands_of(constants, any, "bor")?
+    let sum = operand_of(constants, inverted, "bnot")?
+    let triple = triple_of(mut constants, sum, ADD_CARRY, "wrapping_add")?
+    if same_pair(ors, triple.x, triple.y) { Some(triple) } else { None }
+}
+
+fn borrow_formula(op: Op, constants: mut IntConstants) -> Option[Triple] {
+    let halves = sign_bit_halves(op, mut constants)?
+    match borrow_halves(mut constants, halves[0], halves[1]) {
+        Some(found) => Some(found),
+        None => borrow_halves(mut constants, halves[1], halves[0]),
+    }
+}
+
+fn borrow_halves(constants: mut IntConstants, below: Int, either: Int) -> Option[Triple] {
+    let parts = operands_of(constants, either, "band")?
+    let found = match borrow_difference_half(mut constants, parts[0], parts[1]) {
+        Some(found) => found,
+        None => borrow_difference_half(mut constants, parts[1], parts[0])?,
+    }
+    let minuend_parts = operands_of(constants, below, "band")?
+    if borrow_below_half(constants, minuend_parts[0], minuend_parts[1], found) || borrow_below_half(constants, minuend_parts[1], minuend_parts[0], found) { Some(found) } else { None }
+}
+
+fn borrow_difference_half(constants: mut IntConstants, equal: Int, difference: Int) -> Option[Triple] {
+    let xor = operand_of(constants, equal, "bnot")?
+    let pair = operands_of(constants, xor, "bxor")?
+    let triple = triple_of(mut constants, difference, SUB_BORROW, "wrapping_sub")?
+    if same_pair(pair, triple.x, triple.y) { Some(triple) } else { None }
+}
+
+fn borrow_below_half(constants: IntConstants, inverted: Int, subtrahend: Int, found: Triple) -> Bool {
+    match operand_of(constants, inverted, "bnot") {
+        Some(minuend) => minuend == found.x && subtrahend == found.y,
+        None => false,
+    }
+}
+
+struct Halves {
+    high: Int,
+    low: Int,
+    amount: Int,
+}
+
+fn funnel_halves(constants: mut IntConstants, left: Int, right: Int) -> Option[Halves] {
+    let up = shift_of(mut constants, left, "shl")?
+    let down = shift_of(mut constants, right, "ushr")?
+    if down.amount > 0 && down.amount < 64 && up.amount + down.amount == 64 { Some(Halves { high: up.source, low: down.source, amount: down.amount }) } else { None }
+}
+
+fn clean_result(op: Op, clean: Map[Int, Bool], constants: mut IntConstants) -> Bool {
+    match op {
+        OInt(n) => n >= 0 && n <= WORD_MASK,
+        OBuiltin { name, args, .. } => {
+            if word_valued(name) || carry_valued(name) {
+                return true
+            }
+            if args.len() != 2 {
+                return false
+            }
+            let first = clean.has_key(args[0]) || is_word_constant(mut constants, args[0])
+            let second = clean.has_key(args[1]) || is_word_constant(mut constants, args[1])
+            if name == "band" {
+                first || second
+            } else if name == "bxor" || name == "bor" {
+                first && second
+            } else if name == "ushr" {
+                first || constant_of(mut constants, args[1]).unwrap_or(0) >= 32
+            } else {
+                name == "le32" || name == "be32"
+            }
+        }
+        _ => false,
+    }
+}
+
+fn is_word_constant(constants: mut IntConstants, value: Int) -> Bool {
+    match constant_of(mut constants, value) {
+        Some(n) => n >= 0 && n <= WORD_MASK,
+        None => false,
+    }
+}
+
+fn clean_words(func: Func, f: Int, known: Summaries, constants: mut IntConstants) -> Map[Int, Bool] {
+    let mut dirty: Map[Int, Bool] = empty_map()
+    let entry = func.blocks[0].params
+    for i in range(0, entry.len()) {
+        if !known.params[f][i] {
+            dirty[entry[i]] = true
+        }
+    }
+    let mut clean: Map[Int, Bool] = empty_map()
+    let mut changed = true
+    while changed {
+        changed = false
+        clean = empty_map()
+        for block in func.blocks {
+            for param in block.params {
+                if !dirty.has_key(param) && func.value_types[param] == TyInt {
+                    clean[param] = true
+                }
+            }
+        }
+        for block in func.blocks {
+            for inst in block.insts {
+                match inst.op {
+                    OCall { func: callee, .. } => for i in range(0, inst.results.len()) {
+                        if known.returns[callee][i] {
+                            clean[inst.results[i]] = true
+                        }
+                    },
+                    _ => if inst.results.len() == 1 && clean_result(inst.op, clean, mut constants) {
+                        clean[inst.results[0]] = true
+                    },
+                }
+            }
+        }
+        for block in func.blocks {
+            for edge in term_edges(block.term) {
+                let params = func.blocks[edge.target].params
+                for i in range(0, min(params.len(), edge.args.len())) {
+                    if !clean.has_key(edge.args[i]) && !dirty.has_key(params[i]) {
+                        dirty[params[i]] = true
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    clean
+}
+
+fn removable_when_unused(op: Op, result: Int, constants: mut IntConstants) -> Bool {
+    match op {
+        OInt(_) => true,
+        OArith { .. } => constant_of(mut constants, result) != None,
+        OBuiltin { name, args, .. } => {
+            if ["band", "bor", "bxor", "bnot", "wrapping_add", "wrapping_sub", "wrapping_mul"].contains(name) || word_builtins().contains(name) {
+                return true
+            }
+            if (name == "shl" || name == "shr" || name == "ushr") && args.len() == 2 {
+                let amount = constant_of(mut constants, args[1]).unwrap_or(-1)
+                return amount >= 0 && amount <= 63
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn without_dead_bits(start: Func) -> Func {
+    let mut func = start
+    let mut changed = true
+    while changed {
+        changed = false
+        let mut constants = int_constants(func)
+        let mut used: Map[Int, Bool] = empty_map()
+        for block in func.blocks {
+            for inst in block.insts {
+                for operand in op_operands(inst.op) {
+                    used[operand] = true
+                }
+            }
+            for value in term_uses(block.term) {
+                used[value] = true
+            }
+        }
+        for b in range(0, func.blocks.len()) {
+            let before = func.blocks[b].insts
+            let mut kept: List[Inst] = []
+            for inst in before {
+                if inst.results.len() != 1 || used.has_key(inst.results[0]) || !removable_when_unused(inst.op, inst.results[0], mut constants) {
+                    kept = kept.push(inst)
+                }
+            }
+            if kept.len() != before.len() {
+                func.blocks[b].insts = kept
+                changed = true
+            }
+        }
+    }
+    func
+}

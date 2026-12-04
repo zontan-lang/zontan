@@ -1,0 +1,194 @@
+module main
+
+import std.io (print, eprint)
+import std.env (args, exit)
+import std.fs (read_file, FsError)
+import std.task (spawn, wait, Task)
+
+const MODULUS: Int = 2147483648
+const DEFAULT_WORKERS: Int = 4
+
+struct Job {
+    name: Str,
+    seed: Int,
+    steps: Int,
+}
+
+struct Outcome {
+    pos: Int,
+    peak: Int,
+}
+
+struct Options {
+    path: Str,
+    workers: Int,
+}
+
+fn is_decimal(text: Str) -> Bool {
+    text.len() > 0 && text.chars().all(fn(c) { c.is_digit() })
+}
+
+fn parse_workers(text: Str) -> Result[Int, Str] {
+    if !is_decimal(text) {
+        return Err("--workers needs a positive integer")
+    }
+    let value = to_int(text).ok_or("--workers needs a positive integer")?
+    if value < 1 {
+        return Err("--workers needs a positive integer")
+    }
+    Ok(value)
+}
+
+fn parse_options(argv: List[Str]) -> Result[Options, Str] {
+    let mut path: Option[Str] = None
+    let mut workers: Option[Int] = None
+    let mut i = 0
+    while i < argv.len() {
+        let arg = argv[i]
+        if arg == "--workers" {
+            if workers.is_some() || i + 1 >= argv.len() {
+                return Err("--workers needs exactly one value")
+            }
+            workers = Some(parse_workers(argv[i + 1])?)
+            i += 2
+            continue
+        }
+        if arg.starts_with("-") {
+            return Err("unknown option ${arg}")
+        }
+        if path.is_some() {
+            return Err("only one jobs file is allowed")
+        }
+        path = Some(arg)
+        i += 1
+    }
+    let chosen = path.ok_or("missing jobs file")?
+    Ok(Options { path: chosen, workers: workers.unwrap_or(DEFAULT_WORKERS) })
+}
+
+fn parse_job(line: Str, number: Int) -> Result[Job, Str] {
+    let fields = line.split(" ")
+    if fields.len() != 3 {
+        return Err("line ${number}: expected <name> <seed> <steps>")
+    }
+    if fields[0] == "" {
+        return Err("line ${number}: empty name")
+    }
+    let seed = if is_decimal(fields[1]) { to_int(fields[1]) } else { None }
+    let steps = if is_decimal(fields[2]) { to_int(fields[2]) } else { None }
+    match seed {
+        None => Err("line ${number}: bad seed"),
+        Some(s) => match steps {
+            None => Err("line ${number}: bad steps"),
+            Some(n) => if s >= MODULUS {
+                Err("line ${number}: bad seed")
+            } else {
+                Ok(Job { name: fields[0], seed: s, steps: n })
+            },
+        },
+    }
+}
+
+fn parse_jobs(text: Str) -> Result[List[Job], Str] {
+    let mut jobs: List[Job] = []
+    for entry in text.split("\n").enumerate() {
+        if entry.item == "" {
+            continue
+        }
+        jobs = jobs.push(parse_job(entry.item, entry.index + 1)?)
+    }
+    Ok(jobs)
+}
+
+fn walk(job: Job) -> Outcome {
+    let mut x = job.seed
+    let mut pos = 0
+    let mut peak = 0
+    let mut step = 0
+    while step < job.steps {
+        x = (x * 1103515245 + 12345) % MODULUS
+        if (x / 65536) % 2 == 0 {
+            pos += 1
+        } else {
+            pos -= 1
+        }
+        peak = max(peak, abs(pos))
+        step += 1
+    }
+    Outcome { pos: pos, peak: peak }
+}
+
+fn run_window(window: List[Job]) -> Result[List[Outcome], Str] uses task {
+    let mut tasks: List[Task[Outcome]] = []
+    for job in window {
+        tasks = tasks.push(spawn(fn() { walk(job) }))
+    }
+    let mut outcomes: List[Outcome] = []
+    for t in tasks {
+        outcomes = outcomes.push(wait(t)?)
+    }
+    Ok(outcomes)
+}
+
+fn run_all(jobs: List[Job], workers: Int) -> Result[List[Outcome], Str] uses task {
+    let mut outcomes: List[Outcome] = []
+    let mut start = 0
+    while start < jobs.len() {
+        let window = jobs.drop(start).take(workers)
+        outcomes = outcomes.concat(run_window(window)?)
+        start += workers
+    }
+    Ok(outcomes)
+}
+
+fn render(jobs: List[Job], outcomes: List[Outcome]) -> Str {
+    let mut lines: List[Str] = []
+    for entry in jobs.enumerate() {
+        let o = outcomes[entry.index]
+        lines = lines.push("${entry.item.name} ${o.pos} ${o.peak}")
+    }
+    if lines.len() == 0 {
+        return ""
+    }
+    lines.join("\n") + "\n"
+}
+
+fn read_jobs(path: Str) -> Result[List[Job], Str] uses fs {
+    let text = match read_file(path) {
+        Ok(t) => t,
+        Err(NotFound(p)) => return Err("cannot read ${p}: not found"),
+        Err(PermissionDenied(p)) => return Err("cannot read ${p}: permission denied"),
+        Err(Other(m)) => return Err("cannot read ${m}"),
+    }
+    parse_jobs(text)
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs, task {
+    let options = match parse_options(args()) {
+        Ok(o) => o,
+        Err(m) => {
+            eprint("usage: batch <jobs_file> [--workers N] (${m})")
+            exit(2)
+        },
+    }
+    let jobs = match read_jobs(options.path) {
+        Ok(j) => j,
+        Err(m) => {
+            eprint("error: ${m}")
+            exit(1)
+        },
+    }
+    match run_all(jobs, options.workers) {
+        Ok(outcomes) => {
+            let text = render(jobs, outcomes)
+            if text != "" {
+                print(text.slice(0, text.len() - 1))
+            }
+        },
+        Err(m) => {
+            eprint("error: ${m}")
+            exit(1)
+        },
+    }
+    Ok(())
+}

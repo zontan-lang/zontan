@@ -1,0 +1,152 @@
+module signals
+
+import arm64 (Asm, SignalHandler, SP, ZR, bind, here, emit, new_label, cbnz, tbnz, adr_bss, adr_code, mov_imm, mov, mov_sp, sub_imm, add_imm, str, ldr, ldar, ldaxr, stlxr, orr, and, eor, lslv, udiv, msub, mul, ret)
+import rt (Rt, syscall, darwin_call, SYS_RT_SIGACTION, SIGNAL_WAKE_SYMBOL, SIGNAL_WAIT_SYMBOL)
+import threads (STOP_SIGNAL, DARWIN_STOP_SIGNAL)
+
+const SYS_FUTEX: Int = 98
+const FUTEX_WAIT_PRIVATE: Int = 128
+const FUTEX_WAKE_PRIVATE: Int = 129
+const WAKE_EVERY_WAITER: Int = 2_147_483_647
+const UL_COMPARE_AND_WAIT: Int = 1
+const LINUX_SA_RESTART: Int = 268_435_456
+const DARWIN_SA_RESTART: Int = 2
+const SIGACTION_BYTES: Int = 32
+const DARWIN_SIGACTION_BYTES: Int = 16
+const SIGSET_BYTES: Int = 8
+const TIMESPEC_BYTES: Int = 16
+const MILLIS_PER_SECOND: Int = 1_000
+const NANOS_PER_MILLI: Int = 1_000_000
+const MICROS_PER_MILLI: Int = 1_000
+
+pub fn emit_signal_routines(rt: Rt, asm: mut Asm) -> Unit {
+    emit_signal_handler(rt, mut asm)
+    emit_signal_claim(rt, mut asm)
+    emit_signal_take(rt, mut asm)
+    emit_signal_sleep(rt, mut asm)
+}
+
+fn signal_bit(asm: mut Asm, rd: Int, signal: Int) -> Unit {
+    mov_imm(mut asm, rd, 1)
+    emit(mut asm, lslv(rd, rd, signal))
+}
+
+fn atomic_or(asm: mut Asm, address: Int, bits: Int, old: Int) -> Unit {
+    let again = here(mut asm)
+    emit(mut asm, ldaxr(old, address))
+    emit(mut asm, orr(15, old, bits))
+    emit(mut asm, stlxr(14, 15, address))
+    cbnz(mut asm, 14, again)
+}
+
+fn emit_signal_handler(rt: Rt, asm: mut Asm) -> Unit {
+    bind(mut asm, rt.signal_handler)
+    asm.signal_handler = Some(SignalHandler { label: rt.signal_handler, pending: rt.signal_pending })
+    signal_bit(mut asm, 9, 0)
+    adr_bss(mut asm, 10, rt.signal_pending)
+    atomic_or(mut asm, 10, 9, 11)
+    emit(mut asm, mov(0, 10))
+    if asm.darwin {
+        darwin_call(mut asm, SIGNAL_WAKE_SYMBOL)
+    } else {
+        mov_imm(mut asm, 1, FUTEX_WAKE_PRIVATE)
+        mov_imm(mut asm, 2, WAKE_EVERY_WAITER)
+        syscall(mut asm, SYS_FUTEX)
+    }
+    emit(mut asm, ret())
+}
+
+fn emit_signal_claim(rt: Rt, asm: mut Asm) -> Unit {
+    let claimed = new_label(mut asm)
+    let failed = new_label(mut asm)
+    bind(mut asm, rt.signal_claim)
+    signal_bit(mut asm, 9, 0)
+    adr_bss(mut asm, 10, rt.signal_installed)
+    emit(mut asm, ldar(11, 10))
+    emit(mut asm, and(11, 11, 9))
+    cbnz(mut asm, 11, claimed)
+    adr_bss(mut asm, 10, rt.signal_claimed)
+    atomic_or(mut asm, 10, 9, 11)
+    if asm.darwin {
+        install_darwin_handler(rt, mut asm)
+    } else {
+        install_linux_handler(rt, mut asm)
+    }
+    tbnz(mut asm, 0, 63, failed)
+    adr_bss(mut asm, 10, rt.signal_installed)
+    atomic_or(mut asm, 10, 9, 11)
+    bind(mut asm, claimed)
+    mov_imm(mut asm, 0, 0)
+    bind(mut asm, failed)
+    emit(mut asm, ret())
+}
+
+fn install_linux_handler(rt: Rt, asm: mut Asm) -> Unit {
+    emit(mut asm, sub_imm(SP, SP, SIGACTION_BYTES))
+    adr_code(mut asm, 10, rt.signal_handler)
+    emit(mut asm, str(10, SP, 0))
+    mov_imm(mut asm, 10, LINUX_SA_RESTART)
+    emit(mut asm, str(10, SP, 8))
+    emit(mut asm, str(ZR, SP, 16))
+    mov_imm(mut asm, 10, shl(1, STOP_SIGNAL - 1))
+    emit(mut asm, str(10, SP, 24))
+    emit(mut asm, mov_sp(1, SP))
+    mov_imm(mut asm, 2, 0)
+    mov_imm(mut asm, 3, SIGSET_BYTES)
+    syscall(mut asm, SYS_RT_SIGACTION)
+    emit(mut asm, add_imm(SP, SP, SIGACTION_BYTES))
+}
+
+fn install_darwin_handler(rt: Rt, asm: mut Asm) -> Unit {
+    emit(mut asm, sub_imm(SP, SP, DARWIN_SIGACTION_BYTES))
+    adr_code(mut asm, 10, rt.signal_handler)
+    emit(mut asm, str(10, SP, 0))
+    mov_imm(mut asm, 10, bor(shl(DARWIN_SA_RESTART, 32), shl(1, DARWIN_STOP_SIGNAL - 1)))
+    emit(mut asm, str(10, SP, 8))
+    emit(mut asm, mov_sp(1, SP))
+    mov_imm(mut asm, 2, 0)
+    darwin_call(mut asm, "_sigaction")
+    emit(mut asm, add_imm(SP, SP, DARWIN_SIGACTION_BYTES))
+}
+
+fn emit_signal_take(rt: Rt, asm: mut Asm) -> Unit {
+    bind(mut asm, rt.signal_take)
+    mov_imm(mut asm, 13, -1)
+    emit(mut asm, eor(13, 0, 13))
+    adr_bss(mut asm, 10, rt.signal_pending)
+    let again = here(mut asm)
+    emit(mut asm, ldaxr(11, 10))
+    emit(mut asm, and(15, 11, 13))
+    emit(mut asm, stlxr(14, 15, 10))
+    cbnz(mut asm, 14, again)
+    emit(mut asm, mov(0, 11))
+    emit(mut asm, ret())
+}
+
+fn emit_signal_sleep(rt: Rt, asm: mut Asm) -> Unit {
+    bind(mut asm, rt.signal_sleep)
+    emit(mut asm, mov(2, 0))
+    if asm.darwin {
+        mov_imm(mut asm, 9, MICROS_PER_MILLI)
+        emit(mut asm, mul(3, 1, 9))
+        adr_bss(mut asm, 1, rt.signal_pending)
+        mov_imm(mut asm, 0, UL_COMPARE_AND_WAIT)
+        darwin_call(mut asm, SIGNAL_WAIT_SYMBOL)
+        emit(mut asm, ret())
+        return
+    }
+    emit(mut asm, sub_imm(SP, SP, TIMESPEC_BYTES))
+    mov_imm(mut asm, 9, MILLIS_PER_SECOND)
+    emit(mut asm, udiv(10, 1, 9))
+    emit(mut asm, msub(11, 10, 9, 1))
+    mov_imm(mut asm, 9, NANOS_PER_MILLI)
+    emit(mut asm, mul(11, 11, 9))
+    emit(mut asm, str(10, SP, 0))
+    emit(mut asm, str(11, SP, 8))
+    adr_bss(mut asm, 0, rt.signal_pending)
+    mov_imm(mut asm, 1, FUTEX_WAIT_PRIVATE)
+    emit(mut asm, mov_sp(3, SP))
+    syscall(mut asm, SYS_FUTEX)
+    emit(mut asm, add_imm(SP, SP, TIMESPEC_BYTES))
+    emit(mut asm, ret())
+}

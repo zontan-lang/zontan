@@ -1,0 +1,730 @@
+module constant_time
+
+import std.io (print, read_lines)
+import std.fs (read_file)
+import std.env (args)
+
+struct Block {
+    params: List[Int],
+    lines: List[Str],
+}
+
+struct Function {
+    id: Str,
+    name: Str,
+    params: List[Int],
+    blocks: List[Block],
+    emitted: List[Emitted],
+}
+
+struct Emitted {
+    source: Str,
+    reason: Str,
+    values: List[Int],
+}
+
+struct PublicEntry {
+    name: Str,
+    secrets: List[Int],
+    words_only: Bool,
+}
+
+struct Target {
+    block: Int,
+    args: List[Int],
+}
+
+struct Writer {
+    op: Str,
+    written: List[Int],
+}
+
+struct Flow {
+    params: Map[Str, List[Int]],
+    returns: Map[Str, List[Int]],
+    closures: Map[Str, List[Str]],
+    captures: Map[Str, Int],
+}
+
+struct Reviewed {
+    function: Str,
+    operation: Str,
+    reason: Str,
+}
+
+fn rsa_public_entries() -> List[PublicEntry] {
+    [
+        PublicEntry { name: "rsa_verify_pkcs1v15", secrets: [], words_only: true },
+        PublicEntry { name: "rsa_verify_pss", secrets: [], words_only: true },
+    ]
+}
+
+fn x25519_public_entries() -> List[PublicEntry] {
+    [
+        PublicEntry { name: "x25519", secrets: [0], words_only: false },
+        PublicEntry { name: "x25519_base", secrets: [0], words_only: false },
+    ]
+}
+
+fn aead_public_entries() -> List[PublicEntry] {
+    [
+        PublicEntry { name: "chacha20_poly1305_seal_raw", secrets: [0, 2], words_only: false },
+        PublicEntry { name: "chacha20_poly1305_open_raw", secrets: [0], words_only: false },
+        PublicEntry { name: "aes_gcm_seal_raw", secrets: [0, 2], words_only: false },
+        PublicEntry { name: "aes_gcm_open_raw", secrets: [0], words_only: false },
+        PublicEntry { name: "aes_gcm_seal_in_place", secrets: [0, 2], words_only: false },
+        PublicEntry { name: "aes_gcm_open_range", secrets: [0], words_only: false },
+        PublicEntry { name: "aes_gcm_seal_framed", secrets: [1, 3], words_only: false },
+        PublicEntry { name: "aes_gcm_open_framed", secrets: [0], words_only: false },
+        PublicEntry { name: "chacha20_poly1305_seal_framed", secrets: [1, 3], words_only: false },
+        PublicEntry { name: "chacha20_poly1305_open_framed", secrets: [0], words_only: false },
+        PublicEntry { name: "aes_gcm_seal_into", secrets: [0, 2], words_only: false },
+        PublicEntry { name: "chacha20_poly1305_seal_into", secrets: [0, 2], words_only: false },
+        PublicEntry { name: "chacha20_poly1305_open_range", secrets: [0], words_only: false },
+    ]
+}
+
+fn keys_public_entries() -> List[PublicEntry] {
+    [
+        PublicEntry { name: "hmac", secrets: [1], words_only: false },
+        PublicEntry { name: "hkdf_extract", secrets: [1, 2], words_only: false },
+        PublicEntry { name: "hkdf_expand", secrets: [1], words_only: false },
+        PublicEntry { name: "expand_label", secrets: [1], words_only: false },
+        PublicEntry { name: "derive_secret", secrets: [1], words_only: false },
+        PublicEntry { name: "handshake_secret", secrets: [1], words_only: false },
+        PublicEntry { name: "master_secret", secrets: [1], words_only: false },
+        PublicEntry { name: "traffic_keys", secrets: [1], words_only: false },
+        PublicEntry { name: "finished_mac", secrets: [1], words_only: false },
+        PublicEntry { name: "updated_secret", secrets: [1], words_only: false },
+        PublicEntry { name: "prf", secrets: [1], words_only: false },
+        PublicEntry { name: "extended_master_secret", secrets: [1], words_only: false },
+        PublicEntry { name: "key_block", secrets: [1], words_only: false },
+        PublicEntry { name: "finished_data", secrets: [1], words_only: false },
+        PublicEntry { name: "erase", secrets: [0], words_only: false },
+        PublicEntry { name: "erase_keys", secrets: [0], words_only: false },
+    ]
+}
+
+fn ec_public_entries() -> List[PublicEntry] {
+    [
+        PublicEntry { name: "p256_ecdh_public", secrets: [0], words_only: false },
+        PublicEntry { name: "p256_ecdh_shared", secrets: [0], words_only: false },
+        PublicEntry { name: "p256_ecdh_scalar_in_range", secrets: [0], words_only: false },
+    ]
+}
+
+fn public_results() -> List[Str] {
+    ["byte_len", "len", "equal_constant_time", "gcm_kernel_open"]
+}
+
+fn reviewed_kernels() -> List[Str] {
+    ["gcm_kernel_seal", "gcm_kernel_open", "gcm_kernel_check", "sha256_blocks", "sha256_final", "sha512_blocks", "sha512_final", "sha1_blocks", "sha1_final", "md5_blocks", "md5_final", "set_dit", "clear_dit"]
+}
+
+fn reviewed_runtime() -> List[Str] {
+    ["int_bytes", "bytes_int_at", "bytes_int_problem", "bytes_of_list"]
+}
+
+fn word_operations() -> List[Str] {
+    ["band", "bor", "bxor", "bnot", "wrapping_add", "wrapping_sub", "wrapping_mul", "mul_high", "word_add", "word_sub", "word_mul", "add_carry", "carry_out", "sub_borrow", "borrow_out", "equal_constant_time", "push", "push_at", "reserve", "list_capacity", "bytes_from_list", "bytes_text", "byte_len", "len"]
+}
+
+fn writers() -> List[Writer] {
+    let mut found = [Writer { op: "gcm_kernel_seal", written: [6] }, Writer { op: "gcm_kernel_open", written: [6] }, Writer { op: "gcm_kernel_check", written: [4] }]
+    for op in ["put_le64", "put_le16", "put_be64", "put_range", "hex_encode", "hex_decode", "base64_encode", "base64_decode", "md5_blocks", "sha1_blocks", "sha256_blocks", "sha512_blocks", "md5_final", "sha1_final", "sha256_final", "sha512_final"] {
+        found = found.push(Writer { op: op, written: [0] })
+    }
+    found
+}
+
+fn written_values(line: Str) -> List[Int] {
+    let args = arguments(line)
+    match writers().find(fn(writer) { writer.op == operation(line) }) {
+        Some(writer) => writer.written.filter(fn(k) { k < args.len() }).map(fn(k) { args[k] }),
+        None => [],
+    }
+}
+
+fn byte_readers() -> List[Str] {
+    ["le64", "le32", "be64", "be32", "bytes_at", "byte_at", "checked_byte_at", "bytes_slice", "byte_slice"]
+}
+
+fn reviewed_word_uses() -> List[Reviewed] {
+    let signed_borrow = "fiat-crypto declares x1 as int64 and shifts it arithmetically"
+    let normalisation_shift = "the shift is leading_zeros of a word, in [0, 64], so 64 - shift stays in [0, 64]"
+    [Reviewed { function: "fiat_25519_subborrowx_u51", operation: "shr", reason: signed_borrow }, Reviewed { function: "fiat_25519_to_bytes", operation: "shr", reason: signed_borrow }, Reviewed { function: "modulus_of", operation: "arith", reason: normalisation_shift }, Reviewed { function: "times_r_mod", operation: "arith", reason: normalisation_shift }]
+}
+
+fn reviewed_secret_uses() -> List[Reviewed] {
+    let word_sums = "sums of at most five 32-bit words, so the overflow branch is never taken"
+    let byte_pad = "a key byte xor the 0x36 or 0x5c pad byte stays below 256"
+    let masked_state = "state words are masked to 32 bits before they are encoded"
+    let infinity = "a shared point at infinity fails the handshake, a public outcome; it needs an invalid peer point or a scalar outside [1, n - 1]"
+    let key_range = "whether a P-256 private key lies in [1, n - 1] is public: rejection sampling redraws an out-of-range key (FIPS 186-5 A.4.2) and a configured key out of range fails before the handshake"
+    let mut reviewed = [Reviewed { function: "keyed_state", operation: "byte_set_error", reason: byte_pad }, Reviewed { function: "refuse_infinity", operation: "cmp", reason: infinity }, Reviewed { function: "refuse_infinity", operation: "branch", reason: infinity }, Reviewed { function: "p256_ecdh_scalar_in_range", operation: "cmp", reason: key_range }]
+    for name in ["md5_reference", "sha1_reference", "sha256_reference"] {
+        reviewed = reviewed + [Reviewed { function: name, operation: "arith", reason: word_sums }, Reviewed { function: name, operation: "arith_overflow", reason: word_sums }, Reviewed { function: name, operation: "int_bytes_problem", reason: masked_state }]
+    }
+    reviewed
+}
+
+fn declared_functions(path: Str) -> List[Str] uses fs {
+    match read_file(path) {
+        Ok(text) => text.split("\n").filter(fn(line) { line.starts_with("fn ") || line.starts_with("pub fn ") }).map(fn(line) { line.split("fn ")[1].split("(")[0] }),
+        Err(_) => [],
+    }
+}
+
+fn word_checked_functions(mode: Str) -> List[Str] uses fs {
+    match mode {
+        "ec" => declared_functions("../../lib/std/tls_ec.zt") + declared_functions("../../lib/std/tls_ec_curves.zt"),
+        "aead" => declared_functions("../../lib/std/tls_cipher.zt"),
+        "keys" => declared_functions("../../lib/std/tls_keys.zt"),
+        "rsa" => declared_functions("../../lib/std/tls_rsa.zt"),
+        _ => declared_functions("../../lib/std/tls_x25519.zt") + declared_functions("../../lib/std/tls_f25519.zt"),
+    }
+}
+
+fn entries_for(mode: Str) -> List[PublicEntry] {
+    match mode {
+        "ec" => ec_public_entries(),
+        "aead" => aead_public_entries(),
+        "keys" => keys_public_entries(),
+        "rsa" => rsa_public_entries(),
+        _ => x25519_public_entries(),
+    }
+}
+
+fn is_decimal(byte: Int) -> Bool {
+    byte >= 48 && byte <= 57
+}
+
+fn is_word_byte(byte: Int) -> Bool {
+    is_decimal(byte) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95
+}
+
+fn numbered(text: Str, prefix: Int) -> List[Int] {
+    let mut found: List[Int] = []
+    let size = byte_len(text)
+    let mut i = 0
+    while i < size {
+        let starts = byte_at(text, i) == prefix && (i == 0 || !is_word_byte(byte_at(text, i - 1)))
+        let mut end = i + 1
+        while starts && end < size && is_decimal(byte_at(text, end)) {
+            end += 1
+        }
+        if starts && end > i + 1 && (end == size || !is_word_byte(byte_at(text, end))) {
+            found = found.push(to_int(byte_slice(text, i + 1, end)).unwrap_or(-1))
+            i = end
+        } else {
+            i += 1
+        }
+    }
+    found
+}
+
+fn scan_byte(text: Str, wanted: Int) -> Int {
+    for i in range(0, byte_len(text)) {
+        if byte_at(text, i) == wanted {
+            return i
+        }
+    }
+    -1
+}
+
+fn value_refs(text: Str) -> List[Int] {
+    numbered(text, 118)
+}
+
+fn targets(text: Str) -> List[Target] {
+    let mut found: List[Target] = []
+    for piece in text.split(" b").drop(1) {
+        let start = scan_byte(piece, 40)
+        let end = scan_byte(piece, 41)
+        if start > 0 && end > start {
+            match to_int(byte_slice(piece, 0, start)) {
+                Some(block) => found = found.push(Target { block: block, args: value_refs(byte_slice(piece, start, end)) }),
+                None => {}
+            }
+        }
+    }
+    found
+}
+
+fn parse(lines: List[Str]) -> List[Function] {
+    let mut functions: List[Function] = []
+    for line in lines {
+        if line.starts_with("fn ") {
+            let words = line.split(" ")
+            functions = functions.push(Function { id: words[1], name: words[2].split("(")[0], params: value_refs(line.split(") ->")[0]), blocks: [], emitted: [] })
+        } else if line.starts_with("branch f") {
+            let words = line.split(" ")
+            let note = Emitted { source: words[2], reason: words[3], values: value_refs(words.drop(4).join(" ")) }
+            for k in range(0, functions.len()) {
+                if functions[k].id == words[1] {
+                    functions[k].emitted = functions[k].emitted.push(note)
+                }
+            }
+        } else if line.starts_with("  b") && line.ends_with(":") && functions.len() > 0 {
+            let last = functions.len() - 1
+            functions[last].blocks = functions[last].blocks.push(Block { params: value_refs(line), lines: [] })
+        } else if line.starts_with("    ") && functions.len() > 0 && functions[functions.len() - 1].blocks.len() > 0 {
+            let last = functions.len() - 1
+            let block = functions[last].blocks.len() - 1
+            functions[last].blocks[block].lines = functions[last].blocks[block].lines.push(line.trim())
+        }
+    }
+    functions
+}
+
+fn defined(line: Str) -> List[Int] {
+    if line.contains(" = ") { value_refs(line.split(" = ")[0]) } else { [] }
+}
+
+fn right_side(line: Str) -> Str {
+    if line.contains(" = ") { line.split(" = ").drop(1).join(" = ") } else { line }
+}
+
+fn used(line: Str) -> List[Int] {
+    value_refs(right_side(line))
+}
+
+fn operation(line: Str) -> Str {
+    let words = right_side(line).split(" ")
+    if words[0] == "builtin" && words.len() > 1 { words[1].split("(")[0] } else { words[0] }
+}
+
+fn arguments(line: Str) -> List[Int] {
+    let start = scan_byte(line, 40)
+    if start < 0 { [] } else { value_refs(byte_slice(line, start, byte_len(line))) }
+}
+
+fn callee(line: Str) -> Str {
+    let words = right_side(line).split(" ")
+    if words[0] == "call" && words.len() > 1 { words[1] } else { "" }
+}
+
+fn any_tainted(tainted: Map[Int, Bool], found: List[Int]) -> Bool {
+    found.any(fn(v) { tainted.has_key(v) })
+}
+
+fn tainted_at(tainted: Map[Int, Bool], line: Str, positions: List[Int]) -> Bool {
+    let args = arguments(line)
+    positions.any(fn(k) { k < args.len() && tainted.has_key(args[k]) })
+}
+
+fn negative_constant(line: Str) -> Bool {
+    right_side(line).starts_with("int -")
+}
+
+fn is_word_origin(line: Str) -> Bool {
+    let op = operation(line)
+    ["mul_high", "wrapping_add", "wrapping_sub", "wrapping_mul", "add_carry", "sub_borrow", "bnot"].contains(op) || negative_constant(line) || ((op == "le64" || op == "be64") && arguments(line).len() == 2)
+}
+
+
+fn bounded_word(line: Str, constants: Map[Int, Int]) -> Bool {
+    let args = arguments(line)
+    operation(line) == "band" && args.len() == 2 && args.any(fn(v) { constants.get(v).unwrap_or(-1) >= 0 })
+}
+
+fn constants_of(function: Function) -> Map[Int, Int] {
+    let mut found: Map[Int, Int] = empty_map()
+    for block in function.blocks {
+        for line in block.lines {
+            let rest = right_side(line)
+            if rest.starts_with("int ") {
+                match to_int(rest.split(" ")[1]) {
+                    Some(value) => {
+                        for v in defined(line) {
+                            found[v] = value
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    found
+}
+
+fn keeps_taint(line: Str, words: Bool, constants: Map[Int, Int]) -> Bool {
+    if words { !bounded_word(line, constants) && !["byte_len", "len", "tag"].contains(operation(line)) } else { !public_results().contains(operation(line)) }
+}
+
+fn closure_appliers() -> List[Str] {
+    ["map", "filter", "any", "all", "find", "sort_by"]
+}
+
+fn first_ref(line: Str) -> Int {
+    let found = value_refs(right_side(line))
+    if found.len() == 0 { -1 } else { found[0] }
+}
+
+fn applied_closure(line: Str) -> Int {
+    let op = operation(line)
+    let args = arguments(line)
+    if op == "call_closure" {
+        return first_ref(line)
+    }
+    if closure_appliers().contains(op) && args.len() == 2 {
+        return args[1]
+    }
+    if op == "fold" && args.len() == 3 {
+        return args[2]
+    }
+    -1
+}
+
+fn closure_arguments(line: Str, tainted: Map[Int, Bool]) -> List[Int] {
+    let op = operation(line)
+    let args = arguments(line)
+    if op == "call_closure" {
+        return range(0, args.len()).filter(fn(k) { tainted.has_key(args[k]) })
+    }
+    if op == "fold" {
+        return [0, 1].filter(fn(k) { tainted.has_key(args[1 - k]) })
+    }
+    if tainted.has_key(args[0]) { [0] } else { [] }
+}
+
+fn closure_name(line: Str) -> Str {
+    right_side(line).split(" ")[1]
+}
+
+fn captures_of(functions: List[Function]) -> Map[Str, Int] {
+    let mut found: Map[Str, Int] = empty_map()
+    for function in functions {
+        for block in function.blocks {
+            for line in block.lines {
+                if operation(line) == "closure" {
+                    found[closure_name(line)] = arguments(line).len()
+                }
+            }
+        }
+    }
+    found
+}
+
+fn names_union(a: List[Str], b: List[Str]) -> List[Str] {
+    b.fold(a, fn(acc, name) { if acc.contains(name) { acc } else { acc.push(name) } })
+}
+
+fn closure_values(function: Function, flow: Flow) -> Map[Int, List[Str]] {
+    let mut local: Map[Int, List[Str]] = empty_map()
+    for k in range(0, function.params.len()) {
+        match flow.closures.get("${function.id}:${k}") {
+            Some(found) => local[function.params[k]] = found,
+            None => {}
+        }
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        for block in function.blocks {
+            for line in block.lines {
+                if operation(line) == "closure" {
+                    for v in defined(line) {
+                        if !local.has_key(v) {
+                            local[v] = [closure_name(line)]
+                            changed = true
+                        }
+                    }
+                }
+                for target in targets(line) {
+                    if target.block < function.blocks.len() {
+                        let params = function.blocks[target.block].params
+                        for k in range(0, min(params.len(), target.args.len())) {
+                            let incoming = local.get(target.args[k]).unwrap_or([])
+                            let before = local.get(params[k]).unwrap_or([])
+                            let after = names_union(before, incoming)
+                            if after.len() != before.len() {
+                                local[params[k]] = after
+                                changed = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    local
+}
+
+fn tainted_results(line: Str, tainted: Map[Int, Bool], flow: Flow, closures: Map[Int, List[Str]], words: Bool, constants: Map[Int, Int]) -> List[Int] {
+    let defs = defined(line)
+    let op = operation(line)
+    if op == "call" {
+        if !words && !any_tainted(tainted, arguments(line)) {
+            return []
+        }
+        let returned = flow.returns.get(callee(line)).unwrap_or([])
+        return range(0, defs.len()).filter(fn(k) { returned.contains(k) }).map(fn(k) { defs[k] })
+    }
+    if op == "closure" {
+        return []
+    }
+    let lambda = applied_closure(line)
+    if lambda >= 0 {
+        let lambdas = closures.get(lambda).unwrap_or([])
+        let returns_taint = lambdas.any(fn(name) { flow.returns.get(name).unwrap_or([]).len() > 0 })
+        let carries = if op == "call_closure" { lambdas.len() == 0 && closure_arguments(line, tainted).len() > 0 } else { closure_arguments(line, tainted).len() > 0 }
+        return if returns_taint || carries { defs } else { [] }
+    }
+    if words && is_word_origin(line) {
+        return defs
+    }
+    if any_tainted(tainted, used(line)) && keeps_taint(line, words, constants) {
+        return if words { defs } else { defs + written_values(line) }
+    }
+    []
+}
+
+fn taint(function: Function, seeded: List[Int], flow: Flow, words: Bool) -> Map[Int, Bool] {
+    let constants = constants_of(function)
+    let closures = closure_values(function, flow)
+    let mut tainted: Map[Int, Bool] = empty_map()
+    for k in seeded {
+        if k < function.params.len() {
+            tainted[function.params[k]] = true
+        }
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        for block in function.blocks {
+            for line in block.lines {
+                for v in tainted_results(line, tainted, flow, closures, words, constants) {
+                    if !tainted.has_key(v) {
+                        tainted[v] = true
+                        changed = true
+                    }
+                }
+                for target in targets(line) {
+                    if target.block < function.blocks.len() {
+                        let params = function.blocks[target.block].params
+                        for k in range(0, min(params.len(), target.args.len())) {
+                            if tainted.has_key(target.args[k]) && !tainted.has_key(params[k]) {
+                                tainted[params[k]] = true
+                                changed = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    tainted
+}
+
+fn union(a: List[Int], b: List[Int]) -> List[Int] {
+    b.fold(a, fn(acc, k) { if acc.contains(k) { acc } else { acc.push(k) } })
+}
+
+fn add_positions(map: Map[Str, List[Int]], key: Str, hit: List[Int]) -> Map[Str, List[Int]] {
+    let mut out = map
+    out[key] = union(map.get(key).unwrap_or([]), hit)
+    out
+}
+
+fn flow_size(flow: Flow) -> Int {
+    flow.params.values().map(fn(p) { p.len() + 1 }).sum() + flow.returns.values().map(fn(p) { p.len() + 1 }).sum() + flow.closures.values().map(fn(c) { c.len() + 1 }).sum()
+}
+
+fn entry_seeds(functions: List[Function], entries: List[PublicEntry], words: Bool) -> Map[Str, List[Int]] {
+    let mut seeds: Map[Str, List[Int]] = empty_map()
+    for entry in entries.filter(fn(e) { words || !e.words_only }) {
+        for function in functions.filter(fn(f) { f.name == entry.name }) {
+            seeds[function.id] = if words { [] } else { entry.secrets }
+        }
+    }
+    seeds
+}
+
+fn spread(function: Function, flow: Flow, words: Bool) -> Flow {
+    let tainted = taint(function, flow.params.get(function.id).unwrap_or([]), flow, words)
+    let closures = closure_values(function, flow)
+    let mut out = flow
+    for block in function.blocks {
+        for line in block.lines {
+            let op = operation(line)
+            let args = arguments(line)
+            let hit = range(0, args.len()).filter(fn(k) { tainted.has_key(args[k]) })
+            if op == "call" || op == "closure" {
+                let target = if op == "call" { callee(line) } else { closure_name(line) }
+                out.params = add_positions(out.params, target, hit)
+                for k in range(0, args.len()) {
+                    match closures.get(args[k]) {
+                        Some(names) => out.closures[target + ":${k}"] = names_union(out.closures.get(target + ":${k}").unwrap_or([]), names),
+                        None => {}
+                    }
+                }
+            }
+            let lambda = applied_closure(line)
+            if lambda >= 0 {
+                for name in closures.get(lambda).unwrap_or([]) {
+                    let offset = out.captures.get(name).unwrap_or(0)
+                    out.params = add_positions(out.params, name, closure_arguments(line, tainted).map(fn(k) { k + offset }))
+                }
+            }
+            if line.starts_with("return ") {
+                let returned = used(line)
+                out.returns = add_positions(out.returns, function.id, range(0, returned.len()).filter(fn(k) { tainted.has_key(returned[k]) }))
+            }
+        }
+    }
+    out
+}
+
+fn analyse(functions: List[Function], entries: List[PublicEntry], words: Bool) -> Flow {
+    let mut flow = Flow { params: entry_seeds(functions, entries, words), returns: empty_map(), closures: empty_map(), captures: captures_of(functions) }
+    let mut size = -1
+    while size != flow_size(flow) {
+        size = flow_size(flow)
+        for function in functions.filter(fn(f) { flow.params.has_key(f.id) }) {
+            flow = spread(function, flow, words)
+        }
+    }
+    flow
+}
+
+fn secret_problem(line: Str, tainted: Map[Int, Bool], closures: Map[Int, List[Str]]) -> Str {
+    let op = operation(line)
+    let secret = any_tainted(tainted, used(line))
+    if op == "branch" {
+        return if any_tainted(tainted, value_refs(line.split(",")[0])) { "branch on a secret" } else { "" }
+    }
+    if (op == "index" || op == "set_index") && line.contains("[") && any_tainted(tainted, value_refs(line.split("[")[1].split("]")[0])) {
+        return "index derived from a secret"
+    }
+    if !secret {
+        return ""
+    }
+    if op == "arith" || op == "cmp" || op == "neg" {
+        return "checked arithmetic or comparison on a secret"
+    }
+    if applied_closure(line) >= 0 {
+        return if closures.has_key(applied_closure(line)) { "" } else { "secret passed to an unknown closure" }
+    }
+    if ["shl", "shr", "ushr", "word_rotr", "funnel_shr"].contains(op) {
+        let amount = if op == "word_rotr" || op == "funnel_shr" { 2 } else { 1 }
+        return if tainted_at(tainted, line, [amount]) { "shift by a secret amount" } else { "" }
+    }
+    if byte_readers().contains(op) {
+        return if tainted_at(tainted, line, range(1, 3)) { "offset derived from a secret" } else { "" }
+    }
+    if op == "put_le64" || op == "put_be64" || op == "bytes_set" {
+        return if tainted_at(tainted, line, [1]) { "offset derived from a secret" } else { "" }
+    }
+    if op == "put_range" {
+        return if tainted_at(tainted, line, [1, 3, 4]) { "offset derived from a secret" } else { "" }
+    }
+    if word_operations().contains(op) || reviewed_kernels().contains(op) {
+        return ""
+    }
+    if ["call", "closure", "concat", "make", "dup", "drop", "return", "select", "tag", "variant_field", "field", "set_field", "copy_item", "jump", "index", "set_index"].contains(op) || op.starts_with("list[") {
+        return ""
+    }
+    "secret reaches `${op}`"
+}
+
+fn emitted_problem(note: Emitted, tainted: Map[Int, Bool]) -> Str {
+    if !any_tainted(tainted, note.values) {
+        return ""
+    }
+    if note.source == "runtime" {
+        return if reviewed_runtime().contains(note.reason) { "" } else { "secret passed to runtime `${note.reason}`" }
+    }
+    "${note.source} branch `${note.reason}` on a secret"
+}
+
+fn word_problem(line: Str, tainted: Map[Int, Bool]) -> Str {
+    if !any_tainted(tainted, used(line)) {
+        return ""
+    }
+    let rest = right_side(line)
+    let op = operation(line)
+    if op == "cmp" && ["<", "<=", ">", ">="].contains(rest.split(" ")[1]) {
+        return "signed comparison of a full-width word"
+    }
+    if op == "arith" {
+        return "checked arithmetic on a full-width word"
+    }
+    if op == "neg" {
+        return "checked negation of a full-width word"
+    }
+    if op == "shr" && tainted_at(tainted, line, [0]) {
+        return "shr of a full-width word"
+    }
+    ""
+}
+
+fn is_reviewed(function: Function, line: Str, words: Bool) -> Bool {
+    let reviewed = if words { reviewed_word_uses() } else { reviewed_secret_uses() }
+    reviewed.any(fn(entry) { entry.function == function.name && entry.operation == operation(line) })
+}
+
+fn report(title: Str, functions: List[Function], entries: List[PublicEntry], words: Bool, scope: List[Str]) -> Int uses io {
+    let flow = analyse(functions, entries, words)
+    let mut failures = 0
+    for function in functions.filter(fn(f) { flow.params.has_key(f.id) && (scope.len() == 0 || scope.contains(f.name.split(".")[0])) }).sort_by(fn(a, b) { a.name < b.name }) {
+        let tainted = taint(function, flow.params.get(function.id).unwrap_or([]), flow, words)
+        if tainted.len() == 0 {
+            continue
+        }
+        let closures = closure_values(function, flow)
+        let mut problems: List[Str] = []
+        for block in function.blocks {
+            for line in block.lines {
+                let problem = if words { word_problem(line, tainted) } else { secret_problem(line, tainted, closures) }
+                if problem != "" && !is_reviewed(function, line, words) {
+                    problems = problems.push("${problem}: ${line}")
+                }
+            }
+        }
+        if !words {
+            for note in function.emitted {
+                let problem = emitted_problem(note, tainted)
+                if problem != "" && !reviewed_secret_uses().any(fn(entry) { entry.function == function.name && entry.operation == note.reason }) {
+                    problems = problems.push("${problem}: ${([note.source, note.reason] + note.values.map(fn(v) { "v${v}" })).join(" ")}")
+                }
+            }
+        }
+        if problems.len() == 0 {
+            print("${title} ${function.name}: ok")
+        } else {
+            failures += 1
+            for problem in problems {
+                print("${title} ${function.name}: ${problem}")
+            }
+        }
+    }
+    failures
+}
+
+fn main() -> Result[Unit, Str] uses io, fs, env {
+    let mut lines: List[Str] = []
+    for line in read_lines() {
+        lines = lines.push(line)
+    }
+    let functions = parse(lines)
+    let mode = if args().contains("ec") { "ec" } else if args().contains("aead") { "aead" } else if args().contains("keys") { "keys" } else if args().contains("rsa") { "rsa" } else { "" }
+    let entries = entries_for(mode)
+    let mut failures = 0
+    for entry in entries {
+        if !functions.any(fn(f) { f.name == entry.name }) {
+            print("missing entry ${entry.name}")
+            failures += 1
+        }
+    }
+    let scope = word_checked_functions(mode)
+    if scope.len() == 0 {
+        return Err("cannot read the checked std modules under ../../lib/std")
+    }
+    failures += report("constant time", functions, entries, false, [])
+    failures += report("words", functions, entries, true, scope)
+    if failures > 0 {
+        return Err("${failures} constant-time or word problems")
+    }
+    Ok(())
+}

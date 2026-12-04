@@ -1,0 +1,97 @@
+module signals_storm
+
+import std.io (print)
+import std.env (wait_signal_within, Signal)
+import std.net (connect, listen, accept, write, read_all, close, close_listener)
+import std.process (run)
+import std.task (spawn, wait)
+
+fn storm() -> Int uses process {
+    match run("sh", ["-c", "i=0; while [ $i -lt 10000 ]; do kill -USR1 $PPID; i=$((i+1)); done"]) {
+        Ok(out) => out.status,
+        Err(_) => -1,
+    }
+}
+
+fn echo_round(payload: Str) -> Bool uses net {
+    match listen("127.0.0.1", 0) {
+        Err(_) => false,
+        Ok(listener) => {
+            let ok = match connect("127.0.0.1", listener.port) {
+                Err(_) => false,
+                Ok(client) => match write(client, payload) {
+                    Err(_) => false,
+                    Ok(_) => {
+                        close(client)
+                        match accept(listener) {
+                            Err(_) => false,
+                            Ok(server) => {
+                                let same = match read_all(server) {
+                                    Ok(text) => text == payload,
+                                    Err(_) => false,
+                                }
+                                close(server)
+                                same
+                            }
+                        }
+                    }
+                },
+            }
+            close_listener(listener)
+            ok
+        }
+    }
+}
+
+fn echo_rounds(payload: Str, rounds: Int) -> Int uses net {
+    let mut good = 0
+    for i in range(0, rounds) {
+        if echo_round(payload) {
+            good += 1
+        }
+    }
+    good
+}
+
+fn echo_text(rounds: Int) -> Str {
+    let mut text = ""
+    for i in range(0, rounds) {
+        text += "line ${i} ✓\n"
+    }
+    text
+}
+
+fn child_rounds(rounds: Int) -> Int uses process {
+    let mut good = 0
+    for i in range(0, rounds) {
+        match run("sh", ["-c", "echo child ${i}"]) {
+            Ok(out) => if out.status == 0 && out.stdout == "child ${i}\n" {
+                good += 1
+            },
+            Err(_) => {},
+        }
+    }
+    good
+}
+
+fn sum_to(limit: Int) -> Int {
+    let mut total = 0
+    for i in range(0, limit) {
+        total += i
+    }
+    total
+}
+
+fn main() -> Result[Unit, Str] uses io, env, net, process, task {
+    let claimed = wait_signal_within([User1], 0)
+    print("claimed: ${claimed.is_none()}")
+    let sender = spawn(fn() { storm() })
+    let children = spawn(fn() { child_rounds(150) })
+    let sums = spawn(fn() { sum_to(5_000_000) })
+    print("echo rounds ok: ${echo_rounds(echo_text(2000), 150)}")
+    print("storm status: ${wait(sender)}")
+    print("child rounds ok: ${wait(children)}")
+    print("sum: ${wait(sums)}")
+    print("storm seen: ${wait_signal_within([User1], 0).is_some()}")
+    Ok(())
+}

@@ -1,0 +1,87 @@
+module main
+
+import std.io (print, eprint)
+import std.env (args, exit)
+import std.fs (list_dir, make_dir, is_dir, lstat, rename, remove_file, FsError)
+
+const USAGE: Str = "usage: sortdir <dir>"
+const OTHER_GROUP: Str = "other"
+
+struct Split {
+    group: Str,
+    stem: Str,
+    suffix: Str,
+}
+
+fn fail(message: Str) -> Unit uses io, env {
+    eprint(message)
+    exit(2)
+}
+
+fn describe(e: FsError) -> Str {
+    match e {
+        NotFound(path) => "error: ${path}: not found",
+        PermissionDenied(path) => "error: ${path}: permission denied",
+        Other(reason) => "error: ${reason}",
+    }
+}
+
+fn split_name(name: Str) -> Split {
+    let parts = name.split(".")
+    let extension = parts[parts.len() - 1]
+    let stem_bytes = name.byte_len() - extension.byte_len() - 1
+    if parts.len() < 2 || extension == "" || stem_bytes == 0 {
+        return Split { group: OTHER_GROUP, stem: name, suffix: "" }
+    }
+    Split { group: extension.lower(), stem: name.byte_slice(0, stem_bytes), suffix: ".${extension}" }
+}
+
+fn taken(path: Str) -> Bool uses fs {
+    lstat(path).is_ok()
+}
+
+fn free_name(dir: Str, name: Str, split: Split) -> Str uses fs {
+    if !taken("${dir}/${name}") {
+        return name
+    }
+    let mut n = 2
+    while taken("${dir}/${split.stem}-${n}${split.suffix}") {
+        n += 1
+    }
+    "${split.stem}-${n}${split.suffix}"
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs {
+    let given = args()
+    if given.len() != 1 {
+        fail(USAGE)
+    }
+    let root = given[0]
+    if !is_dir(root) {
+        fail("error: ${root}: not a directory")
+    }
+    let mut moved = 0
+    let mut removed = 0
+    for name in list_dir(root).map_err(describe)? {
+        let path = "${root}/${name}"
+        let info = lstat(path).map_err(describe)?
+        if !info.is_file {
+            continue
+        }
+        if info.size == 0 {
+            remove_file(path).map_err(describe)?
+            print("REMOVED ${name}")
+            removed += 1
+            continue
+        }
+        let split = split_name(name)
+        let dir = "${root}/${split.group}"
+        make_dir(dir).map_err(describe)?
+        let target = free_name(dir, name, split)
+        rename(path, "${dir}/${target}").map_err(describe)?
+        print("MOVED ${name} -> ${split.group}/${target}")
+        moved += 1
+    }
+    print("${moved} moved, ${removed} removed")
+    Ok(())
+}

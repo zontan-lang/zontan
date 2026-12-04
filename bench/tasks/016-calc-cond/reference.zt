@@ -1,0 +1,614 @@
+module calc
+
+pub struct Report {
+    errors: List[Str],
+    warnings: List[Str],
+    optimized: List[Str],
+    output: List[Str],
+}
+
+const SYMBOLS: Str = "+-*/%(),=;?:"
+const COND_LEVEL: Int = 0
+const UNARY_LEVEL: Int = 3
+const ATOM_LEVEL: Int = 4
+
+struct Pos {
+    line: Int,
+    col: Int,
+}
+
+enum TokenKind {
+    Number(Int),
+    Name(Str),
+    Keyword(Str),
+    Symbol(Str),
+}
+
+struct Token {
+    kind: TokenKind,
+    pos: Pos,
+}
+
+struct NameToken {
+    name: Str,
+    pos: Pos,
+}
+
+enum Expr {
+    Num(Int),
+    Var { name: Str, pos: Pos },
+    Neg(Expr),
+    Binary { op: Str, left: Expr, right: Expr, pos: Pos },
+    Call { name: Str, args: List[Expr], pos: Pos },
+    Cond { cond: Expr, then: Expr, otherwise: Expr, pos: Pos },
+}
+
+enum Stmt {
+    Let { name: Str, value: Expr, pos: Pos },
+    Print(Expr),
+}
+
+struct Problem {
+    pos: Pos,
+    message: Str,
+}
+
+struct Parser {
+    tokens: List[Token],
+    at: Int,
+}
+
+pub fn run(source: Str) -> Report {
+    let statements = match parse(source) {
+        Ok(statements) => statements,
+        Err(message) => return Report { errors: [message], warnings: [], optimized: [], output: [] },
+    }
+    let errors = check_program(statements)
+    if errors.len() > 0 {
+        return Report { errors: errors, warnings: [], optimized: [], output: [] }
+    }
+    let mut warnings = unused_warnings(statements)
+    let optimized = fold_program(statements, mut warnings)
+    for statement in optimized {
+        zero_divisions(value_of(statement), mut warnings)
+    }
+    Report {
+        errors: [],
+        warnings: messages(warnings),
+        optimized: optimized.map(show_statement),
+        output: execute(statements),
+    }
+}
+
+fn at(pos: Pos, message: Str) -> Str {
+    "${pos.line}:${pos.col} ${message}"
+}
+
+fn messages(problems: List[Problem]) -> List[Str] {
+    let sorted = problems.sort_by(fn(a, b) {
+        a.pos.line < b.pos.line || (a.pos.line == b.pos.line && a.pos.col < b.pos.col)
+    })
+    sorted.map(fn(problem) { at(problem.pos, problem.message) })
+}
+
+fn is_name_start(ch: Str) -> Bool {
+    ch == "_" || ch.is_alpha()
+}
+
+fn tokenize(source: Str) -> Result[List[Token], Str] {
+    let chars = source.chars()
+    let mut tokens: List[Token] = []
+    let mut line = 1
+    let mut col = 1
+    let mut i = 0
+    while i < chars.len() {
+        let ch = chars[i]
+        let start = Pos { line: line, col: col }
+        if ch == "\n" {
+            line += 1
+            col = 1
+            i += 1
+        } else if ch == " " || ch == "\t" {
+            col += 1
+            i += 1
+        } else if ch == "#" {
+            while i < chars.len() && chars[i] != "\n" {
+                i += 1
+                col += 1
+            }
+        } else if ch.is_digit() {
+            let mut digits = ""
+            while i < chars.len() && chars[i].is_digit() {
+                digits = digits + chars[i]
+                i += 1
+            }
+            col += digits.len()
+            tokens = tokens.push(Token { kind: Number(to_int(digits).unwrap_or(0)), pos: start })
+        } else if is_name_start(ch) {
+            let mut word = ""
+            while i < chars.len() && (is_name_start(chars[i]) || chars[i].is_digit()) {
+                word = word + chars[i]
+                i += 1
+            }
+            col += word.len()
+            let kind = if word == "let" || word == "print" { Keyword(word) } else { Name(word) }
+            tokens = tokens.push(Token { kind: kind, pos: start })
+        } else if SYMBOLS.contains(ch) {
+            tokens = tokens.push(Token { kind: Symbol(ch), pos: start })
+            col += 1
+            i += 1
+        } else {
+            return Err(at(start, "unexpected character ${ch}"))
+        }
+    }
+    Ok(tokens)
+}
+
+fn parse(source: Str) -> Result[List[Stmt], Str] {
+    let mut p = Parser { tokens: tokenize(source)?, at: 0 }
+    let mut statements: List[Stmt] = []
+    while p.at < p.tokens.len() {
+        statements = statements.push(p.statement()?)
+    }
+    Ok(statements)
+}
+
+fn advance(p: mut Parser) -> Result[Token, Str] {
+    match p.tokens.get(p.at) {
+        Some(token) => {
+            p.at += 1
+            Ok(token)
+        }
+        None => Err("unexpected end"),
+    }
+}
+
+fn skip(p: mut Parser) -> Unit {
+    p.at += 1
+}
+
+fn fail(token: Token) -> Str {
+    at(token.pos, "unexpected token")
+}
+
+fn symbol_at(p: Parser) -> Str {
+    match p.tokens.get(p.at) {
+        Some(Token { kind: Symbol(s), .. }) => s,
+        _ => "",
+    }
+}
+
+fn expect_symbol(p: mut Parser, text: Str) -> Result[Unit, Str] {
+    let token = p.advance()?
+    match token.kind {
+        Symbol(s) if s == text => Ok(()),
+        _ => Err(fail(token)),
+    }
+}
+
+fn expect_name(p: mut Parser) -> Result[NameToken, Str] {
+    let token = p.advance()?
+    match token.kind {
+        Name(name) => Ok(NameToken { name: name, pos: token.pos }),
+        _ => Err(fail(token)),
+    }
+}
+
+fn statement(p: mut Parser) -> Result[Stmt, Str] {
+    let token = p.advance()?
+    match token.kind {
+        Keyword("let") => {
+            let name = p.expect_name()?
+            p.expect_symbol("=")?
+            let value = p.expr()?
+            p.expect_symbol(";")?
+            Ok(Let { name: name.name, value: value, pos: name.pos })
+        }
+        Keyword("print") => {
+            let value = p.expr()?
+            p.expect_symbol(";")?
+            Ok(Print(value))
+        }
+        _ => Err(fail(token)),
+    }
+}
+
+fn precedence(op: Str) -> Int {
+    match op {
+        "+" => 1,
+        "-" => 1,
+        "*" => 2,
+        "/" => 2,
+        "%" => 2,
+        _ => 0,
+    }
+}
+
+fn expr(p: mut Parser) -> Result[Expr, Str] {
+    let cond = p.binary(1)?
+    if p.symbol_at() != "?" {
+        return Ok(cond)
+    }
+    let pos = p.tokens[p.at].pos
+    p.skip()
+    let then = p.expr()?
+    p.expect_symbol(":")?
+    let otherwise = p.expr()?
+    Ok(Cond { cond: cond, then: then, otherwise: otherwise, pos: pos })
+}
+
+fn binary(p: mut Parser, level: Int) -> Result[Expr, Str] {
+    if level == UNARY_LEVEL {
+        return p.unary()
+    }
+    let mut left = p.binary(level + 1)?
+    while precedence(p.symbol_at()) == level {
+        let op = p.symbol_at()
+        let pos = p.tokens[p.at].pos
+        p.skip()
+        let right = p.binary(level + 1)?
+        left = Binary { op: op, left: left, right: right, pos: pos }
+    }
+    Ok(left)
+}
+
+fn unary(p: mut Parser) -> Result[Expr, Str] {
+    if p.symbol_at() == "-" {
+        p.skip()
+        return Ok(Neg(p.unary()?))
+    }
+    p.primary()
+}
+
+fn primary(p: mut Parser) -> Result[Expr, Str] {
+    let token = p.advance()?
+    match token.kind {
+        Number(value) => Ok(Num(value)),
+        Name(name) => {
+            if p.symbol_at() == "(" {
+                p.call(name, token.pos)
+            } else {
+                Ok(Var { name: name, pos: token.pos })
+            }
+        }
+        Symbol("(") => {
+            let inner = p.expr()?
+            p.expect_symbol(")")?
+            Ok(inner)
+        }
+        _ => Err(fail(token)),
+    }
+}
+
+fn call(p: mut Parser, name: Str, pos: Pos) -> Result[Expr, Str] {
+    p.expect_symbol("(")?
+    if p.symbol_at() == ")" {
+        p.skip()
+        return Ok(Call { name: name, args: [], pos: pos })
+    }
+    let mut args = [p.expr()?]
+    while p.symbol_at() == "," {
+        p.skip()
+        args = args.push(p.expr()?)
+    }
+    p.expect_symbol(")")?
+    Ok(Call { name: name, args: args, pos: pos })
+}
+
+fn value_of(statement: Stmt) -> Expr {
+    match statement {
+        Let { value, .. } => value,
+        Print(value) => value,
+    }
+}
+
+fn builtin_arity(name: Str) -> Option[Int] {
+    match name {
+        "min" => Some(2),
+        "max" => Some(2),
+        "abs" => Some(1),
+        _ => None,
+    }
+}
+
+fn check_expr(expr: Expr, defined: List[Str], problems: mut List[Problem]) -> Unit {
+    match expr {
+        Num(_) => {}
+        Var { name, pos } => {
+            if !defined.contains(name) {
+                problems = problems.push(Problem { pos: pos, message: "unknown variable ${name}" })
+            }
+        }
+        Neg(operand) => check_expr(operand, defined, mut problems),
+        Binary { left, right, .. } => {
+            check_expr(left, defined, mut problems)
+            check_expr(right, defined, mut problems)
+        }
+        Call { name, args, pos } => {
+            match builtin_arity(name) {
+                None => problems = problems.push(Problem { pos: pos, message: "unknown function ${name}" }),
+                Some(arity) if arity != args.len() => {
+                    problems = problems.push(Problem { pos: pos, message: "wrong arity ${name}" })
+                }
+                Some(_) => {}
+            }
+            for arg in args {
+                check_expr(arg, defined, mut problems)
+            }
+        }
+        Cond { cond, then, otherwise, .. } => {
+            check_expr(cond, defined, mut problems)
+            check_expr(then, defined, mut problems)
+            check_expr(otherwise, defined, mut problems)
+        }
+    }
+}
+
+fn check_program(statements: List[Stmt]) -> List[Str] {
+    let mut defined: List[Str] = []
+    let mut problems: List[Problem] = []
+    for statement in statements {
+        check_expr(value_of(statement), defined, mut problems)
+        match statement {
+            Let { name, .. } => defined = defined.push(name),
+            Print(_) => {}
+        }
+    }
+    messages(problems)
+}
+
+fn reads(expr: Expr, names: mut List[Str]) -> Unit {
+    match expr {
+        Num(_) => {}
+        Var { name, .. } => names = names.push(name),
+        Neg(operand) => reads(operand, mut names),
+        Binary { left, right, .. } => {
+            reads(left, mut names)
+            reads(right, mut names)
+        }
+        Call { args, .. } => {
+            for arg in args {
+                reads(arg, mut names)
+            }
+        }
+        Cond { cond, then, otherwise, .. } => {
+            reads(cond, mut names)
+            reads(then, mut names)
+            reads(otherwise, mut names)
+        }
+    }
+}
+
+fn unused_warnings(statements: List[Stmt]) -> List[Problem] {
+    let mut pending: Map[Str, Pos] = empty_map()
+    let mut warnings: List[Problem] = []
+    for statement in statements {
+        let mut names: List[Str] = []
+        reads(value_of(statement), mut names)
+        for name in names {
+            pending = pending.remove(name)
+        }
+        match statement {
+            Let { name, pos, .. } => {
+                match pending.get(name) {
+                    Some(previous) => {
+                        warnings = warnings.push(Problem { pos: previous, message: "unused variable ${name}" })
+                    }
+                    None => {}
+                }
+                pending = pending.insert(name, pos)
+            }
+            Print(_) => {}
+        }
+    }
+    for entry in pending {
+        warnings = warnings.push(Problem { pos: entry.value, message: "unused variable ${entry.key}" })
+    }
+    warnings
+}
+
+fn is_division(op: Str) -> Bool {
+    op == "/" || op == "%"
+}
+
+fn apply_binary(op: Str, a: Int, b: Int) -> Int {
+    match op {
+        "+" => a + b,
+        "-" => a - b,
+        "*" => a * b,
+        "/" => a / b,
+        _ => a % b,
+    }
+}
+
+fn apply_builtin(name: Str, args: List[Int]) -> Int {
+    match name {
+        "min" => min(args[0], args[1]),
+        "max" => max(args[0], args[1]),
+        _ => abs(args[0]),
+    }
+}
+
+fn numbers(exprs: List[Expr]) -> Option[List[Int]] {
+    let mut values: List[Int] = []
+    for expr in exprs {
+        match expr {
+            Num(value) => values = values.push(value),
+            _ => return None,
+        }
+    }
+    Some(values)
+}
+
+fn fold_expr(expr: Expr, constants: Map[Str, Int], warnings: mut List[Problem]) -> Expr {
+    match expr {
+        Num(_) => expr,
+        Var { name, .. } => {
+            match constants.get(name) {
+                Some(value) => Num(value),
+                None => expr,
+            }
+        }
+        Neg(operand) => {
+            match fold_expr(operand, constants, mut warnings) {
+                Num(value) => Num(-value),
+                folded => Neg(folded),
+            }
+        }
+        Binary { op, left, right, pos } => {
+            let folded_left = fold_expr(left, constants, mut warnings)
+            let folded_right = fold_expr(right, constants, mut warnings)
+            let divides_by_zero = is_division(op) && folded_right == Num(0)
+            match [folded_left, folded_right] {
+                [Num(a), Num(b)] if !divides_by_zero => Num(apply_binary(op, a, b)),
+                _ => Binary { op: op, left: folded_left, right: folded_right, pos: pos },
+            }
+        }
+        Call { name, args, pos } => {
+            let mut folded: List[Expr] = []
+            for arg in args {
+                folded = folded.push(fold_expr(arg, constants, mut warnings))
+            }
+            match numbers(folded) {
+                Some(values) => Num(apply_builtin(name, values)),
+                None => Call { name: name, args: folded, pos: pos },
+            }
+        }
+        Cond { cond, then, otherwise, pos } => {
+            match fold_expr(cond, constants, mut warnings) {
+                Num(value) => {
+                    warnings = warnings.push(Problem { pos: pos, message: "constant condition" })
+                    let chosen = if value != 0 { then } else { otherwise }
+                    fold_expr(chosen, constants, mut warnings)
+                }
+                folded_cond => Cond {
+                    cond: folded_cond,
+                    then: fold_expr(then, constants, mut warnings),
+                    otherwise: fold_expr(otherwise, constants, mut warnings),
+                    pos: pos,
+                },
+            }
+        }
+    }
+}
+
+fn fold_program(statements: List[Stmt], warnings: mut List[Problem]) -> List[Stmt] {
+    let mut constants: Map[Str, Int] = empty_map()
+    let mut folded: List[Stmt] = []
+    for statement in statements {
+        match statement {
+            Let { name, value, pos } => {
+                let folded_value = fold_expr(value, constants, mut warnings)
+                constants = match folded_value {
+                    Num(n) => constants.insert(name, n),
+                    _ => constants.remove(name),
+                }
+                folded = folded.push(Let { name: name, value: folded_value, pos: pos })
+            }
+            Print(value) => folded = folded.push(Print(fold_expr(value, constants, mut warnings))),
+        }
+    }
+    folded
+}
+
+fn zero_divisions(expr: Expr, warnings: mut List[Problem]) -> Unit {
+    match expr {
+        Neg(operand) => zero_divisions(operand, mut warnings),
+        Binary { op, left, right, pos } => {
+            if is_division(op) && right == Num(0) {
+                warnings = warnings.push(Problem { pos: pos, message: "division by zero" })
+            }
+            zero_divisions(left, mut warnings)
+            zero_divisions(right, mut warnings)
+        }
+        Call { args, .. } => {
+            for arg in args {
+                zero_divisions(arg, mut warnings)
+            }
+        }
+        Cond { cond, then, otherwise, .. } => {
+            zero_divisions(cond, mut warnings)
+            zero_divisions(then, mut warnings)
+            zero_divisions(otherwise, mut warnings)
+        }
+        _ => {}
+    }
+}
+
+fn level(expr: Expr) -> Int {
+    match expr {
+        Binary { op, .. } => precedence(op),
+        Neg(_) => UNARY_LEVEL,
+        Cond { .. } => COND_LEVEL,
+        _ => ATOM_LEVEL,
+    }
+}
+
+fn show_at(expr: Expr, minimum: Int) -> Str {
+    let text = show(expr)
+    if level(expr) < minimum { "(${text})" } else { text }
+}
+
+fn show(expr: Expr) -> Str {
+    match expr {
+        Num(value) => to_str(value),
+        Var { name, .. } => name,
+        Neg(operand) => "-" + show_at(operand, UNARY_LEVEL),
+        Binary { op, left, right, .. } => {
+            let own = precedence(op)
+            "${show_at(left, own)} ${op} ${show_at(right, own + 1)}"
+        }
+        Call { name, args, .. } => "${name}(${args.map(show).join(", ")})",
+        Cond { cond, then, otherwise, .. } => "${show_at(cond, 1)} ? ${show(then)} : ${show(otherwise)}",
+    }
+}
+
+fn show_statement(statement: Stmt) -> Str {
+    match statement {
+        Let { name, value, .. } => "let ${name} = ${show(value)};",
+        Print(value) => "print ${show(value)};",
+    }
+}
+
+fn evaluate(expr: Expr, variables: Map[Str, Int]) -> Result[Int, Str] {
+    match expr {
+        Num(value) => Ok(value),
+        Var { name, .. } => Ok(variables.get(name).unwrap_or(0)),
+        Neg(operand) => Ok(-evaluate(operand, variables)?),
+        Binary { op, left, right, pos } => {
+            let a = evaluate(left, variables)?
+            let b = evaluate(right, variables)?
+            if is_division(op) && b == 0 {
+                return Err(at(pos, "division by zero"))
+            }
+            Ok(apply_binary(op, a, b))
+        }
+        Call { name, args, .. } => {
+            let mut values: List[Int] = []
+            for arg in args {
+                values = values.push(evaluate(arg, variables)?)
+            }
+            Ok(apply_builtin(name, values))
+        }
+        Cond { cond, then, otherwise, .. } => {
+            let chosen = if evaluate(cond, variables)? != 0 { then } else { otherwise }
+            evaluate(chosen, variables)
+        }
+    }
+}
+
+fn execute(statements: List[Stmt]) -> List[Str] {
+    let mut variables: Map[Str, Int] = empty_map()
+    let mut output: List[Str] = []
+    for statement in statements {
+        let value = match evaluate(value_of(statement), variables) {
+            Ok(value) => value,
+            Err(message) => return output.push("error ${message}"),
+        }
+        match statement {
+            Let { name, .. } => variables = variables.insert(name, value),
+            Print(_) => output = output.push(to_str(value)),
+        }
+    }
+    output
+}

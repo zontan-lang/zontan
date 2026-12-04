@@ -1,0 +1,568 @@
+module select
+
+import ast (BinaryOp)
+import types (Ty)
+import ir (Op, Edge, Term, Inst, IrBlock, Func, IrProgram, Site, op_operands, map_operands, new_value, value_use_counts)
+import lower (remove_unreachable)
+import merge (predecessor_counts)
+import unroll (checked_add, checked_sub, checked_mul)
+import bounds (IntRanges, int_constants, int_ranges, strict_bounds, ranges_unchecked)
+
+const INT_MIN: Int = -9223372036854775807 - 1
+const INT_MAX: Int = 9223372036854775807
+const MAX_SPECULATED_INSTS: Int = 6
+const AFFINE_LIMIT: Int = 2_147_483_648
+const NO_BASE: Int = -1
+const SMALL_IMMEDIATE: Int = 4095
+
+struct Arm {
+    target: Int,
+    args: List[Int],
+    insts: List[Inst],
+    emptied: Option[Int],
+}
+
+struct FuncFacts {
+    constants: Map[Int, Int],
+    value_uses: List[Int],
+    ranges: Option[IntRanges],
+}
+
+struct Diamond {
+    block: Int,
+    cond: Int,
+    join: Int,
+    yes_args: List[Int],
+    no_args: List[Int],
+    insts: List[Inst],
+    emptied: List[Option[Int]],
+}
+
+struct Affine {
+    base: Int,
+    scale: Int,
+    offset: Int,
+}
+
+struct Interval {
+    lo: Int,
+    hi: Int,
+}
+
+struct BaseRange {
+    base: Int,
+    lo: Int,
+    hi: Int,
+    site: Option[Site],
+}
+
+struct SelectedArgs {
+    args: List[Int],
+    selects: List[Inst],
+}
+
+struct Guard {
+    insts: List[Inst],
+    safe: Int,
+}
+
+pub fn select_small_diamonds(program: mut IrProgram) -> Unit {
+    program.funcs = program.funcs.map(select_in_func)
+}
+
+fn select_in_func(start: Func) -> Func {
+    let mut func = start
+    let mut facts = FuncFacts { constants: int_constants(func), value_uses: value_use_counts(func), ranges: None }
+    let mut changed = false
+    for block in range(0, func.blocks.len()) {
+        if select_in_block(mut func, mut facts, block) {
+            changed = true
+        }
+    }
+    if changed { remove_unreachable(func) } else { func }
+}
+
+fn is_speculatable(op: Op) -> Bool {
+    match op {
+        OInt(_) => true,
+        OBool(_) => true,
+        OUnit => true,
+        OCompare { .. } => true,
+        ONot(_) => true,
+        _ => false,
+    }
+}
+
+fn is_constant(op: Op) -> Bool {
+    match op {
+        OInt(_) => true,
+        OBool(_) => true,
+        OUnit => true,
+        _ => false,
+    }
+}
+
+fn is_wrapping_builtin(name: Str) -> Bool {
+    ["band", "bor", "bxor", "bnot", "wrapping_add", "wrapping_sub", "wrapping_mul"].contains(name)
+}
+
+fn is_constant_shift(constants: Map[Int, Int], name: Str, args: List[Int]) -> Bool {
+    if !["shl", "shr", "ushr"].contains(name) || args.len() != 2 {
+        return false
+    }
+    match constants.get(args[1]) {
+        Some(amount) => amount >= 0 && amount <= 63,
+        None => false,
+    }
+}
+
+fn is_overflowing_arith(op: BinaryOp) -> Bool {
+    op == OpAdd || op == OpSub || op == OpMul
+}
+
+fn may_speculate(func: Func, constants: Map[Int, Int], inst: Inst) -> Bool {
+    if is_speculatable(inst.op) {
+        return true
+    }
+    if inst.results.len() != 1 || func.value_types[inst.results[0]] != TyInt {
+        return false
+    }
+    match inst.op {
+        OBuiltin { name, args, .. } => is_wrapping_builtin(name) || is_constant_shift(constants, name, args),
+        OArith { op, rhs, .. } if op == OpDiv || op == OpRem => match constants.get(rhs) {
+            Some(divisor) => divisor != 0 && divisor != -1,
+            None => false,
+        },
+        OArith { op, .. } => is_overflowing_arith(op),
+        _ => false,
+    }
+}
+
+fn arm(func: Func, constants: Map[Int, Int], predecessors: List[Int], edge: Edge) -> Arm {
+    let block = func.blocks[edge.target]
+    let direct = Arm { target: edge.target, args: edge.args, insts: [], emptied: None }
+    let next = match block.term {
+        TJump(next) => next,
+        _ => return direct,
+    }
+    let passes_through = edge.target != 0 && predecessors[edge.target] == 1 && block.params.len() == 0 &&
+        block.insts.all(fn(inst) { may_speculate(func, constants, inst) })
+    if !passes_through {
+        return direct
+    }
+    Arm { target: next.target, args: next.args, insts: block.insts, emptied: Some(edge.target) }
+}
+
+fn is_checked_arith(inst: Inst) -> Bool {
+    match inst.op {
+        OArith { op, .. } => is_overflowing_arith(op),
+        _ => false,
+    }
+}
+
+fn computes(side: Arm) -> Bool {
+    side.insts.any(fn(inst) { !is_constant(inst.op) })
+}
+
+fn ranges_of(func: Func, facts: mut FuncFacts) -> IntRanges {
+    match facts.ranges {
+        Some(found) => found,
+        None => {
+            let found = int_ranges(func, strict_bounds(func))
+            facts.ranges = Some(found)
+            found
+        }
+    }
+}
+
+fn needs_guard(ranges: IntRanges, result: Int) -> Bool {
+    result >= ranges.unchecked.len() || !ranges_unchecked(ranges, result)
+}
+
+fn as_wrapping(op: Op) -> Op {
+    match op {
+        OArith { op, lhs, rhs, site } if is_overflowing_arith(op) => OBuiltin {
+            name: if op == OpAdd { "wrapping_add" } else if op == OpSub { "wrapping_sub" } else { "wrapping_mul" },
+            args: [lhs, rhs],
+            site: site,
+        },
+        _ => op,
+    }
+}
+
+fn select_in_block(func: mut Func, facts: mut FuncFacts, block: Int) -> Bool {
+    let cond = match func.blocks[block].term {
+        TBranch { cond, .. } => cond,
+        _ => return false,
+    }
+    let predecessors = predecessor_counts(func)
+    let yes = match func.blocks[block].term {
+        TBranch { then_edge, .. } => arm(func, facts.constants, predecessors, then_edge),
+        _ => return false,
+    }
+    let no = match func.blocks[block].term {
+        TBranch { else_edge, .. } => arm(func, facts.constants, predecessors, else_edge),
+        _ => return false,
+    }
+    if yes.target != no.target || yes.target == block {
+        return false
+    }
+    let pairs = min(yes.args.len(), no.args.len())
+    for position in range(0, pairs) {
+        let a = yes.args[position]
+        let selectable = a == no.args[position] || func.value_types[a] == TyInt || func.value_types[a] == TyBool
+        if !selectable {
+            return false
+        }
+    }
+    let insts = yes.insts + no.insts
+    let widened = insts.any(fn(inst) { !is_speculatable(inst.op) })
+    if widened && insts.filter(fn(inst) { !is_constant(inst.op) }).len() > MAX_SPECULATED_INSTS {
+        return false
+    }
+    let diamond = Diamond {
+        block: block,
+        cond: cond,
+        join: yes.target,
+        yes_args: yes.args.take(pairs),
+        no_args: no.args.take(pairs),
+        insts: insts,
+        emptied: [yes.emptied, no.emptied],
+    }
+    let checked = insts.filter(is_checked_arith).map(fn(inst) { inst.results[0] })
+    if checked.len() == 0 {
+        select_in_place(mut func, diamond)
+        return true
+    }
+    let ranges = ranges_of(func, mut facts)
+    let guarded = checked.filter(fn(result) { needs_guard(ranges, result) })
+    if guarded.len() == 0 {
+        select_in_place(mut func, diamond)
+        return true
+    }
+    if !computes(yes) || !computes(no) {
+        return false
+    }
+    let found = match guard_range(facts.constants, insts, guarded) {
+        Some(found) => found,
+        None => return false,
+    }
+    if found.lo == INT_MIN && found.hi == INT_MAX {
+        select_in_place(mut func, diamond)
+    } else {
+        select_guarded(mut func, facts.value_uses, diamond, found)
+    }
+    true
+}
+
+fn selected_args(func: mut Func, diamond: Diamond, cond: Int, renamed: Map[Int, Int]) -> SelectedArgs {
+    let mut args: List[Int] = []
+    let mut selects: List[Inst] = []
+    for position in range(0, diamond.yes_args.len()) {
+        let a = renamed.get(diamond.yes_args[position]).unwrap_or(diamond.yes_args[position])
+        let b = renamed.get(diamond.no_args[position]).unwrap_or(diamond.no_args[position])
+        if a == b {
+            args = args.push(a)
+            continue
+        }
+        let result = new_value(mut func, func.value_types[a])
+        selects = selects.push(Inst { results: [result], op: OSelect { cond: cond, then_value: a, else_value: b } })
+        args = args.push(result)
+    }
+    SelectedArgs { args: args, selects: selects }
+}
+
+fn arms_use(diamond: Diamond, value: Int) -> Bool {
+    diamond.insts.any(fn(inst) { op_operands(inst.op).contains(value) })
+}
+
+fn ends_with_cond(func: Func, diamond: Diamond) -> Bool {
+    let current = func.blocks[diamond.block].insts
+    current.len() > 0 && current[current.len() - 1].results == [diamond.cond] && !arms_use(diamond, diamond.cond)
+}
+
+fn select_in_place(func: mut Func, diamond: Diamond) -> Unit {
+    let selected = selected_args(mut func, diamond, diamond.cond, empty_map())
+    for emptied in diamond.emptied {
+        match emptied {
+            Some(id) => {
+                func.blocks[id].insts = []
+                func.blocks[id].term = TUnreachable
+            }
+            None => {}
+        }
+    }
+    let current = func.blocks[diamond.block].insts
+    let mut tail = diamond.insts.map(fn(inst) { Inst { results: inst.results, op: as_wrapping(inst.op) } })
+    let mut head = current
+    if ends_with_cond(func, diamond) {
+        head = current.take(current.len() - 1)
+        tail = tail.push(current[current.len() - 1])
+    }
+    func.blocks[diamond.block].insts = head + tail + selected.selects
+    func.blocks[diamond.block].term = TJump(Edge { target: diamond.join, args: selected.args })
+}
+
+fn select_guarded(func: mut Func, value_uses: List[Int], diamond: Diamond, found: BaseRange) -> Unit {
+    let current = func.blocks[diamond.block].insts
+    let movable = ends_with_cond(func, diamond) && diamond.cond < value_uses.len() && value_uses[diamond.cond] == 1
+    let mut renamed: Map[Int, Int] = empty_map()
+    let mut fast: List[Inst] = []
+    for inst in diamond.insts {
+        let mut results: List[Int] = []
+        for result in inst.results {
+            results = results.push(new_value(mut func, func.value_types[result]))
+        }
+        let before = renamed
+        let op = map_operands(as_wrapping(inst.op), fn(value) { before.get(value).unwrap_or(value) })
+        for position in range(0, results.len()) {
+            renamed = renamed.insert(inst.results[position], results[position])
+        }
+        fast = fast.push(Inst { results: results, op: op })
+    }
+    let mut head = current
+    let mut slow: List[Inst] = []
+    let mut select_cond = diamond.cond
+    if movable {
+        let compare = current[current.len() - 1]
+        head = current.take(current.len() - 1)
+        let mut compare_op = compare.op
+        match sole_tested_and(head, value_uses, compare.op) {
+            Some(at) => {
+                let tested = head[at]
+                head = head.take(at) + head.drop(at + 1)
+                slow = [tested]
+                let copy = new_value(mut func, TyInt)
+                fast = fast.push(Inst { results: [copy], op: tested.op })
+                compare_op = map_operands(compare.op, fn(value) { if value == tested.results[0] { copy } else { value } })
+            }
+            None => {}
+        }
+        slow = slow.push(compare)
+        select_cond = new_value(mut func, TyBool)
+        fast = fast.push(Inst { results: [select_cond], op: compare_op })
+    }
+    let selected = selected_args(mut func, diamond, select_cond, renamed)
+    let guard = guard_insts(mut func, found)
+    let fast_block = func.blocks.len()
+    let slow_block = fast_block + 1
+    func.blocks = func.blocks.push(IrBlock { params: [], insts: fast + selected.selects, term: TJump(Edge { target: diamond.join, args: selected.args }) })
+    func.blocks = func.blocks.push(IrBlock { params: [], insts: slow, term: func.blocks[diamond.block].term })
+    func.blocks[diamond.block].insts = head + guard.insts
+    func.blocks[diamond.block].term = TBranch { cond: guard.safe, then_edge: Edge { target: fast_block, args: [] }, else_edge: Edge { target: slow_block, args: [] } }
+}
+
+fn sole_tested_and(head: List[Inst], value_uses: List[Int], compare: Op) -> Option[Int] {
+    let tested = match compare {
+        OCompare { op, lhs, .. } if op == OpEq || op == OpNotEq => lhs,
+        _ => return None,
+    }
+    if tested >= value_uses.len() || value_uses[tested] != 1 {
+        return None
+    }
+    for at in range(0, head.len()) {
+        if head[at].results == [tested] {
+            return match head[at].op {
+                OBuiltin { name, .. } if name == "band" => Some(at),
+                _ => None,
+            }
+        }
+    }
+    None
+}
+
+fn constant_inst(func: mut Func, n: Int) -> Inst {
+    Inst { results: [new_value(mut func, TyInt)], op: OInt(n) }
+}
+
+fn power_window(found: BaseRange) -> Option[Int] {
+    let mut bits = 62
+    while bits >= 0 {
+        let covers_below = found.lo == INT_MIN || -shl(1, bits) >= found.lo
+        let covers_above = found.hi == INT_MAX || shl(1, bits) - 1 <= found.hi
+        if covers_below && covers_above {
+            return Some(bits)
+        }
+        bits -= 1
+    }
+    None
+}
+
+fn compare_guard(func: mut Func, op: BinaryOp, lhs: Int, rhs: Int) -> Guard {
+    let safe = new_value(mut func, TyBool)
+    Guard { insts: [Inst { results: [safe], op: OCompare { op: op, lhs: lhs, rhs: rhs } }], safe: safe }
+}
+
+fn shifted_by(func: mut Func, base: Int, bits: Int, site: Site) -> List[Inst] {
+    let amount = constant_inst(mut func, bits)
+    let shifted = new_value(mut func, TyInt)
+    [amount, Inst { results: [shifted], op: OBuiltin { name: "shr", args: [base, amount.results[0]], site: site } }]
+}
+
+fn last_result(insts: List[Inst]) -> Int {
+    insts[insts.len() - 1].results[0]
+}
+
+fn window_guard(func: mut Func, found: BaseRange, bits: Int, site: Site) -> Guard {
+    let high = shifted_by(mut func, found.base, bits, site)
+    if found.lo != INT_MIN && found.hi != INT_MAX {
+        let sign = shifted_by(mut func, found.base, 63, site)
+        let compare = compare_guard(mut func, OpEq, last_result(high), last_result(sign))
+        return Guard { insts: high + sign + compare.insts, safe: compare.safe }
+    }
+    let at_most = found.lo == INT_MIN
+    let limit = constant_inst(mut func, if at_most { 0 } else { -1 })
+    let compare = compare_guard(mut func, if at_most { OpLtEq } else { OpGtEq }, last_result(high), limit.results[0])
+    Guard { insts: high.push(limit) + compare.insts, safe: compare.safe }
+}
+
+fn is_small_immediate(n: Int) -> Bool {
+    n >= -SMALL_IMMEDIATE && n <= SMALL_IMMEDIATE
+}
+
+fn guard_insts(func: mut Func, found: BaseRange) -> Guard {
+    let site = match found.site {
+        Some(known) => known,
+        None => unreachable("a narrowed guard range comes from a guarded arith site"),
+    }
+    let one_sided = found.lo == INT_MIN || found.hi == INT_MAX
+    let at_most = found.lo == INT_MIN
+    let bound = if at_most { found.hi } else { found.lo }
+    if !one_sided || !is_small_immediate(bound) {
+        match power_window(found) {
+            Some(bits) => return window_guard(mut func, found, bits, site),
+            None => {}
+        }
+    }
+    if one_sided {
+        let limit = constant_inst(mut func, bound)
+        let compare = compare_guard(mut func, if at_most { OpLtEq } else { OpGtEq }, found.base, limit.results[0])
+        return Guard { insts: [limit] + compare.insts, safe: compare.safe }
+    }
+    let safe = new_value(mut func, TyBool)
+    let bias = constant_inst(mut func, wrapping_sub(INT_MIN, found.lo))
+    let limit = constant_inst(mut func, wrapping_add(INT_MIN, wrapping_sub(found.hi, found.lo)))
+    let shifted = new_value(mut func, TyInt)
+    Guard {
+        insts: [
+            bias,
+            Inst { results: [shifted], op: OBuiltin { name: "wrapping_add", args: [found.base, bias.results[0]], site: site } },
+            limit,
+            Inst { results: [safe], op: OCompare { op: OpLtEq, lhs: shifted, rhs: limit.results[0] } },
+        ],
+        safe: safe,
+    }
+}
+
+fn affine_of(constants: Map[Int, Int], forms: Map[Int, Affine], defined: Map[Int, Bool], value: Int) -> Option[Affine] {
+    match constants.get(value) {
+        Some(n) => return Some(Affine { base: NO_BASE, scale: 0, offset: n }),
+        None => {}
+    }
+    match forms.get(value) {
+        Some(form) => return Some(form),
+        None => {}
+    }
+    if defined.get(value) == None { Some(Affine { base: value, scale: 1, offset: 0 }) } else { None }
+}
+
+fn joined_base(a: Affine, b: Affine) -> Option[Int] {
+    if a.base == NO_BASE {
+        Some(b.base)
+    } else if b.base == NO_BASE || b.base == a.base {
+        Some(a.base)
+    } else {
+        None
+    }
+}
+
+fn scaled(form: Affine, by: Int) -> Option[Affine] {
+    Some(Affine { base: form.base, scale: checked_mul(form.scale, by)?, offset: checked_mul(form.offset, by)? })
+}
+
+fn within_limit(n: Int) -> Bool {
+    n >= -AFFINE_LIMIT && n <= AFFINE_LIMIT
+}
+
+fn combined(op: BinaryOp, lhs: Option[Affine], rhs: Option[Affine]) -> Option[Affine] {
+    let a = lhs?
+    let b = rhs?
+    let form = match op {
+        OpAdd => Affine { base: joined_base(a, b)?, scale: checked_add(a.scale, b.scale)?, offset: checked_add(a.offset, b.offset)? },
+        OpSub => Affine { base: joined_base(a, b)?, scale: checked_sub(a.scale, b.scale)?, offset: checked_sub(a.offset, b.offset)? },
+        _ => if a.base == NO_BASE { scaled(b, a.offset)? } else if b.base == NO_BASE { scaled(a, b.offset)? } else { return None },
+    }
+    if within_limit(form.scale) && within_limit(form.offset) { Some(form) } else { None }
+}
+
+fn floor_div(a: Int, s: Int) -> Int {
+    let q = a / s
+    if q * s > a { q - 1 } else { q }
+}
+
+fn floor_mod(a: Int, s: Int) -> Int {
+    a - floor_div(a, s) * s
+}
+
+fn floor_of_sum(p: Int, q: Int, s: Int) -> Option[Int] {
+    checked_add(checked_add(floor_div(p, s), floor_div(q, s))?, (floor_mod(p, s) + floor_mod(q, s)) / s)
+}
+
+fn fitting(scale: Int, offset: Int) -> Interval {
+    if scale == 0 {
+        return Interval { lo: INT_MIN, hi: INT_MAX }
+    }
+    if scale < 0 {
+        let mirrored = fitting(-scale, offset)
+        return Interval { lo: -mirrored.hi, hi: if mirrored.lo == INT_MIN { INT_MAX } else { -mirrored.lo } }
+    }
+    let hi = floor_of_sum(INT_MAX, -offset, scale).unwrap_or(INT_MAX)
+    let lo = match floor_of_sum(INT_MAX, offset + 1, scale) {
+        Some(q) => -q,
+        None => INT_MIN,
+    }
+    Interval { lo: lo, hi: hi }
+}
+
+fn arith_site(op: Op) -> Option[Site] {
+    match op {
+        OArith { site, .. } => Some(site),
+        _ => None,
+    }
+}
+
+fn guard_range(constants: Map[Int, Int], insts: List[Inst], guarded: List[Int]) -> Option[BaseRange] {
+    let mut forms: Map[Int, Affine] = empty_map()
+    let mut defined: Map[Int, Bool] = empty_map()
+    let mut found = BaseRange { base: NO_BASE, lo: INT_MIN, hi: INT_MAX, site: None }
+    for inst in insts {
+        let form = match inst.op {
+            OArith { op, lhs, rhs, .. } if is_overflowing_arith(op) => combined(op, affine_of(constants, forms, defined, lhs), affine_of(constants, forms, defined, rhs)),
+            _ => None,
+        }
+        for result in inst.results {
+            defined = defined.insert(result, true)
+        }
+        match form {
+            Some(known) => forms = forms.insert(inst.results[0], known),
+            None => {}
+        }
+        if inst.results.len() != 1 || !guarded.contains(inst.results[0]) {
+            continue
+        }
+        let known = form?
+        if known.base != NO_BASE {
+            if found.base != NO_BASE && found.base != known.base {
+                return None
+            }
+            found.base = known.base
+        }
+        let fit = fitting(known.scale, known.offset)
+        found.lo = max(found.lo, fit.lo)
+        found.hi = min(found.hi, fit.hi)
+        if found.site == None {
+            found.site = arith_site(inst.op)
+        }
+    }
+    if found.lo > found.hi { None } else { Some(found) }
+}

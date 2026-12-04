@@ -1,0 +1,77 @@
+module https
+
+import std.io (print)
+import std.env (args)
+import std.net (http_get, connect_tls, write_request, read_response, read_bytes, write_bytes, write, close, NetError)
+
+const UPLOAD_CHUNK: Int = 65536
+
+fn shown(error: NetError) -> Str {
+    "${error}"
+}
+
+struct Endpoint {
+    host: Str,
+    port: Int,
+}
+
+fn endpoint(url: Str) -> Endpoint {
+    let parts = url.split("://")[1].split("/")[0].split(":")
+    Endpoint { host: parts[0], port: if parts.len() > 1 { parts[1].to_int().unwrap_or(443) } else { 443 } }
+}
+
+fn small_gets(url: Str, count: Int) -> Result[Str, NetError] uses net {
+    let mut received = 0
+    for i in range(0, count) {
+        received += byte_len(http_get(url)?.body)
+    }
+    Ok("${count} gets, ${received} body bytes")
+}
+
+fn download(url: Str, size: Int) -> Result[Str, NetError] uses net {
+    let target = endpoint(url)
+    let conn = connect_tls(target.host, target.port)?
+    write_request(conn, "GET", "${url}/bytes/${size}", ["Connection: close"], "")?
+    let mut received = 0
+    let mut chunk = read_bytes(conn)?
+    while len(chunk) > 0 {
+        received += len(chunk)
+        chunk = read_bytes(conn)?
+    }
+    close(conn)
+    Ok("downloaded ${received} bytes with the head")
+}
+
+fn upload(url: Str, size: Int) -> Result[Str, NetError] uses net {
+    let target = endpoint(url)
+    let conn = connect_tls(target.host, target.port)?
+    let block = to_bytes(range(0, UPLOAD_CHUNK).map(fn(i) { 32 + i % 95 }))
+    write(conn, "POST /sink HTTP/1.1\r\nHost: ${target.host}\r\nContent-Length: ${size}\r\nConnection: close\r\n\r\n")?
+    let mut sent = 0
+    while sent + UPLOAD_CHUNK <= size {
+        write_bytes(conn, block)?
+        sent += UPLOAD_CHUNK
+    }
+    if sent < size {
+        write_bytes(conn, slice(block, 0, size - sent))?
+    }
+    let response = read_response(conn, "POST")?
+    close(conn)
+    Ok("uploaded, server counted ${response.body.trim()}")
+}
+
+fn main() -> Result[Unit, Str] uses io, env, net {
+    let given = args()
+    if given.len() != 3 {
+        return Err("usage: https get <url> <count> | download <url> <bytes> | upload <url> <bytes>   (SSL_CERT_FILE trusts the fixture CA)")
+    }
+    let amount = given[2].to_int().unwrap_or(0)
+    let outcome = match given[0] {
+        "get" => small_gets(given[1], amount),
+        "download" => download(given[1], amount),
+        "upload" => upload(given[1], amount),
+        _ => return Err("unknown mode ${given[0]}"),
+    }
+    print(outcome.map_err(shown)?)
+    Ok(())
+}

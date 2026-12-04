@@ -1,0 +1,687 @@
+module known_variants
+
+import ast (BinaryOp)
+import diag (Span)
+import types (Ty)
+import ir (Site, Op, Edge, Term, Inst, IrBlock, Func, IrProgram, term_edges, with_edges, term_uses, map_term_uses, map_operands, op_operands, with_operands, new_value)
+import unroll (predecessors)
+import dominance (Dominators, dominators_of, dominates, is_reachable)
+import elements (substitute_aliases)
+
+const MAX_FORWARDING_DEPTH: Int = 8
+
+struct TagTest {
+    param: Int,
+    insts: List[Inst],
+    variant: Int,
+    equal: Bool,
+    then_target: Int,
+    else_target: Int,
+}
+
+struct Made {
+    variant: Int,
+    fields: List[Int],
+}
+
+struct Feed {
+    source: Int,
+    target: Int,
+    value: Int,
+}
+
+struct Side {
+    target: Int,
+    owned: Bool,
+    incoming: Int,
+    replacement: Int,
+}
+
+pub fn end_blocks_at_fail(program: mut IrProgram) -> Unit {
+    program.funcs = program.funcs.map(ended_at_fail)
+}
+
+fn ended_at_fail(start: Func) -> Func {
+    let mut func = start
+    for b in range(0, func.blocks.len()) {
+        let insts = func.blocks[b].insts
+        for at in range(0, insts.len()) {
+            if never_returns(insts[at].op) {
+                func.blocks[b].insts = insts.take(at + 1)
+                func.blocks[b].term = TUnreachable
+                break
+            }
+        }
+    }
+    func
+}
+
+fn never_returns(op: Op) -> Bool {
+    match op {
+        OBuiltin { name, .. } => name == "fail" || name == "unreachable",
+        _ => false,
+    }
+}
+
+pub fn thread_known_variants(program: mut IrProgram) -> Unit {
+    program.funcs = program.funcs.map(thread_func)
+}
+
+fn has_inst(func: Func, wanted: fn(Op) -> Bool) -> Bool {
+    func.blocks.any(fn(block) { block.insts.any(fn(inst) { wanted(inst.op) }) })
+}
+
+fn is_make(op: Op) -> Bool {
+    match op {
+        OMake { .. } => true,
+        _ => false,
+    }
+}
+
+fn is_unwrap_or(op: Op) -> Bool {
+    match op {
+        OBuiltin { name, .. } => name == "unwrap_or",
+        _ => false,
+    }
+}
+
+fn thread_func(start: Func) -> Func {
+    if !has_inst(start, is_make) {
+        return start
+    }
+    let mut func = start
+    for _ in range(0, start.blocks.len()) {
+        match threaded_once(func) {
+            Some(next) => func = next,
+            None => match side_cloned_once(func) {
+                Some(next) => func = next,
+                None => break,
+            },
+        }
+    }
+    drop_unused_makes(forward_known_makes(func))
+}
+
+pub fn thread_unwrap_or_defaults(program: mut IrProgram) -> Unit {
+    program.funcs = program.funcs.map(unwrap_or_defaults_threaded)
+}
+
+fn unwrap_or_defaults_threaded(start: Func) -> Func {
+    if !has_inst(start, is_unwrap_or) || !has_inst(start, is_make) {
+        return start
+    }
+    let mut func = start
+    let mut changed = false
+    for _ in range(0, start.blocks.len()) {
+        match unwrap_or_threaded_once(func) {
+            Some(next) => {
+                func = next
+                changed = true
+            }
+            None => break,
+        }
+    }
+    if changed { drop_unused_makes(func) } else { func }
+}
+
+fn made_values(func: Func) -> Map[Int, Made] {
+    let mut made: Map[Int, Made] = empty_map()
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OMake { variant, fields, .. } => made[inst.results[0]] = Made { variant: variant, fields: fields },
+                _ => {}
+            }
+        }
+    }
+    made
+}
+
+fn tag_test(block: IrBlock) -> Option[TagTest] {
+    if block.params.len() != 1 || block.insts.len() != 3 {
+        return None
+    }
+    let param = block.params[0]
+    let mut tag = -1
+    let mut constant = -1
+    let mut variant = 0
+    let mut compared = -1
+    let mut equal = true
+    let mut operands: List[Int] = []
+    for inst in block.insts {
+        match inst.op {
+            OTag(value) if value == param => tag = inst.results[0],
+            OInt(n) => {
+                constant = inst.results[0]
+                variant = n
+            }
+            OCompare { op, lhs, rhs } if op == OpEq || op == OpNotEq => {
+                compared = inst.results[0]
+                equal = op == OpEq
+                operands = [lhs, rhs]
+            }
+            _ => return None,
+        }
+    }
+    if tag < 0 || constant < 0 || !(operands == [tag, constant] || operands == [constant, tag]) {
+        return None
+    }
+    match block.term {
+        TBranch { cond, then_edge, else_edge } if cond == compared && then_edge.args.len() == 0 && else_edge.args.len() == 0 && then_edge.target != else_edge.target => {
+            Some(TagTest { param: param, insts: block.insts, variant: variant, equal: equal, then_target: then_edge.target, else_target: else_edge.target })
+        }
+        _ => None,
+    }
+}
+
+fn side_of(test: TagTest, variant: Int) -> Int {
+    if (variant == test.variant) == test.equal { test.then_target } else { test.else_target }
+}
+
+fn forwards(func: Func, block: Int, value: Int) -> Bool {
+    let found = func.blocks[block]
+    if block == 0 || found.insts.len() > 0 || found.params != [value] {
+        return false
+    }
+    match found.term {
+        TJump(_) => {}
+        _ => return false,
+    }
+    for b in range(0, func.blocks.len()) {
+        if b != block && uses_value(func.blocks[b], value) {
+            return false
+        }
+    }
+    true
+}
+
+fn feeds_into(func: Func, preds: List[List[Int]], made: Map[Int, Made], target: Int, depth: Int) -> Option[List[Feed]] {
+    if depth > MAX_FORWARDING_DEPTH {
+        return None
+    }
+    let mut feeds: List[Feed] = []
+    for source in unique(preds[target]) {
+        for edge in term_edges(func.blocks[source].term) {
+            if edge.target != target {
+                continue
+            }
+            if edge.args.len() != 1 {
+                return None
+            }
+            let value = edge.args[0]
+            if made.has_key(value) {
+                feeds = feeds.push(Feed { source: source, target: target, value: value })
+            } else if forwards(func, source, value) {
+                feeds = feeds + feeds_into(func, preds, made, source, depth + 1)?
+            } else {
+                return None
+            }
+        }
+    }
+    Some(feeds)
+}
+
+fn uses_value(block: IrBlock, value: Int) -> Bool {
+    block.insts.any(fn(inst) { op_operands(inst.op).contains(value) }) || term_uses(block.term).contains(value)
+}
+
+fn defined_by(test: TagTest) -> List[Int] {
+    test.insts.fold([test.param], fn(found, inst) { found + inst.results })
+}
+
+fn uses_any(block: IrBlock, values: List[Int]) -> Bool {
+    values.any(fn(value) { uses_value(block, value) })
+}
+
+fn uses_stay_in(func: Func, doms: Dominators, test_block: Int, test: TagTest, owned: List[Int]) -> Bool {
+    let defined = defined_by(test)
+    for b in range(0, func.blocks.len()) {
+        if b != test_block && uses_any(func.blocks[b], defined) && !owned.any(fn(target) { dominates(doms, target, b) }) {
+            return false
+        }
+    }
+    true
+}
+
+fn threaded_once(func: Func) -> Option[Func] {
+    if !range(1, func.blocks.len()).any(fn(j) { tag_test(func.blocks[j]).is_some() }) {
+        return None
+    }
+    let preds = predecessors(func)
+    let made = made_values(func)
+    let doms = dominators_of(func, preds)
+    for j in range(1, func.blocks.len()) {
+        if !is_reachable(doms, j) {
+            continue
+        }
+        let test = match tag_test(func.blocks[j]) {
+            Some(found) => found,
+            None => continue,
+        }
+        if test.then_target == j || test.else_target == j {
+            continue
+        }
+        let owned = [test.then_target, test.else_target].filter(fn(target) { preds[target] == [j] })
+        let feeds = match feeds_into(func, preds, made, j, 0) {
+            Some(found) if found.len() > 0 => found,
+            _ => continue,
+        }
+        if uses_stay_in(func, doms, j, test, owned) {
+            return Some(thread(func, doms, made, j, test, owned, feeds))
+        }
+    }
+    None
+}
+
+fn unique(blocks: List[Int]) -> List[Int] {
+    let mut found: List[Int] = []
+    for block in blocks {
+        if !found.contains(block) {
+            found = found.push(block)
+        }
+    }
+    found
+}
+
+fn new_side(func: mut Func, test: TagTest, target: Int, owned: Bool, variants: List[Int], feeds: List[Feed]) -> Side {
+    let mut incoming = 0
+    let mut only = test.param
+    for at in range(0, feeds.len()) {
+        if side_of(test, variants[at]) == target {
+            incoming += 1
+            only = feeds[at].value
+        }
+    }
+    if !owned || incoming < 2 {
+        return Side { target: target, owned: owned, incoming: incoming, replacement: only }
+    }
+    let param = new_value(mut func, func.value_types[test.param])
+    func.blocks[target].params = [param]
+    Side { target: target, owned: owned, incoming: incoming, replacement: param }
+}
+
+fn retargeted(edge: Edge, feed: Feed, test: TagTest, made: Map[Int, Made], sides: List[Side]) -> Edge {
+    if edge.target != feed.target {
+        return edge
+    }
+    let target = side_of(test, made[feed.value].variant)
+    let side = if sides[0].target == target { sides[0] } else { sides[1] }
+    Edge { target: target, args: if side.owned && side.incoming >= 2 { [feed.value] } else { [] } }
+}
+
+fn thread(start: Func, doms: Dominators, made: Map[Int, Made], test_block: Int, test: TagTest, owned: List[Int], feeds: List[Feed]) -> Func {
+    let mut func = start
+    let variants = feeds.map(fn(feed) { made[feed.value].variant })
+    let mut sides: List[Side] = []
+    for target in [test.then_target, test.else_target] {
+        sides = sides.push(new_side(mut func, test, target, owned.contains(target), variants, feeds))
+    }
+    for feed in feeds {
+        let term = func.blocks[feed.source].term
+        func.blocks[feed.source].term = with_edges(term, term_edges(term).map(fn(edge) { retargeted(edge, feed, test, made, sides) }))
+    }
+    for side in sides {
+        if !side.owned || side.incoming == 0 {
+            continue
+        }
+        let region = range(0, func.blocks.len()).filter(fn(b) { b != test_block && dominates(doms, side.target, b) })
+        let mut renamed: Map[Int, Int] = empty_map()
+        renamed[test.param] = side.replacement
+        let defined = defined_by(test)
+        if region.any(fn(b) { uses_any(func.blocks[b], defined.drop(1)) }) {
+            let mut copies: List[Inst] = []
+            for inst in test.insts {
+                let result = new_value(mut func, func.value_types[inst.results[0]])
+                renamed[inst.results[0]] = result
+                copies = copies.push(Inst { results: [result], op: map_operands(inst.op, fn(value) { renamed.get(value).unwrap_or(value) }) })
+            }
+            func.blocks[side.target].insts = copies + func.blocks[side.target].insts
+        }
+        let rename = fn(value: Int) -> Int { renamed.get(value).unwrap_or(value) }
+        for b in region {
+            let block = func.blocks[b]
+            func.blocks[b].insts = block.insts.map(fn(inst) { Inst { results: inst.results, op: map_operands(inst.op, rename) } })
+            func.blocks[b].term = map_term_uses(block.term, rename)
+        }
+    }
+    func
+}
+
+struct MadeEdge {
+    source: Int,
+    value: Int,
+}
+
+fn side_cloned_once(func: Func) -> Option[Func] {
+    let preds = predecessors(func)
+    let made = made_values(func)
+    for j in range(1, func.blocks.len()) {
+        let test = match tag_test(func.blocks[j]) {
+            Some(found) => found,
+            None => continue,
+        }
+        if test.then_target == j || test.else_target == j {
+            continue
+        }
+        for source in unique(preds[j]) {
+            let feed = match sole_made_edge(func, made, source, j) {
+                Some(found) => found,
+                None => continue,
+            }
+            let side = side_of(test, made[feed.value].variant)
+            if side != j && preds[side] == [j] && can_clone_side(func, j, test, side) {
+                return Some(with_cloned_side(func, j, test, side, feed))
+            }
+        }
+    }
+    None
+}
+
+fn sole_made_edge(func: Func, made: Map[Int, Made], source: Int, target: Int) -> Option[MadeEdge] {
+    let edges = term_edges(func.blocks[source].term).filter(fn(edge) { edge.target == target })
+    if edges.len() != 1 || edges[0].args.len() != 1 || !made.has_key(edges[0].args[0]) {
+        return None
+    }
+    Some(MadeEdge { source: source, value: edges[0].args[0] })
+}
+
+fn defined_in(block: IrBlock) -> List[Int] {
+    block.insts.fold(block.params, fn(found, inst) { found + inst.results })
+}
+
+fn can_clone_side(func: Func, test_block: Int, test: TagTest, side: Int) -> Bool {
+    let local = defined_in(func.blocks[side])
+    let tested = defined_by(test)
+    let reached = reached_without(func, side, test_block)
+    for b in range(0, func.blocks.len()) {
+        if b == side {
+            continue
+        }
+        if uses_any(func.blocks[b], local) || reached[b] && uses_any(func.blocks[b], tested) {
+            return false
+        }
+    }
+    true
+}
+
+fn reached_without(func: Func, start: Int, stop: Int) -> List[Bool] {
+    let mut reached = func.blocks.map(fn(_) { false })
+    let mut pending = term_edges(func.blocks[start].term).map(fn(edge) { edge.target })
+    while pending.len() > 0 {
+        let b = pending[pending.len() - 1]
+        pending = pending.take(pending.len() - 1)
+        if b == stop || reached[b] {
+            continue
+        }
+        reached[b] = true
+        pending = pending + term_edges(func.blocks[b].term).map(fn(edge) { edge.target })
+    }
+    reached
+}
+
+fn with_cloned_side(start: Func, test_block: Int, test: TagTest, side: Int, feed: MadeEdge) -> Func {
+    let mut func = start
+    let original = func.blocks[side]
+    let mut renamed: Map[Int, Int] = empty_map()
+    renamed[test.param] = feed.value
+    let needs_test = uses_any(original, defined_by(test).drop(1))
+    let mut insts: List[Inst] = []
+    for inst in if needs_test { test.insts + original.insts } else { original.insts } {
+        let mut results: List[Int] = []
+        for result in inst.results {
+            let fresh = new_value(mut func, func.value_types[result])
+            renamed[result] = fresh
+            results = results.push(fresh)
+        }
+        insts = insts.push(Inst { results: results, op: map_operands(inst.op, fn(value) { renamed.get(value).unwrap_or(value) }) })
+    }
+    let rename = fn(value: Int) -> Int { renamed.get(value).unwrap_or(value) }
+    let clone = func.blocks.len()
+    func.blocks = func.blocks.push(IrBlock { params: [], insts: insts, term: map_term_uses(original.term, rename) })
+    let term = func.blocks[feed.source].term
+    func.blocks[feed.source].term = with_edges(term, term_edges(term).map(fn(edge) {
+        if edge.target == test_block { Edge { target: clone, args: [] } } else { edge }
+    }))
+    func
+}
+
+struct Definition {
+    block: Int,
+    op: Op,
+}
+
+struct UnwrapOr {
+    block: Int,
+    at: Int,
+    position: Int,
+    fallback: Int,
+}
+
+fn definitions(func: Func) -> Map[Int, Definition] {
+    let mut defined: Map[Int, Definition] = empty_map()
+    for b in range(0, func.blocks.len()) {
+        for inst in func.blocks[b].insts {
+            for result in inst.results {
+                defined[result] = Definition { block: b, op: inst.op }
+            }
+        }
+    }
+    defined
+}
+
+fn is_rebuildable(op: Op) -> Bool {
+    match op {
+        OInt(_) => true,
+        OFloat(_) => true,
+        OBool(_) => true,
+        OUnit => true,
+        OMake { .. } => true,
+        _ => false,
+    }
+}
+
+fn available_in_preds(func: Func, defined: Map[Int, Definition], block: Int, value: Int) -> Bool {
+    if func.blocks[block].params.contains(value) {
+        return true
+    }
+    match defined.get(value) {
+        Some(found) if found.block == block => is_rebuildable(found.op) && op_operands(found.op).all(fn(operand) { available_in_preds(func, defined, block, operand) }),
+        _ => true,
+    }
+}
+
+fn rebuilt_in(func: mut Func, defined: Map[Int, Definition], block: Int, source: Int, edge: Edge, value: Int) -> Int {
+    let params = func.blocks[block].params
+    for at in range(0, params.len()) {
+        if params[at] == value {
+            return edge.args[at]
+        }
+    }
+    let found = match defined.get(value) {
+        Some(found) if found.block == block => found,
+        _ => return value,
+    }
+    let mut operands: List[Int] = []
+    for operand in op_operands(found.op) {
+        operands = operands.push(rebuilt_in(mut func, defined, block, source, edge, operand))
+    }
+    let result = new_value(mut func, func.value_types[value])
+    func.blocks[source].insts = func.blocks[source].insts.push(Inst { results: [result], op: with_operands(found.op, operands) })
+    result
+}
+
+fn known_success(made: Map[Int, Made], value: Int) -> Bool {
+    match made.get(value) {
+        Some(found) => found.variant != 0 || found.fields.len() == 1,
+        None => false,
+    }
+}
+
+fn unwrap_or_site(func: Func, preds: List[List[Int]], made: Map[Int, Made], defined: Map[Int, Definition]) -> Option[UnwrapOr] {
+    for b in range(1, func.blocks.len()) {
+        let block = func.blocks[b]
+        if preds[b].len() == 0 {
+            continue
+        }
+        for at in range(0, block.insts.len()) {
+            let args = match block.insts[at].op {
+                OBuiltin { name, args, .. } if name == "unwrap_or" && args.len() == 2 => args,
+                _ => continue,
+            }
+            let positions = range(0, block.params.len()).filter(fn(p) { block.params[p] == args[0] })
+            if positions.len() == 0 {
+                continue
+            }
+            let position = positions[0]
+            let fed = term_edges_into(func, preds, b).all(fn(edge) { known_success(made, edge.args[position]) })
+            if fed && available_in_preds(func, defined, b, args[1]) {
+                return Some(UnwrapOr { block: b, at: at, position: position, fallback: args[1] })
+            }
+        }
+    }
+    None
+}
+
+fn term_edges_into(func: Func, preds: List[List[Int]], block: Int) -> List[Edge] {
+    let mut edges: List[Edge] = []
+    for source in unique(preds[block]) {
+        edges = edges + term_edges(func.blocks[source].term).filter(fn(edge) { edge.target == block })
+    }
+    edges
+}
+
+fn unwrap_or_threaded_once(start: Func) -> Option[Func] {
+    let preds = predecessors(start)
+    let made = made_values(start)
+    let defined = definitions(start)
+    let site = unwrap_or_site(start, preds, made, defined)?
+    let mut func = start
+    let block = site.block
+    let result = func.blocks[block].insts[site.at].results[0]
+    let joined = new_value(mut func, func.value_types[result])
+    for source in unique(preds[block]) {
+        let term = func.blocks[source].term
+        let mut edges: List[Edge] = []
+        for edge in term_edges(term) {
+            if edge.target != block {
+                edges = edges.push(edge)
+                continue
+            }
+            let option = made[edge.args[site.position]]
+            let chosen = if option.variant == 0 { option.fields[0] } else { rebuilt_in(mut func, defined, block, source, edge, site.fallback) }
+            edges = edges.push(Edge { target: edge.target, args: edge.args.push(chosen) })
+        }
+        func.blocks[source].term = with_edges(term, edges)
+    }
+    func.blocks[block].params = func.blocks[block].params.push(joined)
+    let insts = func.blocks[block].insts
+    func.blocks[block].insts = insts.take(site.at) + insts.drop(site.at + 1)
+    let mut alias: Map[Int, Int] = empty_map()
+    alias[result] = joined
+    let threaded = substitute_aliases(func, alias)
+    if use_counts(threaded).has_key(start.blocks[block].params[site.position]) {
+        return Some(threaded)
+    }
+    Some(without_param(threaded, preds, block, site.position))
+}
+
+fn without_param(start: Func, preds: List[List[Int]], block: Int, position: Int) -> Func {
+    let mut func = start
+    let params = func.blocks[block].params
+    func.blocks[block].params = params.take(position) + params.drop(position + 1)
+    for source in unique(preds[block]) {
+        let term = func.blocks[source].term
+        let edges = term_edges(term).map(fn(edge) {
+            if edge.target != block {
+                return edge
+            }
+            Edge { target: edge.target, args: edge.args.take(position) + edge.args.drop(position + 1) }
+        })
+        func.blocks[source].term = with_edges(term, edges)
+    }
+    func
+}
+
+fn forward_known_makes(start: Func) -> Func {
+    let made = made_values(start)
+    if made.len() == 0 {
+        return start
+    }
+    let mut func = start
+    let mut alias: Map[Int, Int] = empty_map()
+    for b in range(0, func.blocks.len()) {
+        let mut kept: List[Inst] = []
+        for inst in func.blocks[b].insts {
+            match inst.op {
+                OTag(value) if made.has_key(value) => kept = kept.push(Inst { results: inst.results, op: OInt(made[value].variant) }),
+                OVariantField { base, variant, index } if made.has_key(base) && made[base].variant == variant => alias[inst.results[0]] = made[base].fields[index],
+                _ => kept = kept.push(inst),
+            }
+        }
+        func.blocks[b].insts = kept
+    }
+    substitute_aliases(func, alias)
+}
+
+fn use_counts(func: Func) -> Map[Int, Int] {
+    let mut counts: Map[Int, Int] = empty_map()
+    for block in func.blocks {
+        for inst in block.insts {
+            for value in op_operands(inst.op) {
+                counts[value] = counts.get(value).unwrap_or(0) + 1
+            }
+        }
+        for value in term_uses(block.term) {
+            counts[value] = counts.get(value).unwrap_or(0) + 1
+        }
+    }
+    counts
+}
+
+fn is_unused_make(inst: Inst, counts: Map[Int, Int]) -> Bool {
+    match inst.op {
+        OMake { .. } => !counts.has_key(inst.results[0]),
+        _ => false,
+    }
+}
+
+fn drop_unused_makes(start: Func) -> Func {
+    let mut func = start
+    let mut removing = true
+    while removing {
+        let counts = use_counts(func)
+        removing = false
+        for b in range(0, func.blocks.len()) {
+            let insts = func.blocks[b].insts
+            if insts.any(fn(inst) { is_unused_make(inst, counts) }) {
+                func.blocks[b].insts = insts.filter(fn(inst) { !is_unused_make(inst, counts) })
+                removing = true
+            }
+        }
+    }
+    func
+}
+
+fn checked_option_then_unwrap_or() -> Func {
+    let site = Site { module_index: 0, at: Span { start: 0, end: 0 }, inlined_at: [] }
+    let entry = IrBlock { params: [0, 1], insts: [], term: TBranch { cond: 1, then_edge: Edge { target: 1, args: [] }, else_edge: Edge { target: 2, args: [] } } }
+    let failing = IrBlock { params: [], insts: [Inst { results: [2], op: OStr("range outside the text") }, Inst { results: [3], op: OBuiltin { name: "fail", args: [2], site: site } }, Inst { results: [], op: ODrop(2) }], term: TJump(Edge { target: 3, args: [3] }) }
+    let found = IrBlock { params: [], insts: [Inst { results: [4], op: OMake { adt: 0, variant: 0, fields: [0] } }], term: TJump(Edge { target: 3, args: [4] }) }
+    let joined = IrBlock { params: [5], insts: [Inst { results: [6], op: OInt(-1) }, Inst { results: [7], op: OBuiltin { name: "unwrap_or", args: [5, 6], site: site } }], term: TReturn([7]) }
+    let option = TyAdt(0, [TyInt])
+    Func { name: "checked", module_index: 0, results: [TyInt], value_types: [TyInt, TyBool, TyStr, option, option, option, TyInt, TyInt], blocks: [entry, failing, found, joined], transparent: false, borrowed_params: [], effects: 0 }
+}
+
+fn makes_in(func: Func) -> Int {
+    func.blocks.map(fn(block) { block.insts.filter(fn(inst) { is_make(inst.op) }).len() }).sum()
+}
+
+test "a block that calls fail ends there, so its edge brings no value into the merge" {
+    let func = checked_option_then_unwrap_or()
+    assert makes_in(unwrap_or_defaults_threaded(func)) == 1
+    let ended = ended_at_fail(func)
+    assert ended.blocks[1].term == TUnreachable
+    assert ended.blocks[1].insts.len() == 2
+    assert ended.blocks[2] == func.blocks[2]
+    assert makes_in(unwrap_or_defaults_threaded(ended)) == 0
+}

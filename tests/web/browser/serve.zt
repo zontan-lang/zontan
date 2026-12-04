@@ -1,0 +1,96 @@
+module serve
+
+import std.io (print, eprint)
+import std.env (args, exit)
+import std.fs (read_bytes, write_file)
+import std.net (listen, accept, close, read_request, write, write_bytes, write_response, set_timeout, Conn, HttpRequest, NetError)
+
+const READ_TIMEOUT_MILLIS: Int = 2000
+
+struct Outcome {
+    finished: Bool,
+    code: Int,
+}
+
+fn content_type(path: Str) -> Str {
+    if path.ends_with(".wasm") {
+        "application/wasm"
+    } else if path.ends_with(".js") {
+        "text/javascript"
+    } else if path.ends_with(".html") {
+        "text/html; charset=utf-8"
+    } else {
+        "text/plain; charset=utf-8"
+    }
+}
+
+fn without_final_newline(text: Str) -> Str {
+    if text.ends_with("\n") { text.slice(0, text.len() - 1) } else { text }
+}
+
+fn show(text: Str, sink: fn(Str) -> Unit) -> Unit {
+    if text != "" {
+        sink(without_final_newline(text))
+    }
+}
+
+fn exit_code(query: Str) -> Int {
+    query.split("&").filter(fn(pair) { pair.starts_with("exit=") }).map(fn(pair) { pair.slice(5, pair.len()).to_int().unwrap_or(1) }).last().unwrap_or(1)
+}
+
+fn send_file(conn: Conn, dir: Str, path: Str) -> Result[Unit, NetError] uses net, fs {
+    if path.contains("..") {
+        return write_response(conn, 403, ["Connection: close"], "refused")
+    }
+    match read_bytes(dir + path) {
+        Ok(data) => {
+            write(conn, "HTTP/1.1 200 OK\r\nContent-Type: ${content_type(path)}\r\nContent-Length: ${data.len()}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")?
+            write_bytes(conn, data)
+        },
+        Err(_) => write_response(conn, 404, ["Connection: close"], "not found"),
+    }
+}
+
+fn answer(conn: Conn, dir: Str, request: HttpRequest, held: mut Str) -> Result[Outcome, NetError] uses io, net, fs {
+    if request.method == "POST" && request.path == "/stderr" {
+        held = request.body
+        write_response(conn, 200, ["Connection: close"], "")?
+        return Ok(Outcome { finished: false, code: 0 })
+    }
+    if request.method == "POST" && request.path == "/done" {
+        write_response(conn, 200, ["Connection: close"], "")?
+        show(request.body, print)
+        show(held, eprint)
+        return Ok(Outcome { finished: true, code: exit_code(request.query) })
+    }
+    let path = if request.path == "/" { "/index.html" } else { request.path }
+    send_file(conn, dir, path)?
+    Ok(Outcome { finished: false, code: 0 })
+}
+
+fn handle(conn: Conn, dir: Str, held: mut Str) -> Outcome uses io, net, fs {
+    let _ = set_timeout(conn, READ_TIMEOUT_MILLIS)
+    let outcome = match read_request(conn) {
+        Ok(request) => answer(conn, dir, request, mut held).unwrap_or(Outcome { finished: false, code: 0 }),
+        Err(_) => Outcome { finished: false, code: 0 },
+    }
+    close(conn)
+    outcome
+}
+
+fn main() -> Result[Unit, Str] uses io, env, net, fs {
+    let given = args()
+    if given.len() != 2 {
+        return Err("usage: serve <dir> <port-file>")
+    }
+    let listener = listen("127.0.0.1", 0).map_err(fn(error) { "${error}" })?
+    write_file(given[1], "${listener.port}\n").map_err(fn(error) { "${error}" })?
+    let mut held = ""
+    while true {
+        let conn = accept(listener).map_err(fn(error) { "${error}" })?
+        let outcome = handle(conn, given[0], mut held)
+        if outcome.finished {
+            exit(outcome.code)
+        }
+    }
+}

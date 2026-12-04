@@ -1,0 +1,1384 @@
+module tls_record
+
+import std.native (new_str, put_range, put_be64, set_byte_len, ascii_char, fail, sys_socket, sys_connect, archive_write, sys_close, sys_setsockopt, str_from_bytes)
+import std.io (print)
+import std.time (monotonic_nanos)
+import std.tls_cipher (aes_gcm_seal_into, aes_gcm_seal_in_place, aes_gcm_open_range, chacha20_poly1305_seal_into, chacha20_poly1305_open_range, aes_gcm_seal_raw, chacha20_poly1305_seal_raw)
+import std.tls_keys (TrafficKeys, KeyBlock, SuiteHash, erase, digest, prf, extended_master_secret, key_block, finished_data)
+import std.tls_x25519 (x25519, x25519_base)
+import std.crypto (from_hex)
+import std.env (getenv)
+import std.fs (read_file)
+
+pub enum Cipher {
+    Plaintext,
+    Aes128Gcm,
+    Aes256Gcm,
+    ChaCha20Poly1305,
+}
+
+pub struct Protection {
+    cipher: Cipher,
+    tls13: Bool,
+    key: Bytes,
+    iv: Bytes,
+    seq: Int,
+    nonce: Bytes,
+    aad: Bytes,
+}
+
+pub struct Record {
+    kind: Int,
+    data: Bytes,
+}
+
+pub struct Fault {
+    alert: Int,
+    code: Str,
+}
+
+pub enum Step {
+    Got(Record),
+    Short,
+    Broken(Fault),
+}
+
+pub enum Heard {
+    CloseNotify,
+    Harmless,
+    Fatal(Int),
+    Malformed,
+}
+
+pub struct Receiver {
+    rx: Bytes,
+    start: Int,
+    end: Int,
+    first: Bool,
+    useless: Int,
+}
+
+pub const CHANGE_CIPHER_SPEC: Int = 20
+pub const ALERT: Int = 21
+pub const HANDSHAKE: Int = 22
+pub const APPLICATION_DATA: Int = 23
+
+pub const NO_ALERT: Int = -1
+pub const ALERT_CLOSE_NOTIFY: Int = 0
+pub const ALERT_UNEXPECTED_MESSAGE: Int = 10
+pub const ALERT_BAD_RECORD_MAC: Int = 20
+pub const ALERT_RECORD_OVERFLOW: Int = 22
+pub const ALERT_HANDSHAKE_FAILURE: Int = 40
+pub const ALERT_BAD_CERTIFICATE: Int = 42
+pub const ALERT_UNSUPPORTED_CERTIFICATE: Int = 43
+pub const ALERT_ILLEGAL_PARAMETER: Int = 47
+pub const ALERT_DECODE_ERROR: Int = 50
+pub const ALERT_DECRYPT_ERROR: Int = 51
+pub const ALERT_PROTOCOL_VERSION: Int = 70
+pub const ALERT_INTERNAL_ERROR: Int = 80
+pub const ALERT_USER_CANCELED: Int = 90
+pub const ALERT_NO_RENEGOTIATION: Int = 100
+pub const ALERT_MISSING_EXTENSION: Int = 109
+pub const ALERT_UNSUPPORTED_EXTENSION: Int = 110
+
+pub const MAX_PLAINTEXT: Int = 16384
+pub const BATCH_BYTES: Int = 262144
+pub const BAD_RESPONSE: Str = "R"
+
+const HEADER_SIZE: Int = 5
+const TAG_SIZE: Int = 16
+const EXPLICIT_NONCE_SIZE: Int = 8
+const NONCE_SIZE: Int = 12
+const TLS12_AAD_SIZE: Int = 13
+const TLS13_EXPANSION: Int = 256
+const TLS12_EXPANSION: Int = 2048
+const RX_CHUNK: Int = 32768
+const RX_CAPACITY: Int = 51205
+const LARGEST_RECORD: Int = 18437
+const MAX_SEQUENCE: Int = 0x7fff_ffff_ffff_ffff
+const USELESS_LIMIT: Int = 16
+const QUOTE_LIMIT: Int = 32
+const INLINE_BYTES: Int = 7
+const LEGACY_VERSION_LIMIT: Int = 0x1000
+const TLS12_VERSION: Int = 0x0303
+const WARNING: Int = 1
+const HELLO_REQUEST: Bytes = b"\x00\x00\x00\x00"
+
+pub fn plaintext() -> Protection {
+    Protection { cipher: Plaintext, tls13: false, key: b"", iv: b"", seq: 0, nonce: b"", aad: b"" }
+}
+
+pub fn protection(cipher: Cipher, tls13: Bool, keys: TrafficKeys) -> Protection {
+    Protection { cipher: cipher, tls13: tls13, key: keys.key, iv: keys.iv, seq: 0, nonce: to_bytes(new_str(NONCE_SIZE)), aad: to_bytes(new_str(TLS12_AAD_SIZE)) }
+}
+
+pub fn is_protected(p: Protection) -> Bool {
+    match p.cipher {
+        Plaintext => false,
+        _ => true,
+    }
+}
+
+pub fn erase_protection(p: Protection) -> Unit {
+    erase(p.key)
+    erase(p.iv)
+    erase(p.nonce)
+}
+
+fn explicit_nonce(p: Protection) -> Bool {
+    match p.cipher {
+        Aes128Gcm => !p.tls13,
+        Aes256Gcm => !p.tls13,
+        _ => false,
+    }
+}
+
+fn expansion(p: Protection) -> Int {
+    if !is_protected(p) {
+        return 0
+    }
+    if p.tls13 {
+        return 1 + TAG_SIZE
+    }
+    if explicit_nonce(p) { EXPLICIT_NONCE_SIZE + TAG_SIZE } else { TAG_SIZE }
+}
+
+fn padded_sequence_nonce(p: Protection, seq: Int) -> Unit {
+    put_range(p.nonce, 0, p.iv, 0, 4)
+    put_be64(p.nonce, 4, bxor(be64(p.iv, 4), seq))
+}
+
+fn explicit_sequence_nonce(p: Protection, explicit: Int) -> Unit {
+    put_range(p.nonce, 0, p.iv, 0, 4)
+    put_be64(p.nonce, 4, explicit)
+}
+
+fn tls12_aad(p: mut Protection, kind: Int, len: Int) -> Unit {
+    put_be64(p.aad, 0, p.seq)
+    p.aad[8] = kind
+    p.aad[9] = 3
+    p.aad[10] = 3
+    p.aad[11] = ushr(len, 8)
+    p.aad[12] = band(len, 255)
+}
+
+fn put_header(out: mut Bytes, at: Int, kind: Int, len: Int) -> Unit {
+    out[at] = kind
+    out[at + 1] = 3
+    out[at + 2] = 3
+    out[at + 3] = ushr(len, 8)
+    out[at + 4] = band(len, 255)
+}
+
+fn record_count(len: Int) -> Int {
+    (len + MAX_PLAINTEXT - 1) / MAX_PLAINTEXT
+}
+
+pub fn sealed_size(p: Protection, len: Int) -> Int {
+    len + record_count(len) * (HEADER_SIZE + expansion(p))
+}
+
+fn seal_record(p: mut Protection, kind: Int, data: Bytes, at: Int, len: Int, out: mut Bytes, out_at: Int) -> Int {
+    let body = out_at + HEADER_SIZE
+    match p.cipher {
+        Plaintext => {
+            put_header(mut out, out_at, kind, len)
+            put_range(out, body, data, at, len)
+        },
+        _ if p.tls13 => {
+            put_header(mut out, out_at, APPLICATION_DATA, len + 1 + TAG_SIZE)
+            put_range(out, body, data, at, len)
+            out[body + len] = kind
+            padded_sequence_nonce(p, p.seq)
+            let header = out.slice(out_at, body)
+            match p.cipher {
+                ChaCha20Poly1305 => chacha20_poly1305_seal_into(p.key, p.nonce, out, body, len + 1, header, out, body),
+                _ => aes_gcm_seal_in_place(p.key, p.nonce, out, body, len + 1, header),
+            }
+        },
+        ChaCha20Poly1305 => {
+            put_header(mut out, out_at, kind, len + TAG_SIZE)
+            padded_sequence_nonce(p, p.seq)
+            tls12_aad(mut p, kind, len)
+            chacha20_poly1305_seal_into(p.key, p.nonce, data, at, len, p.aad, out, body)
+        },
+        _ => {
+            put_header(mut out, out_at, kind, len + EXPLICIT_NONCE_SIZE + TAG_SIZE)
+            put_be64(out, body, p.seq)
+            explicit_sequence_nonce(p, p.seq)
+            tls12_aad(mut p, kind, len)
+            aes_gcm_seal_into(p.key, p.nonce, data, at, len, p.aad, out, body + EXPLICIT_NONCE_SIZE)
+        },
+    }
+    if is_protected(p) {
+        p.seq += 1
+    }
+    body + len + expansion(p)
+}
+
+pub fn sealed_batch(p: mut Protection, kind: Int, data: Bytes, at: Int, len: Int) -> Option[Bytes] {
+    if at < 0 || len < 0 || at > data.len() - len {
+        return fail("sealed_batch: ${at} + ${len} is outside ${data.len()} bytes")
+    }
+    if is_protected(p) && p.seq > MAX_SEQUENCE - record_count(len) {
+        return None
+    }
+    let mut out = to_bytes(new_str(sealed_size(p, len)))
+    let mut from = at
+    let mut to = 0
+    while from < at + len {
+        let n = min(MAX_PLAINTEXT, at + len - from)
+        to = seal_record(mut p, kind, data, from, n, mut out, to)
+        from += n
+    }
+    Some(out)
+}
+
+pub fn receiver() -> Receiver {
+    Receiver { rx: b"", start: 0, end: 0, first: true, useless: 0 }
+}
+
+pub fn buffered(r: Receiver) -> Int {
+    r.end - r.start
+}
+
+pub fn read_room(r: mut Receiver) -> Int {
+    if r.rx.len() == 0 {
+        r.rx = to_bytes(new_str(RX_CAPACITY))
+    }
+    let held = r.end - r.start
+    if held == 0 {
+        r.start = 0
+        r.end = 0
+    } else if r.rx.len() - r.start < LARGEST_RECORD {
+        put_range(r.rx, 0, r.rx, r.start, held)
+        r.start = 0
+        r.end = held
+    }
+    min(RX_CHUNK, r.rx.len() - r.end)
+}
+
+pub fn received(r: mut Receiver, n: Int) -> Unit {
+    if n < 0 || n > r.rx.len() - r.end {
+        return fail("received: ${n} bytes do not fit after ${r.end} of ${r.rx.len()}")
+    }
+    r.end += n
+}
+
+pub fn release_when_drained(r: mut Receiver) -> Unit {
+    if r.start == r.end {
+        r.rx = b""
+        r.start = 0
+        r.end = 0
+    }
+}
+
+pub fn bad_response(alert: Int, text: Str) -> Fault {
+    Fault { alert: alert, code: BAD_RESPONSE + text }
+}
+
+fn printable(byte: Int) -> Str {
+    if byte >= 32 && byte < 127 { ascii_char(byte) } else { "." }
+}
+
+fn not_tls(r: Receiver) -> Fault {
+    let mut quoted = ""
+    let mut at = r.start
+    while at < r.end && at < r.start + QUOTE_LIMIT && r.rx[at] != 13 && r.rx[at] != 10 {
+        quoted = quoted + printable(r.rx[at])
+        at += 1
+    }
+    bad_response(NO_ALERT, "the server did not answer with TLS (it sent \"${quoted}\")")
+}
+
+fn hex4(value: Int) -> Str {
+    let digits = "0123456789abcdef"
+    let mut out = "0x"
+    for shift in [12, 8, 4, 0] {
+        let k = band(ushr(value, shift), 15)
+        out = out + byte_slice(digits, k, k + 1)
+    }
+    out
+}
+
+fn length_limit(p: Protection, kind: Int) -> Int {
+    if unprotected_record(p, kind) {
+        return MAX_PLAINTEXT
+    }
+    MAX_PLAINTEXT + if p.tls13 { TLS13_EXPANSION } else { TLS12_EXPANSION }
+}
+
+fn header_fault(r: Receiver, p: Protection, kind: Int, version: Int, len: Int) -> Option[Fault] {
+    let known = kind >= CHANGE_CIPHER_SPEC && kind <= APPLICATION_DATA
+    let fits = len <= length_limit(p, kind)
+    if r.first && (!known || !fits || version >= LEGACY_VERSION_LIMIT) {
+        return Some(not_tls(r))
+    }
+    if !known {
+        return Some(bad_response(ALERT_UNEXPECTED_MESSAGE, "the server sent a TLS record of unknown type ${kind}"))
+    }
+    if !r.first && version != TLS12_VERSION {
+        return Some(bad_response(ALERT_PROTOCOL_VERSION, "the server sent a TLS record with version ${hex4(version)}"))
+    }
+    if !fits {
+        return Some(bad_response(ALERT_RECORD_OVERFLOW, "TLS record of ${len} bytes is over the limit"))
+    }
+    if p.tls13 && is_protected(p) && kind != APPLICATION_DATA && kind != CHANGE_CIPHER_SPEC {
+        return Some(bad_response(ALERT_BAD_RECORD_MAC, "the server sent an unprotected TLS record of type ${kind} after the handshake keys"))
+    }
+    None
+}
+
+fn failed_authentication() -> Fault {
+    bad_response(ALERT_BAD_RECORD_MAC, "TLS record failed authentication")
+}
+
+fn shortened(data: Bytes, n: Int) -> Bytes {
+    if n == data.len() {
+        return data
+    }
+    if n <= INLINE_BYTES || data.len() <= INLINE_BYTES {
+        return data.slice(0, n)
+    }
+    set_byte_len(data, n)
+    data
+}
+
+fn opened(p: mut Protection, rx: Bytes, at: Int, kind: Int, len: Int) -> Option[Bytes] {
+    let body = at + HEADER_SIZE
+    if p.tls13 {
+        padded_sequence_nonce(p, p.seq)
+        let header = rx.slice(at, body)
+        return match p.cipher {
+            ChaCha20Poly1305 => chacha20_poly1305_open_range(p.key, p.nonce, rx, body, len, header),
+            _ => aes_gcm_open_range(p.key, p.nonce, rx, body, len, header),
+        }
+    }
+    match p.cipher {
+        ChaCha20Poly1305 => {
+            padded_sequence_nonce(p, p.seq)
+            tls12_aad(mut p, kind, len - TAG_SIZE)
+            chacha20_poly1305_open_range(p.key, p.nonce, rx, body, len, p.aad)
+        },
+        _ => {
+            put_range(p.nonce, 0, p.iv, 0, 4)
+            put_range(p.nonce, 4, rx, body, EXPLICIT_NONCE_SIZE)
+            tls12_aad(mut p, kind, len - EXPLICIT_NONCE_SIZE - TAG_SIZE)
+            aes_gcm_open_range(p.key, p.nonce, rx, body + EXPLICIT_NONCE_SIZE, len - EXPLICIT_NONCE_SIZE, p.aad)
+        },
+    }
+}
+
+fn inner_record(plain: Bytes) -> Step {
+    if plain.len() > MAX_PLAINTEXT + 1 {
+        return Broken(bad_response(ALERT_RECORD_OVERFLOW, "TLS record of ${plain.len()} bytes is over the limit"))
+    }
+    let mut k = plain.len() - 1
+    while k >= 0 && plain[k] == 0 {
+        k -= 1
+    }
+    if k < 0 {
+        return Broken(bad_response(ALERT_UNEXPECTED_MESSAGE, "the server sent a protected TLS record with no content type"))
+    }
+    let kind = plain[k]
+    if kind < ALERT || kind > APPLICATION_DATA {
+        return Broken(bad_response(ALERT_UNEXPECTED_MESSAGE, "the server sent a protected TLS record of inner type ${kind}"))
+    }
+    Got(Record { kind: kind, data: shortened(plain, k) })
+}
+
+fn unprotected_record(p: Protection, kind: Int) -> Bool {
+    !is_protected(p) || (p.tls13 && kind == CHANGE_CIPHER_SPEC)
+}
+
+fn opened_record(r: Receiver, p: mut Protection, kind: Int, len: Int) -> Step {
+    if unprotected_record(p, kind) {
+        return Got(Record { kind: kind, data: r.rx.slice(r.start + HEADER_SIZE, r.start + HEADER_SIZE + len) })
+    }
+    if len < expansion(p) {
+        return Broken(failed_authentication())
+    }
+    if p.seq == MAX_SEQUENCE {
+        return Broken(bad_response(ALERT_INTERNAL_ERROR, "the TLS read sequence number reached its limit"))
+    }
+    match opened(mut p, r.rx, r.start, kind, len) {
+        None => Broken(failed_authentication()),
+        Some(plain) => {
+            p.seq += 1
+            if p.tls13 { inner_record(plain) } else { Got(Record { kind: kind, data: plain }) }
+        },
+    }
+}
+
+pub fn heard(data: Bytes, tls13: Bool) -> Heard {
+    if data.len() != 2 {
+        return Malformed
+    }
+    let code = data[1]
+    if code == ALERT_CLOSE_NOTIFY {
+        return CloseNotify
+    }
+    if code == ALERT_USER_CANCELED || (!tls13 && data[0] == WARNING) {
+        return Harmless
+    }
+    Fatal(code)
+}
+
+fn carries_no_data(record: Record, tls13: Bool) -> Bool {
+    if record.kind == CHANGE_CIPHER_SPEC {
+        return true
+    }
+    if record.kind == APPLICATION_DATA {
+        return record.data.len() == 0
+    }
+    if record.kind == ALERT {
+        return match heard(record.data, tls13) {
+            Harmless => true,
+            _ => false,
+        }
+    }
+    !tls13 && record.data == HELLO_REQUEST
+}
+
+pub fn next_record(r: mut Receiver, p: mut Protection) -> Step {
+    if r.end - r.start < HEADER_SIZE {
+        return if r.first && r.end > r.start && (r.rx[r.start] < CHANGE_CIPHER_SPEC || r.rx[r.start] > APPLICATION_DATA) { Broken(not_tls(r)) } else { Short }
+    }
+    let kind = r.rx[r.start]
+    let version = be16(r.rx, r.start + 1)
+    let len = be16(r.rx, r.start + 3)
+    match header_fault(r, p, kind, version, len) {
+        Some(fault) => return Broken(fault),
+        None => {}
+    }
+    if r.end - r.start < HEADER_SIZE + len {
+        return Short
+    }
+    let step = opened_record(r, mut p, kind, len)
+    r.start += HEADER_SIZE + len
+    r.first = false
+    match step {
+        Got(record) => {
+            if !carries_no_data(record, p.tls13) {
+                r.useless = 0
+            } else if r.useless == USELESS_LIMIT {
+                return Broken(bad_response(ALERT_UNEXPECTED_MESSAGE, "the server sent more than 16 TLS records in a row that carry no data"))
+            } else {
+                r.useless += 1
+            }
+            Got(record)
+        },
+        _ => step,
+    }
+}
+
+pub fn alert_name(code: Int) -> Str {
+    match code {
+        0 => "close_notify",
+        10 => "unexpected_message",
+        20 => "bad_record_mac",
+        22 => "record_overflow",
+        40 => "handshake_failure",
+        42 => "bad_certificate",
+        43 => "unsupported_certificate",
+        44 => "certificate_revoked",
+        45 => "certificate_expired",
+        46 => "certificate_unknown",
+        47 => "illegal_parameter",
+        48 => "unknown_ca",
+        49 => "access_denied",
+        50 => "decode_error",
+        51 => "decrypt_error",
+        70 => "protocol_version",
+        71 => "insufficient_security",
+        80 => "internal_error",
+        86 => "inappropriate_fallback",
+        90 => "user_canceled",
+        100 => "no_renegotiation",
+        109 => "missing_extension",
+        110 => "unsupported_extension",
+        112 => "unrecognized_name",
+        113 => "bad_certificate_status_response",
+        115 => "unknown_psk_identity",
+        116 => "certificate_required",
+        120 => "no_application_protocol",
+        _ => "${code}",
+    }
+}
+
+pub fn alert_text(code: Int) -> Str {
+    "the server sent TLS alert ${alert_name(code)}"
+}
+
+pub fn alert_record(p: mut Protection, level: Int, code: Int) -> Option[Bytes] {
+    sealed_batch(mut p, ALERT, b"".push(level).push(code), 0, 2)
+}
+
+fn h(text: Str) -> Bytes {
+    match from_hex(text) {
+        Ok(data) => data,
+        Err(reason) => fail("test hex: ${reason}"),
+    }
+}
+
+fn vector_text(name: Str) -> Str uses fs, env {
+    match getenv("ZONTAN_TLS_VECTORS") {
+        None => "",
+        Some(dir) => match read_file("${dir}/${name}") {
+            Ok(text) => text,
+            Err(_) => fail("cannot read ${dir}/${name}"),
+        },
+    }
+}
+
+fn rfc8448(section: Str) -> Map[Str, Bytes] uses fs, env {
+    let mut values: Map[Str, Bytes] = empty_map()
+    for row in vector_text("rfc8448.txt").split("\n") {
+        let parts = row.split(" ")
+        if parts.len() == 3 && parts[0] == section {
+            values = values.insert(parts[1], h(parts[2]))
+        }
+    }
+    values
+}
+
+fn value(values: Map[Str, Bytes], name: Str) -> Bytes {
+    match values.get(name) {
+        Some(data) => data,
+        None => fail("RFC 8448 vector ${name} is missing"),
+    }
+}
+
+fn vector_keys(values: Map[Str, Bytes], step: Str) -> TrafficKeys {
+    TrafficKeys { key: value(values, "${step}/key_expanded"), iv: value(values, "${step}/iv_expanded") }
+}
+
+fn filler(n: Int, seed: Int) -> Bytes {
+    let mut out = to_bytes(new_str(n))
+    let mut state = seed
+    for i in range(0, n) {
+        state = band(state * 1103515245 + 12345, 0x7fff_ffff)
+        out[i] = band(ushr(state, 16), 255)
+    }
+    out
+}
+
+fn test_keys(cipher: Cipher, tls13: Bool) -> TrafficKeys {
+    let key_size = match cipher {
+        Aes128Gcm => 16,
+        _ => 32,
+    }
+    let iv_size = match cipher {
+        ChaCha20Poly1305 => 12,
+        _ => if tls13 { 12 } else { 4 },
+    }
+    TrafficKeys { key: filler(key_size, 11), iv: filler(iv_size, 12) }
+}
+
+fn zeros(n: Int) -> Bytes {
+    to_bytes(range(0, n).map(fn(_) { 0 }))
+}
+
+fn later() -> Receiver {
+    let mut r = receiver()
+    r.first = false
+    r
+}
+
+fn fed(r: mut Receiver, data: Bytes) -> Unit {
+    let mut at = 0
+    while at < data.len() {
+        let room = read_room(mut r)
+        if room == 0 {
+            return fail("fed: the receive buffer is full")
+        }
+        let n = min(room, data.len() - at)
+        put_range(r.rx, r.end, data, at, n)
+        received(mut r, n)
+        at += n
+    }
+}
+
+fn got(r: mut Receiver, p: mut Protection) -> Record {
+    match next_record(mut r, mut p) {
+        Got(record) => record,
+        Short => fail("expected a record, found too few bytes"),
+        Broken(fault) => fail("expected a record, found ${fault.code}"),
+    }
+}
+
+fn fault_in(r: mut Receiver, p: mut Protection) -> Fault {
+    while true {
+        match next_record(mut r, mut p) {
+            Got(_) => {},
+            Short => return fail("expected a fault, found too few bytes"),
+            Broken(fault) => return fault,
+        }
+    }
+    fail("unreachable")
+}
+
+fn fault_of(data: Bytes, p: Protection) -> Fault {
+    let mut r = later()
+    let mut reader = p
+    fed(mut r, data)
+    fault_in(mut r, mut reader)
+}
+
+fn first_fault(data: Bytes) -> Fault {
+    let mut r = receiver()
+    let mut p = plaintext()
+    fed(mut r, data)
+    fault_in(mut r, mut p)
+}
+
+fn record(kind: Int, version: Int, body: Bytes) -> Bytes {
+    b"".push(kind) + be16(version) + be16(body.len()) + body
+}
+
+fn sealed13(cipher: Cipher, keys: TrafficKeys, seq: Int, inner: Bytes) -> Bytes {
+    let header = record(APPLICATION_DATA, TLS12_VERSION, b"").slice(0, 3) + be16(inner.len() + TAG_SIZE)
+    let nonce = keys.iv.slice(0, 4) + be64(bxor(be64(keys.iv, 4), seq))
+    header + match cipher {
+        ChaCha20Poly1305 => chacha20_poly1305_seal_raw(keys.key, nonce, inner, header),
+        _ => aes_gcm_seal_raw(keys.key, nonce, inner, header),
+    }
+}
+
+fn streamed(data: Bytes, chunk: Int, p: Protection) -> List[Record] {
+    let mut r = later()
+    let mut reader = p
+    let mut records: List[Record] = []
+    let mut at = 0
+    while at < data.len() {
+        let room = read_room(mut r)
+        let n = min(min(room, chunk), data.len() - at)
+        put_range(r.rx, r.end, data, at, n)
+        received(mut r, n)
+        at += n
+        let mut more = true
+        while more {
+            match next_record(mut r, mut reader) {
+                Got(record) => records = records.push(record),
+                Short => more = false,
+                Broken(fault) => return fail("streamed: ${fault.code}"),
+            }
+        }
+    }
+    if buffered(r) != 0 {
+        return fail("streamed: ${buffered(r)} bytes left over")
+    }
+    records
+}
+
+fn joined(records: List[Record]) -> Bytes {
+    let mut out = b""
+    for record in records {
+        out = out + record.data
+    }
+    out
+}
+
+fn configurations() -> List[Protection] {
+    let mut all = [plaintext()]
+    for tls13 in [true, false] {
+        for cipher in [Aes128Gcm, Aes256Gcm, ChaCha20Poly1305] {
+            all = all.push(protection(cipher, tls13, test_keys(cipher, tls13)))
+        }
+    }
+    all
+}
+
+fn fresh(p: Protection) -> Protection {
+    if !is_protected(p) {
+        return plaintext()
+    }
+    protection(p.cipher, p.tls13, TrafficKeys { key: p.key, iv: p.iv })
+}
+
+test "RFC 8448 section 3: records open with the traffic keys and the client's re-seal to the RFC's bytes (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env {
+    let v = rfc8448("3")
+    if v.len() > 0 {
+        let server_hs = vector_keys(v, "server_derive_write_traffic_keys_for_handshake_data")
+        let client_hs = vector_keys(v, "server_derive_read_traffic_keys_for_handshake_data")
+        let server_ap = vector_keys(v, "server_derive_write_traffic_keys_for_application_data")
+        let client_ap = vector_keys(v, "client_derive_write_traffic_keys_for_application_data")
+
+        let mut server = receiver()
+        let mut server_plain = plaintext()
+        fed(mut server, value(v, "server_send_handshake_record/complete_record") + value(v, "server_send_handshake_record/complete_record/2"))
+        assert got(mut server, mut server_plain) == Record { kind: HANDSHAKE, data: value(v, "server_send_handshake_record/payload") }
+        let mut server_hs_read = protection(Aes128Gcm, true, server_hs)
+        assert got(mut server, mut server_hs_read) == Record { kind: HANDSHAKE, data: value(v, "server_send_handshake_record/payload/2") }
+        let mut server_ap_read = protection(Aes128Gcm, true, server_ap)
+        fed(mut server, value(v, "server_send_handshake_record/complete_record/3") + value(v, "server_send_application_data_record/complete_record") + value(v, "server_send_alert_record/complete_record"))
+        assert got(mut server, mut server_ap_read) == Record { kind: HANDSHAKE, data: value(v, "server_send_handshake_record/payload/3") }
+        assert got(mut server, mut server_ap_read) == Record { kind: APPLICATION_DATA, data: value(v, "server_send_application_data_record/payload") }
+        let alert = got(mut server, mut server_ap_read)
+        assert alert == Record { kind: ALERT, data: value(v, "server_send_alert_record/payload") }
+        assert heard(alert.data, true) == CloseNotify
+        assert server_ap_read.seq == 3 && buffered(server) == 0
+
+        let mut client_hs_seal = protection(Aes128Gcm, true, client_hs)
+        let finished = value(v, "client_send_handshake_record/payload/2")
+        assert sealed_batch(mut client_hs_seal, HANDSHAKE, finished, 0, finished.len()) == Some(value(v, "client_send_handshake_record/complete_record/2"))
+        let mut client_ap_seal = protection(Aes128Gcm, true, client_ap)
+        let data = value(v, "client_send_application_data_record/payload")
+        assert sealed_batch(mut client_ap_seal, APPLICATION_DATA, data, 0, data.len()) == Some(value(v, "client_send_application_data_record/complete_record"))
+        assert value(v, "client_send_alert_record/payload") == b"\x01\x00"
+        assert alert_record(mut client_ap_seal, 1, ALERT_CLOSE_NOTIFY) == Some(value(v, "client_send_alert_record/complete_record"))
+
+        let client_stream = value(v, "client_send_handshake_record/complete_record") + value(v, "client_send_handshake_record/complete_record/2") + value(v, "client_send_application_data_record/complete_record") + value(v, "client_send_alert_record/complete_record")
+        assert be16(client_stream, 1) == 0x0301
+        let mut client = receiver()
+        let mut client_plain = plaintext()
+        let mut client_hs_read = protection(Aes128Gcm, true, client_hs)
+        let mut client_ap_read = protection(Aes128Gcm, true, client_ap)
+        fed(mut client, client_stream)
+        assert got(mut client, mut client_plain).data == value(v, "client_send_handshake_record/payload")
+        assert got(mut client, mut client_hs_read).data == finished
+        assert got(mut client, mut client_ap_read).data == data
+        assert got(mut client, mut client_ap_read) == Record { kind: ALERT, data: b"\x01\x00" }
+    }
+}
+
+fn suite_cipher(suite: Int) -> Cipher {
+    if suite == 0xc02b || suite == 0xc02f {
+        Aes128Gcm
+    } else if suite == 0xc02c || suite == 0xc030 {
+        Aes256Gcm
+    } else if suite == 0xcca8 || suite == 0xcca9 {
+        ChaCha20Poly1305
+    } else {
+        Plaintext
+    }
+}
+
+fn suite_hash(suite: Int) -> SuiteHash {
+    if suite == 0xc02c || suite == 0xc030 { SuiteSha384 } else { SuiteSha256 }
+}
+
+fn has_extension(server_hello: Bytes, extension: Int) -> Bool {
+    let mut at = 39 + server_hello[38] + 3
+    if at + 2 > server_hello.len() {
+        return false
+    }
+    let end = at + 2 + be16(server_hello, at)
+    at += 2
+    while at + 4 <= end {
+        if be16(server_hello, at) == extension {
+            return true
+        }
+        at += 4 + be16(server_hello, at + 2)
+    }
+    false
+}
+
+struct Seen {
+    kind: Int,
+    data: Bytes,
+    raw: Bytes,
+}
+
+fn drained(r: mut Receiver, p: mut Protection) -> Result[List[Seen], Str] {
+    let mut seen: List[Seen] = []
+    while true {
+        let start = r.start
+        match next_record(mut r, mut p) {
+            Short => return Ok(seen),
+            Broken(fault) => return Err(fault.code),
+            Got(record) => {
+                seen = seen.push(Seen { kind: record.kind, data: record.data, raw: r.rx.slice(start, r.start) })
+                if record.kind == CHANGE_CIPHER_SPEC {
+                    return Ok(seen)
+                }
+            },
+        }
+    }
+    Ok(seen)
+}
+
+struct Flow {
+    transcript: Bytes,
+    client_random: Bytes,
+    server_random: Bytes,
+    suite: Int,
+    ems: Bool,
+    server_share: Bytes,
+    session_hash: Bytes,
+    keys: KeyBlock,
+    master: Bytes,
+    finished: Int,
+    done: Bool,
+}
+
+const ZERO_SCALAR: Bytes = b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+
+fn handshake_heard(f: mut Flow, data: Bytes, from_client: Bool) -> Str {
+    let hash = suite_hash(f.suite)
+    let mut at = 0
+    while at < data.len() {
+        if at + 4 > data.len() || at + 4 + be16(data, at + 2) + data[at + 1] * 65536 > data.len() {
+            return "a handshake message spans records"
+        }
+        let message = data.slice(at, at + 4 + data[at + 1] * 65536 + be16(data, at + 2))
+        at += message.len()
+        let kind = message[0]
+        if f.done {
+            continue
+        }
+        if kind == 20 {
+            let label = if from_client { b"client finished" } else { b"server finished" }
+            if message.slice(4, message.len()) != finished_data(hash, f.master, label, digest(hash, f.transcript)) {
+                return "the ${label} verify_data differs"
+            }
+            f.finished += 1
+            f.done = !from_client
+        } else if kind == 1 {
+            f.client_random = message.slice(6, 38)
+        } else if kind == 2 {
+            f.server_random = message.slice(6, 38)
+            f.suite = be16(message, 39 + message[38])
+            f.ems = has_extension(message, 0x0017)
+        } else if kind == 12 && message[4] == 3 && be16(message, 5) == 0x001d {
+            f.server_share = message.slice(8, 8 + message[7])
+        } else if kind == 16 && f.server_share.len() == 32 && message.slice(5, 37) != x25519_base(ZERO_SCALAR) {
+            return "the client key share is not X25519 of the zero scalar"
+        }
+        f.transcript = f.transcript + message
+        if kind == 16 {
+            f.session_hash = digest(suite_hash(f.suite), f.transcript)
+        }
+    }
+    ""
+}
+
+fn key_size(cipher: Cipher) -> Int {
+    match cipher {
+        Aes128Gcm => 16,
+        _ => 32,
+    }
+}
+
+fn derived_keys(f: mut Flow) -> Unit {
+    let hash = suite_hash(f.suite)
+    let cipher = suite_cipher(f.suite)
+    let premaster = x25519(ZERO_SCALAR, f.server_share)
+    f.master = if f.ems { extended_master_secret(hash, premaster, f.session_hash) } else { prf(hash, premaster, b"master secret", f.client_random + f.server_random, 48) }
+    f.keys = key_block(hash, f.master, f.client_random, f.server_random, key_size(cipher), match cipher {
+        ChaCha20Poly1305 => 12,
+        _ => 4,
+    })
+}
+
+fn replayed_tls12(rows: List[List[Str]]) -> Str {
+    let none = TrafficKeys { key: b"", iv: b"" }
+    let mut f = Flow { transcript: b"", client_random: b"", server_random: b"", suite: 0, ems: false, server_share: b"", session_hash: b"", keys: KeyBlock { client: none, server: none }, master: b"", finished: 0, done: false }
+    let mut client = receiver()
+    let mut server = receiver()
+    let mut client_read = plaintext()
+    let mut server_read = plaintext()
+    let mut client_seal = plaintext()
+    let mut resealed = 0
+    for row in rows {
+        let from_client = row[1] == "c"
+        if from_client { fed(mut client, h(row[2])) } else { fed(mut server, h(row[2])) }
+        let mut more = true
+        while more {
+            let batch = if from_client { drained(mut client, mut client_read) } else { drained(mut server, mut server_read) }
+            match batch {
+                Err(code) => return "the ${row[1]} stream broke: ${code}",
+                Ok(seen) => {
+                    more = false
+                    for s in seen {
+                        if from_client && is_protected(client_seal) {
+                            if sealed_batch(mut client_seal, s.kind, s.data, 0, s.data.len()) != Some(s.raw) {
+                                return "the client's protected record ${resealed} re-seals differently"
+                            }
+                            resealed += 1
+                        }
+                        if s.kind == HANDSHAKE {
+                            let problem = handshake_heard(mut f, s.data, from_client)
+                            if problem != "" {
+                                return problem
+                            }
+                        } else if s.kind == CHANGE_CIPHER_SPEC {
+                            let cipher = suite_cipher(f.suite)
+                            if !is_protected(protection(cipher, false, none)) || f.server_share.len() != 32 {
+                                return "skip"
+                            }
+                            if from_client {
+                                derived_keys(mut f)
+                                client_read = protection(cipher, false, f.keys.client)
+                                client_seal = protection(cipher, false, f.keys.client)
+                            } else {
+                                server_read = protection(cipher, false, f.keys.server)
+                            }
+                            more = true
+                        }
+                    }
+                },
+            }
+        }
+    }
+    if f.finished != 2 || resealed < 2 || buffered(client) != 0 || buffered(server) != 0 {
+        return "finished ${f.finished}, re-sealed ${resealed}, left ${buffered(client)} + ${buffered(server)}"
+    }
+    "ok"
+}
+
+test "Go's recorded TLS 1.2 flows: Finished verifies under EMS keys, every record opens, the client's re-seal byte for byte (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env {
+    let mut names: List[Str] = []
+    let mut flows: Map[Str, List[List[Str]]] = empty_map()
+    for row in vector_text("go_client_tls12.txt").split("\n") {
+        let parts = row.split(" ")
+        if parts.len() == 3 {
+            match flows.get(parts[0]) {
+                None => {
+                    names = names.push(parts[0])
+                    flows = flows.insert(parts[0], [parts])
+                },
+                Some(rows) => flows = flows.insert(parts[0], rows.push(parts)),
+            }
+        }
+    }
+    let mut checked: List[Str] = []
+    let mut failures: List[Str] = []
+    for name in names {
+        let rows = match flows.get(name) {
+            Some(rows) => rows,
+            None => [],
+        }
+        let result = replayed_tls12(rows)
+        if result == "ok" {
+            checked = checked.push(name)
+        } else if result != "skip" {
+            failures = failures.push("${name}: ${result}")
+        }
+    }
+    assert failures == []
+    assert names.len() == 0 || checked == ["X25519-ECDHE", "ECDHE-ECDSA-AES-GCM", "ECDHE-ECDSA-AES256-GCM-SHA384", "ECDHE-ECDSA-CHACHA20-POLY1305", "ECDHE-RSA-CHACHA20-POLY1305", "ExportKeyingMaterial", "RenegotiationRejected", "ALPN", "SCT", "ClientCert-RSA-RSA"]
+}
+
+test "a first record that is not TLS quotes the server's first line, up to 32 bytes" {
+    assert first_fault(b"HTTP/1.1 400 Bad Request\r\nServer: x\r\n\r\n") == Fault { alert: NO_ALERT, code: "Rthe server did not answer with TLS (it sent \"HTTP/1.1 400 Bad Request\")" }
+    assert first_fault(b"SSH") == Fault { alert: NO_ALERT, code: "Rthe server did not answer with TLS (it sent \"SSH\")" }
+    assert first_fault(b"\x16HTTP/1.0 200 OK and then a long line that goes on\n") == Fault { alert: NO_ALERT, code: "Rthe server did not answer with TLS (it sent \".HTTP/1.0 200 OK and then a long\")" }
+    assert first_fault(b"\x16\x03\x03\x40\x01") == Fault { alert: NO_ALERT, code: "Rthe server did not answer with TLS (it sent \"...@.\")" }
+    let mut r = receiver()
+    let mut p = plaintext()
+    fed(mut r, b"\x16\x03")
+    assert next_record(mut r, mut p) == Short
+    fed(mut r, b"\x00\x00\x01\x02")
+    assert got(mut r, mut p) == Record { kind: HANDSHAKE, data: b"\x02" }
+    for version in [0x0000, 0x0301, 0x0fff] {
+        let mut first = receiver()
+        fed(mut first, record(HANDSHAKE, version, b"\x01"))
+        assert got(mut first, mut p).data == b"\x01"
+    }
+}
+
+test "later records: unknown type is unexpected_message, a version other than 0x0303 is protocol_version" {
+    assert fault_of(record(24, TLS12_VERSION, b"x"), plaintext()) == Fault { alert: ALERT_UNEXPECTED_MESSAGE, code: "Rthe server sent a TLS record of unknown type 24" }
+    assert fault_of(record(19, TLS12_VERSION, b"x"), plaintext()).alert == ALERT_UNEXPECTED_MESSAGE
+    assert fault_of(record(HANDSHAKE, 0x0301, b"x"), plaintext()) == Fault { alert: ALERT_PROTOCOL_VERSION, code: "Rthe server sent a TLS record with version 0x0301" }
+    let mut r = receiver()
+    let mut p = plaintext()
+    fed(mut r, record(HANDSHAKE, 0x0301, b"a") + record(HANDSHAKE, 0x0301, b"b"))
+    assert got(mut r, mut p).data == b"a"
+    assert fault_in(mut r, mut p).alert == ALERT_PROTOCOL_VERSION
+}
+
+fn overflow(len: Int) -> Fault {
+    bad_response(ALERT_RECORD_OVERFLOW, "TLS record of ${len} bytes is over the limit")
+}
+
+test "length limits: plaintext 2^14, TLS 1.3 protected 2^14 + 256, TLS 1.2 protected 2^14 + 2048, one over is record_overflow" {
+    let mut r = later()
+    let mut p = plaintext()
+    fed(mut r, record(HANDSHAKE, TLS12_VERSION, filler(MAX_PLAINTEXT, 1)))
+    assert got(mut r, mut p).data.len() == MAX_PLAINTEXT
+    assert fault_of(record(HANDSHAKE, TLS12_VERSION, filler(MAX_PLAINTEXT + 1, 1)), plaintext()) == overflow(MAX_PLAINTEXT + 1)
+    let tls13 = protection(Aes128Gcm, true, test_keys(Aes128Gcm, true))
+    assert fault_of(record(APPLICATION_DATA, TLS12_VERSION, filler(MAX_PLAINTEXT + 256, 1)), tls13) == failed_authentication()
+    assert fault_of(record(APPLICATION_DATA, TLS12_VERSION, filler(MAX_PLAINTEXT + 257, 1)), tls13) == overflow(MAX_PLAINTEXT + 257)
+    assert fault_of(record(CHANGE_CIPHER_SPEC, TLS12_VERSION, filler(MAX_PLAINTEXT + 1, 1)), tls13) == overflow(MAX_PLAINTEXT + 1)
+    for cipher in [Aes256Gcm, ChaCha20Poly1305] {
+        let tls12 = protection(cipher, false, test_keys(cipher, false))
+        assert fault_of(record(APPLICATION_DATA, TLS12_VERSION, filler(MAX_PLAINTEXT + 2048, 1)), tls12) == failed_authentication()
+        assert fault_of(record(APPLICATION_DATA, TLS12_VERSION, filler(MAX_PLAINTEXT + 2049, 1)), tls12) == overflow(MAX_PLAINTEXT + 2049)
+    }
+}
+
+test "minimum lengths: TLS 1.3 17, TLS 1.2 GCM 24, TLS 1.2 ChaCha20 16, shorter is bad_record_mac" {
+    let rows = [[1, 0, 17], [0, 0, 24], [0, 2, 16]]
+    let ciphers = [Aes128Gcm, Aes256Gcm, ChaCha20Poly1305]
+    for row in rows {
+        let cipher = ciphers[row[1]]
+        let p = protection(cipher, row[0] == 1, test_keys(cipher, row[0] == 1))
+        assert fault_of(record(APPLICATION_DATA, TLS12_VERSION, filler(row[2] - 1, 2)), p) == failed_authentication()
+        assert fault_of(record(APPLICATION_DATA, TLS12_VERSION, filler(row[2], 2)), p) == failed_authentication()
+    }
+    let keys = test_keys(ChaCha20Poly1305, false)
+    let mut seal = protection(ChaCha20Poly1305, false, keys)
+    let empty = sealed13(ChaCha20Poly1305, keys, 0, b"").slice(0, 0)
+    let mut r = later()
+    let mut p = protection(ChaCha20Poly1305, false, keys)
+    let aad = be64(0) + record(APPLICATION_DATA, TLS12_VERSION, b"")
+    fed(mut r, record(APPLICATION_DATA, TLS12_VERSION, chacha20_poly1305_seal_raw(keys.key, keys.iv, empty, aad)))
+    assert got(mut r, mut p) == Record { kind: APPLICATION_DATA, data: b"" }
+    assert is_protected(seal)
+}
+
+test "a flipped bit anywhere in a protected record fails authentication, under each AEAD and version" {
+    for p in configurations() {
+        if is_protected(p) {
+            let mut seal = fresh(p)
+            let sealed = match sealed_batch(mut seal, APPLICATION_DATA, filler(40, 3), 0, 40) {
+                Some(out) => out,
+                None => fail("no record"),
+            }
+            for at in [5, 12, 30, sealed.len() - 1] {
+                let mut bad = sealed
+                bad[at] = bxor(bad[at], 0x10)
+                assert fault_of(bad, fresh(p)) == failed_authentication()
+            }
+            assert streamed(sealed, sealed.len(), fresh(p)) == [Record { kind: APPLICATION_DATA, data: filler(40, 3) }]
+        }
+    }
+}
+
+test "TLS 1.2 GCM takes the explicit nonce from the record, not the sequence number" {
+    let keys = test_keys(Aes128Gcm, false)
+    let explicit = h("1122334455667788")
+    let aad = be64(0) + record(APPLICATION_DATA, TLS12_VERSION, b"").slice(0, 3) + be16(5)
+    let body = explicit + aes_gcm_seal_raw(keys.key, keys.iv + explicit, b"hello", aad)
+    let mut r = later()
+    let mut p = protection(Aes128Gcm, false, keys)
+    fed(mut r, record(APPLICATION_DATA, TLS12_VERSION, body))
+    assert got(mut r, mut p) == Record { kind: APPLICATION_DATA, data: b"hello" }
+    assert p.seq == 1
+}
+
+test "TLS 1.3 inner plaintext: padding scanned off, no type is unexpected_message, inner type 20 or 24 too, content, type and padding over 2^14 + 1 is record_overflow" {
+    for cipher in [Aes128Gcm, ChaCha20Poly1305] {
+        let keys = test_keys(cipher, true)
+        let p = protection(cipher, true, keys)
+        for n in [0, 3, 7, 8, 100] {
+            let mut r = later()
+            let mut reader = p
+            fed(mut r, sealed13(cipher, keys, 0, filler(n, 4) + b"\x17" + zeros(200)))
+            assert got(mut r, mut reader) == Record { kind: APPLICATION_DATA, data: filler(n, 4) }
+        }
+        assert fault_of(sealed13(cipher, keys, 0, zeros(30)), fresh(p)) == bad_response(ALERT_UNEXPECTED_MESSAGE, "the server sent a protected TLS record with no content type")
+        assert fault_of(sealed13(cipher, keys, 0, b"\x01\x14"), fresh(p)) == bad_response(ALERT_UNEXPECTED_MESSAGE, "the server sent a protected TLS record of inner type 20")
+        assert fault_of(sealed13(cipher, keys, 0, b"\x01\x18\x00"), fresh(p)).alert == ALERT_UNEXPECTED_MESSAGE
+        let mut r = later()
+        let mut reader = fresh(p)
+        fed(mut r, sealed13(cipher, keys, 0, filler(MAX_PLAINTEXT, 5) + b"\x16"))
+        assert got(mut r, mut reader).data == filler(MAX_PLAINTEXT, 5)
+        let mut padded = later()
+        let mut padded_reader = fresh(p)
+        fed(mut padded, sealed13(cipher, keys, 0, filler(MAX_PLAINTEXT - 1, 5) + b"\x16\x00"))
+        assert got(mut padded, mut padded_reader).data == filler(MAX_PLAINTEXT - 1, 5)
+        assert fault_of(sealed13(cipher, keys, 0, filler(MAX_PLAINTEXT, 5) + b"\x16\x00"), fresh(p)) == overflow(MAX_PLAINTEXT + 2)
+        assert fault_of(sealed13(cipher, keys, 0, filler(MAX_PLAINTEXT + 1, 5) + b"\x16"), fresh(p)) == overflow(MAX_PLAINTEXT + 2)
+        assert fault_of(sealed13(cipher, keys, 0, b"\x16" + zeros(MAX_PLAINTEXT + 1)), fresh(p)) == overflow(MAX_PLAINTEXT + 2)
+    }
+}
+
+test "TLS 1.3 protected direction: an outer CCS passes through unprotected, outer alert or handshake is bad_record_mac" {
+    let p = protection(Aes256Gcm, true, test_keys(Aes256Gcm, true))
+    let mut r = later()
+    let mut reader = p
+    fed(mut r, record(CHANGE_CIPHER_SPEC, TLS12_VERSION, b"\x01"))
+    assert got(mut r, mut reader) == Record { kind: CHANGE_CIPHER_SPEC, data: b"\x01" }
+    assert reader.seq == 0
+    for kind in [ALERT, HANDSHAKE] {
+        assert fault_of(record(kind, TLS12_VERSION, filler(30, 6)), fresh(p)) == bad_response(ALERT_BAD_RECORD_MAC, "the server sent an unprotected TLS record of type ${kind} after the handshake keys")
+    }
+}
+
+test "useless records: CCS, empty data, user_canceled, TLS 1.2 warnings and HelloRequest count; 16 pass, the 17th fails; data resets" {
+    let useless = [record(CHANGE_CIPHER_SPEC, TLS12_VERSION, b"\x01"), record(APPLICATION_DATA, TLS12_VERSION, b""), record(ALERT, TLS12_VERSION, b"\x01\x5a"), record(ALERT, TLS12_VERSION, b"\x01\x2a"), record(HANDSHAKE, TLS12_VERSION, HELLO_REQUEST)]
+    let mut r = later()
+    let mut p = plaintext()
+    for round in range(0, 3) {
+        for i in range(0, 16) {
+            fed(mut r, useless[(i + round) % 5])
+            assert got(mut r, mut p).kind >= CHANGE_CIPHER_SPEC
+        }
+        fed(mut r, record(APPLICATION_DATA, TLS12_VERSION, b"d"))
+        assert got(mut r, mut p).data == b"d"
+    }
+    for i in range(0, 16) {
+        fed(mut r, useless[i % 5])
+        assert got(mut r, mut p).kind >= CHANGE_CIPHER_SPEC
+    }
+    fed(mut r, useless[0])
+    assert fault_in(mut r, mut p) == bad_response(ALERT_UNEXPECTED_MESSAGE, "the server sent more than 16 TLS records in a row that carry no data")
+    assert !carries_no_data(Record { kind: ALERT, data: b"\x01\x2a" }, true)
+    assert carries_no_data(Record { kind: ALERT, data: b"\x01\x5a" }, true)
+    assert !carries_no_data(Record { kind: HANDSHAKE, data: HELLO_REQUEST }, true)
+    assert !carries_no_data(Record { kind: ALERT, data: b"\x01\x00" }, false)
+}
+
+test "alerts: two bytes or malformed, close_notify, harmless warnings by version, names and texts" {
+    assert heard(b"\x01", true) == Malformed
+    assert heard(b"\x02\x00\x00", false) == Malformed
+    assert heard(b"\x01\x00", true) == CloseNotify
+    assert heard(b"\x02\x00", false) == CloseNotify
+    assert heard(b"\x01\x5a", true) == Harmless
+    assert heard(b"\x01\x2a", true) == Fatal(42)
+    assert heard(b"\x01\x2a", false) == Harmless
+    assert heard(b"\x02\x28", false) == Fatal(40)
+    assert alert_text(116) == "the server sent TLS alert certificate_required"
+    assert alert_name(200) == "200"
+    let mut p = plaintext()
+    assert alert_record(mut p, 2, ALERT_DECODE_ERROR) == Some(b"\x15\x03\x03\x00\x02\x02\x32")
+}
+
+test "a stream fed one byte at a time gives the same records as fed at once, under each configuration" {
+    for p in configurations() {
+        let mut seal = fresh(p)
+        let mut stream = b""
+        for n in [5, 1, 300, 8, 0, 70] {
+            match sealed_batch(mut seal, APPLICATION_DATA, filler(n, n), 0, n) {
+                Some(out) => stream = stream + out,
+                None => fail("no record"),
+            }
+        }
+        let whole = streamed(stream, stream.len(), fresh(p))
+        assert whole.len() == 5 && joined(whole) == filler(5, 5) + filler(1, 1) + filler(300, 300) + filler(8, 8) + filler(70, 70)
+        assert streamed(stream, 1, fresh(p)) == whole
+    }
+}
+
+test "batches of 0, 1, 2^14, 2^14 + 1 and 2^18 + 3 bytes: sealed_size, records of at most 2^14, round trip through the receiver" {
+    for p in configurations() {
+        for n in [0, 1, MAX_PLAINTEXT, MAX_PLAINTEXT + 1, 262147] {
+            let data = filler(n + 3, n)
+            let mut seal = fresh(p)
+            let out = match sealed_batch(mut seal, APPLICATION_DATA, data, 3, n) {
+                Some(out) => out,
+                None => fail("no batch"),
+            }
+            assert out.len() == sealed_size(p, n)
+            assert !is_protected(p) || seal.seq == record_count(n)
+            let records = streamed(out, 4099, fresh(p))
+            assert records.len() == record_count(n)
+            assert joined(records) == data.slice(3, 3 + n)
+            for record in records {
+                assert record.kind == APPLICATION_DATA && record.data.len() <= MAX_PLAINTEXT
+            }
+        }
+    }
+}
+
+test "sequence numbers stop before 2^63 - 1: sealing returns None, reading fails with internal_error" {
+    let keys = test_keys(ChaCha20Poly1305, true)
+    let mut seal = protection(ChaCha20Poly1305, true, keys)
+    seal.seq = 0x7fff_ffff_ffff_fffd
+    assert sealed_batch(mut seal, APPLICATION_DATA, filler(MAX_PLAINTEXT + 1, 7), 0, MAX_PLAINTEXT + 1) != None
+    assert seal.seq == 0x7fff_ffff_ffff_ffff
+    assert sealed_batch(mut seal, APPLICATION_DATA, b"x", 0, 1) == None
+    let mut r = later()
+    let mut reader = protection(ChaCha20Poly1305, true, keys)
+    reader.seq = MAX_SEQUENCE
+    fed(mut r, sealed13(ChaCha20Poly1305, keys, MAX_SEQUENCE, b"x\x17"))
+    assert fault_in(mut r, mut reader) == bad_response(ALERT_INTERNAL_ERROR, "the TLS read sequence number reached its limit")
+}
+
+test "the receive buffer is allocated on demand, keeps a partial record, and is dropped when drained" {
+    let mut r = receiver()
+    let mut p = plaintext()
+    release_when_drained(mut r)
+    assert r.rx.len() == 0
+    fed(mut r, record(HANDSHAKE, TLS12_VERSION, b"abc") + b"\x16\x03\x03\x00")
+    assert r.rx.len() == RX_CAPACITY
+    assert got(mut r, mut p).data == b"abc"
+    release_when_drained(mut r)
+    assert r.rx.len() == RX_CAPACITY && buffered(r) == 4
+    fed(mut r, b"\x02xy")
+    assert got(mut r, mut p).data == b"xy"
+    release_when_drained(mut r)
+    assert r.rx.len() == 0 && buffered(r) == 0
+    assert sealed_batch(mut p, HANDSHAKE, b"abc", 3, 0) == Some(b"")
+}
+
+test "alert codes: every name alert_name knows, every ALERT_ constant, NO_ALERT is no code" {
+    assert alert_name(0) == "close_notify"
+    assert alert_name(10) == "unexpected_message"
+    assert alert_name(20) == "bad_record_mac"
+    assert alert_name(22) == "record_overflow"
+    assert alert_name(40) == "handshake_failure"
+    assert alert_name(42) == "bad_certificate"
+    assert alert_name(43) == "unsupported_certificate"
+    assert alert_name(44) == "certificate_revoked"
+    assert alert_name(45) == "certificate_expired"
+    assert alert_name(46) == "certificate_unknown"
+    assert alert_name(47) == "illegal_parameter"
+    assert alert_name(48) == "unknown_ca"
+    assert alert_name(49) == "access_denied"
+    assert alert_name(50) == "decode_error"
+    assert alert_name(51) == "decrypt_error"
+    assert alert_name(70) == "protocol_version"
+    assert alert_name(71) == "insufficient_security"
+    assert alert_name(80) == "internal_error"
+    assert alert_name(86) == "inappropriate_fallback"
+    assert alert_name(90) == "user_canceled"
+    assert alert_name(100) == "no_renegotiation"
+    assert alert_name(109) == "missing_extension"
+    assert alert_name(110) == "unsupported_extension"
+    assert alert_name(112) == "unrecognized_name"
+    assert alert_name(113) == "bad_certificate_status_response"
+    assert alert_name(115) == "unknown_psk_identity"
+    assert alert_name(116) == "certificate_required"
+    assert alert_name(120) == "no_application_protocol"
+    for code in [1, 9, 11, 19, 21, 23, 39, 41, 52, 69, 72, 79, 81, 85, 87, 89, 91, 99, 101, 108, 111, 114, 117, 119, 121] {
+        assert alert_name(code) == "${code}"
+    }
+    assert alert_name(ALERT_CLOSE_NOTIFY) == "close_notify"
+    assert alert_name(ALERT_UNEXPECTED_MESSAGE) == "unexpected_message"
+    assert alert_name(ALERT_BAD_RECORD_MAC) == "bad_record_mac"
+    assert alert_name(ALERT_RECORD_OVERFLOW) == "record_overflow"
+    assert alert_name(ALERT_HANDSHAKE_FAILURE) == "handshake_failure"
+    assert alert_name(ALERT_BAD_CERTIFICATE) == "bad_certificate"
+    assert alert_name(ALERT_UNSUPPORTED_CERTIFICATE) == "unsupported_certificate"
+    assert alert_name(ALERT_ILLEGAL_PARAMETER) == "illegal_parameter"
+    assert alert_name(ALERT_DECODE_ERROR) == "decode_error"
+    assert alert_name(ALERT_DECRYPT_ERROR) == "decrypt_error"
+    assert alert_name(ALERT_PROTOCOL_VERSION) == "protocol_version"
+    assert alert_name(ALERT_INTERNAL_ERROR) == "internal_error"
+    assert alert_name(ALERT_USER_CANCELED) == "user_canceled"
+    assert alert_name(ALERT_NO_RENEGOTIATION) == "no_renegotiation"
+    assert alert_name(ALERT_MISSING_EXTENSION) == "missing_extension"
+    assert alert_name(ALERT_UNSUPPORTED_EXTENSION) == "unsupported_extension"
+    assert NO_ALERT < 0
+}
+
+test "not TLS: printable 32..126, the quote stops at LF, first-record version 0x1000 and up, a short first byte outside 20..23" {
+    assert first_fault(b"\x1f \x7e\x7f") == bad_response(NO_ALERT, "the server did not answer with TLS (it sent \". ~.\")")
+    assert first_fault(b"SSH-2.0\nmore") == bad_response(NO_ALERT, "the server did not answer with TLS (it sent \"SSH-2.0\")")
+    assert first_fault(record(HANDSHAKE, 0x1000, b"\x01")) == bad_response(NO_ALERT, "the server did not answer with TLS (it sent \"......\")")
+    for kind in [CHANGE_CIPHER_SPEC, APPLICATION_DATA] {
+        let mut r = receiver()
+        let mut p = plaintext()
+        fed(mut r, b"".push(kind))
+        assert next_record(mut r, mut p) == Short
+    }
+    for kind in [19, 24] {
+        assert first_fault(b"".push(kind)) == bad_response(NO_ALERT, "the server did not answer with TLS (it sent \".\")")
+    }
+    assert fault_of(record(HANDSHAKE, 0x1234, b"x"), plaintext()) == bad_response(ALERT_PROTOCOL_VERSION, "the server sent a TLS record with version 0x1234")
+}
+
+test "records of exactly 16384 bytes: one plaintext record is accepted, 16385 bytes seal into two records" {
+    let mut seal = plaintext()
+    let out = match sealed_batch(mut seal, APPLICATION_DATA, filler(16385, 3), 0, 16385) {
+        Some(out) => out,
+        None => fail("no batch"),
+    }
+    assert out.len() == 16385 + 10
+    assert out.slice(0, 5) == b"\x17\x03\x03\x40\x00"
+    assert out.slice(16389, 16395) == b"\x17\x03\x03\x00\x01" + filler(16385, 3).slice(16384, 16385)
+    let mut r = later()
+    let mut p = plaintext()
+    fed(mut r, record(HANDSHAKE, TLS12_VERSION, filler(16384, 5)))
+    assert got(mut r, mut p).data.len() == 16384
+}
+
+test "TLS 1.2 additional data: sequence, type, version 3.3, length high and low byte" {
+    let mut p = protection(Aes128Gcm, false, test_keys(Aes128Gcm, false))
+    p.seq = 0x0102030405060708
+    tls12_aad(mut p, APPLICATION_DATA, 0x1234)
+    assert p.aad == b"\x01\x02\x03\x04\x05\x06\x07\x08\x17\x03\x03\x12\x34"
+}
+
+test "erase_protection zeroes key, iv and nonce" {
+    let mut p = protection(Aes128Gcm, true, test_keys(Aes128Gcm, true))
+    padded_sequence_nonce(p, 5)
+    assert p.nonce != zeros(12)
+    erase_protection(p)
+    assert p.key == zeros(16) && p.iv == zeros(12) && p.nonce == zeros(12)
+}
+
+test "read room: the largest record still fits after start, one byte less moves the partial record to the front; room is the space after end, at most 32 KiB; received may fill it exactly" {
+    let mut r = receiver()
+    assert read_room(mut r) == RX_CHUNK
+    r.start = r.rx.len() - 18437
+    r.end = r.start + 1
+    assert read_room(mut r) == 18436 && r.start == r.rx.len() - 18437
+    r.start = r.rx.len() - 18436
+    r.rx[r.start] = 7
+    r.end = r.start + 1
+    assert read_room(mut r) == RX_CHUNK && r.start == 0 && r.end == 1 && r.rx[0] == 7
+    r.start = 0
+    r.end = r.rx.len() - 100
+    assert read_room(mut r) == 100
+    received(mut r, 0)
+    assert r.end == r.rx.len() - 100
+    received(mut r, 100)
+    assert r.end == r.rx.len() && read_room(mut r) == 0
+}
+
+fn probe_socket(port: Int) -> Int {
+    let darwin = getenv("ZONTAN_TLS_BENCH_DARWIN") != None
+    let head = if darwin { [16, 2] } else { [2, 0] }
+    let address = str_from_bytes(head + [shr(port, 8), band(port, 255), 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0], 0, 16)
+    let fd = sys_socket(2, 1)
+    assert fd >= 0
+    assert sys_connect(fd, address, 16) == 0
+    assert sys_setsockopt(fd, 6, 1, str_from_bytes([1, 0, 0, 0], 0, 4), 4) == 0
+    fd
+}
+
+fn probe_send_calls(fd: Int, batch: Bytes) -> Int uses fs {
+    match archive_write(fd, batch) {
+        Ok(_) => 1,
+        Err(why) => fail("probe write: ${why}"),
+    }
+}
+
+fn probe_run(label: Str, cipher: Cipher, tls13: Bool, key_size: Int, port: Int, writes: Int) -> Unit uses fs, io, time {
+    let mut p = protection(cipher, tls13, TrafficKeys { key: zeros(key_size), iv: zeros(12) })
+    let payload = zeros(65536)
+    let fd = probe_socket(port)
+    let start = monotonic_nanos()
+    let mut sent = 0
+    let mut sealing = 0
+    let mut sends = 0
+    let mut sending = 0
+    for _ in range(0, writes) {
+        let began = monotonic_nanos()
+        let sealed = sealed_batch(mut p, APPLICATION_DATA, payload, 0, 65536)
+        sealing += monotonic_nanos() - began
+        match sealed {
+            Some(batch) => { sent += batch.len()
+                let sending_began = monotonic_nanos()
+                sends += probe_send_calls(fd, batch)
+                sending += monotonic_nanos() - sending_began },
+            None => fail("probe sequence"),
+        }
+    }
+    let took = monotonic_nanos() - start
+    assert sys_close(fd) == 0
+    print("${label}: ${writes} writes of 65536, ${sent} bytes on the wire, ${took / 1000000} ms, ${took / writes} ns per write, sealing ${sealing / writes} ns per write, ${sends} send calls, sending ${sending / writes} ns per write")
+}
+
+test "bench: sealed_batch plus one send per 64 KiB write to a local sink (ZONTAN_TLS_BENCH_PORT=<port>, ZONTAN_TLS_BENCH_WRITES=<n>)" uses env, fs, io, time {
+    let port = match getenv("ZONTAN_TLS_BENCH_PORT") {
+        None => return,
+        Some(text) => text.to_int().unwrap_or(0),
+    }
+    let writes = match getenv("ZONTAN_TLS_BENCH_WRITES") {
+        None => 16384,
+        Some(text) => text.to_int().unwrap_or(0),
+    }
+    for run in range(0, 3) {
+        probe_run("TLS 1.2 AES-128-GCM", Aes128Gcm, false, 16, port, writes)
+        probe_run("TLS 1.2 ChaCha20-Poly1305", ChaCha20Poly1305, false, 32, port, writes)
+        probe_run("TLS 1.3 AES-128-GCM", Aes128Gcm, true, 16, port, writes)
+        probe_run("TLS 1.3 ChaCha20-Poly1305", ChaCha20Poly1305, true, 32, port, writes)
+    }
+}

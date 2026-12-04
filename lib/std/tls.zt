@@ -1,0 +1,122 @@
+module tls
+
+import std.native (poke, keep_object, take_object, object_at, task_identity)
+import std.time (now_nanos)
+import std.tls_roots (ROOTS)
+import std.tls_cert (parse_ca_certs, parse_bundle_roots)
+import std.tls_client (Session, Trust, session, socket, production_randomness, production_params, production_scalars, client_hello, handshake, read_data, write_data, failure_of, close_session, BAD_CERTIFICATE, ERRNO)
+
+const SESSION_SLOT: Int = 0
+const OWNER_SLOT: Int = 2
+const NO_SESSION: Int = 0
+const EBADF: Int = 9
+const STORE_TAG: Bytes = b"S"
+const OTHER_TASK_CODE: Str = "Oa TLS connection cannot be used from another task; connect in the task that uses it"
+
+fn connected_session(fd: Int, host: Str, store: Bytes) -> Result[Session, Str] uses rand, time {
+    let randomness = production_randomness()
+    let scalars = production_scalars(randomness)
+    let mut s = session(socket(fd), host)
+    handshake(mut s, client_hello(production_params(host, randomness), scalars), scalars, Store(store), now_nanos())?
+    Ok(s)
+}
+
+pub fn hook_handshake(fd: Int, host: Str, store: Bytes, state: List[Int]) -> Str uses rand, time {
+    match connected_session(fd, host, store) {
+        Ok(s) => {
+            poke(state, SESSION_SLOT, keep_object(s))
+            ""
+        }
+        Err(code) => code,
+    }
+}
+
+fn from_other_task(state: List[Int]) -> Bool {
+    state[OWNER_SLOT] != task_identity()
+}
+
+fn no_session_code() -> Str {
+    ERRNO + "${EBADF}"
+}
+
+pub fn hook_read(state: List[Int]) -> Bytes uses time {
+    if from_other_task(state) || state[SESSION_SLOT] == NO_SESSION {
+        return b""
+    }
+    let mut s: Session = take_object(state[SESSION_SLOT])
+    let data = read_data(mut s)
+    poke(state, SESSION_SLOT, keep_object(s))
+    data
+}
+
+pub fn hook_failure(state: List[Int]) -> Str {
+    if from_other_task(state) {
+        return OTHER_TASK_CODE
+    }
+    if state[SESSION_SLOT] == NO_SESSION {
+        return no_session_code()
+    }
+    let s: Session = object_at(state[SESSION_SLOT])
+    failure_of(s)
+}
+
+pub fn hook_write(state: List[Int], data: Bytes) -> Str uses time {
+    if from_other_task(state) {
+        return OTHER_TASK_CODE
+    }
+    if state[SESSION_SLOT] == NO_SESSION {
+        return no_session_code()
+    }
+    let mut s: Session = take_object(state[SESSION_SLOT])
+    let code = write_data(mut s, data)
+    poke(state, SESSION_SLOT, keep_object(s))
+    code
+}
+
+pub fn hook_close(state: List[Int]) -> Unit uses time {
+    if from_other_task(state) || state[SESSION_SLOT] == NO_SESSION {
+        return
+    }
+    let mut s: Session = take_object(state[SESSION_SLOT])
+    poke(state, SESSION_SLOT, NO_SESSION)
+    close_session(mut s)
+}
+
+pub fn hook_parse_roots(pem: Str, bundle: Int) -> Bytes {
+    match if bundle == 0 { parse_ca_certs(pem) } else { parse_bundle_roots(pem) } {
+        Ok(store) => STORE_TAG + store,
+        Err(problem) => to_bytes(BAD_CERTIFICATE + problem),
+    }
+}
+
+pub fn hook_embedded_roots() -> Bytes {
+    ROOTS
+}
+
+fn unowned_state() -> List[Int] {
+    [NO_SESSION, 0, task_identity() + 1]
+}
+
+fn owned_state() -> List[Int] {
+    [NO_SESSION, 0, task_identity()]
+}
+
+test "hooks without a session: the owner task reads nothing and sees EBADF, another task is refused" uses time {
+    let owned = owned_state()
+    assert hook_read(owned) == b""
+    assert hook_failure(owned) == "E9"
+    assert hook_write(owned, b"data") == "E9"
+    hook_close(owned)
+    let other = unowned_state()
+    assert hook_read(other) == b""
+    assert hook_failure(other) == OTHER_TASK_CODE
+    assert hook_write(other, b"data") == OTHER_TASK_CODE
+    assert byte_slice(OTHER_TASK_CODE, 0, 1) == "O"
+}
+
+test "parse_roots tags a store with S and a refusal with C; the embedded roots are the store of std.tls_roots" {
+    let refused = hook_parse_roots("not a certificate", 0)
+    assert refused.len() > 1
+    assert refused[0] == 67
+    assert hook_embedded_roots() == ROOTS
+}

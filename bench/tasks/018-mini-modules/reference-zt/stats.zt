@@ -1,0 +1,77 @@
+module stats
+
+import callgraph (CallGraph, pure_functions)
+import nodes (Expr, Program, Stmt, functions, top_level)
+import walk (child_blocks, program_exprs, program_statements)
+
+struct Counts {
+    expressions: Int,
+    calls: Int,
+}
+
+fn count_nodes(expr: Expr, counts: mut Counts) -> Unit {
+    counts.expressions += 1
+    match expr {
+        Num(_) => {}
+        Var { .. } => {}
+        Call { args, .. } => {
+            counts.calls += 1
+            for arg in args {
+                count_nodes(arg, mut counts)
+            }
+        }
+        Unary { operand, .. } => count_nodes(operand, mut counts),
+        Binary { left, right, .. } => {
+            count_nodes(left, mut counts)
+            count_nodes(right, mut counts)
+        }
+        Cond { condition, then, otherwise, .. } => {
+            count_nodes(condition, mut counts)
+            count_nodes(then, mut counts)
+            count_nodes(otherwise, mut counts)
+        }
+    }
+}
+
+fn depth(expr: Expr) -> Int {
+    match expr {
+        Num(_) => 1,
+        Var { .. } => 1,
+        Unary { operand, .. } => 1 + depth(operand),
+        Binary { left, right, .. } => 1 + max(depth(left), depth(right)),
+        Call { args, .. } => 1 + args.map(depth).fold(0, max),
+        Cond { condition, then, otherwise, .. } => 1 + max(depth(condition), max(depth(then), depth(otherwise))),
+    }
+}
+
+fn nesting(statements: List[Stmt], level_now: Int) -> Int {
+    let mut deepest = level_now
+    for statement in statements {
+        for block in child_blocks(statement) {
+            deepest = max(deepest, nesting(block, level_now + 1))
+        }
+    }
+    deepest
+}
+
+pub fn statistics(program: Program, graph: CallGraph) -> List[Str] {
+    let mut counts = Counts { expressions: 0, calls: 0 }
+    let exprs = program_exprs(program)
+    for expr in exprs {
+        count_nodes(expr, mut counts)
+    }
+    let mut max_nesting = nesting(program.top_level(), 0)
+    for function in program.functions() {
+        max_nesting = max(max_nesting, nesting(function.body, 1))
+    }
+    let pure = graph.pure_functions()
+    [
+        "functions ${program.functions().len()}",
+        "statements ${program_statements(program).len()}",
+        "expressions ${counts.expressions}",
+        "calls ${counts.calls}",
+        "max depth ${exprs.map(depth).fold(0, max)}",
+        "max nesting ${max_nesting}",
+        "pure ${if pure.len() > 0 { pure.join(", ") } else { "-" }}",
+    ]
+}

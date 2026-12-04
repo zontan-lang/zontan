@@ -1,0 +1,132 @@
+module drop_keeping
+
+import types (Ty, AdtDef, AdtKind, FieldDef, VariantDef, Payload, Binding, substitute, substitution, payload_types)
+import ir (Op, Inst, Released, IrBlock, Func, IrProgram, op_operands, product_field, variant_field)
+import rc (is_heap)
+
+struct Projection {
+    variant: Option[Int],
+    index: Int,
+}
+
+struct KeptDup {
+    position: Int,
+    field: Int,
+}
+
+struct Kept {
+    dups: List[KeptDup],
+    released: List[Released],
+}
+
+pub fn keep_fields_on_drop(program: mut IrProgram) -> Unit {
+    let adts = program.adts
+    program.funcs = program.funcs.map(fn(func) { keep_in_func(adts, func) })
+}
+
+fn keep_in_func(adts: List[AdtDef], start: Func) -> Func {
+    let mut func = start
+    for b in range(0, func.blocks.len()) {
+        func.blocks[b].insts = keep_in_block(adts, func.value_types, func.blocks[b].insts)
+    }
+    func
+}
+
+fn keep_in_block(adts: List[AdtDef], types: List[Ty], start: List[Inst]) -> List[Inst] {
+    let mut insts = start
+    let mut at = 0
+    while at < insts.len() {
+        match insts[at].op {
+            ODrop(value) => match kept_fields(adts, types, insts.take(at), value) {
+                Some(kept) => {
+                    insts[at].op = ODropKeeping { value: value, kept: kept.dups.map(fn(dup) { dup.field }), released: kept.released }
+                    let positions = kept.dups.map(fn(dup) { dup.position })
+                    insts = range(0, insts.len()).filter(fn(position) { !positions.contains(position) }).map(fn(position) { insts[position] })
+                    at -= positions.len()
+                }
+                None => {}
+            },
+            _ => {}
+        }
+        at += 1
+    }
+    insts
+}
+
+fn kept_fields(adts: List[AdtDef], types: List[Ty], before: List[Inst], value: Int) -> Option[Kept] {
+    let mut projections: Map[Int, Projection] = empty_map()
+    let mut dups: List[KeptDup] = []
+    let mut mentioned: Map[Int, Bool] = empty_map()
+    let mut position = before.len() - 1
+    let mut scanning = true
+    while scanning && position >= 0 {
+        let inst = before[position]
+        match inst.op {
+            ODup(field) if !mentioned.has_key(field) => dups = dups.push(KeptDup { position: position, field: field }),
+            OField { base, index } if base == value => {
+                if inst.results.len() > 0 {
+                    projections = projections.insert(inst.results[0], Projection { variant: None, index: index })
+                }
+            }
+            OVariantField { base, variant, index } if base == value => {
+                if inst.results.len() > 0 {
+                    projections = projections.insert(inst.results[0], Projection { variant: Some(variant), index: index })
+                }
+            }
+            op => {
+                let operands = op_operands(op)
+                if operands.contains(value) {
+                    scanning = false
+                } else {
+                    for operand in operands {
+                        mentioned = mentioned.insert(operand, true)
+                    }
+                }
+            }
+        }
+        position -= 1
+    }
+    let projected = dups.filter(fn(dup) { projections.has_key(dup.field) })
+    if projected.len() == 0 {
+        return None
+    }
+    let variant = projections[projected[0].field].variant
+    let mut kept_indices: List[Int] = []
+    let mut kept_dups: List[KeptDup] = []
+    for dup in dups {
+        match projections.get(dup.field) {
+            Some(projection) if projection.variant == variant && !kept_indices.contains(projection.index) => {
+                kept_indices = kept_indices.push(projection.index)
+                kept_dups = kept_dups.push(dup)
+            }
+            _ => {}
+        }
+    }
+    let released = heap_fields(adts, types[value], variant)?.filter(fn(field) { !kept_indices.contains(field.index) })
+    Some(Kept { dups: kept_dups, released: released })
+}
+
+fn declared_fields(def: AdtDef, variant: Option[Int]) -> Option[List[Ty]] {
+    match def.kind {
+        AdtStruct(fields) if variant == None => Some(fields.map(fn(field) { field.ty })),
+        AdtEnum(variants) => match variant {
+            Some(chosen) => Some(payload_types(variants[chosen].payload)),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+fn heap_fields(adts: List[AdtDef], ty: Ty, variant: Option[Int]) -> Option[List[Released]] {
+    let fields = match ty {
+        TyTuple(items) if variant == None => items,
+        TyAdt(adt, args) => {
+            let def = adts[adt]
+            let bindings = substitution(def, args)
+            declared_fields(def, variant)?.map(fn(field) { substitute(field, bindings) })
+        }
+        _ => return None,
+    }
+    let is_product = variant == None
+    Some(range(0, fields.len()).filter(fn(index) { is_heap(fields[index]) }).map(fn(index) { Released { index: index, offset: if is_product { product_field(index) } else { variant_field(index) }, ty: fields[index] } }))
+}

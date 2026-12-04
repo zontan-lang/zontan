@@ -1,0 +1,549 @@
+module types
+
+pub enum Ty {
+    TyInt,
+    TyFloat,
+    TyBool,
+    TyStr,
+    TyUnit,
+    TyNever,
+    TyError,
+    TyList(Ty),
+    TyMap(Ty, Ty),
+    TyFn(List[Ty], Ty),
+    TyAdt(Int, List[Ty]),
+    TyParam(Str),
+    TyVar(Int),
+    TyTuple(List[Ty]),
+    TyFloat2,
+    TyBytes,
+}
+
+pub enum Constraint {
+    AnyType,
+    NumericType,
+    OrderedType,
+    KeyType,
+    AddableType,
+    ComparableType,
+    SendableType,
+    PlainType,
+}
+
+pub struct FieldDef {
+    name: Str,
+    ty: Ty,
+}
+
+pub enum Payload {
+    DefUnit,
+    DefTuple(List[Ty]),
+    DefRecord(List[FieldDef]),
+}
+
+pub struct VariantDef {
+    name: Str,
+    payload: Payload,
+}
+
+pub enum AdtKind {
+    AdtStruct(List[FieldDef]),
+    AdtEnum(List[VariantDef]),
+}
+
+pub struct AdtDef {
+    name: Str,
+    params: List[Str],
+    kind: AdtKind,
+}
+
+pub struct TypeParam {
+    name: Str,
+    constraint: Constraint,
+}
+
+pub enum Origin {
+    OriginBuiltin,
+    OriginItem(Int, Int),
+    OriginVariant(Int, Int),
+}
+
+pub struct GlobalRef {
+    name: Str,
+    origin: Origin,
+    type_args: List[Ty],
+}
+
+pub struct FnSig {
+    name: Str,
+    origin: Origin,
+    type_params: List[TypeParam],
+    params: List[Ty],
+    mut_params: List[Bool],
+    ret: Ty,
+    effects: Int,
+}
+
+pub struct Binding {
+    name: Str,
+    ty: Ty,
+}
+
+pub struct Unifier {
+    bindings: List[Option[Ty]],
+}
+
+pub const NO_EFFECTS: Int = 0
+
+const EFFECT_COUNT: Int = 9
+
+pub fn effect_names() -> List[Str] {
+    ["io", "fs", "net", "time", "rand", "env", "task", "process", "web"]
+}
+
+pub fn is_unknown(ty: Ty) -> Bool {
+    match ty {
+        TyVar(_) => true,
+        TyError => true,
+        TyNever => true,
+        _ => false,
+    }
+}
+
+pub fn constraint_for_builtin_param(function: Str, name: Str) -> Constraint {
+    if step_functions().contains(function) {
+        PlainType
+    } else if name == "N" {
+        NumericType
+    } else if name == "O" {
+        OrderedType
+    } else if name == "K" {
+        KeyType
+    } else if name == "S" {
+        SendableType
+    } else {
+        AnyType
+    }
+}
+
+pub fn step_functions() -> List[Str] {
+    ["share", "inspect", "change", "wait_until", "wait_within"]
+}
+
+pub fn allows(constraint: Constraint, ty: Ty) -> Bool {
+    match constraint {
+        AnyType => true,
+        NumericType => ty == TyInt || ty == TyFloat,
+        OrderedType => ty == TyInt || ty == TyFloat || ty == TyStr || ty == TyBytes,
+        KeyType => ty == TyInt || ty == TyStr || ty == TyBytes,
+        AddableType => match ty {
+            TyList(_) => true,
+            _ => ty == TyInt || ty == TyFloat || ty == TyStr || ty == TyBytes,
+        },
+        ComparableType => !contains_fn(ty),
+        SendableType => !contains_fn(ty),
+        PlainType => !contains_fn(ty),
+    }
+}
+
+pub fn describe(constraint: Constraint) -> Str {
+    match constraint {
+        AnyType => "any type",
+        NumericType => "Int and Float",
+        OrderedType => "Int, Float, Str and Bytes",
+        KeyType => "Int, Str and Bytes",
+        AddableType => "Int, Float, Str, Bytes and List",
+        ComparableType => "every type except functions",
+        SendableType => "types without functions, files, connections, listeners or shared states in them",
+        PlainType => "plain data: types without functions, streams, files, connections, listeners, tasks or shared states in them",
+    }
+}
+
+pub fn holds_adt(ty: Ty, adt: Int) -> Bool {
+    match ty {
+        TyAdt(id, args) => id == adt || args.any(fn(arg) { holds_adt(arg, adt) }),
+        TyList(element) => holds_adt(element, adt),
+        TyMap(key, value) => holds_adt(key, adt) || holds_adt(value, adt),
+        TyTuple(items) => items.any(fn(item) { holds_adt(item, adt) }),
+        TyFn(params, ret) => params.any(fn(param) { holds_adt(param, adt) }) || holds_adt(ret, adt),
+        _ => false,
+    }
+}
+
+fn contains_fn(ty: Ty) -> Bool {
+    match ty {
+        TyFn(_, _) => true,
+        TyList(element) => contains_fn(element),
+        TyMap(key, value) => contains_fn(key) || contains_fn(value),
+        TyAdt(_, args) => args.any(contains_fn),
+        _ => false,
+    }
+}
+
+pub fn sendable(adts: List[AdtDef], handles: List[Int], ty: Ty) -> Bool {
+    let mut seen: List[Ty] = []
+    sendable_within(adts, handles, ty, mut seen)
+}
+
+fn sendable_within(adts: List[AdtDef], handles: List[Int], ty: Ty, seen: mut List[Ty]) -> Bool {
+    if seen.contains(ty) {
+        return true
+    }
+    seen = seen.push(ty)
+    match ty {
+        TyFn(_, _) => false,
+        TyList(element) => sendable_within(adts, handles, element, mut seen),
+        TyMap(key, value) => sendable_within(adts, handles, key, mut seen) && sendable_within(adts, handles, value, mut seen),
+        TyAdt(id, _) if handles.contains(id) => false,
+        TyAdt(id, args) => {
+            let def = adts[id]
+            let bindings = substitution(def, args)
+            let parts = match def.kind {
+                AdtStruct(fields) => fields.map(fn(field) { field.ty }),
+                AdtEnum(variants) => variants.fold([], fn(found, variant) { found + payload_types(variant.payload) }),
+            }
+            for part in parts {
+                if !sendable_within(adts, handles, substitute(part, bindings), mut seen) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+pub fn walkable(adts: List[AdtDef], ty: Ty) -> Bool {
+    let mut seen: List[Ty] = []
+    walkable_within(adts, ty, mut seen)
+}
+
+fn walkable_within(adts: List[AdtDef], ty: Ty, seen: mut List[Ty]) -> Bool {
+    if seen.contains(ty) {
+        return true
+    }
+    seen = seen.push(ty)
+    match ty {
+        TyInt => true,
+        TyFloat => true,
+        TyBool => true,
+        TyStr => true,
+        TyUnit => true,
+        TyFloat2 => true,
+        TyList(element) => walkable_within(adts, element, mut seen),
+        TyTuple(items) => {
+            for item in items {
+                if !walkable_within(adts, item, mut seen) {
+                    return false
+                }
+            }
+            true
+        }
+        TyAdt(id, args) => {
+            let def = adts[id]
+            let bindings = substitution(def, args)
+            let parts = match def.kind {
+                AdtStruct(fields) => fields.map(fn(field) { field.ty }),
+                AdtEnum(variants) => variants.fold([], fn(found, variant) { found + payload_types(variant.payload) }),
+            }
+            for part in parts {
+                if !walkable_within(adts, substitute(part, bindings), mut seen) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+pub fn nests_lists_at_most(adts: List[AdtDef], ty: Ty, levels: Int) -> Bool {
+    nested_within(adts, ty, levels, [])
+}
+
+fn holds_no_objects(ty: Ty) -> Bool {
+    ty == TyInt || ty == TyFloat || ty == TyBool || ty == TyUnit || ty == TyFloat2
+}
+
+fn nested_within(adts: List[AdtDef], ty: Ty, levels: Int, path: List[Ty]) -> Bool {
+    match ty {
+        TyInt => true,
+        TyFloat => true,
+        TyBool => true,
+        TyStr => true,
+        TyUnit => true,
+        TyFloat2 => true,
+        TyList(element) => holds_no_objects(element) || levels > 0 && nested_within(adts, element, levels - 1, path),
+        TyTuple(items) => {
+            for item in items {
+                if !nested_within(adts, item, levels, path) {
+                    return false
+                }
+            }
+            true
+        }
+        TyAdt(id, args) => {
+            if path.contains(ty) {
+                return false
+            }
+            let def = adts[id]
+            let bindings = substitution(def, args)
+            let parts = match def.kind {
+                AdtStruct(fields) => fields.map(fn(field) { field.ty }),
+                AdtEnum(variants) => variants.fold([], fn(found, variant) { found + payload_types(variant.payload) }),
+            }
+            let inside = path.push(ty)
+            for part in parts {
+                if !nested_within(adts, substitute(part, bindings), levels, inside) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+pub fn effect_from_name(name: Str) -> Option[Int] {
+    let names = effect_names()
+    for bit in range(0, EFFECT_COUNT) {
+        if names[bit] == name {
+            return Some(shl(1, bit))
+        }
+    }
+    None
+}
+
+pub fn effects_without(effects: Int, removed: Int) -> Int {
+    band(effects, bxor(removed, -1))
+}
+
+pub fn effect_list(effects: Int) -> List[Str] {
+    let names = effect_names()
+    range(0, EFFECT_COUNT).filter(fn(bit) { band(effects, shl(1, bit)) != 0 }).map(fn(bit) { names[bit] })
+}
+
+pub fn payload_types(payload: Payload) -> List[Ty] {
+    match payload {
+        DefUnit => [],
+        DefTuple(types) => types,
+        DefRecord(fields) => fields.map(fn(field) { field.ty }),
+    }
+}
+
+pub fn substitution(def: AdtDef, args: List[Ty]) -> List[Binding] {
+    let mut pairs: List[Binding] = []
+    for i in range(0, min(def.params.len(), args.len())) {
+        pairs = pairs.push(Binding { name: def.params[i], ty: args[i] })
+    }
+    pairs
+}
+
+pub fn struct_fields(def: AdtDef) -> Option[List[FieldDef]] {
+    match def.kind {
+        AdtStruct(fields) => Some(fields),
+        AdtEnum(_) => None,
+    }
+}
+
+pub fn variants_of(def: AdtDef) -> List[VariantDef] {
+    match def.kind {
+        AdtEnum(variants) => variants,
+        AdtStruct(_) => [],
+    }
+}
+
+pub fn substitute(ty: Ty, bindings: List[Binding]) -> Ty {
+    match ty {
+        TyParam(name) => match bindings.find(fn(binding) { binding.name == name }) {
+            Some(found) => found.ty,
+            None => ty,
+        },
+        TyList(element) => TyList(substitute(element, bindings)),
+        TyMap(key, value) => TyMap(substitute(key, bindings), substitute(value, bindings)),
+        TyFn(params, ret) => TyFn(params.map(fn(param) { substitute(param, bindings) }), substitute(ret, bindings)),
+        TyAdt(id, args) => TyAdt(id, args.map(fn(arg) { substitute(arg, bindings) })),
+        TyTuple(items) => TyTuple(items.map(fn(item) { substitute(item, bindings) })),
+        _ => ty,
+    }
+}
+
+pub fn new_unifier() -> Unifier {
+    Unifier { bindings: [] }
+}
+
+pub fn fresh(u: mut Unifier) -> Ty {
+    u.bindings = u.bindings.push(None)
+    TyVar(u.bindings.len() - 1)
+}
+
+pub fn shallow(u: Unifier, ty: Ty) -> Ty {
+    let mut current = ty
+    while true {
+        match current {
+            TyVar(var) => match u.bindings[var] {
+                Some(bound) => current = bound,
+                None => return current,
+            },
+            _ => return current,
+        }
+    }
+    current
+}
+
+pub fn resolve(u: Unifier, ty: Ty) -> Ty {
+    match shallow(u, ty) {
+        TyList(element) => TyList(resolve(u, element)),
+        TyMap(key, value) => TyMap(resolve(u, key), resolve(u, value)),
+        TyFn(params, ret) => TyFn(params.map(fn(param) { resolve(u, param) }), resolve(u, ret)),
+        TyAdt(id, args) => TyAdt(id, args.map(fn(arg) { resolve(u, arg) })),
+        other => other,
+    }
+}
+
+fn is_absorbing(ty: Ty) -> Bool {
+    ty == TyError || ty == TyNever
+}
+
+pub fn unify(u: mut Unifier, a: Ty, b: Ty) -> Bool {
+    let left = shallow(u, a)
+    let right = shallow(u, b)
+    if is_absorbing(left) || is_absorbing(right) {
+        return true
+    }
+    match left {
+        TyVar(x) => {
+            return match right {
+                TyVar(y) if x == y => true,
+                _ => bind_var(mut u, x, right),
+            }
+        }
+        _ => {}
+    }
+    match right {
+        TyVar(y) => return bind_var(mut u, y, left),
+        _ => {}
+    }
+    match left {
+        TyList(x) => match right {
+            TyList(y) => unify(mut u, x, y),
+            _ => false,
+        },
+        TyMap(xk, xv) => match right {
+            TyMap(yk, yv) => unify(mut u, xk, yk) && unify(mut u, xv, yv),
+            _ => false,
+        },
+        TyFn(xp, xr) => match right {
+            TyFn(yp, yr) => xp.len() == yp.len() && unify_all(mut u, xp, yp) && unify(mut u, xr, yr),
+            _ => false,
+        },
+        TyAdt(x, xa) => match right {
+            TyAdt(y, ya) => x == y && unify_all(mut u, xa, ya),
+            _ => false,
+        },
+        _ => left == right,
+    }
+}
+
+fn unify_all(u: mut Unifier, xs: List[Ty], ys: List[Ty]) -> Bool {
+    for i in range(0, min(xs.len(), ys.len())) {
+        if !unify(mut u, xs[i], ys[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn bind_var(u: mut Unifier, var: Int, ty: Ty) -> Bool {
+    if occurs(u, var, ty) {
+        return false
+    }
+    u.bindings[var] = Some(ty)
+    true
+}
+
+fn occurs(u: Unifier, var: Int, ty: Ty) -> Bool {
+    match shallow(u, ty) {
+        TyVar(other) => other == var,
+        TyList(element) => occurs(u, var, element),
+        TyMap(key, value) => occurs(u, var, key) || occurs(u, var, value),
+        TyFn(params, ret) => params.any(fn(param) { occurs(u, var, param) }) || occurs(u, var, ret),
+        TyAdt(_, args) => args.any(fn(arg) { occurs(u, var, arg) }),
+        _ => false,
+    }
+}
+
+pub fn type_key(ty: Ty) -> Str {
+    match ty {
+        TyInt => "i",
+        TyFloat => "f",
+        TyBool => "b",
+        TyStr => "s",
+        TyUnit => "u",
+        TyNever => "n",
+        TyError => "e",
+        TyList(element) => "l(${type_key(element)})",
+        TyMap(key, value) => "m(${type_key(key)},${type_key(value)})",
+        TyFn(params, ret) => "F(${params.map(type_key).join(",")})${type_key(ret)}",
+        TyAdt(id, args) => "a${id}(${args.map(type_key).join(",")})",
+        TyParam(name) => "p${name}",
+        TyVar(var) => "v${var}",
+        TyTuple(items) => "t(${items.map(type_key).join(",")})",
+        TyFloat2 => "f2",
+        TyBytes => "y",
+    }
+}
+
+pub fn show(ty: Ty, adts: List[AdtDef]) -> Str {
+    match ty {
+        TyInt => "Int",
+        TyFloat => "Float",
+        TyBool => "Bool",
+        TyStr => "Str",
+        TyUnit => "Unit",
+        TyNever => "_",
+        TyError => "_",
+        TyVar(_) => "_",
+        TyParam(name) => name,
+        TyList(element) => "List[${show(element, adts)}]",
+        TyMap(key, value) => "Map[${show(key, adts)}, ${show(value, adts)}]",
+        TyFn(params, ret) => "fn(${show_list(params, adts)}) -> ${show(ret, adts)}",
+        TyAdt(id, args) if args.len() == 0 => adts[id].name,
+        TyAdt(id, args) => "${adts[id].name}[${show_list(args, adts)}]",
+        TyTuple(items) => "(${show_list(items, adts)})",
+        TyFloat2 => "Float2",
+        TyBytes => "Bytes",
+    }
+}
+
+fn show_list(types: List[Ty], adts: List[AdtDef]) -> Str {
+    types.map(fn(ty) { show(ty, adts) }).join(", ")
+}
+
+test "unify binds variables inside structures" {
+    let mut u = new_unifier()
+    let element = fresh(mut u)
+    assert unify(mut u, TyList(element), TyList(TyInt))
+    assert resolve(u, element) == TyInt
+    assert !unify(mut u, TyList(element), TyList(TyStr))
+}
+
+test "never unifies without binding" {
+    let mut u = new_unifier()
+    let var = fresh(mut u)
+    assert unify(mut u, var, TyNever)
+    assert unify(mut u, var, TyStr)
+    assert resolve(u, var) == TyStr
+}
+
+test "occurs check rejects infinite types" {
+    let mut u = new_unifier()
+    let var = fresh(mut u)
+    assert !unify(mut u, var, TyList(var))
+}
+
+test "effects are a bit set" {
+    assert effect_list(bor(shl(1, 0), shl(1, 5))) == ["io", "env"]
+    assert effect_from_name("fs") == Some(2)
+    assert effects_without(3, 1) == 2
+}

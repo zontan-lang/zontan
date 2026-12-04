@@ -1,0 +1,2321 @@
+module archive
+
+import std.native (fail, sys_close, sys_lseek, crypto_kernels, crc32_word, crc32_byte, archive_open, archive_read, archive_root, archive_dir, archive_link, archive_file, archive_write, archive_file_done, archive_same_file)
+import std.compress (inflate, deflate, crc32, gzip, gunzip, MAX_OUTPUT)
+import std.fs (FsError, File, list_dir, lstat, read_link, read_bytes, create, write_bytes, close)
+
+pub struct ArchiveEntry { name: Str, data: Bytes, mode: Int, modified_nanos: Int, is_dir: Bool, link_target: Str }
+
+pub struct EntryInfo { name: Str, size: Int, mode: Int, modified_nanos: Int, is_file: Bool, is_dir: Bool, is_link: Bool, link_target: Str }
+
+const FILE_MODE: Int = 420
+const DIR_MODE: Int = 493
+const LINK_MODE: Int = 511
+const MODE_BITS: Int = 4095
+const TYPE_BITS: Int = 61440
+const FILE_TYPE: Int = 32768
+const DIR_TYPE: Int = 16384
+const LINK_TYPE: Int = 40960
+const DEFAULT_LEVEL: Int = 6
+const NANOS: Int = 1_000_000_000
+const SLASH: Int = 47
+const NUL: Int = 0
+const SPACE: Int = 32
+const DOT: Int = 46
+const BACKSLASH: Int = 92
+const BLOCK: Int = 512
+
+const NAME_SIZE: Int = 100
+const PREFIX_SIZE: Int = 155
+const MODE_AT: Int = 100
+const SIZE_AT: Int = 124
+const MTIME_AT: Int = 136
+const CHECKSUM_AT: Int = 148
+const TYPE_AT: Int = 156
+const LINK_AT: Int = 157
+const MAGIC_AT: Int = 257
+const PREFIX_AT: Int = 345
+const LARGEST_OCTAL_11: Int = 8_589_934_591
+const LARGEST_SECONDS: Int = 9_223_372_035
+
+const LOCAL_SIGNATURE: Int = 0x0403_4b50
+const CENTRAL_SIGNATURE: Int = 0x0201_4b50
+const END_SIGNATURE: Int = 0x0605_4b50
+const END64_SIGNATURE: Int = 0x0606_4b50
+const LOCATOR_SIGNATURE: Int = 0x0706_4b50
+const LOCAL_SIZE: Int = 30
+const CENTRAL_SIZE: Int = 46
+const END_SIZE: Int = 22
+const END64_SIZE: Int = 56
+const LOCATOR_SIZE: Int = 20
+const LARGEST_COMMENT: Int = 65535
+const WORD16: Int = 0xffff
+const WORD32: Int = 0xffff_ffff
+const FLAG_ENCRYPTED: Int = 1
+const FLAG_STRONG_ENCRYPTION: Int = 64
+const FLAG_UTF8: Int = 2048
+const FLAG_ENCRYPTED_DIRECTORY: Int = 8192
+const STORED: Int = 0
+const DEFLATED: Int = 8
+const UNIX_HOST: Int = 3
+const MADE_BY: Int = 0x032d
+const NEEDS_DEFAULT: Int = 20
+const NEEDS_ZIP64: Int = 45
+const DOS_DIRECTORY: Int = 16
+const ZIP64_TAG: Int = 0x0001
+const NTFS_TAG: Int = 0x000a
+const TIMESTAMP_TAG: Int = 0x5455
+const UNICODE_PATH_TAG: Int = 0x7075
+const FIRST_DOS_SECOND: Int = 315_532_800
+const LAST_DOS_SECOND: Int = 4_354_819_198
+const FILETIME_EPOCH: Int = 116_444_736_000_000_000
+const SMALLEST_INT32: Int = -2_147_483_648
+const LARGEST_INT32: Int = 2_147_483_647
+
+pub fn file_entry(name: Str, data: Bytes) -> ArchiveEntry {
+    ArchiveEntry { name: name, data: data, mode: FILE_MODE, modified_nanos: 0, is_dir: false, link_target: "" }
+}
+
+pub fn dir_entry(name: Str) -> ArchiveEntry {
+    ArchiveEntry { name: name, data: b"", mode: DIR_MODE, modified_nanos: 0, is_dir: true, link_target: "" }
+}
+
+pub fn link_entry(name: Str, target: Str) -> ArchiveEntry {
+    ArchiveEntry { name: name, data: b"", mode: LINK_MODE, modified_nanos: 0, is_dir: false, link_target: target }
+}
+
+pub fn zip(entries: List[ArchiveEntry]) -> Result[Bytes, Str] {
+    zipped(entries, DEFAULT_LEVEL)
+}
+
+pub fn zip(entries: List[ArchiveEntry], level: Int) -> Result[Bytes, Str] {
+    if level < 0 || level > 9 {
+        return fail("zip(entries, ${level}) needs a level in 0..=9")
+    }
+    zipped(entries, level)
+}
+
+pub fn unzip(data: Bytes) -> Result[List[ArchiveEntry], Str] {
+    unzipped(data, MAX_OUTPUT)
+}
+
+pub fn unzip(data: Bytes, limit: Int) -> Result[List[ArchiveEntry], Str] {
+    if limit < 0 {
+        return fail("unzip(data, ${limit}) needs limit >= 0")
+    }
+    unzipped(data, limit)
+}
+
+pub fn tar(entries: List[ArchiveEntry]) -> Result[Bytes, Str] {
+    let mut out = b""
+    for entry in checked_entries("tar", entries, false)? {
+        out = out + tar_head(entry)
+        out = out + entry.data
+        out = out + block_padding(entry.data.len())
+    }
+    Ok(out + zeros(2 * BLOCK))
+}
+
+pub fn untar(data: Bytes) -> Result[List[ArchiveEntry], Str] {
+    if is_gzip(data) {
+        return Err("untar: this is gzip data: use untar(gunzip(data)?)")
+    }
+    if is_zip_start(data) {
+        return Err("untar: this is a zip archive: use unzip")
+    }
+    let mut r = TarReader { at: 0, files: empty_map(), pending: no_overrides() }
+    let mut entries: List[ArchiveEntry] = []
+    while r.at < data.len() {
+        if r.at + BLOCK > data.len() {
+            return Err("untar: truncated header at byte ${r.at}")
+        }
+        let header = data.slice(r.at, r.at + BLOCK)
+        if is_zero_block(header, 0) {
+            break
+        }
+        let at = r.at
+        let size = tar_size(r, header, at)?
+        let start = at + BLOCK
+        if size > data.len() - start {
+            return Err(tar_error("truncated data", start))
+        }
+        r.at = start + size + (BLOCK - size % BLOCK) % BLOCK
+        if is_meta(header) {
+            tar_meta(mut r, header, data.slice(start, start + size), start)?
+        } else {
+            match tar_item(mut r, header, at, size)? {
+                Some(item) if !item.is_other => entries = entries.push(item_with_data(item, data.slice(item.start, item.start + item.size))),
+                _ => {},
+            }
+        }
+    }
+    Ok(entries)
+}
+
+fn zeros(n: Int) -> Bytes {
+    let mut out = b"\0"
+    while out.len() < n {
+        out = out + out
+    }
+    out.slice(0, n)
+}
+
+fn floor_seconds(nanos: Int) -> Int {
+    let q = nanos / NANOS
+    if nanos % NANOS < 0 { q - 1 } else { q }
+}
+
+fn clamped(value: Int, low: Int, high: Int) -> Int {
+    min(max(value, low), high)
+}
+
+fn shown(name: Str) -> Str {
+    name.replace(to_text(b"\0").unwrap_or(""), "\\0")
+}
+
+fn entry_error(function: Str, name: Str, problem: Str) -> Str {
+    "${function}: entry \"${shown(name)}\": ${problem}"
+}
+
+fn name_problem(name: Str, backslash_refused: Bool) -> Str {
+    if to_bytes(name).contains(b"\0") {
+        return "the name has a NUL byte"
+    }
+    if name.starts_with("/") {
+        return "the name is absolute"
+    }
+    if backslash_refused && name.contains("\\") {
+        return "the name has a backslash"
+    }
+    if name.split("/").contains("..") {
+        return "the name has a .. component"
+    }
+    ""
+}
+
+fn cleaned(name: Str) -> Str {
+    name.split("/").filter(fn(part) { part != "" && part != "." }).join("/")
+}
+
+fn is_dot_part(name: Str, start: Int, size: Int) -> Bool {
+    (size == 1 || size == 2) && byte_at(name, start) == DOT && byte_at(name, start + size - 1) == DOT
+}
+
+fn already_clean(name: Str) -> Bool {
+    let n = byte_len(name)
+    let mut part_start = 0
+    for i in range(0, n + 1) {
+        let b = if i < n { byte_at(name, i) } else { SLASH }
+        if b == NUL || b == BACKSLASH {
+            return false
+        }
+        if b == SLASH {
+            let size = i - part_start
+            if size == 0 || is_dot_part(name, part_start, size) {
+                return false
+            }
+            part_start = i + 1
+        }
+    }
+    true
+}
+
+fn checked_name(function: Str, name: Str, backslash_refused: Bool) -> Result[Str, Str] {
+    if already_clean(name) {
+        return Ok(name)
+    }
+    let problem = name_problem(name, backslash_refused)
+    if problem != "" {
+        return Err(entry_error(function, name, problem))
+    }
+    Ok(cleaned(name))
+}
+
+fn checked_entries(function: Str, entries: List[ArchiveEntry], backslash_refused: Bool) -> Result[List[ArchiveEntry], Str] {
+    let mut seen: Map[Str, Bool] = empty_map()
+    let mut out: List[ArchiveEntry] = []
+    for entry in entries {
+        let name = checked_name(function, entry.name, backslash_refused)?
+        let problem = entry_problem(entry, name, seen)
+        if problem != "" {
+            return Err(entry_error(function, entry.name, problem))
+        }
+        seen = seen.insert(name, true)
+        out = out.push(ArchiveEntry { name: name, data: entry.data, mode: entry.mode, modified_nanos: entry.modified_nanos, is_dir: entry.is_dir, link_target: entry.link_target })
+    }
+    Ok(out)
+}
+
+fn entry_problem(entry: ArchiveEntry, name: Str, seen: Map[Str, Bool]) -> Str {
+    if name == "" {
+        "the name is empty"
+    } else if seen.has_key(name) {
+        "the name appears twice"
+    } else if entry.is_dir && entry.link_target != "" {
+        "an entry is a directory or a link, not both"
+    } else if entry.data.len() > 0 && entry.is_dir {
+        "a directory has no data"
+    } else if entry.data.len() > 0 && entry.link_target != "" {
+        "a link has no data; the target is link_target"
+    } else if to_bytes(entry.link_target).contains(b"\0") {
+        "the link target has a NUL byte"
+    } else if entry.mode < 0 || entry.mode > MODE_BITS {
+        "mode ${entry.mode} is outside 0..=4095"
+    } else {
+        ""
+    }
+}
+
+fn is_gzip(data: Bytes) -> Bool {
+    data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b
+}
+
+fn is_zip_start(data: Bytes) -> Bool {
+    data.len() >= 4 && (le32(data, 0) == LOCAL_SIGNATURE || le32(data, 0) == END_SIGNATURE)
+}
+
+fn padded(text: Bytes, width: Int) -> Bytes {
+    text + zeros(width - text.len())
+}
+
+fn octal_digits(value: Int, digits: Int) -> Bytes {
+    let mut out = b""
+    let mut rest = value
+    for i in range(0, digits) {
+        out = to_bytes([48 + rest % 8]) + out
+        rest = rest / 8
+    }
+    out
+}
+
+fn octal_field(value: Int, width: Int) -> Bytes {
+    octal_digits(value, width - 1).push(NUL)
+}
+
+fn byte_sum(data: Bytes) -> Int {
+    let mut total = 0
+    for b in data {
+        total += b
+    }
+    total
+}
+
+fn ustar_header(name: Bytes, prefix: Bytes, mode: Int, size: Int, seconds: Int, kind: Bytes, link: Bytes) -> Bytes {
+    let head = padded(name, NAME_SIZE) + octal_field(mode, 8) + octal_field(0, 8) + octal_field(0, 8) + octal_field(size, 12) + octal_field(seconds, 12)
+    let tail = kind + padded(link, NAME_SIZE) + b"ustar\x0000" + zeros(64) + octal_field(0, 8) + octal_field(0, 8) + padded(prefix, PREFIX_SIZE) + zeros(12)
+    let checksum = byte_sum(head) + 8 * SPACE + byte_sum(tail)
+    head + octal_digits(checksum, 6) + b"\0 " + tail
+}
+
+fn block_padding(size: Int) -> Bytes {
+    zeros((BLOCK - size % BLOCK) % BLOCK)
+}
+
+fn tar_member(entry: ArchiveEntry) -> Bytes {
+    tar_head(entry) + entry.data + block_padding(entry.data.len())
+}
+
+fn tar_head(entry: ArchiveEntry) -> Bytes {
+    let kind = if entry.link_target != "" { b"2" } else if entry.is_dir { b"5" } else { b"0" }
+    let path = if entry.is_dir { to_bytes("${entry.name}/") } else { to_bytes(entry.name) }
+    let link = to_bytes(entry.link_target)
+    let seconds = clamped(floor_seconds(entry.modified_nanos), 0, LARGEST_OCTAL_11)
+    let split = ustar_split(path)
+    let mut records = b""
+    if split < 0 {
+        records = records + pax_record("path", path)
+    }
+    if link.len() > NAME_SIZE {
+        records = records + pax_record("linkpath", link)
+    }
+    if entry.data.len() > LARGEST_OCTAL_11 {
+        records = records + pax_record("size", to_bytes("${entry.data.len()}"))
+    }
+    let mut out = b""
+    if records.len() > 0 {
+        out = ustar_header(b"././@PaxHeader", b"", FILE_MODE, records.len(), 0, b"x", b"") + records + block_padding(records.len())
+    }
+    let name = if split < 0 { path.slice(0, min(path.len(), NAME_SIZE)) } else if split == 0 { path } else { path.slice(split + 1, path.len()) }
+    let prefix = if split > 0 { path.slice(0, split) } else { b"" }
+    let size = if entry.data.len() > LARGEST_OCTAL_11 { 0 } else { entry.data.len() }
+    let short_link = link.slice(0, min(link.len(), NAME_SIZE))
+    out + ustar_header(name, prefix, entry.mode, size, seconds, kind, short_link)
+}
+
+fn ustar_split(path: Bytes) -> Int {
+    if path.len() <= NAME_SIZE {
+        return 0
+    }
+    for i in range(1, min(path.len() - 1, PREFIX_SIZE + 1)) {
+        if path[i] == SLASH && path.len() - i - 1 <= NAME_SIZE && path.len() - i - 1 > 0 {
+            return i
+        }
+    }
+    -1
+}
+
+fn pax_record(key: Str, value: Bytes) -> Bytes {
+    let body = to_bytes(" ${key}=") + value + b"\n"
+    let mut length = body.len() + 1
+    while byte_len("${length}") + body.len() != length {
+        length = byte_len("${length}") + body.len()
+    }
+    to_bytes("${length}") + body
+}
+
+struct Overrides {
+    path: Option[Str],
+    link: Option[Str],
+    size: Int,
+    nanos: Option[Int],
+}
+
+fn no_overrides() -> Overrides {
+    Overrides { path: None, link: None, size: -1, nanos: None }
+}
+
+struct DataSpan {
+    start: Int,
+    size: Int,
+}
+
+struct TarReader {
+    at: Int,
+    files: Map[Str, DataSpan],
+    pending: Overrides,
+}
+
+struct TarItem {
+    entry: ArchiveEntry,
+    start: Int,
+    size: Int,
+    is_other: Bool,
+}
+
+fn is_zero_block(data: Bytes, at: Int) -> Bool {
+    for i in range(at, at + BLOCK) {
+        if data[i] != 0 {
+            return false
+        }
+    }
+    true
+}
+
+fn tar_error(problem: Str, at: Int) -> Str {
+    "untar: ${problem} at byte ${at}"
+}
+
+fn header_checks(header: Bytes, at: Int) -> Result[Unit, Str] {
+    let stored = octal_number(header, CHECKSUM_AT, 8, at)
+    let mut unsigned = 0
+    let mut signed = 0
+    for i in range(0, BLOCK) {
+        let b = if i >= CHECKSUM_AT && i < TYPE_AT { SPACE } else { header[i] }
+        unsigned += b
+        signed += if b >= 128 { b - 256 } else { b }
+    }
+    match stored {
+        Ok(sum) if sum == unsigned || sum == signed => Ok(()),
+        _ => Err(tar_error("header checksum does not match", at)),
+    }
+}
+
+fn field_end(data: Bytes, at: Int, width: Int) -> Int {
+    for i in range(at, at + width) {
+        if data[i] == NUL {
+            return i
+        }
+    }
+    at + width
+}
+
+fn field_bytes(data: Bytes, at: Int, width: Int) -> Bytes {
+    data.slice(at, field_end(data, at, width))
+}
+
+fn octal_number(data: Bytes, at: Int, width: Int, base: Int) -> Result[Int, Str] {
+    if data[at] >= 128 {
+        return base256_number(data, at, width, base)
+    }
+    let mut i = at
+    let end = at + width
+    while i < end && data[i] == SPACE {
+        i += 1
+    }
+    let mut value = 0
+    while i < end && data[i] >= 48 && data[i] <= 55 {
+        if value > LARGEST_OCTAL_11 * 8 {
+            return Err(tar_error("number too large", base + at))
+        }
+        value = value * 8 + data[i] - 48
+        i += 1
+    }
+    if i < end && data[i] != SPACE && data[i] != NUL {
+        return Err(tar_error("bad number", base + at))
+    }
+    Ok(value)
+}
+
+fn base256_number(data: Bytes, at: Int, width: Int, base: Int) -> Result[Int, Str] {
+    let negative = data[at] == 0xff
+    let filler = if negative { 0xff } else { 0 }
+    let first = if negative { 0xff } else { band(data[at], 0x7f) }
+    let mut value = if negative { -1 } else { 0 }
+    for i in range(at, at + width) {
+        let b = if i == at { first } else { data[i] }
+        if i < at + width - 8 && b != filler {
+            return Err(tar_error("number too large", base + at))
+        }
+        value = bor(shl(value, 8), b)
+    }
+    if i64_sign_flipped(value, negative) {
+        return Err(tar_error("number too large", base + at))
+    }
+    Ok(value)
+}
+
+fn i64_sign_flipped(value: Int, negative: Bool) -> Bool {
+    (value < 0) != negative
+}
+
+fn tar_size(r: TarReader, header: Bytes, at: Int) -> Result[Int, Str] {
+    header_checks(header, at)?
+    let header_size = octal_number(header, SIZE_AT, 12, at)?
+    let size = if r.pending.size >= 0 { r.pending.size } else { header_size }
+    if size < 0 {
+        return Err(tar_error("negative size", at + SIZE_AT))
+    }
+    Ok(size)
+}
+
+fn is_meta(header: Bytes) -> Bool {
+    let kind = header[TYPE_AT]
+    kind == 120 || kind == 76 || kind == 75
+}
+
+fn tar_meta(r: mut TarReader, header: Bytes, content: Bytes, start: Int) -> Result[Unit, Str] {
+    let kind = header[TYPE_AT]
+    if kind == 120 {
+        r.pending = pax_overrides(r.pending, content, start)?
+    } else if kind == 76 {
+        r.pending.path = Some(tar_text(field_bytes(content, 0, content.len()), "long name", start)?)
+    } else {
+        r.pending.link = Some(tar_text(field_bytes(content, 0, content.len()), "long link name", start)?)
+    }
+    Ok(())
+}
+
+fn item_with_data(item: TarItem, data: Bytes) -> ArchiveEntry {
+    let e = item.entry
+    if e.is_dir || e.link_target != "" {
+        return e
+    }
+    ArchiveEntry { name: e.name, data: data, mode: e.mode, modified_nanos: e.modified_nanos, is_dir: false, link_target: "" }
+}
+
+fn tar_item(r: mut TarReader, header: Bytes, at: Int, size: Int) -> Result[Option[TarItem], Str] {
+    let kind = header[TYPE_AT]
+    let overrides = r.pending
+    r.pending = no_overrides()
+    if kind == 103 || kind == 86 || kind == 78 {
+        return Ok(None)
+    }
+    if kind == 83 {
+        return Err(tar_error("sparse entries are not supported", at))
+    }
+    if kind == 77 {
+        return Err(tar_error("multi-volume archives are not supported", at))
+    }
+    let raw_name = match overrides.path {
+        Some(path) => path,
+        None => header_name(header, at)?,
+    }
+    let raw_link = match overrides.link {
+        Some(link) => link,
+        None => tar_text(field_bytes(header, LINK_AT, NAME_SIZE), "link name", at + LINK_AT)?,
+    }
+    let name = checked_name("untar", raw_name, false)?
+    if name == "" {
+        return Ok(None)
+    }
+    let mode = band(octal_number(header, MODE_AT, 8, at)?, MODE_BITS)
+    let nanos = match overrides.nanos {
+        Some(n) => n,
+        None => clamped(octal_number(header, MTIME_AT, 12, at)?, -LARGEST_SECONDS, LARGEST_SECONDS) * NANOS,
+    }
+    let start = at + BLOCK
+    let plain = ArchiveEntry { name: name, data: b"", mode: mode, modified_nanos: nanos, is_dir: false, link_target: "" }
+    if kind == 51 || kind == 52 || kind == 54 {
+        return Ok(Some(TarItem { entry: plain, start: start, size: 0, is_other: true }))
+    }
+    if kind == 49 {
+        let span = hard_linked(r, raw_name, raw_link)?
+        r.files = r.files.insert(name, span)
+        return Ok(Some(TarItem { entry: plain, start: span.start, size: span.size, is_other: false }))
+    }
+    if kind == 50 {
+        if raw_link == "" || to_bytes(raw_link).contains(b"\0") {
+            return Err(entry_error("untar", raw_name, "a symbolic link needs a target without NUL"))
+        }
+        let link = ArchiveEntry { name: name, data: b"", mode: mode, modified_nanos: nanos, is_dir: false, link_target: raw_link }
+        return Ok(Some(TarItem { entry: link, start: start, size: 0, is_other: false }))
+    }
+    if kind == 53 || kind == 68 || ((kind == 0 || kind == 48) && raw_name.ends_with("/")) {
+        let dir = ArchiveEntry { name: name, data: b"", mode: mode, modified_nanos: nanos, is_dir: true, link_target: "" }
+        return Ok(Some(TarItem { entry: dir, start: start, size: 0, is_other: false }))
+    }
+    r.files = r.files.insert(name, DataSpan { start: start, size: size })
+    Ok(Some(TarItem { entry: plain, start: start, size: size, is_other: false }))
+}
+
+fn hard_linked(r: TarReader, raw_name: Str, raw_link: Str) -> Result[DataSpan, Str] {
+    let target = checked_name("untar", raw_link, false)?
+    match r.files.get(target) {
+        Some(span) => Ok(span),
+        None => Err(entry_error("untar", raw_name, "hard link to \"${shown(raw_link)}\", which is not an earlier file of the archive")),
+    }
+}
+
+fn tar_text(raw: Bytes, what: Str, at: Int) -> Result[Str, Str] {
+    match to_text(raw) {
+        Some(text) => Ok(text),
+        None => Err(tar_error("the ${what} is not UTF-8", at)),
+    }
+}
+
+fn header_name(data: Bytes, at: Int) -> Result[Str, Str] {
+    let name = field_bytes(data, 0, NAME_SIZE)
+    let is_ustar = data.slice(MAGIC_AT, MAGIC_AT + 6) == b"ustar\0"
+    let prefix = if is_ustar { field_bytes(data, PREFIX_AT, PREFIX_SIZE) } else { b"" }
+    let full = if prefix.len() > 0 { prefix + b"/" + name } else { name }
+    tar_text(full, "name", at)
+}
+
+fn pax_overrides(base: Overrides, records: Bytes, start: Int) -> Result[Overrides, Str] {
+    let mut out = base
+    let mut at = 0
+    while at < records.len() {
+        let mut digits_end = at
+        let mut length = 0
+        while digits_end < records.len() && records[digits_end] >= 48 && records[digits_end] <= 57 && digits_end - at < 18 {
+            length = length * 10 + records[digits_end] - 48
+            digits_end += 1
+        }
+        if digits_end == at || digits_end >= records.len() || records[digits_end] != SPACE || length <= digits_end - at + 1 || length > records.len() - at || records[at + length - 1] != 10 {
+            return Err(tar_error("bad pax record", start + at))
+        }
+        let record = records.slice(digits_end + 1, at + length - 1)
+        let equals = first_index(record, 61)
+        if equals < 0 {
+            return Err(tar_error("bad pax record", start + at))
+        }
+        let key = tar_text(record.slice(0, equals), "pax key", start + at)?
+        let value = record.slice(equals + 1, record.len())
+        out = pax_record_applied(out, key, value, start + at)?
+        at += length
+    }
+    Ok(out)
+}
+
+fn first_index(data: Bytes, byte: Int) -> Int {
+    for i in range(0, data.len()) {
+        if data[i] == byte {
+            return i
+        }
+    }
+    -1
+}
+
+fn pax_record_applied(base: Overrides, key: Str, value: Bytes, at: Int) -> Result[Overrides, Str] {
+    let mut out = base
+    if key.starts_with("GNU.sparse.") {
+        return Err(tar_error("sparse entries are not supported", at))
+    }
+    if key == "path" {
+        out.path = if value.len() == 0 { None } else { Some(tar_text(value, "pax path", at)?) }
+    } else if key == "linkpath" {
+        out.link = if value.len() == 0 { None } else { Some(tar_text(value, "pax linkpath", at)?) }
+    } else if key == "size" {
+        out.size = if value.len() == 0 { -1 } else { pax_size(value, at)? }
+    } else if key == "mtime" {
+        out.nanos = if value.len() == 0 { None } else { Some(pax_nanos(value, at)?) }
+    }
+    Ok(out)
+}
+
+fn pax_size(value: Bytes, at: Int) -> Result[Int, Str] {
+    match to_text(value).and_then(fn(text) { to_int(text) }) {
+        Some(n) if n >= 0 && !to_text(value).unwrap_or("").starts_with("+") => Ok(n),
+        _ => Err(tar_error("bad pax size", at)),
+    }
+}
+
+fn pax_nanos(value: Bytes, at: Int) -> Result[Int, Str] {
+    let negative = value[0] == 45
+    let mut i = if negative { 1 } else { 0 }
+    let digits_start = i
+    let mut seconds = 0
+    while i < value.len() && value[i] >= 48 && value[i] <= 57 {
+        if seconds <= LARGEST_SECONDS {
+            seconds = seconds * 10 + value[i] - 48
+        }
+        i += 1
+    }
+    if i == digits_start {
+        return Err(tar_error("bad pax mtime", at))
+    }
+    let mut fraction = 0
+    let mut scale = NANOS
+    if i < value.len() && value[i] == 46 {
+        i += 1
+        while i < value.len() && value[i] >= 48 && value[i] <= 57 {
+            if scale > 1 {
+                scale = scale / 10
+                fraction += (value[i] - 48) * scale
+            }
+            i += 1
+        }
+    }
+    if i != value.len() {
+        return Err(tar_error("bad pax mtime", at))
+    }
+    let magnitude = min(seconds, LARGEST_SECONDS) * NANOS + fraction
+    Ok(if negative { -magnitude } else { magnitude })
+}
+
+struct ZipFields {
+    method: Int,
+    dos: Int,
+    crc: Int,
+    packed_size: Int,
+    size: Int,
+    offset: Int,
+    wide: Bool,
+}
+
+struct ZipMember {
+    local: Bytes,
+    central: Bytes,
+}
+
+fn zipped(entries: List[ArchiveEntry], level: Int) -> Result[Bytes, Str] {
+    zipped_with(entries, level, false)
+}
+
+fn zipped_with(entries: List[ArchiveEntry], level: Int, force_wide: Bool) -> Result[Bytes, Str] {
+    let checked = checked_entries("zip", entries, true)?
+    let mut out = b""
+    let mut central = b""
+    for entry in checked {
+        let member = zip_member(entry, level, out.len(), force_wide)
+        out = out + member.local
+        central = central + member.central
+    }
+    let directory_at = out.len()
+    Ok(out + central + end_records(checked.len(), central.len(), directory_at, force_wide))
+}
+
+fn stored_name(entry: ArchiveEntry) -> Bytes {
+    if entry.is_dir { to_bytes("${entry.name}/") } else { to_bytes(entry.name) }
+}
+
+fn stored_content(entry: ArchiveEntry) -> Bytes {
+    if entry.link_target != "" { to_bytes(entry.link_target) } else { entry.data }
+}
+
+fn file_type(entry: ArchiveEntry) -> Int {
+    if entry.link_target != "" { LINK_TYPE } else if entry.is_dir { DIR_TYPE } else { FILE_TYPE }
+}
+
+fn compressed(content: Bytes, level: Int) -> Bytes {
+    if level == 0 || content.len() == 0 {
+        return content
+    }
+    let packed = deflate(content, level)
+    if packed.len() < content.len() { packed } else { content }
+}
+
+fn zip_member(entry: ArchiveEntry, level: Int, offset: Int, force_wide: Bool) -> ZipMember {
+    let name = stored_name(entry)
+    let content = stored_content(entry)
+    let packed = compressed(content, level)
+    let seconds = floor_seconds(entry.modified_nanos)
+    let fields = ZipFields {
+        method: if packed.len() < content.len() { DEFLATED } else { STORED },
+        dos: dos_stamp(seconds),
+        crc: crc32(content),
+        packed_size: packed.len(),
+        size: content.len(),
+        offset: offset,
+        wide: force_wide || content.len() >= WORD32 || packed.len() >= WORD32 || offset >= WORD32,
+    }
+    let timestamp = timestamp_extra(clamped(seconds, SMALLEST_INT32, LARGEST_INT32))
+    let attributes = shl(bor(file_type(entry), entry.mode), 16) + if entry.is_dir { DOS_DIRECTORY } else { 0 }
+    ZipMember {
+        local: local_header(name, fields, timestamp + local_zip64(fields)) + packed,
+        central: central_header(name, fields, attributes, timestamp + central_zip64(fields)),
+    }
+}
+
+fn needed_version(f: ZipFields) -> Int {
+    if f.wide { NEEDS_ZIP64 } else { NEEDS_DEFAULT }
+}
+
+fn capped(value: Int, wide: Bool) -> Int {
+    if wide { WORD32 } else { value }
+}
+
+fn local_header(name: Bytes, f: ZipFields, extra: Bytes) -> Bytes {
+    let head = le32(LOCAL_SIGNATURE) + le16(needed_version(f)) + le16(FLAG_UTF8) + le16(f.method) + le16(band(f.dos, WORD16)) + le16(ushr(f.dos, 16))
+    head + le32(f.crc) + le32(capped(f.packed_size, f.wide)) + le32(capped(f.size, f.wide)) + le16(name.len()) + le16(extra.len()) + name + extra
+}
+
+fn central_header(name: Bytes, f: ZipFields, attributes: Int, extra: Bytes) -> Bytes {
+    let head = le32(CENTRAL_SIGNATURE) + le16(MADE_BY) + le16(needed_version(f)) + le16(FLAG_UTF8) + le16(f.method) + le16(band(f.dos, WORD16)) + le16(ushr(f.dos, 16))
+    let sizes = le32(f.crc) + le32(capped(f.packed_size, f.wide)) + le32(capped(f.size, f.wide)) + le16(name.len()) + le16(extra.len()) + le16(0)
+    head + sizes + le16(0) + le16(0) + le32(attributes) + le32(capped(f.offset, f.wide)) + name + extra
+}
+
+fn timestamp_extra(seconds: Int) -> Bytes {
+    le16(TIMESTAMP_TAG) + le16(5) + b"\x01" + le32(seconds)
+}
+
+fn local_zip64(f: ZipFields) -> Bytes {
+    if f.wide { le16(ZIP64_TAG) + le16(16) + le64(f.size) + le64(f.packed_size) } else { b"" }
+}
+
+fn central_zip64(f: ZipFields) -> Bytes {
+    if f.wide { le16(ZIP64_TAG) + le16(24) + le64(f.size) + le64(f.packed_size) + le64(f.offset) } else { b"" }
+}
+
+fn end_records(count: Int, size: Int, offset: Int, force_wide: Bool) -> Bytes {
+    let end = le32(END_SIGNATURE) + le16(0) + le16(0) + le16(min(count, WORD16)) + le16(min(count, WORD16)) + le32(min(size, WORD32)) + le32(min(offset, WORD32)) + le16(0)
+    if !force_wide && count < WORD16 && size < WORD32 && offset < WORD32 {
+        return end
+    }
+    let end64 = le32(END64_SIGNATURE) + le64(END64_SIZE - 12) + le16(MADE_BY) + le16(NEEDS_ZIP64) + le32(0) + le32(0) + le64(count) + le64(count) + le64(size) + le64(offset)
+    let locator = le32(LOCATOR_SIGNATURE) + le32(0) + le64(offset + size) + le32(1)
+    end64 + locator + end
+}
+
+struct Civil {
+    year: Int,
+    month: Int,
+    day: Int,
+}
+
+fn civil_from_days(days: Int) -> Civil {
+    let z = days + 719_468
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 }
+    Civil { year: year, month: month, day: doy - (153 * mp + 2) / 5 + 1 }
+}
+
+fn days_from_civil(year: Int, month: Int, day: Int) -> Int {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe = y - era * 400
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+fn dos_stamp(seconds: Int) -> Int {
+    let s = clamped(seconds, FIRST_DOS_SECOND, LAST_DOS_SECOND)
+    let civil = civil_from_days(s / 86_400)
+    let rest = s % 86_400
+    let time = shl(rest / 3600, 11) + shl(rest % 3600 / 60, 5) + rest % 60 / 2
+    let date = shl(civil.year - 1980, 9) + shl(civil.month, 5) + civil.day
+    shl(date, 16) + time
+}
+
+fn dos_seconds(time: Int, date: Int) -> Int {
+    let month_index = band(ushr(date, 5), 15) - 1
+    let year = 1980 + ushr(date, 9) + if month_index < 0 { -1 } else { month_index / 12 }
+    let month = (month_index + 12) % 12 + 1
+    let days = days_from_civil(year, month, 1) + band(date, 31) - 1
+    days * 86_400 + ushr(time, 11) * 3600 + band(ushr(time, 5), 63) * 60 + band(time, 31) * 2
+}
+
+struct ZipDirectory {
+    start: Int,
+    end: Int,
+    count: Int,
+    base: Int,
+    shift: Int,
+}
+
+struct CentralRecord {
+    raw_name: Bytes,
+    name: Str,
+    flags: Int,
+    method: Int,
+    crc: Int,
+    packed_size: Int,
+    size: Int,
+    local_at: Int,
+    unix_attributes: Int,
+    seconds: Option[Int],
+    central_ntfs_nanos: Option[Int],
+    dos: Int,
+    next: Int,
+}
+
+struct Sizes {
+    size: Int,
+    packed_size: Int,
+    offset: Int,
+    disk: Int,
+}
+
+struct LocalPart {
+    data_at: Int,
+    extra: Bytes,
+}
+
+fn zip_error(problem: Str, at: Int) -> Str {
+    "unzip: ${problem} at byte ${at}"
+}
+
+fn looks_like_tar(data: Bytes) -> Bool {
+    data.len() >= BLOCK && data.slice(MAGIC_AT, MAGIC_AT + 5) == b"ustar"
+}
+
+fn unzipped(data: Bytes, limit: Int) -> Result[List[ArchiveEntry], Str] {
+    if is_gzip(data) {
+        return Err("unzip: this is gzip data: use gunzip(data), then untar for a .tar.gz")
+    }
+    let directory = zip_directory(data, 0)?
+    let records = central_records(data, directory)?
+    let locals = local_parts(data, records, directory)?
+    let mut entries: List[ArchiveEntry] = []
+    let mut left = limit
+    for i in range(0, records.len()) {
+        let record = records[i]
+        let name = checked_name("unzip", record.name, true)?
+        if name != "" {
+            if record.method == DEFLATED && record.size > left {
+                return Err("unzip: output is larger than ${limit} bytes; pass a larger limit as unzip(data, limit)")
+            }
+            let content = zip_content(data, record, locals[i])?
+            if record.method == DEFLATED {
+                left -= content.len()
+            }
+            entries = entries.push(zip_entry(record, name, content, locals[i])?)
+        }
+    }
+    Ok(entries)
+}
+
+fn end_record_at(data: Bytes) -> Int {
+    let lowest = max(0, data.len() - END_SIZE - LARGEST_COMMENT)
+    let mut at = data.len() - END_SIZE
+    while at >= lowest {
+        if le32(data, at) == END_SIGNATURE && at + END_SIZE + le16(data, at + 20) <= data.len() {
+            return at
+        }
+        at -= 1
+    }
+    -1
+}
+
+fn multi_disk() -> Str {
+    "unzip: multi-disk archives are not supported"
+}
+
+fn zip_directory(data: Bytes, shift: Int) -> Result[ZipDirectory, Str] {
+    let end_at = end_record_at(data)
+    if end_at < 0 && looks_like_tar(data) {
+        return Err("unzip: this is a tar archive: use untar")
+    }
+    if end_at < 0 {
+        return Err("unzip: no end of central directory record: this is not a zip archive")
+    }
+    let locator_at = end_at - LOCATOR_SIZE
+    if locator_at >= 0 && le32(data, locator_at) == LOCATOR_SIGNATURE {
+        return zip64_directory(data, locator_at, shift)
+    }
+    if le16(data, end_at + 4) != 0 || le16(data, end_at + 6) != 0 || le16(data, end_at + 8) != le16(data, end_at + 10) {
+        return Err(multi_disk())
+    }
+    located(end_at, le16(data, end_at + 10), le32(data, end_at + 12), le32(data, end_at + 16), shift)
+}
+
+fn zip64_end_at(data: Bytes, locator_at: Int, shift: Int) -> Int {
+    let stated = le64(data, locator_at + 8) - shift
+    if stated >= 0 && stated <= locator_at - END64_SIZE && le32(data, stated) == END64_SIGNATURE {
+        stated
+    } else if locator_at >= END64_SIZE && le32(data, locator_at - END64_SIZE) == END64_SIGNATURE {
+        locator_at - END64_SIZE
+    } else {
+        -1
+    }
+}
+
+fn zip64_directory(data: Bytes, locator_at: Int, shift: Int) -> Result[ZipDirectory, Str] {
+    if le32(data, locator_at + 4) != 0 || le32(data, locator_at + 16) > 1 {
+        return Err(multi_disk())
+    }
+    let at = zip64_end_at(data, locator_at, shift)
+    if at < 0 {
+        return Err(zip_error("the zip64 end record is missing", locator_at + shift))
+    }
+    if le32(data, at + 16) != 0 || le32(data, at + 20) != 0 || le64(data, at + 24) != le64(data, at + 32) {
+        return Err(multi_disk())
+    }
+    located(at, le64(data, at + 32), le64(data, at + 40), le64(data, at + 48), shift)
+}
+
+fn located(end: Int, count: Int, size: Int, offset: Int, shift: Int) -> Result[ZipDirectory, Str] {
+    if size < 0 || size > end + shift || offset < 0 || offset > end + shift - size {
+        return Err(zip_error("the central directory size or offset does not fit the data", end + shift))
+    }
+    if count < 0 || count > size / CENTRAL_SIZE {
+        return Err(zip_error("the central directory is too small for ${count} entries", end + shift))
+    }
+    Ok(ZipDirectory { start: end - size, end: end, count: count, base: end - size - offset, shift: shift })
+}
+
+fn central_records(data: Bytes, directory: ZipDirectory) -> Result[List[CentralRecord], Str] {
+    let mut out: List[CentralRecord] = []
+    let mut at = directory.start
+    for i in range(0, directory.count) {
+        let record = central_record(data, at, directory)?
+        at = record.next
+        out = out.push(record)
+    }
+    Ok(out)
+}
+
+fn extra_field(extra: Bytes, tag: Int) -> Option[Bytes] {
+    let mut at = 0
+    while at + 4 <= extra.len() {
+        let size = le16(extra, at + 2)
+        if at + 4 + size > extra.len() {
+            return None
+        }
+        if le16(extra, at) == tag {
+            return Some(extra.slice(at + 4, at + 4 + size))
+        }
+        at += 4 + size
+    }
+    None
+}
+
+fn central_record(data: Bytes, at: Int, directory: ZipDirectory) -> Result[CentralRecord, Str] {
+    if at + CENTRAL_SIZE > directory.end || le32(data, at) != CENTRAL_SIGNATURE {
+        return Err(zip_error("bad central directory record", at + directory.shift))
+    }
+    let name_at = at + CENTRAL_SIZE
+    let extra_at = name_at + le16(data, at + 28)
+    let comment_at = extra_at + le16(data, at + 30)
+    let next = comment_at + le16(data, at + 32)
+    if next > directory.end {
+        return Err(zip_error("a central directory record runs past the directory", at + directory.shift))
+    }
+    let raw_name = data.slice(name_at, extra_at)
+    let extra = data.slice(extra_at, comment_at)
+    let base = Sizes { size: le32(data, at + 24), packed_size: le32(data, at + 20), offset: le32(data, at + 42), disk: le16(data, at + 34) }
+    let sizes = widened(extra, base, at + directory.shift)?
+    if sizes.disk != 0 {
+        return Err(multi_disk())
+    }
+    let name = match to_text(unicode_path(raw_name, extra)) {
+        Some(text) => text,
+        None => return Err(zip_error("an entry name is not UTF-8", name_at + directory.shift)),
+    }
+    if sizes.size < 0 || sizes.packed_size < 0 || sizes.offset < 0 {
+        return Err(entry_error("unzip", name, "bad zip64 size or offset"))
+    }
+    let made_by_unix = ushr(le16(data, at + 4), 8) == UNIX_HOST
+    Ok(CentralRecord {
+        raw_name: raw_name,
+        name: name,
+        flags: le16(data, at + 8),
+        method: le16(data, at + 10),
+        crc: le32(data, at + 16),
+        packed_size: sizes.packed_size,
+        size: sizes.size,
+        local_at: directory.base + sizes.offset + directory.shift,
+        unix_attributes: if made_by_unix { ushr(le32(data, at + 38), 16) } else { 0 },
+        seconds: extended_seconds(extra),
+        central_ntfs_nanos: ntfs_nanos(extra),
+        dos: shl(le16(data, at + 14), 16) + le16(data, at + 12),
+        next: next,
+    })
+}
+
+fn widened(extra: Bytes, base: Sizes, at: Int) -> Result[Sizes, Str] {
+    let field = match extra_field(extra, ZIP64_TAG) {
+        Some(f) => f,
+        None => return Ok(base),
+    }
+    let mut out = base
+    let mut i = 0
+    if base.size == WORD32 {
+        if i + 8 > field.len() {
+            return Err(zip_error("the zip64 extra field is too short", at))
+        }
+        out.size = le64(field, i)
+        i += 8
+    }
+    if base.packed_size == WORD32 {
+        if i + 8 > field.len() {
+            return Err(zip_error("the zip64 extra field is too short", at))
+        }
+        out.packed_size = le64(field, i)
+        i += 8
+    }
+    if base.offset == WORD32 {
+        if i + 8 > field.len() {
+            return Err(zip_error("the zip64 extra field is too short", at))
+        }
+        out.offset = le64(field, i)
+        i += 8
+    }
+    if base.disk == WORD16 {
+        if i + 4 > field.len() {
+            return Err(zip_error("the zip64 extra field is too short", at))
+        }
+        out.disk = le32(field, i)
+    }
+    Ok(out)
+}
+
+fn unicode_path(raw_name: Bytes, extra: Bytes) -> Bytes {
+    match extra_field(extra, UNICODE_PATH_TAG) {
+        Some(f) if f.len() >= 5 && f[0] == 1 && le32(f, 1) == crc32(raw_name) => f.slice(5, f.len()),
+        _ => raw_name,
+    }
+}
+
+fn signed32(value: Int) -> Int {
+    if value > LARGEST_INT32 { value - WORD32 - 1 } else { value }
+}
+
+fn extended_seconds(extra: Bytes) -> Option[Int] {
+    match extra_field(extra, TIMESTAMP_TAG) {
+        Some(f) if f.len() >= 5 && band(f[0], 1) != 0 => Some(signed32(le32(f, 1))),
+        _ => None,
+    }
+}
+
+fn ntfs_nanos(extra: Bytes) -> Option[Int] {
+    let field = match extra_field(extra, NTFS_TAG) {
+        Some(f) => f,
+        None => return None,
+    }
+    let mut at = 4
+    while at + 4 <= field.len() {
+        let size = le16(field, at + 2)
+        if le16(field, at) == 1 && size >= 8 && at + 12 <= field.len() {
+            return Some(filetime_nanos(le64(field, at + 4)))
+        }
+        at += 4 + size
+    }
+    None
+}
+
+fn filetime_nanos(ticks: Int) -> Int {
+    let span = LARGEST_SECONDS * 10_000_000
+    (clamped(ticks, FILETIME_EPOCH - span, FILETIME_EPOCH + span) - FILETIME_EPOCH) * 100
+}
+
+fn local_parts(data: Bytes, records: List[CentralRecord], directory: ZipDirectory) -> Result[List[LocalPart], Str] {
+    let mut parts: List[LocalPart] = []
+    for record in records {
+        local_at_checked(record, directory)?
+        let at = record.local_at
+        let needed = local_size(record, data.slice(at, at + LOCAL_SIZE))?
+        parts = parts.push(local_part(data.slice(at, min(at + needed, data.len())), record, directory)?)
+    }
+    overlaps_checked(records, parts)?
+    Ok(parts)
+}
+
+fn overlaps_checked(records: List[CentralRecord], parts: List[LocalPart]) -> Result[Unit, Str] {
+    let mut spans: List[Span] = []
+    for i in range(0, records.len()) {
+        spans = spans.push(Span { start: records[i].local_at, end: parts[i].data_at + records[i].packed_size, name: records[i].name })
+    }
+    let sorted = spans.sort_by(fn(a, b) { a.start < b.start })
+    for i in range(1, sorted.len()) {
+        if sorted[i].start < sorted[i - 1].end {
+            return Err(entry_error("unzip", sorted[i].name, "its data overlaps entry \"${shown(sorted[i - 1].name)}\""))
+        }
+    }
+    Ok(())
+}
+
+struct Span {
+    start: Int,
+    end: Int,
+    name: Str,
+}
+
+fn local_at_checked(record: CentralRecord, directory: ZipDirectory) -> Result[Unit, Str] {
+    let at = record.local_at
+    if at < 0 || at > directory.start + directory.shift - LOCAL_SIZE {
+        return Err(entry_error("unzip", record.name, "no local header at byte ${at}"))
+    }
+    Ok(())
+}
+
+fn local_size(record: CentralRecord, head: Bytes) -> Result[Int, Str] {
+    if head.len() < LOCAL_SIZE || le32(head, 0) != LOCAL_SIGNATURE {
+        return Err(entry_error("unzip", record.name, "no local header at byte ${record.local_at}"))
+    }
+    Ok(LOCAL_SIZE + le16(head, 26) + le16(head, 28))
+}
+
+fn local_part(data: Bytes, record: CentralRecord, directory: ZipDirectory) -> Result[LocalPart, Str] {
+    let name_at = LOCAL_SIZE
+    let extra_at = name_at + le16(data, 26)
+    let data_end = extra_at + le16(data, 28)
+    let data_at = record.local_at + data_end
+    let directory_at = directory.start + directory.shift
+    if data_at > directory_at || record.packed_size > directory_at - data_at {
+        return Err(entry_error("unzip", record.name, "the data runs into the central directory"))
+    }
+    if data.slice(name_at, extra_at) != record.raw_name {
+        return Err(entry_error("unzip", record.name, "the local header names another file"))
+    }
+    Ok(LocalPart { data_at: data_at, extra: data.slice(extra_at, data_end) })
+}
+
+fn method_checked(record: CentralRecord) -> Result[Unit, Str] {
+    if band(record.flags, FLAG_ENCRYPTED + FLAG_STRONG_ENCRYPTION + FLAG_ENCRYPTED_DIRECTORY) != 0 {
+        return Err(entry_error("unzip", record.name, "encrypted entries are not supported"))
+    }
+    if record.method != STORED && record.method != DEFLATED {
+        return Err(entry_error("unzip", record.name, "compression method ${record.method} is not supported; std reads stored (0) and deflate (8)"))
+    }
+    Ok(())
+}
+
+fn zip_content(data: Bytes, record: CentralRecord, local: LocalPart) -> Result[Bytes, Str] {
+    method_checked(record)?
+    unpacked(record, data.slice(local.data_at, local.data_at + record.packed_size))
+}
+
+fn unpacked(record: CentralRecord, packed: Bytes) -> Result[Bytes, Str] {
+    let content = if record.method == STORED { packed } else { inflated(packed, record)? }
+    if content.len() != record.size {
+        return Err(entry_error("unzip", record.name, "the data is ${content.len()} bytes, the header says ${record.size}"))
+    }
+    if crc32(content) != record.crc {
+        return Err(entry_error("unzip", record.name, "CRC-32 does not match"))
+    }
+    Ok(content)
+}
+
+fn inflated(packed: Bytes, record: CentralRecord) -> Result[Bytes, Str] {
+    match inflate(packed, record.size) {
+        Ok(out) => Ok(out),
+        Err(e) if e.starts_with("inflate: output is larger than") => Err(entry_error("unzip", record.name, "the data is larger than the header says (${record.size} bytes)")),
+        Err(e) => Err(entry_error("unzip", record.name, e)),
+    }
+}
+
+fn modified_nanos(record: CentralRecord, local: LocalPart) -> Int {
+    match record.seconds {
+        Some(s) => s * NANOS,
+        None => match ntfs_nanos(local.extra) {
+            Some(nanos) => nanos,
+            None => record.central_ntfs_nanos.unwrap_or(dos_seconds(band(record.dos, WORD16), ushr(record.dos, 16)) * NANOS),
+        },
+    }
+}
+
+fn zip_entry(record: CentralRecord, name: Str, content: Bytes, local: LocalPart) -> Result[ArchiveEntry, Str] {
+    let kind = band(record.unix_attributes, TYPE_BITS)
+    let is_dir = record.name.ends_with("/") || kind == DIR_TYPE
+    let is_link = kind == LINK_TYPE && !is_dir
+    let mode = if record.unix_attributes != 0 { band(record.unix_attributes, MODE_BITS) } else if is_dir { DIR_MODE } else { FILE_MODE }
+    let nanos = modified_nanos(record, local)
+    if is_dir && content.len() > 0 {
+        return Err(entry_error("unzip", record.name, "a directory entry has data"))
+    }
+    if !is_link {
+        return Ok(ArchiveEntry { name: name, data: if is_dir { b"" } else { content }, mode: mode, modified_nanos: nanos, is_dir: is_dir, link_target: "" })
+    }
+    match to_text(content) {
+        Some(target) if target != "" && !content.contains(b"\0") => Ok(ArchiveEntry { name: name, data: b"", mode: mode, modified_nanos: nanos, is_dir: false, link_target: target }),
+        _ => Err(entry_error("unzip", record.name, "a symbolic link needs a UTF-8 target without NUL")),
+    }
+}
+
+pub fn list_archive(path: Str) -> Result[List[EntryInfo], Str] uses fs {
+    read_archive("list_archive", path, None, MAX_OUTPUT, "list_archive(path, limit)")
+}
+
+pub fn list_archive(path: Str, limit: Int) -> Result[List[EntryInfo], Str] uses fs {
+    if limit < 0 {
+        return fail("list_archive(path, ${limit}) needs limit >= 0")
+    }
+    read_archive("list_archive", path, None, limit, "list_archive(path, limit)")
+}
+
+pub fn extract_archive(path: Str, dir: Str) -> Result[Unit, Str] uses fs {
+    let listed = read_archive("extract_archive", path, Some(dir), MAX_OUTPUT, "extract_archive(path, dir, limit)")?
+    Ok(())
+}
+
+pub fn extract_archive(path: Str, dir: Str, limit: Int) -> Result[Unit, Str] uses fs {
+    if limit < 0 {
+        return fail("extract_archive(path, dir, ${limit}) needs limit >= 0")
+    }
+    let listed = read_archive("extract_archive", path, Some(dir), limit, "extract_archive(path, dir, limit)")?
+    Ok(())
+}
+
+pub fn extract_archive(entries: List[ArchiveEntry], dir: Str) -> Result[Unit, Str] uses fs {
+    let target = opened_target(dir)?
+    let mut outcome: Result[Unit, Str] = Ok(())
+    for entry in entries {
+        outcome = entry_extracted(target, entry)
+        if outcome != Ok(()) {
+            break
+        }
+    }
+    let closed = sys_close(target.root)
+    outcome
+}
+
+pub fn create_archive(path: Str, dir: Str) -> Result[Unit, Str] uses fs {
+    let names = match list_dir(dir) {
+        Ok(found) => found,
+        Err(e) => return Err(fs_problem(e)),
+    }
+    created(path, dir, names)
+}
+
+pub fn create_archive(path: Str, dir: Str, names: List[Str]) -> Result[Unit, Str] uses fs {
+    let mut clean: List[Str] = []
+    for name in names {
+        let problem = name_problem(name, false)
+        if problem != "" {
+            return Err(entry_error("create_archive: ${path}", name, problem))
+        }
+        if cleaned(name) != "" {
+            clean = clean.push(cleaned(name))
+        }
+    }
+    created(path, dir, clean)
+}
+
+const WINDOW: Int = 65536
+const ZIP_TAIL: Int = 65_633
+const SHORT_TAIL: Int = 1024
+
+struct Window {
+    fd: Int,
+    size: Int,
+    start: Int,
+    data: Bytes,
+    label: Str,
+}
+
+struct Target {
+    root: Int,
+    dir: Str,
+}
+
+fn no_target() -> Target {
+    Target { root: -1, dir: "" }
+}
+
+fn chunk(w: mut Window, at: Int, count: Int) -> Result[Bytes, Str] uses fs {
+    let end = min(at + count, w.size)
+    if at >= w.start && end <= w.start + w.data.len() {
+        return Ok(w.data.slice(at - w.start, end - w.start))
+    }
+    w.data = match archive_read(w.fd, at, max(end - at, min(WINDOW, w.size - at))) {
+        Ok(read) => read,
+        Err(reason) => return Err("${w.label}: ${reason}"),
+    }
+    w.start = at
+    Ok(w.data.slice(0, min(end - at, w.data.len())))
+}
+
+fn relabeled[T](label: Str, result: Result[T, Str]) -> Result[T, Str] {
+    match result {
+        Ok(value) => Ok(value),
+        Err(e) if e.starts_with("untar: ") => Err("${label}: ${e.slice(7, e.len())}"),
+        Err(e) if e.starts_with("unzip: ") => Err("${label}: ${e.slice(7, e.len())}"),
+        Err(e) => Err("${label}: ${e}"),
+    }
+}
+
+fn fs_problem(e: FsError) -> Str {
+    match e {
+        NotFound(path) => "create_archive: ${path}: not found",
+        PermissionDenied(text) => if text.contains(": ") { "create_archive: ${text}" } else { "create_archive: ${text}: permission denied" },
+        Other(text) => "create_archive: ${text}",
+    }
+}
+
+fn opened_target(dir: Str) -> Result[Target, Str] uses fs {
+    match archive_root(dir) {
+        Ok(root) => Ok(Target { root: root, dir: dir }),
+        Err(reason) => Err("extract_archive: ${dir}: ${reason}"),
+    }
+}
+
+fn written_entry(target: Target, name: Str, result: Result[Unit, Str]) -> Result[Unit, Str] {
+    match result {
+        Ok(_) => Ok(()),
+        Err(reason) => Err(entry_error("extract_archive: ${target.dir}", name, reason)),
+    }
+}
+
+fn extraction_problem(entry: ArchiveEntry) -> Str {
+    if entry.is_dir && entry.link_target != "" {
+        "an entry is a directory or a link, not both"
+    } else if entry.data.len() > 0 && entry.is_dir {
+        "a directory has no data"
+    } else if entry.data.len() > 0 && entry.link_target != "" {
+        "a link has no data; the target is link_target"
+    } else if to_bytes(entry.link_target).contains(b"\0") {
+        "the link target has a NUL byte"
+    } else if entry.mode < 0 || entry.mode > MODE_BITS {
+        "mode ${entry.mode} is outside 0..=4095"
+    } else {
+        ""
+    }
+}
+
+fn entry_extracted(target: Target, entry: ArchiveEntry) -> Result[Unit, Str] uses fs {
+    let name = checked_name("extract_archive: ${target.dir}", entry.name, false)?
+    let problem = extraction_problem(entry)
+    if problem != "" {
+        return Err(entry_error("extract_archive: ${target.dir}", entry.name, problem))
+    }
+    if name == "" {
+        return Ok(())
+    }
+    if entry.is_dir {
+        return written_entry(target, name, archive_dir(target.root, target.dir, name, entry.mode))
+    }
+    if entry.link_target != "" {
+        return written_entry(target, name, archive_link(target.root, target.dir, name, entry.link_target))
+    }
+    let fd = written_file(target, name, entry.mode)?
+    written_entry(target, name, file_finished(fd, archive_write(fd, entry.data), entry.modified_nanos))
+}
+
+fn written_file(target: Target, name: Str, mode: Int) -> Result[Int, Str] uses fs {
+    match archive_file(target.root, target.dir, name, mode) {
+        Ok(fd) => Ok(fd),
+        Err(reason) => Err(entry_error("extract_archive: ${target.dir}", name, reason)),
+    }
+}
+
+fn file_finished(fd: Int, written: Result[Unit, Str], nanos: Int) -> Result[Unit, Str] uses fs {
+    if written != Ok(()) {
+        let closed = sys_close(fd)
+        return written
+    }
+    archive_file_done(fd, nanos)
+}
+
+fn info_of(entry: ArchiveEntry, size: Int) -> EntryInfo {
+    let is_link = entry.link_target != ""
+    EntryInfo { name: entry.name, size: if entry.is_dir || is_link { 0 } else { size }, mode: entry.mode, modified_nanos: entry.modified_nanos, is_file: !entry.is_dir && !is_link, is_dir: entry.is_dir, is_link: is_link, link_target: entry.link_target }
+}
+
+fn other_info(entry: ArchiveEntry) -> EntryInfo {
+    EntryInfo { name: entry.name, size: 0, mode: entry.mode, modified_nanos: entry.modified_nanos, is_file: false, is_dir: false, is_link: false, link_target: "" }
+}
+
+fn starts_with_bytes(data: Bytes, magic: Bytes) -> Bool {
+    data.len() >= magic.len() && data.slice(0, magic.len()) == magic
+}
+
+fn foreign_format(head: Bytes) -> Str {
+    if starts_with_bytes(head, b"BZh") {
+        "bzip2"
+    } else if starts_with_bytes(head, b"\xfd7zXZ\x00") {
+        "xz"
+    } else if starts_with_bytes(head, b"\x28\xb5\x2f\xfd") {
+        "zstd"
+    } else if starts_with_bytes(head, b"7z\xbc\xaf\x27\x1c") {
+        "7z"
+    } else if starts_with_bytes(head, b"Rar!\x1a\x07") {
+        "rar"
+    } else {
+        ""
+    }
+}
+
+fn is_tar_header(head: Bytes) -> Bool {
+    head.len() == BLOCK && (is_zero_block(head, 0) || header_checks(head, 0) == Ok(()))
+}
+
+fn read_archive(function: Str, path: Str, dir: Option[Str], limit: Int, limit_form: Str) -> Result[List[EntryInfo], Str] uses fs {
+    let label = "${function}: ${path}"
+    let fd = match archive_open(path) {
+        Ok(found) => found,
+        Err(reason) => return Err("${label}: ${reason}"),
+    }
+    let mut w = Window { fd: fd, size: max(0, sys_lseek(fd, 0, 2)), start: 0, data: b"", label: label }
+    let outcome = read_opened(mut w, dir, limit, limit_form)
+    let closed = sys_close(fd)
+    outcome
+}
+
+fn extraction_target(dir: Option[Str]) -> Result[Target, Str] uses fs {
+    match dir {
+        Some(path) => opened_target(path),
+        None => Ok(no_target()),
+    }
+}
+
+fn head_of(w: Window) -> Result[Bytes, Str] uses fs {
+    match archive_read(w.fd, 0, min(BLOCK, w.size)) {
+        Ok(read) => Ok(read),
+        Err(reason) => Err("${w.label}: ${reason}"),
+    }
+}
+
+fn read_opened(w: mut Window, dir: Option[Str], limit: Int, limit_form: Str) -> Result[List[EntryInfo], Str] uses fs {
+    let head = head_of(w)?
+    if is_gzip(head) {
+        return gzip_tar_read(mut w, dir, limit, limit_form)
+    }
+    if is_tar_header(head) {
+        let target = extraction_target(dir)?
+        let outcome = tar_read(mut w, target)
+        close_target(target)
+        return outcome
+    }
+    let format = foreign_format(head)
+    if format != "" {
+        return Err("${w.label}: this is ${format} data; std reads zip, tar and .tar.gz")
+    }
+    zip_read(mut w, dir, limit, limit_form)
+}
+
+fn close_target(target: Target) -> Unit uses fs {
+    if target.root >= 0 {
+        let closed = sys_close(target.root)
+    }
+}
+
+fn gzip_tar_read(w: mut Window, dir: Option[Str], limit: Int, limit_form: Str) -> Result[List[EntryInfo], Str] uses fs {
+    let packed = chunk(mut w, 0, w.size)?
+    let data = match gunzip(packed, limit) {
+        Ok(out) => out,
+        Err(e) if e.starts_with("gunzip: output is larger than") => return Err("${w.label}: output is larger than ${limit} bytes; pass a larger limit as ${limit_form}"),
+        Err(e) => return Err("${w.label}: ${e}"),
+    }
+    if !is_tar_header(data.slice(0, min(BLOCK, data.len()))) {
+        return Err("${w.label}: the gzip data does not hold a tar archive")
+    }
+    let mut inner = Window { fd: -1, size: data.len(), start: 0, data: data, label: w.label }
+    let target = extraction_target(dir)?
+    let outcome = tar_read(mut inner, target)
+    close_target(target)
+    outcome
+}
+
+fn tar_read(w: mut Window, target: Target) -> Result[List[EntryInfo], Str] uses fs {
+    let mut r = TarReader { at: 0, files: empty_map(), pending: no_overrides() }
+    let mut out: List[EntryInfo] = []
+    while r.at < w.size {
+        if r.at + BLOCK > w.size {
+            return Err("${w.label}: truncated header at byte ${r.at}")
+        }
+        let at = r.at
+        let header = chunk(mut w, at, BLOCK)?
+        if is_zero_block(header, 0) {
+            break
+        }
+        let size = relabeled(w.label, tar_size(r, header, at))?
+        let start = at + BLOCK
+        if size > w.size - start {
+            return relabeled(w.label, Err(tar_error("truncated data", start)))
+        }
+        r.at = start + size + (BLOCK - size % BLOCK) % BLOCK
+        if is_meta(header) {
+            let content = chunk(mut w, start, size)?
+            relabeled(w.label, tar_meta(mut r, header, content, start))?
+            continue
+        }
+        match relabeled(w.label, tar_item(mut r, header, at, size))? {
+            Some(item) => {
+                if target.root >= 0 {
+                    item_extracted(mut w, target, item)?
+                } else {
+                    out = out.push(if item.is_other { other_info(item.entry) } else { info_of(item.entry, item.size) })
+                }
+            },
+            None => {},
+        }
+    }
+    Ok(out)
+}
+
+fn item_extracted(w: mut Window, target: Target, item: TarItem) -> Result[Unit, Str] uses fs {
+    let e = item.entry
+    if item.is_other {
+        return Ok(())
+    }
+    if e.is_dir || e.link_target != "" {
+        return entry_extracted(target, e)
+    }
+    let fd = written_file(target, e.name, e.mode)?
+    let written = range_copied(mut w, fd, item.start, item.size, -1)
+    written_entry(target, e.name, file_finished(fd, written, e.modified_nanos))
+}
+
+fn range_copied(w: mut Window, fd: Int, start: Int, size: Int, crc: Int) -> Result[Unit, Str] uses fs {
+    let mut done = 0
+    let mut running = 0
+    while done < size {
+        let piece = chunk(mut w, start + done, min(WINDOW, size - done))?
+        if piece.len() == 0 {
+            return Err("the archive ends inside the data")
+        }
+        if crc >= 0 {
+            running = crc_continued(running, piece)
+        }
+        archive_write(fd, piece)?
+        done += piece.len()
+    }
+    if crc >= 0 && running != crc {
+        return Err("CRC-32 does not match")
+    }
+    Ok(())
+}
+
+struct ZipSource {
+    records: List[CentralRecord],
+    locals: List[LocalPart],
+}
+
+fn zip_opened(w: mut Window, listing: Bool) -> Result[ZipSource, Str] uses fs {
+    let first = match plain_directory_in_short_tail(mut w) {
+        Some(found) => found,
+        None => directory_near_end(mut w, ZIP_TAIL)?,
+    }
+    let start = first.shift + first.start
+    let data = chunk(mut w, start, w.size - start)?
+    let directory = relabeled(w.label, zip_directory(data, start))?
+    let records = relabeled(w.label, central_records(data, directory))?
+    let mut locals: List[LocalPart] = []
+    for record in records {
+        if listing && !is_zip_link(record) {
+            locals = locals.push(LocalPart { data_at: -1, extra: b"" })
+            continue
+        }
+        relabeled(w.label, local_at_checked(record, directory))?
+        let needed = relabeled(w.label, local_size(record, chunk(mut w, record.local_at, LOCAL_SIZE)?))?
+        let part = chunk(mut w, record.local_at, needed)?
+        locals = locals.push(relabeled(w.label, local_part(part, record, directory))?)
+    }
+    if !listing {
+        relabeled(w.label, overlaps_checked(records, locals))?
+    }
+    Ok(ZipSource { records: records, locals: locals })
+}
+
+fn directory_near_end(w: mut Window, tail_size: Int) -> Result[ZipDirectory, Str] uses fs {
+    let tail_at = max(0, w.size - tail_size)
+    let tail = chunk(mut w, tail_at, w.size - tail_at)?
+    relabeled(w.label, zip_directory(tail, tail_at))
+}
+
+fn plain_directory_in_short_tail(w: mut Window) -> Option[ZipDirectory] uses fs {
+    let tail_at = max(0, w.size - SHORT_TAIL)
+    let tail = match chunk(mut w, tail_at, w.size - tail_at) {
+        Ok(read) => read,
+        Err(_) => return None,
+    }
+    match zip_directory(tail, tail_at) {
+        Ok(found) if found.end >= LOCATOR_SIZE && le32(tail, found.end) == END_SIGNATURE => Some(found),
+        _ => None,
+    }
+}
+
+fn is_zip_link(record: CentralRecord) -> Bool {
+    band(record.unix_attributes, TYPE_BITS) == LINK_TYPE && !record.name.ends_with("/")
+}
+
+fn zip_read(w: mut Window, dir: Option[Str], limit: Int, limit_form: Str) -> Result[List[EntryInfo], Str] uses fs {
+    let source = match zip_opened(mut w, dir == None) {
+        Ok(found) => found,
+        Err(e) if e.ends_with("no end of central directory record: this is not a zip archive") => return Err("${w.label}: not a zip, tar or .tar.gz archive"),
+        Err(e) => return Err(e),
+    }
+    let target = extraction_target(dir)?
+    let outcome = zip_entries_read(mut w, source, target, limit, limit_form)
+    close_target(target)
+    outcome
+}
+
+fn zip_entries_read(w: mut Window, source: ZipSource, target: Target, limit: Int, limit_form: Str) -> Result[List[EntryInfo], Str] uses fs {
+    let mut out: List[EntryInfo] = []
+    let mut left = limit
+    for i in range(0, source.records.len()) {
+        let record = source.records[i]
+        let local = source.locals[i]
+        let name = relabeled(w.label, checked_name("unzip", record.name, true))?
+        if name == "" {
+            continue
+        }
+        let whole = target.root >= 0 || is_zip_link(record)
+        if whole {
+            relabeled(w.label, method_checked(record))?
+        }
+        if whole && record.method == DEFLATED {
+            if record.size > left {
+                return Err("${w.label}: output is larger than ${limit} bytes; pass a larger limit as ${limit_form}")
+            }
+            left -= record.size
+        }
+        let streamed = target.root >= 0 && record.method == STORED && !is_zip_link(record) && !record.name.ends_with("/") && band(record.unix_attributes, TYPE_BITS) != DIR_TYPE
+        let content = if whole && !streamed { relabeled(w.label, unpacked(record, chunk(mut w, local.data_at, record.packed_size)?))? } else { b"" }
+        let entry = relabeled(w.label, zip_entry(record, name, content, local))?
+        if target.root < 0 {
+            out = out.push(info_of(entry, record.size))
+        } else if streamed {
+            stored_extracted(mut w, target, entry, record, local)?
+        } else {
+            entry_extracted(target, entry)?
+        }
+    }
+    Ok(out)
+}
+
+fn stored_extracted(w: mut Window, target: Target, entry: ArchiveEntry, record: CentralRecord, local: LocalPart) -> Result[Unit, Str] uses fs {
+    if record.packed_size != record.size {
+        return written_entry(target, entry.name, Err("the data is ${record.packed_size} bytes, the header says ${record.size}"))
+    }
+    let fd = written_file(target, entry.name, entry.mode)?
+    let written = range_copied(mut w, fd, local.data_at, record.size, record.crc)
+    written_entry(target, entry.name, file_finished(fd, written, entry.modified_nanos))
+}
+
+fn crc_continued(crc: Int, data: Bytes) -> Int {
+    let mut c = bxor(crc, WORD32)
+    let mut at = 0
+    if band(crypto_kernels(), KERNEL_CRC32) != 0 {
+        while at + 8 <= data.len() {
+            c = crc32_word(c, le64(data, at))
+            at += 8
+        }
+        while at < data.len() {
+            c = crc32_byte(c, data[at])
+            at += 1
+        }
+        return bxor(c, WORD32)
+    }
+    let table = crc_table()
+    while at < data.len() {
+        c = bxor(ushr(c, 8), table[band(bxor(c, data[at]), 255)])
+        at += 1
+    }
+    bxor(c, WORD32)
+}
+
+fn crc_table() -> List[Int] {
+    range(0, 256).map(fn(n) { crc_table_entry(n) })
+}
+
+fn crc_table_entry(n: Int) -> Int {
+    let mut c = n
+    for k in range(0, 8) {
+        c = if band(c, 1) != 0 { bxor(CRC_POLYNOMIAL, ushr(c, 1)) } else { ushr(c, 1) }
+    }
+    c
+}
+
+const CRC_POLYNOMIAL: Int = 0xedb8_8320
+const KERNEL_CRC32: Int = 128
+
+struct Output {
+    file: File,
+    is_zip: Bool,
+    gzipped: Bool,
+    held: Bytes,
+    offset: Int,
+    central: Bytes,
+    count: Int,
+    path: Str,
+}
+
+fn output_format(path: Str) -> Str {
+    if path.ends_with(".zip") {
+        "zip"
+    } else if path.ends_with(".tar") {
+        "tar"
+    } else if path.ends_with(".tar.gz") || path.ends_with(".tgz") {
+        "tar.gz"
+    } else {
+        ""
+    }
+}
+
+fn created(path: Str, dir: Str, names: List[Str]) -> Result[Unit, Str] uses fs {
+    let format = output_format(path)
+    if format == "" {
+        return Err("create_archive: ${path}: the name must end in .zip, .tar, .tar.gz or .tgz")
+    }
+    let file = match create(path) {
+        Ok(found) => found,
+        Err(e) => return Err(fs_problem(e)),
+    }
+    let mut out = Output { file: file, is_zip: format == "zip", gzipped: format == "tar.gz", held: b"", offset: 0, central: b"", count: 0, path: path }
+    let mut outcome = Ok(())
+    for name in names.sort() {
+        outcome = tree_stored(mut out, dir, name)
+        if outcome != Ok(()) {
+            break
+        }
+    }
+    if outcome == Ok(()) {
+        outcome = output_finished(mut out)
+    }
+    match close(out.file) {
+        Err(e) if outcome == Ok(()) => Err(fs_problem(e)),
+        _ => outcome,
+    }
+}
+
+fn emitted(out: mut Output, data: Bytes) -> Result[Unit, Str] uses fs {
+    out.offset += data.len()
+    if out.gzipped {
+        out.held = out.held + data
+        return Ok(())
+    }
+    match write_bytes(out.file, data) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(fs_problem(e)),
+    }
+}
+
+fn output_finished(out: mut Output) -> Result[Unit, Str] uses fs {
+    if out.is_zip {
+        let directory_at = out.offset
+        let central = out.central
+        emitted(mut out, central + end_records(out.count, central.len(), directory_at, false))?
+        return Ok(())
+    }
+    emitted(mut out, zeros(2 * BLOCK))?
+    if !out.gzipped {
+        return Ok(())
+    }
+    match write_bytes(out.file, gzip(out.held, DEFAULT_LEVEL)) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(fs_problem(e)),
+    }
+}
+
+fn is_archive_itself(out: Output, full: Str, name: Str) -> Bool uses fs {
+    let last = name.split("/")[name.split("/").len() - 1]
+    out.path.ends_with(last) && archive_same_file(full, out.path)
+}
+
+fn tree_stored(out: mut Output, dir: Str, name: Str) -> Result[Unit, Str] uses fs {
+    let full = "${dir}/${name}"
+    let info = match lstat(full) {
+        Ok(found) => found,
+        Err(e) => return Err(fs_problem(e)),
+    }
+    if info.is_link {
+        let target = match read_link(full) {
+            Ok(found) => found,
+            Err(e) => return Err(fs_problem(e)),
+        }
+        let link = ArchiveEntry { name: name, data: b"", mode: band(info.mode, MODE_BITS), modified_nanos: info.modified_nanos, is_dir: false, link_target: target }
+        return entry_stored(mut out, link, full)
+    }
+    if info.is_dir {
+        let here = ArchiveEntry { name: name, data: b"", mode: band(info.mode, MODE_BITS), modified_nanos: info.modified_nanos, is_dir: true, link_target: "" }
+        entry_stored(mut out, here, full)?
+        let names = match list_dir(full) {
+            Ok(found) => found,
+            Err(e) => return Err(fs_problem(e)),
+        }
+        for child in names {
+            tree_stored(mut out, dir, "${name}/${child}")?
+        }
+        return Ok(())
+    }
+    if !info.is_file || is_archive_itself(out, full, name) {
+        return Ok(())
+    }
+    let data = match read_bytes(full) {
+        Ok(found) => found,
+        Err(e) => return Err(fs_problem(e)),
+    }
+    entry_stored(mut out, ArchiveEntry { name: name, data: data, mode: band(info.mode, MODE_BITS), modified_nanos: info.modified_nanos, is_dir: false, link_target: "" }, full)
+}
+
+fn entry_stored(out: mut Output, entry: ArchiveEntry, full: Str) -> Result[Unit, Str] uses fs {
+    let label = "create_archive: ${out.path}"
+    let checked = match checked_entries(label, [entry], out.is_zip) {
+        Ok(found) => found[0],
+        Err(e) => return Err(e),
+    }
+    if !out.is_zip && checked.data.len() < WINDOW {
+        return emitted(mut out, tar_member(checked))
+    }
+    if !out.is_zip {
+        emitted(mut out, tar_head(checked))?
+        emitted(mut out, checked.data)?
+        return emitted(mut out, block_padding(checked.data.len()))
+    }
+    let member = zip_member(checked, DEFAULT_LEVEL, out.offset, false)
+    out.central = out.central + member.central
+    out.count += 1
+    emitted(mut out, member.local)
+}
+
+fn error_of(result: Result[Bytes, Str]) -> Str {
+    match result {
+        Ok(_) => "ok",
+        Err(e) => e,
+    }
+}
+
+fn read_error(result: Result[List[ArchiveEntry], Str]) -> Str {
+    match result {
+        Ok(_) => "ok",
+        Err(e) => e,
+    }
+}
+
+fn patched(data: Bytes, at: Int, part: Bytes) -> Bytes {
+    data.slice(0, at) + part + data.slice(at + part.len(), data.len())
+}
+
+fn repeated(text: Str, n: Int) -> Str {
+    range(0, n).map(fn(i) { text }).join("")
+}
+
+fn timed(entry: ArchiveEntry, seconds: Int) -> ArchiveEntry {
+    ArchiveEntry { name: entry.name, data: entry.data, mode: entry.mode, modified_nanos: seconds * NANOS, is_dir: entry.is_dir, link_target: entry.link_target }
+}
+
+fn moded(entry: ArchiveEntry, mode: Int) -> ArchiveEntry {
+    ArchiveEntry { name: entry.name, data: entry.data, mode: mode, modified_nanos: entry.modified_nanos, is_dir: entry.is_dir, link_target: entry.link_target }
+}
+
+fn compressible() -> Bytes {
+    to_bytes(range(0, 2000).map(fn(i) { "line ${i} of a compressible file\n" }).join(""))
+}
+
+fn sample_entries() -> List[ArchiveEntry] {
+    [
+        timed(file_entry("a.txt", b"hello"), 1_700_000_000),
+        dir_entry("d"),
+        moded(file_entry("d/big.txt", compressible()), 384),
+        link_entry("d/up", "../a.txt"),
+        file_entry("empty", b""),
+        file_entry("é ü/名前.txt", b"utf-8"),
+    ]
+}
+
+fn directory_start(z: Bytes) -> Int {
+    le32(z, z.len() - END_SIZE + 16)
+}
+
+fn hand_zip(name: Bytes, content: Bytes, attributes: Int, dos: Int, local_extra: Bytes, central_extra: Bytes) -> Bytes {
+    let f = ZipFields { method: STORED, dos: dos, crc: crc32(content), packed_size: content.len(), size: content.len(), offset: 0, wide: false }
+    let local = local_header(name, f, local_extra) + content
+    let central = central_header(name, f, attributes, central_extra)
+    local + central + end_records(1, central.len(), local.len(), false)
+}
+
+fn unix_file() -> Int {
+    shl(FILE_TYPE + FILE_MODE, 16)
+}
+
+fn tar_header(name: Str, kind: Bytes, size: Int, link: Str) -> Bytes {
+    ustar_header(to_bytes(name), b"", FILE_MODE, size, 0, kind, to_bytes(link))
+}
+
+fn resummed(header: Bytes, signed: Bool) -> Bytes {
+    let mut sum = 8 * SPACE
+    for i in range(0, BLOCK) {
+        if i < CHECKSUM_AT || i >= TYPE_AT {
+            sum += if signed && header[i] >= 128 { header[i] - 256 } else { header[i] }
+        }
+    }
+    patched(header, CHECKSUM_AT, octal_digits(sum, 6) + b"\0 ")
+}
+
+fn with_field(header: Bytes, at: Int, part: Bytes) -> Bytes {
+    resummed(patched(header, at, part), false)
+}
+
+fn member(header: Bytes, content: Bytes) -> Bytes {
+    header + content + block_padding(content.len())
+}
+
+fn ends() -> Bytes {
+    zeros(2 * BLOCK)
+}
+
+fn pax_member(records: Bytes) -> Bytes {
+    member(tar_header("././@PaxHeader", b"x", records.len(), ""), records)
+}
+
+fn short_member() -> Bytes {
+    member(tar_header("short", b"0", 1, ""), b"z")
+}
+
+fn only_entry(result: Result[List[ArchiveEntry], Str]) -> ArchiveEntry {
+    match result {
+        Ok(entries) if entries.len() == 1 => entries[0],
+        _ => dir_entry("not exactly one entry"),
+    }
+}
+
+test "the clean-name shortcut agrees with the rule" {
+    let names = ["a/b", "a//b", "./a", "a/.", "a/..", "..", ".", "a\\b", "/a", "a/", ".a", "a..", "...", "", "a/.b/c", "..a/b", "a/b.."]
+    for name in names {
+        for refused in [true, false] {
+            let problem = name_problem(name, refused)
+            let ruled = if problem != "" { Err(entry_error("unzip", name, problem)) } else { Ok(cleaned(name)) }
+            assert checked_name("unzip", name, refused) == ruled
+        }
+    }
+}
+
+test "names are cleaned before the rule" {
+    assert cleaned("./a//b/./c/") == "a/b/c"
+    assert cleaned("./") == ""
+    assert untar(tar([file_entry("./x//y", b"1")]).unwrap_or(b"")) == Ok([file_entry("x/y", b"1")])
+    assert unzip(zip([file_entry("x/./y/", b"1")]).unwrap_or(b"")) == Ok([file_entry("x/y", b"1")])
+}
+
+test "writers refuse unsafe names" {
+    assert error_of(tar([file_entry("../x", b"")])) == "tar: entry \"../x\": the name has a .. component"
+    assert error_of(zip([file_entry("a/../../x", b"")])) == "zip: entry \"a/../../x\": the name has a .. component"
+    assert error_of(zip([file_entry("a/..", b"")])) == "zip: entry \"a/..\": the name has a .. component"
+    assert error_of(tar([file_entry("/etc/passwd", b"")])) == "tar: entry \"/etc/passwd\": the name is absolute"
+    assert error_of(zip([file_entry("a\\b", b"")])) == "zip: entry \"a\\b\": the name has a backslash"
+    let nul = to_text(b"a\0b").unwrap_or("")
+    assert error_of(zip([file_entry(nul, b"")])) == "zip: entry \"a\\0b\": the name has a NUL byte"
+    assert error_of(tar([file_entry(nul, b"")])) == "tar: entry \"a\\0b\": the name has a NUL byte"
+    assert error_of(zip([file_entry("./", b"")])) == "zip: entry \"./\": the name is empty"
+    assert error_of(tar([file_entry("", b"")])) == "tar: entry \"\": the name is empty"
+}
+
+test "a tar name may hold a backslash" {
+    assert untar(tar([file_entry("unit\\x2d.service", b"x")]).unwrap_or(b"")) == Ok([file_entry("unit\\x2d.service", b"x")])
+}
+
+test "writers refuse entries an archive cannot hold" {
+    assert error_of(zip([file_entry("a", b""), dir_entry("a/")])) == "zip: entry \"a/\": the name appears twice"
+    let both = ArchiveEntry { name: "x", data: b"", mode: 493, modified_nanos: 0, is_dir: true, link_target: "y" }
+    assert error_of(tar([both])) == "tar: entry \"x\": an entry is a directory or a link, not both"
+    let full_dir = ArchiveEntry { name: "d", data: b"x", mode: 493, modified_nanos: 0, is_dir: true, link_target: "" }
+    assert error_of(zip([full_dir])) == "zip: entry \"d\": a directory has no data"
+    let full_link = ArchiveEntry { name: "l", data: b"x", mode: 511, modified_nanos: 0, is_dir: false, link_target: "a" }
+    assert error_of(tar([full_link])) == "tar: entry \"l\": a link has no data; the target is link_target"
+    assert error_of(zip([link_entry("l", to_text(b"a\0").unwrap_or(""))])) == "zip: entry \"l\": the link target has a NUL byte"
+    assert error_of(zip([moded(file_entry("m", b""), 4096)])) == "zip: entry \"m\": mode 4096 is outside 0..=4095"
+    assert error_of(tar([moded(file_entry("m", b""), -1)])) == "tar: entry \"m\": mode -1 is outside 0..=4095"
+}
+
+test "the wrong function gets a pointed message" {
+    assert read_error(untar(b"\x1f\x8b\x08\x00")) == "untar: this is gzip data: use untar(gunzip(data)?)"
+    assert read_error(untar(zip([file_entry("a", b"x")]).unwrap_or(b""))) == "untar: this is a zip archive: use unzip"
+    assert read_error(untar(zip([]).unwrap_or(b""))) == "untar: this is a zip archive: use unzip"
+    assert read_error(unzip(b"\x1f\x8b\x08\x00")) == "unzip: this is gzip data: use gunzip(data), then untar for a .tar.gz"
+    assert read_error(unzip(tar([file_entry("a", b"x")]).unwrap_or(b""))) == "unzip: this is a tar archive: use untar"
+    assert read_error(unzip(b"hello")) == "unzip: no end of central directory record: this is not a zip archive"
+}
+
+test "zip round trip at every level" {
+    let entries = sample_entries()
+    assert unzip(zip(entries).unwrap_or(b"")) == Ok(entries)
+    for level in [0, 1, 6, 9] {
+        assert unzip(zip(entries, level).unwrap_or(b"")) == Ok(entries)
+    }
+    assert unzip(zip([]).unwrap_or(b"")) == Ok([])
+    assert zip([]).unwrap_or(b"").len() == END_SIZE
+}
+
+test "zip round trip at the ends of the time range" {
+    let entries = [timed(file_entry("old", b"1"), SMALLEST_INT32), timed(file_entry("new", b"2"), LARGEST_INT32), timed(dir_entry("neg"), -1)]
+    assert unzip(zip(entries).unwrap_or(b"")) == Ok(entries)
+}
+
+test "zip clamps times outside its range and truncates fractions" {
+    let late = ArchiveEntry { name: "late", data: b"", mode: 420, modified_nanos: 9_000_000_000 * NANOS, is_dir: false, link_target: "" }
+    let early = ArchiveEntry { name: "early", data: b"", mode: 420, modified_nanos: -3_000_000_000 * NANOS - 5, is_dir: false, link_target: "" }
+    let fraction = ArchiveEntry { name: "fraction", data: b"", mode: 420, modified_nanos: 1_500_000_000 * NANOS + 999_999_999, is_dir: false, link_target: "" }
+    assert unzip(zip([late, early, fraction]).unwrap_or(b"")) == Ok([timed(late, LARGEST_INT32), timed(early, SMALLEST_INT32), timed(fraction, 1_500_000_000)])
+    let z = zip([file_entry("a", b"")]).unwrap_or(b"")
+    assert le16(z, 10) == 0
+    assert le16(z, 12) == 33
+}
+
+test "zip deflates only when it shrinks" {
+    assert le16(zip([file_entry("big", compressible())]).unwrap_or(b""), 8) == DEFLATED
+    assert le16(zip([file_entry("big", compressible())], 0).unwrap_or(b""), 8) == STORED
+    assert le16(zip([file_entry("tiny", b"abc")]).unwrap_or(b""), 8) == STORED
+    assert le16(zip([file_entry("none", b"")]).unwrap_or(b""), 8) == STORED
+}
+
+test "zip writes the UTF-8 flag, Unix modes and the made-by host" {
+    let z = zip([moded(file_entry("x", b""), 384), dir_entry("d"), link_entry("l", "x")]).unwrap_or(b"")
+    let cd = directory_start(z)
+    assert le16(z, 6) == FLAG_UTF8
+    assert le16(z, cd + 4) == MADE_BY
+    assert le16(z, cd + 6) == NEEDS_DEFAULT
+    assert le32(z, cd + 38) == shl(FILE_TYPE + 384, 16)
+}
+
+test "DOS times convert both ways" {
+    let leap = 1_582_983_958
+    assert dos_seconds(band(dos_stamp(leap), WORD16), ushr(dos_stamp(leap), 16)) == leap
+    assert dos_seconds(band(dos_stamp(LAST_DOS_SECOND), WORD16), ushr(dos_stamp(LAST_DOS_SECOND), 16)) == LAST_DOS_SECOND
+    assert dos_stamp(LAST_DOS_SECOND + 100) == dos_stamp(LAST_DOS_SECOND)
+    assert dos_stamp(0) == dos_stamp(FIRST_DOS_SECOND)
+    assert dos_seconds(0, shl(13, 5) + 1) == days_from_civil(1981, 1, 1) * 86_400
+    assert dos_seconds(0, 1) == days_from_civil(1979, 12, 1) * 86_400
+    for days in [-719_468, -1, 0, 59, 10_957, 2_932_896] {
+        let c = civil_from_days(days)
+        assert days_from_civil(c.year, c.month, c.day) == days
+    }
+    assert days_from_civil(2020, 2, 29) == 18_321
+}
+
+test "zip64 records read back" {
+    let entries = sample_entries()
+    let wide = zipped_with(entries, 6, true).unwrap_or(b"")
+    assert wide.contains(le32(END64_SIGNATURE))
+    assert wide.contains(le32(LOCATOR_SIGNATURE))
+    assert le16(wide, 4) == NEEDS_ZIP64
+    let locator_at = wide.len() - END_SIZE - LOCATOR_SIZE
+    assert le64(wide, locator_at + 8) == locator_at - END64_SIZE
+    assert unzip(wide) == Ok(entries)
+    assert unzip(b"MZ stub" + wide) == Ok(entries)
+    assert end_records(70_000, 10, 20, false).contains(le32(END64_SIGNATURE))
+    assert !end_records(65_534, 10, 20, false).contains(le32(END64_SIGNATURE))
+}
+
+test "bytes before the first entry are allowed" {
+    let entries = sample_entries()
+    assert unzip(b"#!/bin/sh\nexit 0\n" + zip(entries).unwrap_or(b"")) == Ok(entries)
+}
+
+test "a data descriptor flag changes nothing" {
+    let z = zip([file_entry("a", b"hello")]).unwrap_or(b"")
+    let cd = directory_start(z)
+    let flagged = patched(patched(z, 6, le16(FLAG_UTF8 + 8)), cd + 8, le16(FLAG_UTF8 + 8))
+    assert unzip(flagged) == Ok([file_entry("a", b"hello")])
+}
+
+test "zip sizes and checksums are checked" {
+    let big = zip([file_entry("big", compressible())]).unwrap_or(b"")
+    let cd = directory_start(big)
+    assert read_error(unzip(patched(big, cd + 24, le32(10)))) == "unzip: entry \"big\": the data is larger than the header says (10 bytes)"
+    assert read_error(unzip(patched(big, cd + 24, le32(70_000)))) == "unzip: entry \"big\": the data is ${compressible().len()} bytes, the header says 70000"
+    let small = zip([file_entry("a", b"hello")]).unwrap_or(b"")
+    let at = directory_start(small)
+    assert read_error(unzip(patched(small, at + 24, le32(6)))) == "unzip: entry \"a\": the data is 5 bytes, the header says 6"
+    assert read_error(unzip(patched(small, at + 16, le32(0)))) == "unzip: entry \"a\": CRC-32 does not match"
+    assert read_error(unzip(patched(small, at + 20, le32(1000)))) == "unzip: entry \"a\": the data runs into the central directory"
+    assert read_error(unzip(patched(big, 60, b"\xff\xff\xff\xff"))) != "ok"
+}
+
+test "the limit counts deflate output" {
+    let big = zip([file_entry("big", compressible())]).unwrap_or(b"")
+    let size = compressible().len()
+    assert read_error(unzip(big, size - 1)) == "unzip: output is larger than ${size - 1} bytes; pass a larger limit as unzip(data, limit)"
+    assert unzip(big, size) == Ok([file_entry("big", compressible())])
+    assert unzip(zip([file_entry("big", compressible())], 0).unwrap_or(b""), 0) == Ok([file_entry("big", compressible())])
+    let two = zip([file_entry("a", compressible()), file_entry("b", compressible())]).unwrap_or(b"")
+    assert read_error(unzip(two, 2 * size - 1)) == "unzip: output is larger than ${2 * size - 1} bytes; pass a larger limit as unzip(data, limit)"
+}
+
+test "zip refuses what it cannot read safely" {
+    let z = zip([file_entry("ab", b"hello")]).unwrap_or(b"")
+    let cd = directory_start(z)
+    assert read_error(unzip(patched(z, 31, b"c"))) == "unzip: entry \"ab\": the local header names another file"
+    assert read_error(unzip(patched(z, cd + 8, le16(1)))) == "unzip: entry \"ab\": encrypted entries are not supported"
+    assert read_error(unzip(patched(z, cd + 8, le16(8192)))) == "unzip: entry \"ab\": encrypted entries are not supported"
+    assert read_error(unzip(patched(z, cd + 10, le16(12)))) == "unzip: entry \"ab\": compression method 12 is not supported; std reads stored (0) and deflate (8)"
+    assert read_error(unzip(patched(z, z.len() - END_SIZE + 4, le16(1)))) == "unzip: multi-disk archives are not supported"
+    assert read_error(unzip(patched(z, cd + 34, le16(2)))) == "unzip: multi-disk archives are not supported"
+    assert read_error(unzip(patched(z, cd + 42, le32(1)))) == "unzip: entry \"ab\": no local header at byte 1"
+    assert read_error(unzip(patched(z, z.len() - END_SIZE + 12, le32(cd + 50)))) == "unzip: the central directory size or offset does not fit the data at byte ${z.len() - END_SIZE}"
+    assert read_error(unzip(patched(patched(z, z.len() - END_SIZE + 8, le16(9)), z.len() - END_SIZE + 10, le16(9)))) == "unzip: the central directory is too small for 9 entries at byte ${z.len() - END_SIZE}"
+}
+
+test "overlapping entries are refused" {
+    let z = zip([file_entry("a", b"hello")]).unwrap_or(b"")
+    let cd = directory_start(z)
+    let record = z.slice(cd, z.len() - END_SIZE)
+    let doubled = z.slice(0, cd) + record + record + end_records(2, 2 * record.len(), cd, false)
+    assert read_error(unzip(doubled)) == "unzip: entry \"a\": its data overlaps entry \"a\""
+}
+
+test "zip readers refuse unsafe names" {
+    let z = zip([file_entry("aa/x", b"1")]).unwrap_or(b"")
+    let cd = directory_start(z)
+    assert read_error(unzip(patched(patched(z, 30, b".."), cd + 46, b".."))) == "unzip: entry \"../x\": the name has a .. component"
+    assert read_error(unzip(patched(patched(z, 31, b"\\"), cd + 47, b"\\"))) == "unzip: entry \"a\\/x\": the name has a backslash"
+    assert read_error(unzip(patched(patched(z, 30, b"/"), cd + 46, b"/"))) == "unzip: entry \"/a/x\": the name is absolute"
+    assert read_error(unzip(patched(patched(z, 30, b"\xff"), cd + 46, b"\xff"))) == "unzip: an entry name is not UTF-8 at byte ${cd + 46}"
+    assert unzip(hand_zip(b"./", b"", 0, 0, b"", b"")) == Ok([])
+}
+
+test "the Unicode Path field counts only when its CRC matches" {
+    let field = fn(crc: Int) { le16(UNICODE_PATH_TAG) + le16(5 + byte_len("é.txt")) + b"\x01" + le32(crc) + to_bytes("é.txt") }
+    assert only_entry(unzip(hand_zip(b"x", b"hi", unix_file(), 0, b"", field(crc32(b"x"))))).name == "é.txt"
+    assert only_entry(unzip(hand_zip(b"x", b"hi", unix_file(), 0, b"", field(crc32(b"y"))))).name == "x"
+}
+
+test "zip times come from the extended field, then local NTFS, then central NTFS, then DOS" {
+    let ticks = FILETIME_EPOCH + 17_000_000_000_000_000 + 1_234_567
+    let ntfs = le16(NTFS_TAG) + le16(32) + le32(0) + le16(1) + le16(24) + le64(ticks) + le64(0) + le64(0)
+    let later = le16(NTFS_TAG) + le16(32) + le32(0) + le16(1) + le16(24) + le64(ticks + 10_000_000) + le64(0) + le64(0)
+    let dos = dos_stamp(1_582_983_958)
+    assert only_entry(unzip(hand_zip(b"c", b"", unix_file(), dos, b"", ntfs))).modified_nanos == 1_700_000_000_123_456_700
+    assert only_entry(unzip(hand_zip(b"l", b"", unix_file(), dos, ntfs, later))).modified_nanos == 1_700_000_000_123_456_700
+    assert only_entry(unzip(hand_zip(b"n", b"", unix_file(), dos, ntfs, b""))).modified_nanos == 1_700_000_000_123_456_700
+    assert only_entry(unzip(hand_zip(b"d", b"", unix_file(), dos, b"", b""))).modified_nanos == 1_582_983_958 * NANOS
+    assert only_entry(unzip(hand_zip(b"t", b"", unix_file(), dos, ntfs, timestamp_extra(-7)))).modified_nanos == -7 * NANOS
+}
+
+test "zip modes and kinds without a Unix host" {
+    let first = dos_stamp(FIRST_DOS_SECOND)
+    assert only_entry(unzip(hand_zip(b"d/", b"", DOS_DIRECTORY, first, b"", b""))) == timed(dir_entry("d"), FIRST_DOS_SECOND)
+    assert only_entry(unzip(hand_zip(b"f", b"x", 0, first, b"", b""))) == timed(file_entry("f", b"x"), FIRST_DOS_SECOND)
+    assert only_entry(unzip(hand_zip(b"z", b"", 0, 0, b"", b""))).modified_nanos == days_from_civil(1979, 11, 30) * 86_400 * NANOS
+    assert read_error(unzip(hand_zip(b"d/", b"x", 0, 0, b"", b""))) == "unzip: entry \"d/\": a directory entry has data"
+    assert read_error(unzip(hand_zip(b"l", b"", shl(LINK_TYPE + 511, 16), 0, b"", b""))) == "unzip: entry \"l\": a symbolic link needs a UTF-8 target without NUL"
+}
+
+test "tar round trip" {
+    let entries = sample_entries()
+    assert untar(tar(entries).unwrap_or(b"")) == Ok(entries)
+    assert untar(tar([]).unwrap_or(b"")) == Ok([])
+}
+
+test "tar round trip at the ends of the time range and with long names" {
+    let long_dir = repeated("d", 120)
+    let long_name = "${long_dir}/${repeated("f", 90)}"
+    let very_long = "${repeated("p/", 150)}${repeated("q", 101)}"
+    let entries = [timed(file_entry("zero", b"1"), 0), timed(file_entry("top", b"2"), LARGEST_OCTAL_11), file_entry(long_name, b"3"), dir_entry(very_long), link_entry("l", repeated("t", 150))]
+    assert untar(tar(entries).unwrap_or(b"")) == Ok(entries)
+    let split = tar([file_entry(long_name, b"3")]).unwrap_or(b"")
+    assert split.slice(PREFIX_AT, PREFIX_AT + 121) == to_bytes(long_dir) + b"\0"
+    assert split[TYPE_AT] == 48
+}
+
+test "tar clamps times and truncates fractions" {
+    let before = ArchiveEntry { name: "before", data: b"", mode: 420, modified_nanos: -5 * NANOS, is_dir: false, link_target: "" }
+    let after = ArchiveEntry { name: "after", data: b"", mode: 420, modified_nanos: 9_000_000_000 * NANOS + 7, is_dir: false, link_target: "" }
+    assert untar(tar([before, after]).unwrap_or(b"")) == Ok([timed(before, 0), timed(after, LARGEST_OCTAL_11)])
+}
+
+test "untar reads v7 and old GNU headers" {
+    let v7 = with_field(tar_header("v7.txt", b"0", 3, ""), MAGIC_AT, zeros(8))
+    assert untar(member(v7, b"abc") + ends()) == Ok([file_entry("v7.txt", b"abc")])
+    let v7_dir = with_field(tar_header("old/", b"\0", 0, ""), MAGIC_AT, zeros(8))
+    assert untar(member(v7_dir, b"")) == Ok([moded(dir_entry("old"), 420)])
+    let gnu = with_field(with_field(tar_header("g.txt", b"0", 1, ""), MAGIC_AT, b"ustar  \0"), PREFIX_AT, b"\x01\x02junk")
+    assert untar(member(gnu, b"g")) == Ok([file_entry("g.txt", b"g")])
+    let spaced = with_field(tar_header("s", b"0", 1, ""), SIZE_AT, b"         1 \0")
+    assert untar(member(spaced, b"s")) == Ok([file_entry("s", b"s")])
+}
+
+test "untar reads base-256 numbers" {
+    let header = with_field(with_field(tar_header("b", b"0", 0, ""), SIZE_AT, b"\x80\0\0\0\0\0\0\0\0\0\0\x03"), MTIME_AT, b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xfe")
+    assert untar(member(header, b"abc")) == Ok([timed(file_entry("b", b"abc"), -2)])
+    let huge = with_field(tar_header("h", b"0", 0, ""), SIZE_AT, b"\x80\0\0\x01\0\0\0\0\0\0\0\0")
+    assert read_error(untar(member(huge, b""))) == "untar: number too large at byte 124"
+    assert read_error(untar(member(with_field(tar_header("n", b"0", 0, ""), SIZE_AT, b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"), b""))) == "untar: negative size at byte 124"
+}
+
+test "untar checks the header checksum, signed or unsigned" {
+    let header = tar_header("é", b"0", 1, "")
+    assert untar(member(resummed(header, true), b"x")) == Ok([file_entry("é", b"x")])
+    assert untar(member(resummed(header, false), b"x")) == Ok([file_entry("é", b"x")])
+    assert read_error(untar(member(patched(header, 0, b"e"), b"x"))) == "untar: header checksum does not match at byte 0"
+    assert read_error(untar(member(with_field(header, MODE_AT, b"0000980\0"), b"x"))) == "untar: bad number at byte 100"
+    assert read_error(untar(member(with_field(header, MODE_AT, b"0000780\0"), b"x"))) == "untar: bad number at byte 100"
+    let nul_ended = patched(resummed(header, false), TYPE_AT - 1, b"\0")
+    assert untar(member(nul_ended, b"x")) == Ok([file_entry("é", b"x")])
+}
+
+test "pax records: last key wins, fractions, negatives, empty values" {
+    let records = pax_record("path", b"first") + pax_record("path", b"second") + pax_record("mtime", b"1.5") + pax_record("comment", b"ignored")
+    assert untar(pax_member(records) + short_member()) == Ok([ArchiveEntry { name: "second", data: b"z", mode: 420, modified_nanos: 1_500_000_000, is_dir: false, link_target: "" }])
+    assert only_entry(untar(pax_member(pax_record("mtime", b"-1.25")) + short_member())).modified_nanos == -1_250_000_000
+    assert only_entry(untar(pax_member(pax_record("mtime", b"7.1234567891")) + short_member())).modified_nanos == 7_123_456_789
+    assert only_entry(untar(pax_member(pax_record("path", b"long") + pax_record("path", b"")) + short_member())).name == "short"
+    assert only_entry(untar(pax_member(pax_record("size", b"3")) + member(tar_header("s", b"0", 0, ""), b"abc"))).data == b"abc"
+    assert read_error(untar(pax_member(b"4 x\n") + short_member())) == "untar: bad pax record at byte 512"
+    assert read_error(untar(pax_member(b"9 x=1\n") + short_member())) == "untar: bad pax record at byte 512"
+    assert read_error(untar(pax_member(pax_record("size", b"-3")) + short_member())) == "untar: bad pax size at byte 512"
+    assert read_error(untar(pax_member(pax_record("mtime", b"1e3")) + short_member())) == "untar: bad pax mtime at byte 512"
+    assert read_error(untar(pax_member(pax_record("path", b"../up")) + short_member())) == "untar: entry \"../up\": the name has a .. component"
+}
+
+test "global pax headers and volume labels are skipped" {
+    let global = member(tar_header("g", b"g", 13, ""), pax_record("path", b"zz"))
+    assert untar(global + short_member()) == Ok([file_entry("short", b"z")])
+    assert untar(member(tar_header("label", b"V", 0, ""), b"") + short_member()) == Ok([file_entry("short", b"z")])
+    assert untar(member(tar_header("old", b"N", 0, ""), b"") + short_member()) == Ok([file_entry("short", b"z")])
+}
+
+test "GNU long names and long link names" {
+    let name = repeated("n", 200)
+    let target = repeated("t", 200)
+    let long_name = member(tar_header("././@LongLink", b"L", 201, ""), to_bytes(name) + b"\0")
+    assert untar(long_name + short_member()) == Ok([file_entry(name, b"z")])
+    let long_link = member(tar_header("././@LongLink", b"K", 200, ""), to_bytes(target))
+    assert untar(long_link + member(tar_header("l", b"2", 0, "short"), b"")) == Ok([moded(link_entry("l", target), 420)])
+}
+
+test "hard links become files, devices and fifos are left out" {
+    let file = member(tar_header("f", b"0", 3, ""), b"abc")
+    assert untar(file + member(tar_header("h", b"1", 4, "f"), b"zzzz")) == Ok([file_entry("f", b"abc"), file_entry("h", b"abc")])
+    assert read_error(untar(member(tar_header("h", b"1", 0, "nope"), b""))) == "untar: entry \"h\": hard link to \"nope\", which is not an earlier file of the archive"
+    assert read_error(untar(file + member(tar_header("h", b"1", 0, "../f"), b""))) == "untar: entry \"../f\": the name has a .. component"
+    let skipped = member(tar_header("tty", b"3", 0, ""), b"") + member(tar_header("disk", b"4", 0, ""), b"") + member(tar_header("pipe", b"6", 0, ""), b"")
+    assert untar(skipped + file) == Ok([file_entry("f", b"abc")])
+    assert untar(member(tar_header("c", b"7", 1, ""), b"c") + member(tar_header("u", b"Z", 1, ""), b"u")) == Ok([file_entry("c", b"c"), file_entry("u", b"u")])
+    assert untar(member(tar_header("dump", b"D", 0, ""), b"")) == Ok([moded(dir_entry("dump"), 420)])
+    assert read_error(untar(member(tar_header("l", b"2", 0, ""), b""))) == "untar: entry \"l\": a symbolic link needs a target without NUL"
+}
+
+test "duplicate names are kept in order" {
+    let twice = member(tar_header("a", b"0", 1, ""), b"1") + member(tar_header("a", b"0", 1, ""), b"2")
+    assert untar(twice) == Ok([file_entry("a", b"1"), file_entry("a", b"2")])
+}
+
+test "sparse and multi-volume entries are refused" {
+    assert read_error(untar(member(tar_header("s", b"S", 0, ""), b""))) == "untar: sparse entries are not supported at byte 0"
+    assert read_error(untar(pax_member(pax_record("GNU.sparse.major", b"1")) + short_member())) == "untar: sparse entries are not supported at byte 512"
+    assert read_error(untar(member(tar_header("m", b"M", 0, ""), b""))) == "untar: multi-volume archives are not supported at byte 0"
+}
+
+test "end of archive rules" {
+    let one = member(tar_header("a", b"0", 3, ""), b"abc")
+    assert untar(one) == Ok([file_entry("a", b"abc")])
+    assert untar(one + ends() + b"trailing garbage") == Ok([file_entry("a", b"abc")])
+    assert untar(one + ends() + member(tar_header("b", b"0", 0, ""), b"") + ends()) == Ok([file_entry("a", b"abc")])
+    assert read_error(untar(one.slice(0, 300))) == "untar: truncated header at byte 0"
+    assert read_error(untar(one.slice(0, 514))) == "untar: truncated data at byte 512"
+    assert read_error(untar(one + b"x")) == "untar: truncated header at byte 1024"
+    assert untar(b"") == Ok([])
+}
+
+test "a tar of one 3-byte file is 2,048 bytes" {
+    assert tar([file_entry("x", b"abc")]).unwrap_or(b"").len() == 2048
+}

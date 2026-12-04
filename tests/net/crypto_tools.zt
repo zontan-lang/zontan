@@ -1,0 +1,77 @@
+module crypto_tools
+
+import std.io (print)
+import std.fs (write_bytes, remove_file, remove_dir)
+import std.rand (random_int)
+import std.process (run, command)
+import std.crypto (random_bytes, base64, from_base64, hex, md5, sha1, sha256, sha512)
+
+const INPUTS: Int = 200
+
+fn without_space(text: Str) -> Str {
+    text.replace("\n", "").replace(" ", "")
+}
+
+fn system_base64(path: Str) -> Result[Str, Str] uses process {
+    let out = run("sh", ["-c", "base64 < \"$1\"", "sh", path])?
+    if out.status != 0 {
+        return Err("base64 failed: ${out.stderr}")
+    }
+    Ok(without_space(out.stdout))
+}
+
+fn system_decoded_hex(text: Str) -> Result[Str, Str] uses process {
+    let mut cmd = command("sh", ["-c", "base64 -d | od -An -v -tx1"])
+    cmd.stdin = text
+    let out = run(cmd)?
+    if out.status != 0 {
+        return Err("base64 -d failed: ${out.stderr}")
+    }
+    Ok(without_space(out.stdout))
+}
+
+fn system_digest_hex(tool: Str, path: Str) -> Result[Str, Str] uses process {
+    let out = run("sh", ["-c", "${tool} < \"$1\"", "sh", path])?
+    if out.status != 0 {
+        return Err("${tool} failed: ${out.stderr}")
+    }
+    Ok(out.stdout.trim().split(" ")[0])
+}
+
+fn digest_tools() -> Result[List[Str], Str] uses process {
+    let probe = run("sh", ["-c", "command -v sha256sum"])?
+    if probe.status == 0 {
+        return Ok(["sha1sum", "sha256sum", "sha512sum", "md5sum"])
+    }
+    Ok(["shasum -a 1", "shasum -a 256", "shasum -a 512", "md5 -q"])
+}
+
+fn main() -> Result[Unit, Str] uses io, fs, rand, process {
+    let made = run("mktemp", ["-d"])?
+    let dir = made.stdout.trim()
+    let path = "${dir}/input.bin"
+    let mut problems = 0
+    let tools = digest_tools()?
+    for i in range(0, INPUTS) {
+        let data = random_bytes(if i < 8 { i } else { random_int(0, 400) })
+        write_bytes(path, data).map_err(fn(e) { "${e}" })?
+        let ours = [hex(sha1(data)), hex(sha256(data)), hex(sha512(data)), hex(md5(data))]
+        for k in range(0, 4) {
+            if system_digest_hex(tools[k], path)? != ours[k] {
+                problems += 1
+                print("${tools[k]} mismatch for ${hex(data)}")
+            }
+        }
+        let encoded = base64(data)
+        if system_base64(path)? != encoded || from_base64(encoded) != Ok(data) || system_decoded_hex(encoded)? != hex(data) {
+            problems += 1
+            print("mismatch for ${hex(data)}")
+        }
+    }
+    remove_file(path).map_err(fn(e) { "${e}" })?
+    remove_dir(dir).map_err(fn(e) { "${e}" })?
+    if problems == 0 {
+        print("ok")
+    }
+    Ok(())
+}

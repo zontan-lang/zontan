@@ -1,0 +1,98 @@
+module main
+
+import std.io (print, eprint)
+import std.env (args, exit)
+import std.fs (read_bytes, write_bytes)
+import std.crypto (sha256, hex)
+import std.compress (gzip, gunzip)
+import std.archive (ArchiveEntry, unzip, untar, tar, zip)
+
+fn is_junk(name: Str) -> Bool {
+    name.ends_with(".tmp") || name.split("/").last() == Some(".DS_Store") || name.starts_with("__MACOSX/")
+}
+
+fn without_dot_slash(entry: ArchiveEntry) -> ArchiveEntry {
+    if entry.name.starts_with("./") {
+        ArchiveEntry { name: entry.name.slice(2, entry.name.len()), data: entry.data, mode: entry.mode, modified_nanos: entry.modified_nanos, is_dir: entry.is_dir, link_target: entry.link_target }
+    } else {
+        entry
+    }
+}
+
+fn entries_of(data: Bytes) -> Result[List[ArchiveEntry], Str] {
+    if data.len() == 0 {
+        return Err("the file is empty")
+    }
+    if data.starts_with(b"\x1f\x8b") {
+        return untar(gunzip(data)?)
+    }
+    match unzip(data) {
+        Ok(found) => Ok(found),
+        Err(zip_reason) => match untar(data) {
+            Ok(found) => Ok(found),
+            Err(_) => Err("not a zip, a tar or a gzip-compressed tar: ${zip_reason}"),
+        },
+    }
+}
+
+fn packed(output: Str, files: List[ArchiveEntry]) -> Result[Bytes, Str] {
+    if output.ends_with(".zip") {
+        zip(files)
+    } else if output.ends_with(".tar.gz") || output.ends_with(".tgz") {
+        Ok(gzip(tar(files)?))
+    } else if output.ends_with(".tar") {
+        tar(files)
+    } else {
+        Err("${output}: the name must end in .zip, .tar, .tar.gz or .tgz")
+    }
+}
+
+fn repacked(input: Bytes, output: Str) -> Result[Pair, Str] {
+    let kept = entries_of(input)?
+        .map(without_dot_slash)
+        .filter(fn(e) { !e.is_dir && e.link_target == "" && !is_junk(e.name) })
+        .sort_by(fn(a, b) { to_bytes(a.name) < to_bytes(b.name) })
+    let lines = kept.map(fn(e) { "${e.data.len()} ${hex(sha256(e.data))} ${e.name}\n" }).join("")
+    Ok(Pair { archive: packed(output, kept)?, listing: lines })
+}
+
+struct Pair {
+    archive: Bytes,
+    listing: Str,
+}
+
+fn fail(reason: Str) -> Unit uses io, env {
+    eprint("error: ${reason}")
+    exit(1)
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs {
+    let argv = args()
+    if argv.len() != 2 {
+        eprint("error: usage: repack <input> <output>")
+        exit(2)
+    }
+    let input = match read_bytes(argv[0]) {
+        Ok(found) => found,
+        Err(e) => {
+            fail("cannot read ${argv[0]}: ${e}")
+            return Ok(())
+        },
+    }
+    match repacked(input, argv[1]) {
+        Ok(done) => {
+            match write_bytes(argv[1], done.archive) {
+                Ok(_) => print_listing(done.listing),
+                Err(e) => fail("cannot write ${argv[1]}: ${e}"),
+            }
+        },
+        Err(reason) => fail("${argv[0]}: ${reason}"),
+    }
+    Ok(())
+}
+
+fn print_listing(listing: Str) -> Unit uses io {
+    if listing != "" {
+        print(listing.slice(0, listing.len() - 1))
+    }
+}

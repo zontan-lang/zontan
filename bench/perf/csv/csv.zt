@@ -1,0 +1,95 @@
+module csv
+
+import std.io (print)
+import std.env (args)
+import std.time (monotonic_nanos)
+import std.csv (parse_csv, csv_text)
+
+const FIELDS: Int = 8
+const QUOTED_KINDS: Int = 200
+const QUOTED_SHARE: Int = 50
+
+fn next(state: Int) -> Int {
+    band(state * 1103515245 + 12345, 2147483647)
+}
+
+fn word(n: Int) -> Str {
+    let words = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet", "kilo", "lima", "mike", "november", "oscar", "papa"]
+    words[n % words.len()]
+}
+
+fn plain_field(state: Int) -> Str {
+    let v = ushr(state, 8)
+    if v % 2 == 0 { "${v % 10000000}" } else { word(ushr(v, 1)) }
+}
+
+fn quoted_field(state: Int) -> Str {
+    let v = ushr(state, 8)
+    let kind = v % QUOTED_KINDS
+    if kind >= QUOTED_SHARE {
+        return plain_field(state)
+    }
+    let mut content = word(ushr(v, 8))
+    if kind % 2 == 0 {
+        content = content + ", " + word(ushr(v, 12))
+    }
+    if kind % 3 == 0 {
+        content = content + " \"\"" + word(ushr(v, 16)) + "\"\""
+    }
+    if kind == 0 {
+        content = content + "\n" + word(ushr(v, 20))
+    }
+    "\"" + content + "\""
+}
+
+fn generated(records: Int, quoted: Bool) -> Str {
+    let mut state = 42
+    let mut lines: List[Str] = []
+    for i in range(0, records) {
+        let mut fields: List[Str] = []
+        for j in range(0, FIELDS) {
+            state = next(state)
+            fields = fields.push(if quoted { quoted_field(state) } else { plain_field(state) })
+        }
+        lines = lines.push(fields.join(","))
+    }
+    let line_end = if quoted { "\r\n" } else { "\n" }
+    lines.join(line_end) + line_end
+}
+
+fn field_bytes(rows: List[List[Str]]) -> Int {
+    let mut total = 0
+    for row in rows {
+        for field in row {
+            total += byte_len(field)
+        }
+    }
+    total
+}
+
+fn micros_since(started: Int) -> Int {
+    (monotonic_nanos() - started) / 1000
+}
+
+fn measure(name: Str, text: Str) -> Result[Unit, Str] uses io, time {
+    let parse_started = monotonic_nanos()
+    let rows = parse_csv(text)?
+    let parse_micros = micros_since(parse_started)
+    print("parse_${name} ${parse_micros} us (records ${rows.len()}, field bytes ${field_bytes(rows)})")
+    let write_started = monotonic_nanos()
+    let written = csv_text(rows)
+    let write_micros = micros_since(write_started)
+    print("write_${name} ${write_micros} us (bytes ${byte_len(written) + 1})")
+    Ok(())
+}
+
+fn main() -> Result[Unit, Str] uses io, env, time {
+    let given = args()
+    if given.len() != 1 {
+        return Err("usage: csv <records>")
+    }
+    let records = given[0].to_int().unwrap_or(0)
+    measure("plain", generated(records, false))?
+    measure("quoted", generated(records, true))?
+    Ok(())
+}

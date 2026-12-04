@@ -1,0 +1,188 @@
+module machine
+
+import arith (apply_binary, apply_builtin, apply_unary, is_division)
+import checks (builtin_arity)
+import nodes (Expr, FnDecl, Pos, Program, Stmt, at, functions, top_level)
+
+const STEP_LIMIT: Int = 1000
+
+const CALL_DEPTH_LIMIT: Int = 50
+
+enum Flow {
+    Normal,
+    Returned(Int),
+}
+
+struct Machine {
+    functions: Map[Str, FnDecl],
+    output: List[Str],
+    steps: Int,
+    depth: Int,
+}
+
+pub fn execute(program: Program) -> List[Str] {
+    let mut functions: Map[Str, FnDecl] = empty_map()
+    for function in program.functions() {
+        if !functions.has_key(function.name) {
+            functions = functions.insert(function.name, function)
+        }
+    }
+    let mut m = Machine { functions: functions, output: [], steps: 0, depth: 0 }
+    let mut scopes: List[Map[Str, Int]] = []
+    match m.run_block(program.top_level(), mut scopes) {
+        Ok(_) => {}
+        Err(message) => m.output = m.output.push("error ${message}"),
+    }
+    m.output
+}
+
+fn step(m: mut Machine) -> Result[Unit, Str] {
+    m.steps += 1
+    if m.steps > STEP_LIMIT {
+        return Err("step limit")
+    }
+    Ok(())
+}
+
+fn run_block(m: mut Machine, statements: List[Stmt], scopes: mut List[Map[Str, Int]]) -> Result[Flow, Str] {
+    scopes = scopes.push(empty_map())
+    for statement in statements {
+        match m.run_statement(statement, mut scopes)? {
+            Returned(value) => {
+                scopes = scopes.take(scopes.len() - 1)
+                return Ok(Returned(value))
+            }
+            Normal => {}
+        }
+    }
+    scopes = scopes.take(scopes.len() - 1)
+    Ok(Normal)
+}
+
+fn define(scopes: List[Map[Str, Int]], name: Str, value: Int) -> List[Map[Str, Int]] {
+    let last = scopes.len() - 1
+    scopes.take(last).push(scopes[last].insert(name, value))
+}
+
+fn assign(scopes: List[Map[Str, Int]], name: Str, value: Int) -> List[Map[Str, Int]] {
+    let mut i = scopes.len() - 1
+    while i >= 0 {
+        if scopes[i].has_key(name) {
+            return scopes.take(i) + [scopes[i].insert(name, value)] + scopes.drop(i + 1)
+        }
+        i -= 1
+    }
+    scopes
+}
+
+fn lookup_value(scopes: List[Map[Str, Int]], name: Str) -> Int {
+    for scope in scopes.reverse() {
+        match scope.get(name) {
+            Some(value) => return value,
+            None => {}
+        }
+    }
+    unreachable("unbound ${name}")
+}
+
+fn run_statement(m: mut Machine, statement: Stmt, scopes: mut List[Map[Str, Int]]) -> Result[Flow, Str] {
+    m.step()?
+    match statement {
+        Let { name, value, .. } => {
+            let result = m.evaluate(value, scopes)?
+            scopes = define(scopes, name, result)
+        }
+        Assign { name, value, .. } => {
+            let result = m.evaluate(value, scopes)?
+            scopes = assign(scopes, name, result)
+        }
+        Print { value, .. } => {
+            let result = m.evaluate(value, scopes)?
+            m.output = m.output.push(to_str(result))
+        }
+        Return { value, .. } => return Ok(Returned(m.evaluate(value, scopes)?)),
+        CallStmt { call, .. } => {
+            let result = m.evaluate(call, scopes)?
+        }
+        If { condition, then_body, else_body, .. } => {
+            if m.evaluate(condition, scopes)? != 0 {
+                return m.run_block(then_body, mut scopes)
+            }
+            match else_body {
+                Some(body) => return m.run_block(body, mut scopes),
+                None => {}
+            }
+        }
+        While { condition, body, .. } => {
+            while m.evaluate(condition, scopes)? != 0 {
+                match m.run_block(body, mut scopes)? {
+                    Returned(value) => return Ok(Returned(value)),
+                    Normal => {}
+                }
+                m.step()?
+            }
+        }
+    }
+    Ok(Normal)
+}
+
+fn call_function(m: mut Machine, name: Str, args: List[Expr], pos: Pos, scopes: List[Map[Str, Int]]) -> Result[Int, Str] {
+    let mut values: List[Int] = []
+    for arg in args {
+        values = values.push(m.evaluate(arg, scopes)?)
+    }
+    if builtin_arity(name).is_some() {
+        return Ok(apply_builtin(name, values))
+    }
+    if m.depth >= CALL_DEPTH_LIMIT {
+        return Err(at(pos, "call depth"))
+    }
+    let function = match m.functions.get(name) {
+        Some(function) => function,
+        None => unreachable("unknown function ${name}"),
+    }
+    let mut frame: Map[Str, Int] = empty_map()
+    for entry in function.params.enumerate() {
+        frame = frame.insert(entry.item.name, values[entry.index])
+    }
+    let mut frames = [frame]
+    m.depth += 1
+    let flow = m.run_block(function.body, mut frames)
+    m.depth -= 1
+    match flow? {
+        Returned(value) => Ok(value),
+        Normal => Ok(0),
+    }
+}
+
+fn evaluate(m: mut Machine, expr: Expr, scopes: List[Map[Str, Int]]) -> Result[Int, Str] {
+    match expr {
+        Num(value) => Ok(value),
+        Var { name, .. } => Ok(lookup_value(scopes, name)),
+        Unary { op, operand } => Ok(apply_unary(op, m.evaluate(operand, scopes)?)),
+        Binary { op, left, right, pos } => m.evaluate_binary(op, left, right, pos, scopes),
+        Call { name, args, pos } => m.call_function(name, args, pos, scopes),
+    }
+}
+
+fn evaluate_binary(
+    m: mut Machine,
+    op: Str,
+    left: Expr,
+    right: Expr,
+    pos: Pos,
+    scopes: List[Map[Str, Int]],
+) -> Result[Int, Str] {
+    let a = m.evaluate(left, scopes)?
+    if op == "&&" && a == 0 {
+        return Ok(0)
+    }
+    if op == "||" && a != 0 {
+        return Ok(1)
+    }
+    let b = m.evaluate(right, scopes)?
+    if is_division(op) && b == 0 {
+        return Err(at(pos, "division by zero"))
+    }
+    Ok(apply_binary(op, a, b))
+}

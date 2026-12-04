@@ -1,0 +1,150 @@
+module hub
+
+import std.io (print)
+import std.net (listen, serve, connect, read, write, Conn, NetError)
+import std.task (Shared, Change, Task, share, change, inspect, wait_until, wait_within, spawn, wait, stop)
+
+const LOG_LIMIT: Int = 256
+const CLIENTS: Int = 5
+const LINES: Int = 20
+
+struct Line {
+    from: Int,
+    text: Str,
+}
+
+struct Hub {
+    next_id: Int,
+    first: Int,
+    lines: List[Line],
+    cursors: Map[Int, Int],
+}
+
+fn enter(hub: Hub) -> Change[Hub, Int] {
+    let mut next = hub
+    let id = next.next_id
+    next.next_id += 1
+    next.cursors[id] = next.first + next.lines.len()
+    Change { state: next, reply: id }
+}
+
+fn leave(hub: Hub, id: Int) -> Change[Hub, Unit] {
+    let mut next = hub
+    next.cursors = next.cursors.remove(id)
+    Change { state: next, reply: () }
+}
+
+fn say(hub: Hub, from: Int, text: Str) -> Change[Hub, Unit] {
+    let mut next = hub
+    next.lines = next.lines.push(Line { from: from, text: text })
+    if next.lines.len() > 2 * LOG_LIMIT {
+        next.lines = next.lines.drop(LOG_LIMIT)
+        next.first += LOG_LIMIT
+    }
+    Change { state: next, reply: () }
+}
+
+fn take_outbox(hub: Hub, id: Int) -> Option[Change[Hub, List[Str]]] {
+    let end = hub.first + hub.lines.len()
+    let cursor = max(hub.cursors.get(id).unwrap_or(end), hub.first)
+    if cursor >= end {
+        return None
+    }
+    let mut waiting: List[Str] = []
+    for line in hub.lines.slice(cursor - hub.first, hub.lines.len()) {
+        if line.from != id {
+            waiting = waiting.push(line.text)
+        }
+    }
+    let mut next = hub
+    next.cursors[id] = end
+    Some(Change { state: next, reply: waiting })
+}
+
+fn deliver(conn: Conn, hub: Shared[Hub], id: Int) -> Unit uses net, task {
+    while true {
+        for text in hub.wait_until(fn(h) { take_outbox(h, id) }) {
+            if write(conn, text).is_err() {
+                return
+            }
+        }
+    }
+}
+
+fn handle(conn: Conn, hub: Shared[Hub]) -> Unit uses net, task {
+    let id = hub.change(enter)
+    let writer = spawn(fn() { deliver(conn, hub, id) })
+    while true {
+        match read(conn) {
+            Ok(text) if text != "" => hub.change(fn(h) { say(h, id, text) }),
+            _ => break,
+        }
+    }
+    hub.change(fn(h) { leave(h, id) })
+    stop(writer)
+}
+
+fn members_at_least(hub: Hub, count: Int) -> Option[Change[Hub, Int]] {
+    if hub.cursors.len() >= count { Some(Change { state: hub, reply: hub.cursors.len() }) } else { None }
+}
+
+fn started(go: Bool) -> Option[Change[Bool, Unit]] {
+    if go { Some(Change { state: go, reply: () }) } else { None }
+}
+
+fn described(error: NetError) -> Str {
+    "${error}"
+}
+
+fn client(port: Int, index: Int, go: Shared[Bool]) -> Result[List[Str], Str] uses net, task {
+    let conn = connect("127.0.0.1", port).map_err(described)?
+    go.wait_until(started)
+    for k in range(0, LINES) {
+        write(conn, "c${index}-${k}\n").map_err(described)?
+    }
+    let expected = (CLIENTS - 1) * LINES
+    let mut got: List[Str] = []
+    let mut pending = ""
+    while got.len() < expected {
+        let text = read(conn).map_err(described)?
+        if text == "" {
+            return Err("closed after ${got.len()} lines")
+        }
+        let parts = (pending + text).split("\n")
+        pending = parts[parts.len() - 1]
+        got = got + parts.take(parts.len() - 1)
+    }
+    Ok(got)
+}
+
+fn main() -> Result[Unit, Str] uses io, net, task {
+    let listener = listen("127.0.0.1", 0).map_err(described)?
+    let hub = share(Hub { next_id: 1, first: 0, lines: [], cursors: empty_map() })
+    let server = spawn(fn() { serve(listener, 64, fn(conn) { handle(conn, hub) }) })
+    let go = share(false)
+    let mut clients: List[Task[Result[List[Str], Str]]] = []
+    for index in range(0, CLIENTS) {
+        clients = clients.push(spawn(fn() { client(listener.port, index, go) }))
+    }
+    print("members: ${hub.wait_until(fn(h) { members_at_least(h, CLIENTS) })}")
+    go.change(fn(_) { Change { state: true, reply: () } })
+    let mut all: List[Str] = []
+    for index in range(0, CLIENTS) {
+        match wait(clients[index]) {
+            Ok(Ok(lines)) => {
+                let own = lines.filter(fn(line) { line.starts_with("c${index}-") }).len()
+                print("client ${index}: ${lines.len()} lines, own ${own}")
+                all = all + lines
+            }
+            Ok(Err(text)) => print("client ${index} failed: ${text}"),
+            Err(text) => print("client ${index} aborted: ${text}"),
+        }
+    }
+    let distinct = all.sort_by(fn(a, b) { a < b }).fold([], fn(seen: List[Str], line) { if seen.len() > 0 && seen[seen.len() - 1] == line { seen } else { seen.push(line) } })
+    print("distinct lines: ${distinct.len()}")
+    let left = hub.wait_within(5000, fn(h) { if h.cursors.len() == 0 { Some(Change { state: h, reply: h.next_id - 1 }) } else { None } })
+    print("everyone left: ${left.is_some()}, entered: ${left.unwrap_or(-1)}")
+    stop(server)
+    print("server stopped")
+    Ok(())
+}

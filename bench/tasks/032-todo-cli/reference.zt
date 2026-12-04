@@ -1,0 +1,77 @@
+module main
+
+import std.io (print, eprint)
+import std.env (exit)
+import std.fs (read_file, write_file, FsError)
+import std.flags (Flag, Flags, parse_flags, usage_error, str_flag, int_flag, bool_flag, list_flag, arg, subcommand, short)
+
+const NO_LIMIT: Int = 4611686018427387904
+
+fn spec() -> List[Flag] {
+    [
+        str_flag("file", "todo.txt", "the list to use").short("f"),
+        subcommand("add", "add an item", [
+            arg("text", "what to do"),
+            list_flag("tag", "a tag for the item").short("t"),
+        ]),
+        subcommand("list", "print the items", [
+            bool_flag("all", "include done items").short("a"),
+            int_flag("limit", NO_LIMIT, "print at most N items").short("n"),
+        ]),
+        subcommand("done", "mark an item done", [arg("id", "the item number")]),
+    ]
+}
+
+fn read_items(path: Str) -> List[Str] uses fs {
+    match read_file(path) {
+        Ok(text) => text.split("\n").filter(fn(line) { line != "" }),
+        Err(_) => [],
+    }
+}
+
+fn shown(error: FsError) -> Str {
+    "error: ${error}"
+}
+
+fn write_items(path: Str, items: List[Str]) -> Result[Unit, Str] uses fs {
+    write_file(path, items.map(fn(item) { "${item}\n" }).join("")).map_err(shown)
+}
+
+fn fail(message: Str) -> Unit uses io, env {
+    eprint("error: ${message}")
+    exit(1)
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs {
+    let f = parse_flags("todo", spec())
+    let path = f.strs["file"]
+    let items = read_items(path)
+    if f.command == "add" {
+        let tags = f.lists["tag"].map(fn(tag) { " #${tag}" }).join("")
+        let text = f.strs["text"]
+        let all = items.push("[ ] ${text}${tags}")
+        write_items(path, all)?
+        print("added ${all.len()}: ${text}")
+    } else if f.command == "list" {
+        if f.ints["limit"] < 1 {
+            usage_error(f, "`--limit` must be at least 1")
+        }
+        let wanted = items.enumerate().filter(fn(e) { f.bools["all"] || !e.item.starts_with("[x]") })
+        for e in wanted.take(f.ints["limit"]) {
+            print("${e.index + 1} ${e.item}")
+        }
+    } else {
+        let id = match f.strs["id"].to_int() {
+            Some(n) => n,
+            None => usage_error(f, "`<id>` needs an integer, got `${f.strs["id"]}`"),
+        }
+        if id < 1 || id > items.len() {
+            fail("no item ${id}")
+            return Ok(())
+        }
+        let line = "[x]${items[id - 1].byte_slice(3, items[id - 1].byte_len())}"
+        write_items(path, items.enumerate().map(fn(e) { if e.index == id - 1 { line } else { e.item } }))?
+        print("done ${id}: ${line.byte_slice(4, line.byte_len())}")
+    }
+    Ok(())
+}

@@ -1,0 +1,87 @@
+module hub
+
+import std.net (listen, serve, read, write, Conn)
+import std.task (spawn, stop)
+import shared (Shared, Change, share, change, wait_until)
+
+const OUTBOX_LIMIT: Int = 256
+
+struct Hub {
+    next_id: Int,
+    outboxes: Map[Int, List[Str]],
+}
+
+fn enter(hub: Hub) -> Change[Hub, Int] {
+    let mut next = hub
+    let id = next.next_id
+    next.next_id += 1
+    next.outboxes[id] = []
+    Change { state: next, reply: id }
+}
+
+fn leave(hub: Hub, id: Int) -> Change[Hub, Unit] {
+    let mut next = hub
+    next.outboxes = next.outboxes.remove(id)
+    Change { state: next, reply: () }
+}
+
+fn say(hub: Hub, from: Int, text: Str) -> Change[Hub, Unit] {
+    let mut next = hub
+    for id in hub.outboxes.keys() {
+        if id != from && next.outboxes[id].len() < OUTBOX_LIMIT {
+            next.outboxes[id] = next.outboxes[id].push(text)
+        }
+    }
+    Change { state: next, reply: () }
+}
+
+fn take_outbox(hub: Hub, id: Int) -> Option[Change[Hub, List[Str]]] {
+    let waiting = hub.outboxes.get(id).unwrap_or([])
+    if waiting.len() == 0 {
+        return None
+    }
+    let mut next = hub
+    next.outboxes[id] = []
+    Some(Change { state: next, reply: waiting })
+}
+
+fn deliver(conn: Conn, hub: Shared[Hub], id: Int) -> Unit uses net, task {
+    while true {
+        for text in hub.wait_until(fn(h) { take_outbox(h, id) }) {
+            if write(conn, text).is_err() {
+                return
+            }
+        }
+    }
+}
+
+fn handle(conn: Conn, hub: Shared[Hub]) -> Unit uses net, task {
+    let id = hub.change(enter)
+    let writer = spawn(fn() { deliver(conn, hub, id) })
+    while true {
+        match read(conn) {
+            Ok(text) if text != "" => hub.change(fn(h) { say(h, id, text) }),
+            _ => break,
+        }
+    }
+    hub.change(fn(h) { leave(h, id) })
+    stop(writer)
+}
+
+fn main() -> Result[Unit, Str] uses net, task {
+    let listener = listen("127.0.0.1", 7000).map_err(fn(e) { "cannot listen: ${to_str(e)}" })?
+    let hub = share(Hub { next_id: 1, outboxes: empty_map() })
+    serve(listener, 256, fn(conn) { handle(conn, hub) })
+    Ok(())
+}
+
+test "a line reaches everyone else" {
+    let a = enter(Hub { next_id: 1, outboxes: empty_map() })
+    let b = enter(a.state)
+    let said = say(b.state, a.reply, "hi\n").state
+    assert take_outbox(said, a.reply).is_none()
+    match take_outbox(said, b.reply) {
+        Some(taken) => assert taken.reply == ["hi\n"],
+        None => assert false,
+    }
+}

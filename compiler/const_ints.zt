@@ -1,0 +1,147 @@
+module const_ints
+
+import diag (Diagnostic, Span, new_span, make_error)
+import ast (ExprKind, ItemKind, UnaryOp, BinaryOp)
+import types (Ty, Origin)
+import program (Symbol, Ctx, lookup)
+
+const INT_MIN: Int = -9223372036854775807 - 1
+
+enum ConstInt {
+    IntKnown(Int),
+    IntUnknown,
+    IntFailed(Diagnostic),
+}
+
+pub fn const_key(module_index: Int, item: Int) -> Str {
+    "${module_index}:${item}"
+}
+
+pub fn const_int(ctx: Ctx, module_index: Int, item: Int) -> Result[Option[Int], Diagnostic] {
+    match item_value(ctx, module_index, item, []) {
+        IntKnown(value) => Ok(Some(value)),
+        IntUnknown => Ok(None),
+        IntFailed(problem) => Err(problem),
+    }
+}
+
+fn item_value(ctx: Ctx, module_index: Int, item: Int, visiting: List[Int]) -> ConstInt {
+    if visiting.contains(item) {
+        return IntUnknown
+    }
+    match ctx.tree.items[item].kind {
+        IConst(decl) => evaluate(ctx, module_index, decl.value, visiting.push(item)),
+        _ => IntUnknown,
+    }
+}
+
+fn evaluate(ctx: Ctx, module_index: Int, id: Int, visiting: List[Int]) -> ConstInt {
+    let at = ctx.ast.exprs[id].span
+    match ctx.ast.exprs[id].kind {
+        EInt(value) => IntKnown(value),
+        EParen(inner) => evaluate(ctx, module_index, inner, visiting),
+        EName(name) => named(ctx, module_index, name, visiting),
+        EUnary { op: OpNeg, operand } => match evaluate(ctx, module_index, operand, visiting) {
+            IntKnown(value) if value == INT_MIN => overflow(at, "-(${value})"),
+            IntKnown(value) => IntKnown(0 - value),
+            other => other,
+        },
+        EBinary { op, lhs, rhs } => {
+            let left = match evaluate(ctx, module_index, lhs, visiting) {
+                IntKnown(value) => value,
+                other => return other,
+            }
+            let right = match evaluate(ctx, module_index, rhs, visiting) {
+                IntKnown(value) => value,
+                other => return other,
+            }
+            arithmetic(op, left, right, at)
+        }
+        _ => IntUnknown,
+    }
+}
+
+fn named(ctx: Ctx, module_index: Int, name: Str, visiting: List[Int]) -> ConstInt {
+    match lookup(ctx, name) {
+        Some(SymConst(TyInt, OriginItem(owner, item))) if owner == module_index => match item_value(ctx, module_index, item, visiting) {
+            IntFailed(_) => IntUnknown,
+            other => other,
+        },
+        Some(SymConst(TyInt, OriginItem(owner, item))) => match ctx.program.const_ints.get(const_key(owner, item)) {
+            Some(value) => IntKnown(value),
+            None => IntUnknown,
+        },
+        _ => IntUnknown,
+    }
+}
+
+fn arithmetic(op: BinaryOp, left: Int, right: Int, at: Span) -> ConstInt {
+    let shown = "${left} ${symbol(op)} ${right}"
+    match op {
+        OpAdd => {
+            let sum = wrapping_add(left, right)
+            if (left >= 0) == (right >= 0) && (sum >= 0) != (left >= 0) { overflow(at, shown) } else { IntKnown(sum) }
+        }
+        OpSub => {
+            let difference = wrapping_sub(left, right)
+            if (left >= 0) != (right >= 0) && (difference >= 0) != (left >= 0) { overflow(at, shown) } else { IntKnown(difference) }
+        }
+        OpMul => if product_overflows(left, right) { overflow(at, shown) } else { IntKnown(wrapping_mul(left, right)) },
+        OpDiv if right == 0 => divide_by_zero(at, shown),
+        OpDiv if left == INT_MIN && right == -1 => overflow(at, shown),
+        OpDiv => IntKnown(left / right),
+        OpRem if right == 0 => divide_by_zero(at, shown),
+        OpRem if right == -1 => IntKnown(0),
+        OpRem => IntKnown(left % right),
+        _ => IntUnknown,
+    }
+}
+
+fn product_overflows(left: Int, right: Int) -> Bool {
+    if left == 0 || right == 0 {
+        return false
+    }
+    if left == -1 {
+        return right == INT_MIN
+    }
+    if right == -1 {
+        return left == INT_MIN
+    }
+    wrapping_mul(left, right) / left != right
+}
+
+fn symbol(op: BinaryOp) -> Str {
+    match op {
+        OpAdd => "+",
+        OpSub => "-",
+        OpMul => "*",
+        OpDiv => "/",
+        _ => "%",
+    }
+}
+
+fn overflow(at: Span, shown: Str) -> ConstInt {
+    IntFailed(make_error("E0235", at, "this constant overflows: `${shown}` does not fit in `Int` (§4)"))
+}
+
+fn divide_by_zero(at: Span, shown: Str) -> ConstInt {
+    IntFailed(make_error("E0235", at, "this constant divides by zero: `${shown}` (§4)"))
+}
+
+test "constant arithmetic reports overflow at the edges of Int and nowhere else" {
+    let at = new_span(0, 0)
+    assert arithmetic(OpAdd, 9223372036854775807, 0, at) == IntKnown(9223372036854775807)
+    assert arithmetic(OpAdd, 9223372036854775807, 1, at) != IntKnown(wrapping_add(9223372036854775807, 1))
+    assert arithmetic(OpSub, INT_MIN, 1, at) != IntKnown(wrapping_sub(INT_MIN, 1))
+    assert arithmetic(OpSub, -1, INT_MIN, at) == IntKnown(9223372036854775807)
+    assert arithmetic(OpMul, 3037000499, 3037000499, at) == IntKnown(9223372030926249001)
+    assert !product_overflows(INT_MIN, 1)
+    assert product_overflows(3037000500, 3037000500)
+    assert product_overflows(-1, INT_MIN)
+    assert product_overflows(INT_MIN, -1)
+    assert product_overflows(2, INT_MIN)
+    assert arithmetic(OpDiv, INT_MIN, -1, at) != IntKnown(INT_MIN)
+    assert arithmetic(OpRem, INT_MIN, -1, at) == IntKnown(0)
+    assert arithmetic(OpDiv, -7, 2, at) == IntKnown(-3)
+    assert arithmetic(OpRem, -7, 2, at) == IntKnown(-1)
+}

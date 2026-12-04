@@ -1,0 +1,86 @@
+module level_b_shared
+
+import std.io (print)
+import std.task (spawn, wait, Shared, Change, share, inspect, change)
+
+struct Item {
+    name: Str,
+    group: Str,
+    cents: Int,
+}
+
+fn items(n: Int, seed: Int) -> List[Item] {
+    range(0, n).map(fn(i) { Item { name: "item-${(i + seed) * 7_919 % 100_003}", group: "g${i % 13}", cents: (i + seed) * 37 % 10_007 } })
+}
+
+fn format_line(item: Item) -> Str {
+    "${item.group}/${item.name}: ${item.cents / 100}.${item.cents % 100}"
+}
+
+fn digest(texts: List[Str]) -> Int {
+    let mut total = 0
+    for text in texts {
+        total = (total * 31 + text.byte_len()) % 1_000_000_007
+        if text.byte_len() > 0 {
+            total = (total * 7 + text.byte_at(0)) % 1_000_000_007
+        }
+    }
+    total
+}
+
+struct Seen {
+    name_bytes: Int,
+    cents: Int,
+}
+
+struct Tagged {
+    counter: Shared[Int],
+    label: Str,
+}
+
+fn raise(item: Item, by: Int) -> Item {
+    Item { name: item.name + "+", group: item.group, cents: item.cents + by }
+}
+
+fn cents_total(state: List[Item]) -> Int {
+    state.fold(0, fn(total, item) { (total + item.cents) % 1_000_000_007 })
+}
+
+fn main() -> Result[Unit, Str] uses io, task {
+    let catalog = share(items(30_000, 0))
+    let first = change(catalog, fn(state) { Change { state: state, reply: digest(state.map(format_line)) } })
+    print("region in a change step: ${first}")
+    let grown = change(catalog, fn(state) {
+        let next = state.map(fn(item) { raise(item, 1) })
+        Change { state: next, reply: next.len() }
+    })
+    print("state rebuilt by a region: ${grown}")
+    let labels = inspect(catalog, fn(state) { state.map(fn(item) { item.group + "/" + item.name }) })
+    print("region result copied out: ${labels[29_999]} ${digest(labels)}")
+    let workers = range(0, 4).map(fn(k) {
+        spawn(fn() {
+            let mut seen = 0
+            for round in range(0, 5) {
+                seen = change(catalog, fn(state) {
+                    let next = state.map(fn(item) { raise(item, k + round) })
+                    Change { state: next, reply: digest(next.map(format_line)) }
+                })
+            }
+            seen
+        })
+    })
+    for task in workers {
+        let _ = wait(task)?
+    }
+    let after = inspect(catalog, fn(state) { Seen { name_bytes: state[12_345].name.byte_len(), cents: cents_total(state) } })
+    print("after four tasks of region steps: ${after.name_bytes} ${after.cents}")
+    let counter = share(0)
+    let tickets = range(0, 20_000).map(fn(i) { change(counter, fn(c) { Change { state: c + 1, reply: c * 3 + i } }) })
+    let in_order = range(0, 20_000).all(fn(i) { tickets[i] == 4 * i })
+    print("change inside a map callback keeps order: ${in_order} ${inspect(counter, fn(c) { c })}")
+    let pairs = range(0, 20_000).map(fn(i) { Tagged { counter: counter, label: "p${i}" } })
+    let names = pairs.map(fn(pair) { pair.label + "x" })
+    let handles = pairs.map(fn(pair) { pair.counter })
+    print("shared handles through a region: ${names[19_999]} ${inspect(handles[19_999], fn(c) { c })}")
+    Ok(())
+}

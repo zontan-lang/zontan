@@ -1,0 +1,84 @@
+module web_page
+
+const PLAIN_CHARS: Str = " !#\$%&'()*+,-./0123456789:;=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+const WIDE_CHARS: Str = "ĀāĂăĄąĆćĈĉĊċČčĎďĐđĒēĔĕĖėĘęĚěĜĝĞğĠġĢģĤĥĦħĨĩĪīĬĭĮįİıĲĳĴĵĶķĸĹĺĻļĽľĿŀŁłŃńŅņŇňŉŊŋŌōŎŏŐőŒœŔŕŖŗŘřŚśŜŝŞşŠšŢţŤťŦŧŨũŪūŬŭŮůŰűŲųŴŵŶŷŸŹźŻżŽžſƀƁƂƃƄƅƆƇƈƉƊƋƌƍƎƏƐƑƒƓƔƕƖƗƘƙƚƛƜƝƞƟƠơƢƣ"
+const BYTE_VALUES: Int = 256
+const ABORT_SHELL: Str = "addEventListener(\"zontanabort\", (event) => { const report = document.createElement(\"pre\"); report.textContent = event.detail; document.body.replaceChildren(report); });"
+const DECODER: Str = "const lookup = new Uint8Array(512); for (let b = 0; b < 256; b++) lookup[key.charCodeAt(b)] = b; const bytes = new Uint8Array(text.length); for (let i = 0; i < text.length; i++) bytes[i] = lookup[text.charCodeAt(i)];"
+
+fn char_for_rank(rank: Int) -> Str {
+    if rank < PLAIN_CHARS.byte_len() {
+        return byte_slice(PLAIN_CHARS, rank, rank + 1)
+    }
+    let wide = 2 * (rank - PLAIN_CHARS.byte_len())
+    byte_slice(WIDE_CHARS, wide, wide + 2)
+}
+
+fn ranks_by_frequency(bytes: List[Int]) -> List[Int] {
+    let mut counts = range(0, BYTE_VALUES).map(fn(value) { 0 })
+    for byte in bytes {
+        counts[byte] += 1
+    }
+    let order = range(0, BYTE_VALUES).map(fn(value) { (bytes.len() - counts[value]) * BYTE_VALUES + value }).sort()
+    let mut ranks = counts
+    for rank in range(0, BYTE_VALUES) {
+        ranks[order[rank] % BYTE_VALUES] = rank
+    }
+    ranks
+}
+
+pub fn byte_text(bytes: List[Int]) -> ByteText {
+    let ranks = ranks_by_frequency(bytes)
+    let symbols = ranks.map(fn(rank) { char_for_rank(rank) })
+    ByteText { key: symbols.join(""), text: bytes.map(fn(byte) { symbols[byte] }).join("") }
+}
+
+pub struct ByteText {
+    key: Str,
+    text: Str,
+}
+
+pub fn page_html(title: Str, host: Str, wasm: List[Int]) -> Str {
+    let encoded = byte_text(wasm)
+    let mount = "{ const key = \"${encoded.key}\"; const text = \"${encoded.text}\"; ${DECODER} zontanMount(document.body, WebAssembly.compile(bytes)); }"
+    "<!doctype html>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>${title}</title>\n<script type=\"module\">\n${host}\n${ABORT_SHELL}\n${mount}\n</script>\n"
+}
+
+pub fn page_module(host: Str, wasm_name: Str) -> Str {
+    "${host}\nexport function mount(element) {\n  return zontanMount(element, WebAssembly.compileStreaming(fetch(new URL(\"${wasm_name}\", import.meta.url))));\n}\n"
+}
+
+fn decoded(encoded: ByteText) -> List[Int] {
+    let keys = encoded.key.chars()
+    let mut byte_of: Map[Str, Int] = empty_map()
+    for value in range(0, keys.len()) {
+        byte_of = byte_of.insert(keys[value], value)
+    }
+    encoded.text.chars().map(fn(symbol) { byte_of.get(symbol).unwrap_or(-1) })
+}
+
+test "byte text round-trips every byte value and never needs a JavaScript escape" {
+    let bytes = range(0, BYTE_VALUES) + [0, 0, 0, 65, 65, 255]
+    let encoded = byte_text(bytes)
+    assert decoded(encoded) == bytes
+    assert encoded.key.len() == BYTE_VALUES
+    for symbol in encoded.key.chars() {
+        assert !["\"", "\\", "<", "\n", "\r"].contains(symbol)
+    }
+}
+
+test "the most frequent bytes get one-byte characters" {
+    let encoded = byte_text([0, 0, 0, 7, 7, 200])
+    assert encoded.text.byte_len() == 6
+}
+
+test "a page embeds the host, the abort shell and the module" {
+    let page = page_html("counter", "const HOST = 1;", [0, 97, 115, 109])
+    assert page.starts_with("<!doctype html>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>counter</title>\n")
+    assert page.contains("const HOST = 1;\naddEventListener(\"zontanabort\"")
+    assert page.contains("WebAssembly.compile(bytes)")
+}
+
+test "a module page fetches the wasm file beside it" {
+    assert page_module("const HOST = 1;", "app.wasm").contains("new URL(\"app.wasm\", import.meta.url)")
+}

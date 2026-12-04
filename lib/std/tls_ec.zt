@@ -1,0 +1,1228 @@
+module tls_ec
+
+import std.tls_ec_curves (EcStatus, wnaf, p256_verify, p384_verify, p521_verify, p256_key_status, p384_key_status, p521_key_status)
+import std.tls_ec_curves (sweep_word, p256_sweep_mult, p384_sweep_mult, p521_sweep_mult, p256_sweep_mul, p384_sweep_mul, p521_sweep_mul)
+import std.tls_ec_curves (p256_sweep_inv, p384_sweep_inv, p521_sweep_inv, p256_sweep_points, p384_sweep_points, p521_sweep_points)
+import std.tls_ec_curves (P256Fe, p256_fe_mul, p256_fe_sqr, p256_fe_add, p256_fe_sub, p256_fe_one, p256_fe_zero, p256_fe_b, p256_fe_inv, p256_fe_from_mont, p256_decode_key)
+import std.crypto (sha256, sha384, sha512, from_hex, hex)
+import std.native (fail, new_str, put_le64, crypto_kernels, set_dit)
+import std.env (getenv)
+import std.fs (read_file)
+import std.io (print)
+import std.time (monotonic_nanos)
+
+pub enum Curve {
+    P256,
+    P384,
+    P521,
+}
+
+struct Shape {
+    title: Str,
+    order_bits: Int,
+}
+
+fn order_len(shape: Shape) -> Int {
+    (shape.order_bits + 7) / 8
+}
+
+fn shape_of(curve: Curve) -> Shape {
+    match curve {
+        P256 => Shape { title: "P-256", order_bits: 256 },
+        P384 => Shape { title: "P-384", order_bits: 384 },
+        P521 => Shape { title: "P-521", order_bits: 521 },
+    }
+}
+
+fn left_padded(value: Bytes, width: Int) -> Bytes {
+    let mut out = b""
+    for _ in range(value.len(), width) {
+        out = out.push(0)
+    }
+    out + value
+}
+
+fn shifted_right(value: Bytes, bits: Int) -> Bytes {
+    if bits == 0 {
+        return value
+    }
+    let mut out = value
+    let mut carried = 0
+    for i in range(0, value.len()) {
+        out[i] = bor(ushr(value[i], bits), carried)
+        carried = band(shl(value[i], 8 - bits), 255)
+    }
+    out
+}
+
+fn digest_scalar(digest: Bytes, shape: Shape) -> Bytes {
+    if digest.len() < order_len(shape) {
+        return left_padded(digest, order_len(shape))
+    }
+    shifted_right(digest.slice(0, order_len(shape)), 8 * order_len(shape) - shape.order_bits)
+}
+
+const NOT_VERIFIED: Str = "ecdsa: signature did not verify"
+const R_RANGE: Str = "ecdsa: invalid signature: r is not in [1, n - 1]"
+const S_RANGE: Str = "ecdsa: invalid signature: s is not in [1, n - 1]"
+const KEY_RANGE: Str = "ecdsa: invalid public key: coordinate out of range"
+const KEY_OFF_CURVE: Str = "ecdsa: invalid public key: not on the curve"
+
+fn status_result(status: EcStatus, shape: Shape) -> Result[Unit, Str] {
+    match status {
+        Valid => Ok(()),
+        KeyShape => Err("ecdsa: invalid public key: not an uncompressed point on ${shape.title}"),
+        KeyRange => Err(KEY_RANGE),
+        KeyOffCurve => Err(KEY_OFF_CURVE),
+        RRange => Err(R_RANGE),
+        SRange => Err(S_RANGE),
+        Mismatch => Err(NOT_VERIFIED),
+    }
+}
+
+pub fn ecdsa_verify(curve: Curve, public_key: Bytes, digest: Bytes, r: Bytes, s: Bytes) -> Result[Unit, Str] {
+    let shape = shape_of(curve)
+    let e = digest_scalar(digest, shape)
+    let r_bytes = left_padded(r, order_len(shape))
+    let s_bytes = left_padded(s, order_len(shape))
+    let status = match curve {
+        P256 => p256_verify(public_key, e, r_bytes, s_bytes),
+        P384 => p384_verify(public_key, e, r_bytes, s_bytes),
+        P521 => p521_verify(public_key, e, r_bytes, s_bytes),
+    }
+    status_result(status, shape)
+}
+
+pub fn ecdsa_check_public_key(curve: Curve, q: Bytes) -> Result[Unit, Str] {
+    let status = match curve {
+        P256 => p256_key_status(q),
+        P384 => p384_key_status(q),
+        P521 => p521_key_status(q),
+    }
+    status_result(status, shape_of(curve))
+}
+
+struct ProjectivePoint {
+    x: P256Fe,
+    y: P256Fe,
+    z: P256Fe,
+}
+
+struct PointWork {
+    a0: P256Fe,
+    a1: P256Fe,
+    a2: P256Fe,
+    a3: P256Fe,
+    a4: P256Fe,
+    a5: P256Fe,
+    a6: P256Fe,
+    a7: P256Fe,
+}
+
+fn point_work() -> PointWork {
+    PointWork { a0: p256_fe_zero(), a1: p256_fe_zero(), a2: p256_fe_zero(), a3: p256_fe_zero(), a4: p256_fe_zero(), a5: p256_fe_zero(), a6: p256_fe_zero(), a7: p256_fe_zero() }
+}
+
+fn identity_point() -> ProjectivePoint {
+    ProjectivePoint { x: p256_fe_zero(), y: p256_fe_one(), z: p256_fe_zero() }
+}
+
+fn complete_add(p: mut ProjectivePoint, q: ProjectivePoint, b: P256Fe, w: mut PointWork) -> Unit {
+    p256_fe_mul(mut w.a0, p.x, q.x)
+    p256_fe_mul(mut w.a1, p.y, q.y)
+    p256_fe_mul(mut w.a2, p.z, q.z)
+    p256_fe_add(mut w.a3, p.x, p.y)
+    p256_fe_add(mut w.a4, q.x, q.y)
+    p256_fe_mul(mut w.a5, w.a3, w.a4)
+    p256_fe_add(mut w.a6, w.a0, w.a1)
+    p256_fe_sub(mut w.a3, w.a5, w.a6)
+    p256_fe_add(mut w.a4, p.y, p.z)
+    p256_fe_add(mut w.a5, q.y, q.z)
+    p256_fe_mul(mut w.a6, w.a4, w.a5)
+    p256_fe_add(mut w.a4, w.a1, w.a2)
+    p256_fe_sub(mut w.a5, w.a6, w.a4)
+    p256_fe_add(mut w.a4, p.x, p.z)
+    p256_fe_add(mut w.a6, q.x, q.z)
+    p256_fe_mul(mut w.a7, w.a4, w.a6)
+    p256_fe_add(mut w.a4, w.a0, w.a2)
+    p256_fe_sub(mut w.a6, w.a7, w.a4)
+    p256_fe_mul(mut w.a4, b, w.a2)
+    p256_fe_sub(mut w.a7, w.a6, w.a4)
+    p256_fe_add(mut w.a4, w.a7, w.a7)
+    p256_fe_add(mut p.z, w.a7, w.a4)
+    p256_fe_sub(mut w.a4, w.a1, p.z)
+    p256_fe_add(mut w.a7, w.a1, p.z)
+    p256_fe_mul(mut p.z, b, w.a6)
+    p256_fe_add(mut w.a1, w.a2, w.a2)
+    p256_fe_add(mut w.a6, w.a1, w.a2)
+    p256_fe_sub(mut w.a1, p.z, w.a6)
+    p256_fe_sub(mut p.z, w.a1, w.a0)
+    p256_fe_add(mut w.a1, p.z, p.z)
+    p256_fe_add(mut w.a2, w.a1, p.z)
+    p256_fe_add(mut w.a1, w.a0, w.a0)
+    p256_fe_add(mut p.z, w.a1, w.a0)
+    p256_fe_sub(mut w.a0, p.z, w.a6)
+    p256_fe_mul(mut w.a1, w.a5, w.a2)
+    p256_fe_mul(mut w.a6, w.a0, w.a2)
+    p256_fe_mul(mut w.a2, w.a7, w.a4)
+    p256_fe_add(mut p.y, w.a2, w.a6)
+    p256_fe_mul(mut w.a6, w.a3, w.a7)
+    p256_fe_sub(mut p.x, w.a6, w.a1)
+    p256_fe_mul(mut w.a6, w.a5, w.a4)
+    p256_fe_mul(mut w.a1, w.a3, w.a0)
+    p256_fe_add(mut p.z, w.a6, w.a1)
+}
+
+fn complete_dbl(p: mut ProjectivePoint, b: P256Fe, w: mut PointWork) -> Unit {
+    p256_fe_sqr(mut w.a0, p.x)
+    p256_fe_sqr(mut w.a1, p.y)
+    p256_fe_sqr(mut w.a2, p.z)
+    p256_fe_mul(mut w.a3, p.x, p.y)
+    p256_fe_add(mut w.a4, w.a3, w.a3)
+    p256_fe_mul(mut w.a3, p.x, p.z)
+    p256_fe_mul(mut p.x, p.y, p.z)
+    p256_fe_add(mut w.a5, w.a3, w.a3)
+    p256_fe_mul(mut w.a3, b, w.a2)
+    p256_fe_sub(mut w.a6, w.a3, w.a5)
+    p256_fe_add(mut w.a3, w.a6, w.a6)
+    p256_fe_add(mut w.a7, w.a3, w.a6)
+    p256_fe_sub(mut w.a3, w.a1, w.a7)
+    p256_fe_add(mut w.a6, w.a1, w.a7)
+    p256_fe_mul(mut w.a7, w.a3, w.a6)
+    p256_fe_mul(mut w.a6, w.a3, w.a4)
+    p256_fe_add(mut w.a3, w.a2, w.a2)
+    p256_fe_add(mut w.a4, w.a2, w.a3)
+    p256_fe_mul(mut w.a3, b, w.a5)
+    p256_fe_sub(mut w.a2, w.a3, w.a4)
+    p256_fe_sub(mut w.a3, w.a2, w.a0)
+    p256_fe_add(mut w.a2, w.a3, w.a3)
+    p256_fe_add(mut w.a5, w.a3, w.a2)
+    p256_fe_add(mut w.a2, w.a0, w.a0)
+    p256_fe_add(mut w.a3, w.a2, w.a0)
+    p256_fe_sub(mut w.a0, w.a3, w.a4)
+    p256_fe_mul(mut w.a2, w.a0, w.a5)
+    p256_fe_add(mut p.y, w.a7, w.a2)
+    p256_fe_add(mut w.a2, p.x, p.x)
+    p256_fe_mul(mut w.a4, w.a2, w.a5)
+    p256_fe_sub(mut p.x, w.a6, w.a4)
+    p256_fe_mul(mut w.a0, w.a2, w.a1)
+    p256_fe_add(mut w.a4, w.a0, w.a0)
+    p256_fe_add(mut p.z, w.a4, w.a4)
+}
+
+const POINT_BYTES: Int = 96
+const WINDOW_ENTRIES: Int = 16
+
+fn store_fe(table: Bytes, at: Int, a: P256Fe) -> Unit {
+    put_le64(table, at, a.l0)
+    put_le64(table, at + 8, a.l1)
+    put_le64(table, at + 16, a.l2)
+    put_le64(table, at + 24, a.l3)
+}
+
+fn load_fe(table: Bytes, at: Int) -> P256Fe {
+    P256Fe { l0: le64(table, at), l1: le64(table, at + 8), l2: le64(table, at + 16), l3: le64(table, at + 24) }
+}
+
+fn store_point(table: Bytes, entry: Int, p: ProjectivePoint) -> Unit {
+    let at = entry * POINT_BYTES
+    store_fe(table, at, p.x)
+    store_fe(table, at + 32, p.y)
+    store_fe(table, at + 64, p.z)
+}
+
+fn load_point(p: mut ProjectivePoint, table: Bytes, entry: Int) -> Unit {
+    let at = entry * POINT_BYTES
+    p.x = load_fe(table, at)
+    p.y = load_fe(table, at + 32)
+    p.z = load_fe(table, at + 64)
+}
+
+fn window_table(base: ProjectivePoint, b: P256Fe, w: mut PointWork) -> Bytes {
+    let table = to_bytes(new_str(WINDOW_ENTRIES * POINT_BYTES))
+    store_point(table, 0, identity_point())
+    store_point(table, 1, base)
+    let mut entry = identity_point()
+    for i in range(2, WINDOW_ENTRIES) {
+        if i % 2 == 0 {
+            load_point(mut entry, table, i / 2)
+            complete_dbl(mut entry, b, mut w)
+        } else {
+            complete_add(mut entry, base, b, mut w)
+        }
+        store_point(table, i, entry)
+    }
+    table
+}
+
+fn equal_mask(a: Int, b: Int) -> Int {
+    let d = bxor(a, b)
+    wrapping_sub(0, bxor(ushr(bor(d, wrapping_sub(0, d)), 63), 1))
+}
+
+fn select_point(out: mut ProjectivePoint, table: Bytes, digit: Int) -> Unit {
+    let mut x0 = 0
+    let mut x1 = 0
+    let mut x2 = 0
+    let mut x3 = 0
+    let mut y0 = 0
+    let mut y1 = 0
+    let mut y2 = 0
+    let mut y3 = 0
+    let mut z0 = 0
+    let mut z1 = 0
+    let mut z2 = 0
+    let mut z3 = 0
+    for i in range(0, WINDOW_ENTRIES) {
+        let mask = equal_mask(i, digit)
+        let at = i * POINT_BYTES
+        x0 = bor(x0, band(mask, le64(table, at)))
+        x1 = bor(x1, band(mask, le64(table, at + 8)))
+        x2 = bor(x2, band(mask, le64(table, at + 16)))
+        x3 = bor(x3, band(mask, le64(table, at + 24)))
+        y0 = bor(y0, band(mask, le64(table, at + 32)))
+        y1 = bor(y1, band(mask, le64(table, at + 40)))
+        y2 = bor(y2, band(mask, le64(table, at + 48)))
+        y3 = bor(y3, band(mask, le64(table, at + 56)))
+        z0 = bor(z0, band(mask, le64(table, at + 64)))
+        z1 = bor(z1, band(mask, le64(table, at + 72)))
+        z2 = bor(z2, band(mask, le64(table, at + 80)))
+        z3 = bor(z3, band(mask, le64(table, at + 88)))
+    }
+    out.x = P256Fe { l0: x0, l1: x1, l2: x2, l3: x3 }
+    out.y = P256Fe { l0: y0, l1: y1, l2: y2, l3: y3 }
+    out.z = P256Fe { l0: z0, l1: z1, l2: z2, l3: z3 }
+}
+
+fn scalar_digit(scalar: Bytes, position: Int) -> Int {
+    let byte = scalar[position / 2]
+    if position % 2 == 0 { ushr(byte, 4) } else { band(byte, 15) }
+}
+
+fn scalar_mult(scalar: Bytes, base: ProjectivePoint) -> ProjectivePoint {
+    let mut w = point_work()
+    let b = p256_fe_b()
+    let table = window_table(base, b, mut w)
+    let mut acc = identity_point()
+    let mut selected = identity_point()
+    for position in range(0, 2 * 32) {
+        if position > 0 {
+            complete_dbl(mut acc, b, mut w)
+            complete_dbl(mut acc, b, mut w)
+            complete_dbl(mut acc, b, mut w)
+            complete_dbl(mut acc, b, mut w)
+        }
+        select_point(mut selected, table, scalar_digit(scalar, position))
+        complete_add(mut acc, selected, b, mut w)
+    }
+    acc
+}
+
+const COMB_TEETH_SPACING: Int = 64
+
+const P256_COMB_TABLE: Bytes = b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3c\x14\xa9\x18\xd4\x30\xe7\x79\x01\xb6\xed\x5f\xfc\x95\xba\x75\x10\x25\x62\x77\x2b\x73\xfb\x79\xc6\x55\x37\xa5\x76\x5f\x90\x18\x0a\x56\x95\xce\x57\x53\xf2\xdd\x5c\xe4\x19\xba\xe4\xb8\x4a\x8b\x25\xf3\x21\xdd\x88\x86\xe8\xd2\x85\x5d\x88\x25\x18\xff\x71\x85\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff\x00\x00\x00\x00\xbb\xd2\xa0\x16\xc5\x2f\x92\x4f\x99\x34\x62\x1a\x6c\xc1\x5c\x0d\x8b\x2c\xc6\x57\x3a\xcf\x41\x92\x7f\x66\x1b\xfd\x61\x69\x5e\x2f\x97\x17\xa0\xf5\x0b\xc7\x15\x5c\x92\x61\x95\x60\x4d\xb4\x20\x3d\x52\xdb\x1f\x07\x37\x1b\x91\x04\x7b\x0f\x6f\x8d\x16\xf9\x48\xf6\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff\x00\x00\x00\x00\xbc\xbb\x37\xe1\x47\x68\x56\x9e\xec\x0b\x6a\x8a\x9e\x46\x34\xe4\x63\x34\xd7\x79\x61\x27\xc4\xb1\x15\x00\x3d\x13\x85\x02\xbe\x5a\xab\x7d\x4c\xc0\x7c\x83\xaa\x92\x07\x0c\x26\x43\x4c\x9f\x3d\x57\x37\xcc\xe6\x78\x62\x15\x93\x0c\x83\x73\x6f\x6b\x5b\x72\xbb\x94\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff\x00\x00\x00\x00\x25\x09\xe2\xbf\x44\xc2\xa8\x62\x67\xe8\xdc\x8f\xc3\x9a\xc1\x91\x63\x70\x38\xdd\xd5\xa5\x96\x5a\xf6\x24\xd3\x21\xd4\x87\xd5\x61\xea\x73\x71\xa3\xa2\x73\x76\xe8\x65\x8b\x77\x53\x08\x80\x84\x23\x3e\xb4\xba\x05\x1e\x44\xf8\x10\xbe\xef\x21\x46\x12\xfe\x11\xfa\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff\x00\x00\x00\x00\xfd\x9f\xb1\x2c\x2b\x1f\x89\x1c\x23\x3c\x92\xb1\x5b\x8d\xba\x01\x8e\xca\xc5\x8a\x67\x3d\xd0\xb6\xdc\xbe\x13\x1f\x4c\xb0\x6e\x58\x09\xed\xe8\x27\xe5\xc6\x35\x0c\xe2\xed\x19\x18\x3c\xa3\x81\x1e\xfa\x52\xc6\x56\xc0\xd6\x8f\x27\x11\x4f\x86\x70\x08\xac\xd5\x19\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff\x00\x00\x00\x00\xd5\x33\xb5\xd2\x34\x77\x57\x62\xc0\xdd\xbd\xa1\xf6\x8a\x3b\x67\x93\xc2\x9e\xa7\x9a\x7c\x7e\x57\xb1\x66\xb2\xc3\x51\xe6\x6d\xbb\xb3\x59\x52\xb6\x3a\x30\xe9\xe7\x80\x74\x3a\xd0\xd3\xaf\xa0\xd6\x27\xfc\x3c\x9b\xd1\x83\xac\xc5\x9b\xb9\x18\x5d\x9a\x61\xb4\x60\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff\x00\x00\x00\x00\x1c\xaa\xe5\x1a\xe1\x38\x6a\xbd\x58\x36\xe7\x49\x2b\x65\xb7\xb8\xed\x87\x5f\xee\x14\x00\x13\x0b\xcd\xff\xeb\xae\xb2\x27\x0f\x9d\x55\x0a\x73\x7a\x31\x46\x92\xca\x3a\xc8\xbb\xdd\x2f\x5b\x95\x9c\x71\x9a\x01\xac\xe0\xdf\xc1\x07\x8d\xc4\x6e\x35\x6d\x56\x4a\x24\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff\x00\x00\x00\x00\x6a\xb1\xf8\xf4\x0e\x41\xf8\x56\x6a\x26\x7b\xc4\xfe\x1a\x24\x97\xc1\x87\x9c\x6d\x8e\x6b\x40\x0a\x1b\xab\x42\xcd\x02\x3e\x3f\x80\x69\xec\xdb\x04\xa8\x09\x03\x7f\x5f\xd0\xba\x3b\xf7\x85\x3b\xa8\x7f\x19\x8e\xad\x73\x72\x09\xc6\xc1\xad\x67\x50\x0e\x44\x97\xc0\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff\x00\x00\x00\x00\x34\xab\x79\xc3\xf2\x56\x6a\x84\xd1\xf8\x1d\x84\x8b\x06\xee\xa8\xef\x68\x6c\x17\x59\x44\x31\x20\x30\x1f\x5f\x91\xd5\x32\xaf\xf1\x50\xbd\x75\x5d\x31\x75\xc3\x99\xbc\x67\x2f\xf7\xba\xff\x7c\x83\x3f\x72\xd7\x48\x18\xa4\x13\x06\x8b\x1c\xd4\xe2\x30\xf1\xd0\x23\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff\x00\x00\x00\x00\x2b\x5a\xbe\xd5\x25\xe2\x93\xed\xc6\xf3\x34\x59\x83\x99\xe7\x6f\xfc\x6f\x62\x22\x26\x09\x14\x43\x6a\x21\x90\x79\xd9\xb4\xbb\x50\x3e\xc6\x7e\xe5\xc6\x91\x81\x37\xb2\xcd\x1d\x18\x40\x2c\x42\x65\xf6\xe0\x36\x02\x9b\x09\xa8\x41\xc3\x49\xfe\x01\x18\x01\x10\x2b\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff\x00\x00\x00\x00\x93\x15\x39\x9b\xc5\xb5\x68\xfc\xfc\x70\x82\x59\xa2\xf5\x85\xc3\xbb\xdc\x9a\xd1\xaa\xf3\x44\x71\x0c\xae\xfb\x83\x99\x89\x55\xdd\xf4\x2f\xb8\x74\x8e\x8b\xb8\x93\xc9\x34\xe7\x71\x40\x3c\xe0\xd2\x2a\x32\xc0\x43\xaf\x9e\x7a\x9a\x41\x60\x9d\x14\x51\xc5\xe4\xe6\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff\x00\x00\x00\x00\xfe\x21\xec\x80\xfe\x4b\xe1\x5f\x82\xbe\x55\xc2\x6a\x11\xce\xf6\x67\x5d\x4a\x2f\x07\x5a\xbc\x98\xaf\x63\x7e\xdb\x48\x71\xd2\xfa\xb3\x05\xab\x29\xac\xb6\xc0\x90\xe6\x1a\x25\x4e\x3c\xa8\xa9\x37\x7d\xde\xaa\xc2\x75\xc8\x7d\x0a\x84\x1a\x0e\x9f\xe3\x7d\x38\x77\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff\x00\x00\x00\x00\xd7\x0d\x6c\xa5\x49\xcc\x9e\x1e\x74\x6c\x08\x46\xd8\xfc\xcf\xa5\xce\xae\x05\xf5\x08\x14\x7a\x8f\x7e\xc4\xf0\xbe\xc0\x85\x7b\xb3\x8f\x6a\x0e\xcc\xe4\xb6\x96\x35\x23\x8f\x38\x6b\xbf\x4b\x6d\xfd\x4e\xef\x9c\xc3\xfa\x53\xa4\xab\xd5\x28\xf6\xf9\xc8\x5a\x13\x9c\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff\x00\x00\x00\x00\xbe\xf8\xc8\x95\x94\x72\x1c\x0a\xbf\x62\xf3\x3b\x80\xc4\x61\x29\xac\xd4\x63\xdf\x03\x84\x41\x9e\x00\xe9\xec\x91\xcb\xf9\x09\xc1\x05\x57\x94\x58\xd0\x95\xd0\xc2\xc0\x85\xeb\xdd\x96\x3d\x08\xb9\x9b\x44\x40\x7a\x8d\x2b\x69\x84\xe1\x1e\xee\x2e\x4f\x34\xc3\x9b\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff\x00\x00\x00\x00\x74\x30\x91\x42\x56\xe3\x5a\x0d\xb1\x42\xa5\x48\x27\x1b\x49\x55\x2a\x73\x10\xb3\x65\xa6\x9c\x46\xc1\x4c\x1a\x5f\x52\x1d\x59\x29\x3f\x98\x4f\xb8\x6b\x5b\x6f\xe7\xe1\x84\x5f\x9f\x41\xef\x7e\xbe\x89\xa1\xba\x80\x96\xd4\x00\x12\x2c\x33\xef\x18\x1f\x55\x76\x63\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff\x00\x00\x00\x00"
+
+fn scalar_bit(scalar: Bytes, bit: Int) -> Int {
+    band(ushr(scalar[31 - bit / 8], bit % 8), 1)
+}
+
+fn comb_digit(scalar: Bytes, column: Int) -> Int {
+    let mut digit = 0
+    for tooth in range(0, 4) {
+        digit = bor(digit, shl(scalar_bit(scalar, column + tooth * COMB_TEETH_SPACING), tooth))
+    }
+    digit
+}
+
+fn generator_mult(scalar: Bytes) -> ProjectivePoint {
+    let mut w = point_work()
+    let b = p256_fe_b()
+    let mut acc = identity_point()
+    let mut selected = identity_point()
+    for step in range(0, COMB_TEETH_SPACING) {
+        if step > 0 {
+            complete_dbl(mut acc, b, mut w)
+        }
+        select_point(mut selected, P256_COMB_TABLE, comb_digit(scalar, COMB_TEETH_SPACING - 1 - step))
+        complete_add(mut acc, selected, b, mut w)
+    }
+    acc
+}
+
+struct AffinePoint {
+    x: P256Fe,
+    y: P256Fe,
+    infinity: Int,
+}
+
+fn fe_bytes(a: P256Fe) -> Bytes {
+    let mut plain = p256_fe_zero()
+    p256_fe_from_mont(mut plain, a)
+    be64(plain.l3) + be64(plain.l2) + be64(plain.l1) + be64(plain.l0)
+}
+
+fn fe_zero_word(a: P256Fe) -> Int {
+    let any = bor(bor(a.l0, a.l1), bor(a.l2, a.l3))
+    bxor(ushr(bor(any, wrapping_sub(0, any)), 63), 1)
+}
+
+fn to_affine(p: ProjectivePoint) -> AffinePoint {
+    let mut inverse = p256_fe_zero()
+    p256_fe_inv(mut inverse, p.z)
+    let mut x = p256_fe_zero()
+    let mut y = p256_fe_zero()
+    p256_fe_mul(mut x, p.x, inverse)
+    p256_fe_mul(mut y, p.y, inverse)
+    AffinePoint { x: x, y: y, infinity: fe_zero_word(p.z) }
+}
+
+fn checked_scalar(scalar: Bytes) -> Unit {
+    if scalar.len() != 32 {
+        return fail("p256_ecdh needs a 32-byte scalar, found ${scalar.len()}")
+    }
+}
+
+const KERNEL_DIT: Int = 0x100_0000
+
+fn keep_dit_set() -> Unit {
+    if band(crypto_kernels(), KERNEL_DIT) != 0 {
+        set_dit()
+    }
+}
+
+fn affine_mult(scalar: Bytes, base: ProjectivePoint) -> AffinePoint {
+    checked_scalar(scalar)
+    keep_dit_set()
+    let affine = to_affine(scalar_mult(scalar, base))
+    affine
+}
+
+pub fn p256_ecdh_public(scalar: Bytes) -> Bytes {
+    checked_scalar(scalar)
+    keep_dit_set()
+    let affine = to_affine(generator_mult(scalar))
+    b"\x04" + fe_bytes(affine.x) + fe_bytes(affine.y)
+}
+
+fn borrow_out(x: Int, y: Int, borrow: Int) -> Int {
+    let diff = wrapping_sub(wrapping_sub(x, y), borrow)
+    ushr(bor(band(bnot(x), y), band(bnot(bxor(x, y)), diff)), 63)
+}
+
+pub fn p256_ecdh_scalar_in_range(scalar: Bytes) -> Bool {
+    if scalar.len() != 32 {
+        return false
+    }
+    let l0 = be64(scalar, 24)
+    let l1 = be64(scalar, 16)
+    let l2 = be64(scalar, 8)
+    let l3 = be64(scalar, 0)
+    let b0 = borrow_out(l0, 0xf3b9cac2fc632551, 0)
+    let b1 = borrow_out(l1, 0xbce6faada7179e84, b0)
+    let b2 = borrow_out(l2, 0xffffffffffffffff, b1)
+    let below_order = borrow_out(l3, 0xffffffff00000000, b2)
+    let any = bor(bor(l0, l1), bor(l2, l3))
+    let nonzero = ushr(bor(any, wrapping_sub(0, any)), 63)
+    band(below_order, nonzero) == 1
+}
+
+const ECDH_KEY_RANGE: Str = "ecdh: invalid P-256 public key: coordinate out of range"
+const ECDH_KEY_OFF_CURVE: Str = "ecdh: invalid P-256 public key: not on the curve"
+const ECDH_KEY_SHAPE: Str = "ecdh: invalid P-256 public key: not an uncompressed point (65 bytes starting with 0x04)"
+const ECDH_INFINITY: Str = "ecdh: the shared P-256 point is the point at infinity"
+
+fn refuse_infinity(affine: AffinePoint) -> Result[Bytes, Str] {
+    if affine.infinity != 0 {
+        return Err(ECDH_INFINITY)
+    }
+    Ok(fe_bytes(affine.x))
+}
+
+pub fn p256_ecdh_shared(scalar: Bytes, peer: Bytes) -> Result[Bytes, Str] {
+    let mut x = p256_fe_zero()
+    let mut y = p256_fe_zero()
+    match p256_decode_key(mut x, mut y, peer) {
+        Valid => refuse_infinity(affine_mult(scalar, ProjectivePoint { x: x, y: y, z: p256_fe_one() })),
+        KeyRange => Err(ECDH_KEY_RANGE),
+        KeyOffCurve => Err(ECDH_KEY_OFF_CURVE),
+        _ => Err(ECDH_KEY_SHAPE),
+    }
+}
+
+struct Sample {
+    curve: Curve,
+    key: Bytes,
+    digest: Bytes,
+    r: Bytes,
+    s: Bytes,
+}
+
+fn unhex(text: Str, width: Int) -> Bytes {
+    let mut padded = text
+    while padded.len() < 2 * width {
+        padded = "0" + padded
+    }
+    match from_hex(padded) {
+        Ok(bytes) => bytes,
+        Err(_) => unreachable("tls_ec test: bad hex"),
+    }
+}
+
+fn rfc6979_sample(curve: Curve, ux: Str, uy: Str, digest: Bytes, r: Str, s: Str) -> Sample {
+    let width = order_len(shape_of(curve))
+    Sample { curve: curve, key: b"\x04" + unhex(ux, width) + unhex(uy, width), digest: digest, r: unhex(r, width), s: unhex(s, width) }
+}
+
+fn rfc6979_samples() -> List[Sample] {
+    let sha256_sample = sha256(b"sample")
+    let sha512_sample = sha512(b"sample")
+    let p256_x = "60FED4BA255A9D31C961EB74C6356D68C049B8923B61FA6CE669622E60F29FB6"
+    let p256_y = "7903FE1008B8BC99A41AE9E95628BC64F2F1B20C2D7E9F5177A3C294D4462299"
+    let p384_x = "EC3A4E415B4E19A4568618029F427FA5DA9A8BC4AE92E02E06AAE5286B300C64DEF8F0EA9055866064A254515480BC13"
+    let p384_y = "8015D9B72D7D57244EA8EF9AC0C621896708A59367F9DFB9F54CA84B3F1C9DB1288B231C3AE0D4FE7344FD2533264720"
+    let p521_x = "1894550D0785932E00EAA23B694F213F8C3121F86DC97A04E5A7167DB4E5BCD371123D46E45DB6B5D5370A7F20FB633155D38FFA16D2BD761DCAC474B9A2F5023A4"
+    let p521_y = "0493101C962CD4D2FDDF782285E64584139C2F91B47F87FF82354D6630F746A28A0DB25741B5B34A828008B22ACC23F924FAAFBD4D33F81EA66956DFEAA2BFDFCF5"
+    [
+        rfc6979_sample(P256, p256_x, p256_y, sha256_sample, "EFD48B2AACB6A8FD1140DD9CD45E81D69D2C877B56AAF991C34D0EA84EAF3716", "F7CB1C942D657C41D436C7A1B6E29F65F3E900DBB9AFF4064DC4AB2F843ACDA8"),
+        rfc6979_sample(P256, p256_x, p256_y, sha512_sample, "8496A60B5E9B47C825488827E0495B0E3FA109EC4568FD3F8D1097678EB97F00", "2362AB1ADBE2B8ADF9CB9EDAB740EA6049C028114F2460F96554F61FAE3302FE"),
+        rfc6979_sample(P384, p384_x, p384_y, sha256_sample, "21B13D1E013C7FA1392D03C5F99AF8B30C570C6F98D4EA8E354B63A21D3DAA33BDE1E888E63355D92FA2B3C36D8FB2CD", "F3AA443FB107745BF4BD77CB3891674632068A10CA67E3D45DB2266FA7D1FEEBEFDC63ECCD1AC42EC0CB8668A4FA0AB0"),
+        rfc6979_sample(P384, p384_x, p384_y, sha512_sample, "ED0959D5880AB2D869AE7F6C2915C6D60F96507F9CB3E047C0046861DA4A799CFE30F35CC900056D7C99CD7882433709", "512C8CCEEE3890A84058CE1E22DBC2198F42323CE8ACA9135329F03C068E5112DC7CC3EF3446DEFCEB01A45C2667FDD5"),
+        rfc6979_sample(P521, p521_x, p521_y, sha256_sample, "1511BB4D675114FE266FC4372B87682BAECC01D3CC62CF2303C92B3526012659D16876E25C7C1E57648F23B73564D67F61C6F14D527D54972810421E7D87589E1A7", "04A171143A83163D6DF460AAF61522695F207A58B95C0644D87E52AA1A347916E4F7A72930B1BC06DBE22CE3F58264AFD23704CBB63B29B931F7DE6C9D949A7ECFC"),
+        rfc6979_sample(P521, p521_x, p521_y, sha512_sample, "0C328FAFCBD79DD77850370C46325D987CB525569FB63C5D3BC53950E6D4C5F174E25A1EE9017B5D450606ADD152B534931D7D4E8455CC91F9B15BF05EC36E377FA", "0617CCE7CF5064806C467F678D3B4080D6F1CC50AF26CA209417308281B68AF282623EAA63E5B5C0723D8B8C37FF0777B1A20F8CCB1DCCC43997F1EE0E44DA4A67A"),
+    ]
+}
+
+fn verifies(sample: Sample) -> Result[Unit, Str] {
+    ecdsa_verify(sample.curve, sample.key, sample.digest, sample.r, sample.s)
+}
+
+fn order_of(curve: Curve) -> Bytes {
+    match curve {
+        P256 => unhex("FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551", 32),
+        P384 => unhex("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFC7634D81F4372DDF581A0DB248B0A77AECEC196ACCC52973", 48),
+        P521 => unhex("01FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFA51868783BF2F966B7FCC0148F709A5D03BB5C9B8899C47AEBB6FB71E91386409", 66),
+    }
+}
+
+fn prime_of(curve: Curve) -> Bytes {
+    match curve {
+        P256 => unhex("FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF", 32),
+        P384 => unhex("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFFFF0000000000000000FFFFFFFF", 48),
+        P521 => b"\x01" + filled(65, 255),
+    }
+}
+
+fn filled(length: Int, byte: Int) -> Bytes {
+    let mut out = b""
+    for _ in range(0, length) {
+        out = out.push(byte)
+    }
+    out
+}
+
+fn shifted_left_7(value: Bytes) -> Bytes {
+    let mut out = value
+    for i in range(0, value.len()) {
+        let next = if i + 1 < value.len() { ushr(value[i + 1], 1) } else { 0 }
+        out[i] = bor(band(shl(value[i], 7), 255), next)
+    }
+    out
+}
+
+test "RFC 6979 A.2.5-A.2.7: the sample signatures with SHA-256 and SHA-512 verify" {
+    for sample in rfc6979_samples() {
+        assert verifies(sample) == Ok(())
+        assert ecdsa_check_public_key(sample.curve, sample.key) == Ok(())
+        assert ecdsa_verify(sample.curve, sample.key, sha256(b"samplf"), sample.r, sample.s) == Err(NOT_VERIFIED)
+    }
+}
+
+test "a flipped bit anywhere in the key, r or s fails" {
+    let sample = rfc6979_samples()[0]
+    for i in range(0, 8 * 65) {
+        let mut key = sample.key
+        key[i / 8] = bxor(key[i / 8], shl(1, i % 8))
+        assert ecdsa_verify(sample.curve, key, sample.digest, sample.r, sample.s).is_err()
+    }
+    for i in range(0, 8 * 32) {
+        let mut r = sample.r
+        r[i / 8] = bxor(r[i / 8], shl(1, i % 8))
+        assert ecdsa_verify(sample.curve, sample.key, sample.digest, r, sample.s).is_err()
+        let mut s = sample.s
+        s[i / 8] = bxor(s[i / 8], shl(1, i % 8))
+        assert ecdsa_verify(sample.curve, sample.key, sample.digest, sample.r, s).is_err()
+    }
+}
+
+test "the public key edge cases of note section 1" {
+    for sample in rfc6979_samples() {
+        let curve = sample.curve
+        let shape = shape_of(curve)
+        let width = order_len(shape)
+        let key_shape = Err("ecdsa: invalid public key: not an uncompressed point on ${shape.title}")
+        let x = sample.key.slice(1, 1 + width)
+        let y = sample.key.slice(1 + width, 1 + 2 * width)
+        let compressed = to_bytes([2 + band(y[width - 1], 1)]) + x
+        for key in [compressed, b"\x05" + x + y, x + y, b"", b"\x00", sample.key.slice(0, 2 * width), sample.key + b"\x00"] {
+            assert ecdsa_check_public_key(curve, key) == key_shape
+            assert ecdsa_verify(sample.curve, key, sample.digest, sample.r, sample.s) == key_shape
+        }
+        assert ecdsa_check_public_key(curve, b"\x04" + prime_of(curve) + y) == Err(KEY_RANGE)
+        assert ecdsa_check_public_key(curve, b"\x04" + x + prime_of(curve)) == Err(KEY_RANGE)
+        assert ecdsa_check_public_key(curve, b"\x04" + filled(2 * width, 0)) == Err(KEY_OFF_CURVE)
+        let mut below_p = prime_of(curve)
+        below_p[width - 1] = below_p[width - 1] - 1
+        assert ecdsa_check_public_key(curve, b"\x04" + below_p + y) == Err(KEY_OFF_CURVE)
+        let mut off = sample.key
+        off[2 * width] = bxor(off[2 * width], 1)
+        assert ecdsa_check_public_key(curve, off) == Err(KEY_OFF_CURVE)
+        assert ecdsa_verify(sample.curve, off, sample.digest, sample.r, sample.s) == Err(KEY_OFF_CURVE)
+    }
+    let p256 = rfc6979_samples()[0]
+    assert ecdsa_check_public_key(P384, p256.key) == Err("ecdsa: invalid public key: not an uncompressed point on P-384")
+    assert ecdsa_verify(P384, p256.key, p256.digest, p256.r, p256.s) == Err("ecdsa: invalid public key: not an uncompressed point on P-384")
+}
+
+test "the signature edge cases of note section 1, checked in the order key, r, s, equation" {
+    for sample in rfc6979_samples() {
+        let curve = sample.curve
+        let n = order_of(curve)
+        let width = order_len(shape_of(curve))
+        for r in [b"", b"\x00", filled(width, 0), n, b"\x00\x00" + sample.r, b"\x01" + sample.r, filled(width + 1, 255)] {
+            assert ecdsa_verify(sample.curve, sample.key, sample.digest, r, sample.s) == Err(R_RANGE)
+            assert ecdsa_verify(sample.curve, sample.key, sample.digest, r, b"") == Err(R_RANGE)
+        }
+        for s in [b"", b"\x00", filled(width, 0), n, b"\x00\x00" + sample.s, b"\x01" + sample.s] {
+            assert ecdsa_verify(sample.curve, sample.key, sample.digest, sample.r, s) == Err(S_RANGE)
+        }
+        let mut below = n
+        below[width - 1] = below[width - 1] - 1
+        assert ecdsa_verify(curve, sample.key, sample.digest, below, sample.s) == Err(NOT_VERIFIED)
+        assert ecdsa_verify(curve, sample.key, sample.digest, sample.r, below) == Err(NOT_VERIFIED)
+        assert ecdsa_verify(curve, b"", sample.digest, b"", b"") == Err("ecdsa: invalid public key: not an uncompressed point on ${shape_of(curve).title}")
+        assert ecdsa_verify(sample.curve, sample.key, b"", sample.r, sample.s) == Err(NOT_VERIFIED)
+        assert ecdsa_verify(sample.curve, sample.key, b"\x01", sample.r, sample.s) == Err(NOT_VERIFIED)
+    }
+}
+
+test "the error texts are the note's table" {
+    assert NOT_VERIFIED == "ecdsa: signature did not verify"
+    assert R_RANGE == "ecdsa: invalid signature: r is not in [1, n - 1]"
+    assert S_RANGE == "ecdsa: invalid signature: s is not in [1, n - 1]"
+    assert KEY_RANGE == "ecdsa: invalid public key: coordinate out of range"
+    assert KEY_OFF_CURVE == "ecdsa: invalid public key: not on the curve"
+}
+
+test "leading zero bytes of r and s are optional up to the order's length" {
+    let p521 = rfc6979_samples()[5]
+    assert p521.r[0] == 0 && p521.s[0] == 0
+    assert ecdsa_verify(P521, p521.key, p521.digest, p521.r.slice(1, 66), p521.s.slice(1, 66)) == Ok(())
+    assert ecdsa_verify(P521, p521.key, p521.digest, b"\x00" + p521.r, p521.s) == Err(R_RANGE)
+}
+
+test "the digest is truncated to the order's bit length" {
+    for sample in rfc6979_samples() {
+        let width = order_len(shape_of(sample.curve))
+        if sample.digest.len() >= width && sample.curve != P521 {
+            assert ecdsa_verify(sample.curve, sample.key, sample.digest + filled(32, 0xa5), sample.r, sample.s) == Ok(())
+        }
+    }
+    let p521 = rfc6979_samples()[5]
+    let e = left_padded(p521.digest, 66)
+    let long_digest = shifted_left_7(e)
+    assert digest_scalar(long_digest, shape_of(P521)) == e
+    assert ecdsa_verify(p521.curve, p521.key, long_digest, p521.r, p521.s) == Ok(())
+    assert ecdsa_verify(p521.curve, p521.key, long_digest + b"\xff\xff", p521.r, p521.s) == Ok(())
+    assert ecdsa_verify(p521.curve, p521.key, e, p521.r, p521.s) == Err(NOT_VERIFIED)
+}
+
+test "the digest equal to n, or a digest of zeros, reduces to e = 0 without failing" {
+    for sample in rfc6979_samples() {
+        let width = order_len(shape_of(sample.curve))
+        assert ecdsa_verify(sample.curve, sample.key, filled(width, 0), sample.r, sample.s) == Err(NOT_VERIFIED)
+        if sample.curve != P521 {
+            assert ecdsa_verify(sample.curve, sample.key, order_of(sample.curve), sample.r, sample.s) == Err(NOT_VERIFIED)
+        }
+    }
+}
+
+fn reconstructed(digits: List[Int], words: Int) -> List[Int] {
+    let mut chunks: List[Int] = range(0, 2 * words + 2).map(fn(_) { 0 })
+    for i in range(0, digits.len()) {
+        if digits[i] != 0 {
+            chunks[i / 32] = chunks[i / 32] + digits[i] * shl(1, i % 32)
+        }
+    }
+    let mut carry = 0
+    for k in range(0, chunks.len()) {
+        let total = chunks[k] + carry
+        chunks[k] = band(total, 0xffff_ffff)
+        carry = (total - chunks[k]) / 0x1_0000_0000
+    }
+    assert carry == 0
+    chunks
+}
+
+fn halves(limbs: List[Int]) -> List[Int] {
+    let mut out: List[Int] = []
+    for limb in limbs {
+        out = out.push(band(limb, 0xffff_ffff)).push(ushr(limb, 32))
+    }
+    out.push(0).push(0)
+}
+
+test "wnaf digits are odd, short, spaced and add up to the scalar" {
+    let mut state = 0x243f_6a88_85a3_08d3
+    for round in range(0, 300) {
+        let words = [4, 6, 9][round % 3]
+        let mut limbs: List[Int] = []
+        for k in range(0, words) {
+            state = wrapping_add(wrapping_mul(state, 0x5851_f42d_4c95_7f2d), 0x1405_7b7e_f767_814f)
+            let edge = [0, -1, 1, shl(1, 63)][band(ushr(state, 7), 3)]
+            limbs = limbs.push(if band(ushr(state, 13), 3) == 0 { edge } else { state })
+        }
+        if words == 9 {
+            limbs[8] = band(limbs[8], 0x1ff)
+        }
+        let length = if words == 9 { 522 } else { 64 * words + 1 }
+        for width in [5, 7] {
+            let digits = wnaf(limbs, width, length)
+            assert digits.len() == length
+            let mut last = -width
+            for i in range(0, length) {
+                let d = digits[i]
+                if d != 0 {
+                    assert band(d, 1) == 1
+                    assert abs(d) < shl(1, width - 1)
+                    assert i - last >= width
+                    last = i
+                }
+            }
+            assert reconstructed(digits, words) == halves(limbs)
+        }
+    }
+}
+
+fn vector_rows(name: Str) -> List[List[Str]] uses fs, env {
+    match getenv("ZONTAN_TLS_VECTORS") {
+        None => [],
+        Some(dir) => match read_file("${dir}/${name}") {
+            Ok(text) => text.split("\n").filter(fn(row) { row != "" }).map(fn(row) { row.split(" ") }),
+            Err(_) => fail("cannot read ${dir}/${name}"),
+        },
+    }
+}
+
+fn vector_bytes(field: Str) -> Bytes {
+    if field == "-" {
+        return b""
+    }
+    match from_hex(field) {
+        Ok(bytes) => bytes,
+        Err(message) => fail(message),
+    }
+}
+
+fn named_hash_sum(name: Str, data: Bytes) -> Bytes {
+    match name {
+        "sha256" => sha256(data),
+        "sha384" => sha384(data),
+        "sha512" => sha512(data),
+        _ => fail("unknown hash ${name}"),
+    }
+}
+
+fn named_curve(name: Str) -> Curve {
+    match name {
+        "p256" => P256,
+        "p384" => P384,
+        "p521" => P521,
+        _ => fail("unknown curve ${name}"),
+    }
+}
+
+fn p1363_verifies(curve: Curve, key: Bytes, digest: Bytes, signature: Bytes) -> Bool {
+    let width = order_len(shape_of(curve))
+    if signature.len() != 2 * width {
+        return false
+    }
+    ecdsa_verify(curve, key, digest, signature.slice(0, width), signature.slice(width, 2 * width)).is_ok()
+}
+
+struct VectorRun {
+    signatures: Int,
+    failures: List[Str],
+}
+
+fn p1363_run(name: Str) -> VectorRun uses fs, env, io {
+    let mut hash = "sha256"
+    let mut curve = P256
+    let mut key = b""
+    let mut failures: List[Str] = []
+    let mut signatures = 0
+    for row in vector_rows(name) {
+        if row[0] == "key" {
+            hash = row[1]
+            curve = named_curve(row[2])
+            key = vector_bytes(row[3])
+            if ecdsa_check_public_key(curve, key) != Ok(()) {
+                failures = failures.push("key ${row[3]}")
+            }
+        } else {
+            signatures += 1
+            let verified = p1363_verifies(curve, key, named_hash_sum(hash, vector_bytes(row[1])), vector_bytes(row[2]))
+            if verified != (row[3] == "valid") {
+                failures = failures.push(row[0])
+            }
+        }
+    }
+    if failures.len() > 0 {
+        print("${name}: failing rows ${failures.join(" ")}")
+    }
+    VectorRun { signatures: signatures, failures: failures }
+}
+
+test "Wycheproof P1363 signatures, verdicts from Go (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, io {
+    let run = p1363_run("wycheproof_ecdsa_p1363.txt")
+    assert run.failures.len() == 0
+    assert run.signatures == 0 || run.signatures == 1510
+}
+
+test "NIST CAVP SigVer through Go's testdata, verdicts from Go (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, io {
+    let run = p1363_run("go_ecdsa_sigver.txt")
+    assert run.failures.len() == 0
+    assert run.signatures == 0 || run.signatures == 135
+}
+
+fn sweep_bytes(seed: Int, salt: Int, count: Int) -> Bytes {
+    let mut out = b""
+    for i in range(0, count) {
+        out = out.push(band(sweep_word(seed, salt * 1048576 + i), 255))
+    }
+    out
+}
+
+fn sweep_mult(curve: Curve, k1: Bytes, p1: Bytes, k2: Bytes, p2: Bytes) -> Bytes {
+    match curve {
+        P256 => p256_sweep_mult(k1, p1, k2, p2),
+        P384 => p384_sweep_mult(k1, p1, k2, p2),
+        P521 => p521_sweep_mult(k1, p1, k2, p2),
+    }
+}
+
+fn sweep_mul(curve: Curve, a: Bytes, b: Bytes) -> Bytes {
+    match curve {
+        P256 => p256_sweep_mul(a, b),
+        P384 => p384_sweep_mul(a, b),
+        P521 => p521_sweep_mul(a, b),
+    }
+}
+
+fn sweep_inv(curve: Curve, a: Bytes) -> Bytes {
+    match curve {
+        P256 => p256_sweep_inv(a),
+        P384 => p384_sweep_inv(a),
+        P521 => p521_sweep_inv(a),
+    }
+}
+
+struct SweepPoints {
+    g: Bytes,
+    minus_g: Bytes,
+    x_above_n: Bytes,
+}
+
+fn sweep_points(curve: Curve) -> SweepPoints {
+    let points = match curve {
+        P256 => p256_sweep_points(),
+        P384 => p384_sweep_points(),
+        P521 => p521_sweep_points(),
+    }
+    SweepPoints { g: points[0], minus_g: points[1], x_above_n: points[2] }
+}
+
+struct Signed {
+    key: Bytes,
+    digest: Bytes,
+    r: Bytes,
+    s: Bytes,
+}
+
+fn sweep_digest_length(word: Int, width: Int) -> Int {
+    [0, 1, 20, width - 1, width, width + 1, 64, 66, 80][ushr(word, 1) % 9]
+}
+
+fn reduced(curve: Curve, value: Bytes) -> Bytes {
+    sweep_mul(curve, value, left_padded(b"\x01", value.len()))
+}
+
+fn minus_one(curve: Curve) -> Bytes {
+    let mut n = order_of(curve)
+    n[n.len() - 1] = n[n.len() - 1] - 1
+    n
+}
+
+fn x_mod_n(curve: Curve, point: Bytes) -> Bytes {
+    reduced(curve, point.slice(1, 1 + order_len(shape_of(curve))))
+}
+
+fn digest_of_scalar(curve: Curve, e: Bytes) -> Bytes {
+    if curve == P521 { shifted_left_7(e) } else { e }
+}
+
+fn signed_with_key_last(curve: Curve, point_r: Bytes, s: Bytes, digest: Bytes) -> Signed {
+    let r = x_mod_n(curve, point_r)
+    let e = digest_scalar(digest, shape_of(curve))
+    let ri = sweep_inv(curve, r)
+    let key = sweep_mult(curve, sweep_mul(curve, s, ri), point_r, sweep_mul(curve, sweep_mul(curve, e, ri), minus_one(curve)), sweep_points(curve).g)
+    Signed { key: key, digest: digest, r: r, s: s }
+}
+
+fn signed_by_u(curve: Curve, key: Bytes, u1: Bytes, u2: Bytes) -> Signed {
+    let r = x_mod_n(curve, sweep_mult(curve, u1, sweep_points(curve).g, u2, key))
+    let s = sweep_mul(curve, r, sweep_inv(curve, u2))
+    Signed { key: key, digest: digest_of_scalar(curve, sweep_mul(curve, u1, s)), r: r, s: s }
+}
+
+fn sweep_scalar(curve: Curve, seed: Int, salt: Int) -> Bytes {
+    reduced(curve, sweep_bytes(seed, salt, order_len(shape_of(curve))))
+}
+
+fn sweep_signed(curve: Curve, seed: Int, c: Int) -> Signed {
+    let salt = c * 16
+    let width = order_len(shape_of(curve))
+    let points = sweep_points(curve)
+    let kind = c % 8
+    if kind == 3 || kind == 4 || kind == 5 {
+        let u2 = sweep_scalar(curve, seed, salt + 2)
+        let u1 = if kind == 4 { u2 } else { sweep_scalar(curve, seed, salt + 1) }
+        return signed_by_u(curve, if kind == 5 { points.minus_g } else { points.g }, u1, u2)
+    }
+    if kind == 6 {
+        let r = sweep_scalar(curve, seed, salt + 1)
+        return Signed { key: points.minus_g, digest: digest_of_scalar(curve, r), r: r, s: sweep_scalar(curve, seed, salt + 2) }
+    }
+    let point_r = if kind == 7 { points.x_above_n } else { sweep_mult(curve, sweep_scalar(curve, seed, salt + 1), points.g, filled(width, 0), points.g) }
+    let mut digest = sweep_bytes(seed, salt + 3, sweep_digest_length(sweep_word(seed, salt + 4), width))
+    let shape = band(sweep_word(seed, salt + 5), 7)
+    if shape == 0 {
+        digest = filled(digest.len(), 0)
+    } else if shape == 1 {
+        digest = order_of(curve)
+    }
+    let signed = signed_with_key_last(curve, point_r, sweep_scalar(curve, seed, salt + 2), digest)
+    if kind == 1 {
+        return Signed { key: signed.key, digest: digest, r: signed.r, s: sweep_mul(curve, signed.s, minus_one(curve)) }
+    }
+    if kind == 2 && digest.len() > 0 {
+        let mut flipped = digest
+        flipped[digest.len() - 1] = bxor(digest[digest.len() - 1], 1)
+        return Signed { key: signed.key, digest: flipped, r: signed.r, s: signed.s }
+    }
+    signed
+}
+
+fn ecdsa_sweep_case(curve: Curve, seed: Int, c: Int) -> Bytes {
+    let signed = sweep_signed(curve, seed, c)
+    let verified = ecdsa_verify(curve, signed.key, signed.digest, signed.r, signed.s).is_ok()
+    signed.key + signed.digest + signed.r + signed.s + to_bytes([if verified { 1 } else { 0 }])
+}
+
+const ECDSA_SWEEP_CASES: Int = 128
+
+struct EcdsaSweepRow {
+    curve: Curve,
+    seed: Int,
+    digest: Str,
+}
+
+test "verdicts and constructed signatures agree with Go's crypto/ecdsa (tests/tls/sweep ecdsa_*)" {
+    let rows = [
+        EcdsaSweepRow { curve: P256, seed: 130, digest: "47bc03efcb51be8541d04502950177a8b16190de92c964bf4432f7665ac0b10a" },
+        EcdsaSweepRow { curve: P384, seed: 131, digest: "62256b98900240e1a7c3d05b008377e0c8b7b3deb363ab064d4409ade6b0cb23" },
+        EcdsaSweepRow { curve: P521, seed: 132, digest: "2a377d2fb7bc5d89586a455b53d1b1b1caf8f7f7f508cd31ab3dd5a37b9e1733" },
+    ]
+    for row in rows {
+        let mut digest = b""
+        for c in range(0, ECDSA_SWEEP_CASES) {
+            digest = sha256(digest + ecdsa_sweep_case(row.curve, row.seed, c))
+        }
+        assert hex(digest) == row.digest
+    }
+}
+
+test "every length 0 to 200 of each argument returns without aborting" {
+    for sample in rfc6979_samples() {
+        for length in range(0, 201) {
+            let bytes = filled(length, 0x5a)
+            assert ecdsa_verify(sample.curve, b"\x04" + bytes, sample.digest, sample.r, sample.s).is_err()
+            assert ecdsa_verify(sample.curve, bytes, sample.digest, sample.r, sample.s).is_err()
+            assert ecdsa_check_public_key(sample.curve, bytes).is_err()
+            assert ecdsa_verify(sample.curve, sample.key, sample.digest, bytes, sample.s).is_err()
+            assert ecdsa_verify(sample.curve, sample.key, sample.digest, sample.r, bytes).is_err()
+            let verdict = ecdsa_verify(sample.curve, sample.key, bytes, sample.r, sample.s)
+            assert verdict == Err(NOT_VERIFIED)
+        }
+    }
+}
+
+struct BenchRow {
+    title: Str,
+    curve: Curve,
+    hash: Str,
+    key: Str,
+    message: Str,
+    signature: Str,
+    calls: Int,
+}
+
+fn bench_rows() -> List[BenchRow] {
+    [
+        BenchRow {
+            title: "ecdsa p-256 verify",
+            curve: P256,
+            hash: "sha256",
+            key: "042927b10512bae3eddcfe467828128bad2903269919f7086069c8c4df6c732838c7787964eaac00e5921fb1498a60f4606766b3d9685001558d1a974e7341513e",
+            message: "313233343030",
+            signature: "2ba3a8be6b94d5ec80a6d9d1190a436effe50d85a1eee859b8cc6af9bd5c2e184cd60b855d442f5b3c7b11eb6c4e0ae7525fe710fab9aa7c77a67f79e6fadd76",
+            calls: 1_000,
+        },
+        BenchRow {
+            title: "ecdsa p-384 verify",
+            curve: P384,
+            hash: "sha384",
+            key: "042da57dda1089276a543f9ffdac0bff0d976cad71eb7280e7d9bfd9fee4bdb2f20f47ff888274389772d98cc5752138aa4b6d054d69dcf3e25ec49df870715e34883b1836197d76f8ad962e78f6571bbc7407b0d6091f9e4d88f014274406174f",
+            message: "313233343030",
+            signature: "12b30abef6b5476fe6b612ae557c0425661e26b44b1bfe19daf2ca28e3113083ba8e4ae4cc45a0320abd3394f1c548d71840da9fc1d2f8f8900cf485d5413b8c2574ee3a8d4ca03995ca30240e09513805bf6209b58ac7aa9cff54eecd82b9f1",
+            calls: 200,
+        },
+        BenchRow {
+            title: "ecdsa p-521 verify",
+            curve: P521,
+            hash: "sha512",
+            key: "04005c6457ec088d532f482093965ae53ccd07e556ed59e2af945cd8c7a95c1c644f8a56a8a8a3cd77392ddd861e8a924dac99c69069093bd52a52fa6c56004a074508007878d6d42e4b4dd1e9c0696cb3e19f63033c3db4e60d473259b3ebe079aaf0a986ee6177f8217a78c68b813f7e149a4e56fd9562c07fed3d895942d7d101cb83f6",
+            message: "313233343030",
+            signature: "004e4223ee43e8cb89de3b1339ffc279e582f82c7ab0f71bbde43dbe374ac75ffbef29acdf8e70750b9a04f66fda48351de7bbfd515720b0ec5cd736f9b73bdf864501d74a2f6d95be8d4cb64f02d16d6b785a1246b4ebd206dc596818bb953253245f5a27a24a1aae1e218fdccd8cd7d4990b666d4bf4902b84fdad123f941fe906d948",
+            calls: 100,
+        },
+    ]
+}
+
+fn bench_sample(row: BenchRow) -> Sample {
+    let signature = vector_bytes(row.signature)
+    let width = order_len(shape_of(row.curve))
+    let digest = named_hash_sum(row.hash, vector_bytes(row.message))
+    let r = signature.slice(0, width)
+    let s = signature.slice(width, 2 * width)
+    Sample { curve: row.curve, key: vector_bytes(row.key), digest: digest, r: r, s: s }
+}
+
+fn verify_micros(sample: Sample, calls: Int) -> Int uses time {
+    let start = monotonic_nanos()
+    for _ in range(0, calls) {
+        if ecdsa_verify(sample.curve, sample.key, sample.digest, sample.r, sample.s).is_err() {
+            fail("the bench sample did not verify")
+        }
+    }
+    (monotonic_nanos() - start) / (1000 * calls)
+}
+
+test "bench: bench/perf/tls's samples, first call then steady (ZONTAN_TLS_BENCH=1)" uses env, io, time {
+    if getenv("ZONTAN_TLS_BENCH") == None {
+        return
+    }
+    for row in bench_rows() {
+        let sample = bench_sample(row)
+        let first = verify_micros(sample, 1)
+        print("${row.title}: ${verify_micros(sample, row.calls)} us per call, first call ${first} us")
+    }
+}
+
+fn affine_hex(x: Str, y: Str) -> Bytes {
+    b"\x04" + unhex(x, 32) + unhex(y, 32)
+}
+
+test "RFC 5903 section 8.1: g^i, g^r and the shared x of the 256-bit random ECP group" {
+    let i = unhex("C88F01F510D9AC3F70A292DAA2316DE544E9AAB8AFE84049C62A9C57862D1433", 32)
+    let r = unhex("C6EF9C5D78AE012A011164ACB397CE2088685D8F06BF9BE0B283AB46476BEE53", 32)
+    let gi = affine_hex("DAD0B65394221CF9B051E1FECA5787D098DFE637FC90B9EF945D0C3772581180", "5271A0461CDB8252D61F1C456FA3E59AB1F45B33ACCF5F58389E0577B8990BB3")
+    let gr = affine_hex("D12DFB5289C8D4F81208B70270398C342296970A0BCCB74C736FC7554494BF63", "56FBF3CA366CC23E8157854C13C58D6AAC23F046ADA30F8353E74F33039872AB")
+    let girx = unhex("D6840F6B42F6EDAFD13116E0E12565202FEF8E9ECE7DCE03812464D04B9442DE", 32)
+    assert p256_ecdh_public(i) == gi
+    assert p256_ecdh_public(r) == gr
+    assert p256_ecdh_shared(i, gr) == Ok(girx)
+    assert p256_ecdh_shared(r, gi) == Ok(girx)
+}
+
+fn variable_time_mult(scalar: Bytes, point: Bytes) -> Bytes {
+    sweep_mult(P256, scalar, point, filled(32, 0), point)
+}
+
+fn edge_scalars() -> List[Bytes] {
+    let n = order_of(P256)
+    let mut n_minus_2 = n
+    n_minus_2[31] = n[31] - 2
+    [left_padded(b"\x01", 32), left_padded(b"\x02", 32), minus_one(P256), n_minus_2, b"\x80" + filled(31, 0), reduced(P256, filled(32, 255)), left_padded(b"\x0f", 32), b"\x10" + filled(31, 0)]
+}
+
+test "k * G and k * Q agree with the variable-time verify point code for edge and 64 seeded scalars" {
+    let g = sweep_points(P256).g
+    let q = variable_time_mult(sweep_scalar(P256, 140, 7), g)
+    let mut scalars = edge_scalars()
+    for c in range(0, 64) {
+        scalars = scalars.push(sweep_scalar(P256, 140, c * 16 + 1))
+    }
+    for k in scalars {
+        assert p256_ecdh_public(k) == variable_time_mult(k, g)
+        assert p256_ecdh_shared(k, q) == Ok(variable_time_mult(k, q).slice(1, 33))
+    }
+}
+
+fn comb_scalar(digit: Int) -> Bytes {
+    let mut scalar = filled(32, 0)
+    for tooth in range(0, 4) {
+        if band(ushr(digit, tooth), 1) == 1 {
+            scalar[31 - 8 * tooth] = 1
+        }
+    }
+    scalar
+}
+
+test "comb entry j is the sum of 2^(64 t) G over the bits t of j, against the variable-time verify point code" {
+    let g = sweep_points(P256).g
+    let one = fe_bytes(p256_fe_one())
+    let zero = filled(32, 0)
+    assert fe_bytes(load_fe(P256_COMB_TABLE, 0)) == zero
+    assert fe_bytes(load_fe(P256_COMB_TABLE, 32)) == one
+    assert fe_bytes(load_fe(P256_COMB_TABLE, 64)) == zero
+    for j in range(1, WINDOW_ENTRIES) {
+        let at = j * POINT_BYTES
+        let expected = variable_time_mult(comb_scalar(j), g)
+        assert fe_bytes(load_fe(P256_COMB_TABLE, at)) == expected.slice(1, 33)
+        assert fe_bytes(load_fe(P256_COMB_TABLE, at + 32)) == expected.slice(33, 65)
+        assert fe_bytes(load_fe(P256_COMB_TABLE, at + 64)) == one
+    }
+    assert P256_COMB_TABLE.len() == WINDOW_ENTRIES * POINT_BYTES
+}
+
+test "p256_ecdh_scalar_in_range accepts 1 ..= n - 1 of exactly 32 bytes" {
+    let n = unhex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551", 32)
+    let n_minus_one = unhex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550", 32)
+    let n_plus_one = unhex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632552", 32)
+    let one = unhex("01", 32)
+    let two_255 = unhex("80", 1) + unhex("00", 31)
+    let mut all_ones = unhex("00", 32)
+    for i in range(0, 32) {
+        all_ones[i] = 0xff
+    }
+    assert p256_ecdh_scalar_in_range(one)
+    assert p256_ecdh_scalar_in_range(n_minus_one)
+    assert p256_ecdh_scalar_in_range(two_255)
+    assert !p256_ecdh_scalar_in_range(unhex("00", 32))
+    assert !p256_ecdh_scalar_in_range(n)
+    assert !p256_ecdh_scalar_in_range(n_plus_one)
+    assert !p256_ecdh_scalar_in_range(all_ones)
+    assert !p256_ecdh_scalar_in_range(n_minus_one.slice(1, 32))
+    assert !p256_ecdh_scalar_in_range(b"\x00" + n_minus_one)
+    let mut low_words_over = n_minus_one
+    low_words_over[16] = 0xff
+    assert !p256_ecdh_scalar_in_range(low_words_over)
+    let mut high_word_under = n
+    high_word_under[7] = 0xff
+    high_word_under[3] = 0xfe
+    assert p256_ecdh_scalar_in_range(high_word_under)
+}
+
+test "a scalar of n gives the point at infinity, refused" {
+    let g = sweep_points(P256).g
+    assert p256_ecdh_shared(order_of(P256), g) == Err(ECDH_INFINITY)
+}
+
+test "peer points: compressed, identity, short, off the curve and coordinates at p are refused" {
+    let k = left_padded(b"\x07", 32)
+    let g = sweep_points(P256).g
+    let p = prime_of(P256)
+    let mut off_curve = g
+    off_curve[64] = bxor(g[64], 1)
+    assert p256_ecdh_shared(k, b"\x02" + g.slice(1, 33)) == Err(ECDH_KEY_SHAPE)
+    assert p256_ecdh_shared(k, b"\x00") == Err(ECDH_KEY_SHAPE)
+    assert p256_ecdh_shared(k, g.slice(1, 65)) == Err(ECDH_KEY_SHAPE)
+    assert p256_ecdh_shared(k, g + b"\x00") == Err(ECDH_KEY_SHAPE)
+    assert p256_ecdh_shared(k, b"\x04" + filled(64, 0)) == Err(ECDH_KEY_OFF_CURVE)
+    assert p256_ecdh_shared(k, off_curve) == Err(ECDH_KEY_OFF_CURVE)
+    assert p256_ecdh_shared(k, b"\x04" + p + g.slice(33, 65)) == Err(ECDH_KEY_RANGE)
+    assert p256_ecdh_shared(k, g.slice(0, 33) + p) == Err(ECDH_KEY_RANGE)
+}
+
+fn wycheproof_ecdh_row_holds(row: List[Str]) -> Bool {
+    let private = left_padded(vector_bytes(row[2]), 32)
+    let scalar = private.slice(private.len() - 32, private.len())
+    let shared = p256_ecdh_shared(scalar, vector_bytes(row[1]))
+    match row[4] {
+        "valid" => shared == Ok(vector_bytes(row[3])),
+        "invalid" => shared.is_err(),
+        _ => shared.is_err() || shared == Ok(vector_bytes(row[3])),
+    }
+}
+
+test "Wycheproof ecdh_secp256r1_ecpoint_test (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, io {
+    let rows = vector_rows("wycheproof_ecdh_p256.txt")
+    let failures = rows.filter(fn(row) { !wycheproof_ecdh_row_holds(row) }).map(fn(row) { row[0] })
+    if failures.len() > 0 {
+        print("wycheproof_ecdh_p256.txt: failing rows ${failures.join(" ")}")
+    }
+    assert failures.len() == 0
+    assert rows.len() == 0 || rows.len() == 355
+}
+
+fn ecdh_sweep_case(seed: Int, c: Int) -> Bytes {
+    let salt = c * 16
+    let scalar = if c % 8 == 7 { minus_one(P256) } else { sweep_scalar(P256, seed, salt + 1) }
+    let peer_scalar = if c % 8 == 6 { minus_one(P256) } else { sweep_scalar(P256, seed, salt + 2) }
+    let peer = p256_ecdh_public(peer_scalar)
+    let shared = match p256_ecdh_shared(scalar, peer) {
+        Ok(x) => x,
+        Err(message) => fail(message),
+    }
+    scalar + p256_ecdh_public(scalar) + peer + shared
+}
+
+test "public keys and shared secrets agree with Go's crypto/ecdh (tests/tls/sweep ecdh_p256)" {
+    let mut digest = b""
+    for c in range(0, 128) {
+        digest = sha256(digest + ecdh_sweep_case(133, c))
+    }
+    assert hex(digest) == "260e3b762c4b4642662a984fa7cd6ee4fa01dfdfe5a77cd0f749ca6ac30aa966"
+}
+
+fn ecdh_micros(scalar: Bytes, peer: Bytes, calls: Int) -> Int uses time {
+    let start = monotonic_nanos()
+    for _ in range(0, calls) {
+        let public = p256_ecdh_public(scalar)
+        if public.len() != 65 || p256_ecdh_shared(scalar, peer).is_err() {
+            fail("the ecdh bench sample failed")
+        }
+    }
+    (monotonic_nanos() - start) / (1000 * calls)
+}
+
+test "bench: P-256 key generation + shared secret (ZONTAN_TLS_BENCH=1)" uses env, io, time {
+    if getenv("ZONTAN_TLS_BENCH") == None {
+        return
+    }
+    let scalar = sweep_scalar(P256, 141, 1)
+    let peer = p256_ecdh_public(sweep_scalar(P256, 141, 2))
+    let first = ecdh_micros(scalar, peer, 1)
+    print("p-256 ecdh keygen + shared: ${ecdh_micros(scalar, peer, 2_000)} us per pair, first call ${first} us")
+    print("p-256 ecdh keygen alone: ${keygen_micros(scalar, 2_000)} us")
+}
+
+fn keygen_micros(scalar: Bytes, calls: Int) -> Int uses time {
+    let start = monotonic_nanos()
+    for _ in range(0, calls) {
+        if p256_ecdh_public(scalar).len() != 65 {
+            fail("the ecdh keygen bench sample failed")
+        }
+    }
+    (monotonic_nanos() - start) / (1000 * calls)
+}

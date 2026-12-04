@@ -1,0 +1,118 @@
+module starttls
+
+import std.io (print)
+import std.fs (read_file)
+import std.env (getenv)
+import std.net (connect, start_tls, set_ca_certs, read, write, close, Conn, NetError)
+
+fn error_text(error: NetError) -> Str {
+    match error {
+        BadCertificate(message) => "BadCertificate(${message})",
+        BadResponse(message) => "BadResponse(${message})",
+        Closed(message) => "Closed(${message})",
+        Timeout(message) => "Timeout(${message})",
+        NetOther(message) => "NetOther(${message})",
+        Refused(message) => "Refused(${message})",
+        _ => "another error",
+    }
+}
+
+fn is_last_line(text: Str) -> Bool {
+    let lines = text.split("\r\n")
+    if lines.len() < 2 || lines[lines.len() - 1] != "" {
+        return false
+    }
+    let last = lines[lines.len() - 2]
+    last.len() >= 4 && last.slice(3, 4) == " "
+}
+
+fn reply(conn: Conn) -> Result[Str, NetError] uses net {
+    let mut text = ""
+    while !is_last_line(text) {
+        text += read(conn)?
+    }
+    Ok(text)
+}
+
+fn expect_reply(conn: Conn, code: Str) -> Result[Unit, NetError] uses net {
+    let text = reply(conn)?
+    if !text.starts_with(code) {
+        return Err(BadResponse("expected ${code}, got ${text.trim()}"))
+    }
+    Ok(())
+}
+
+fn answer(conn: Conn, line: Str, code: Str) -> Result[Str, NetError] uses net {
+    write(conn, line + "\r\n")?
+    let text = reply(conn)?
+    if !text.starts_with(code) {
+        return Err(BadResponse("${line}: expected ${code}, got ${text.trim()}"))
+    }
+    Ok(text.trim())
+}
+
+fn command(conn: Conn, line: Str, code: Str) -> Result[Unit, NetError] uses net {
+    let text = answer(conn, line, code)?
+    Ok(())
+}
+
+fn go_ahead(port: Int, client: Str) -> Result[Conn, NetError] uses net {
+    let conn = connect("127.0.0.1", port)?
+    expect_reply(conn, "220")?
+    command(conn, "EHLO ${client}", "250")?
+    write(conn, "STARTTLS\r\n")?
+    let text = reply(conn)?
+    if text != "220 ready to start TLS\r\n" {
+        close(conn)
+        return Err(BadResponse("STARTTLS: refused or followed by more bytes: ${text.trim()}"))
+    }
+    Ok(conn)
+}
+
+fn send_mail(port: Int) -> Result[Str, NetError] uses net {
+    let plain = go_ahead(port, "agent.client")?
+    let conn = start_tls(plain, "smtp.localhost")?
+    let hello = answer(conn, "EHLO agent.client", "250")?
+    command(conn, "MAIL FROM:<agent@client>", "250")?
+    command(conn, "RCPT TO:<team@smtp.localhost>", "250")?
+    command(conn, "DATA", "354")?
+    let queued = answer(conn, "Subject: hi\r\n\r\nhello over STARTTLS\r\n.", "250")?
+    let twice = match start_tls(conn, "smtp.localhost") {
+        Ok(_) => "a second handshake",
+        Err(error) => error_text(error),
+    }
+    command(conn, "QUIT", "221")?
+    close(conn)
+    Ok("${hello}\n${queued}\nstart_tls twice: ${twice}")
+}
+
+fn refused(port: Int, client: Str, host: Str) -> Str uses net {
+    match go_ahead(port, client) {
+        Ok(plain) => {
+            let text = match start_tls(plain, host) {
+                Ok(conn) => "a TLS connection",
+                Err(error) => error_text(error),
+            }
+            close(plain)
+            text
+        }
+        Err(error) => "before STARTTLS: ${error_text(error)}",
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io, fs, env, net {
+    let port = getenv("FIXTURE_SMTP_PORT").unwrap_or("").to_int().unwrap_or(0)
+    let ca_path = getenv("FIXTURE_CA").unwrap_or("")
+    if port == 0 || ca_path == "" {
+        return Err("set FIXTURE_SMTP_PORT and FIXTURE_CA (tests/tls/run.sh does)")
+    }
+    print("unknown CA: ${refused(port, "agent.client", "smtp.localhost")}")
+    set_ca_certs(read_file(ca_path).map_err(fn(e) { "cannot read ${ca_path}" })?).map_err(fn(e) { error_text(e) })?
+    match send_mail(port) {
+        Ok(text) => print(text),
+        Err(error) => print("mail: ${error_text(error)}"),
+    }
+    print("wrong host: ${refused(port, "agent.client", "other.localhost")}")
+    print("plaintext after 220: ${refused(port, "plaintext.client", "smtp.localhost")}")
+    Ok(())
+}

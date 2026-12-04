@@ -1,0 +1,125 @@
+module rsaprobe
+
+import std.io (print)
+import std.env (getenv)
+import std.fs (read_bytes)
+import std.time (monotonic_nanos)
+import std.crypto (from_hex, sha256, sha384, sha512)
+import std.tls_rsa (SignatureHash, rsa_verify_pkcs1v15, rsa_verify_pss)
+
+struct Sample {
+    group: Str,
+    pss: Bool,
+    hash: Int,
+    modulus: Bytes,
+    exponent: Int,
+    digest: Bytes,
+    signature: Bytes,
+}
+
+fn digest(hash: Int, data: Bytes) -> Bytes {
+    if hash == 256 { sha256(data) } else if hash == 384 { sha384(data) } else { sha512(data) }
+}
+
+fn signature_hash(hash: Int) -> SignatureHash {
+    if hash == 256 { Sha256 } else if hash == 384 { Sha384 } else { Sha512 }
+}
+
+fn hash_bits(name: Str) -> Int {
+    if name == "sha384" { 384 } else if name == "sha512" { 512 } else { 256 }
+}
+
+fn text_of(path: Str) -> Str uses fs {
+    match read_bytes(path) {
+        Ok(data) => to_text(data).unwrap_or(""),
+        Err(_) => "",
+    }
+}
+
+fn bytes_of(text: Str) -> Bytes {
+    if text == "-" {
+        return b""
+    }
+    from_hex(text).unwrap_or(b"")
+}
+
+fn first_valid_per_group(path: Str, pss: Bool, wanted_exponent: Int) -> List[Sample] uses fs {
+    let mut samples: List[Sample] = []
+    let mut seen: List[Str] = []
+    let mut hash = 256
+    let mut modulus = b""
+    let mut exponent = 0
+    for line in text_of(path).trim().split("\n") {
+        let fields = line.split(" ")
+        if fields[0] == "key" {
+            hash = hash_bits(fields[1])
+            modulus = bytes_of(fields[2])
+            exponent = fields[3].to_int().unwrap_or(0)
+        } else {
+            let group = fields[0].split(":")[0]
+            let label = if wanted_exponent == 65537 { group } else { "${group}_e${wanted_exponent}" }
+            if exponent == wanted_exponent && fields[3] == "valid" && !seen.contains(label) {
+                seen = seen.push(label)
+                samples = samples.push(Sample { group: label, pss: pss, hash: hash, modulus: modulus, exponent: exponent, digest: digest(hash, bytes_of(fields[1])), signature: bytes_of(fields[2]) })
+            }
+        }
+    }
+    samples
+}
+
+fn verifies(sample: Sample) -> Bool {
+    if sample.pss {
+        rsa_verify_pss(sample.modulus, sample.exponent, signature_hash(sample.hash), sample.digest, sample.signature).is_ok()
+    } else {
+        rsa_verify_pkcs1v15(sample.modulus, sample.exponent, signature_hash(sample.hash), sample.digest, sample.signature).is_ok()
+    }
+}
+
+fn modulus_bits(modulus: Bytes) -> Int {
+    let mut first = 0
+    while first < modulus.len() && modulus[first] == 0 {
+        first = first + 1
+    }
+    8 * (modulus.len() - first)
+}
+
+fn per_op_us(nanos: Int, n: Int) -> Str {
+    let tenths = nanos / n / 100
+    "${tenths / 10}.${tenths % 10}"
+}
+
+test "rsa bench (RSA_BENCH_DIR, RSA_BENCH_N, RSA_BENCH_ROUNDS)" uses fs, env, time, io {
+    let dir = getenv("RSA_BENCH_DIR").unwrap_or("")
+    if dir == "" {
+        return
+    }
+    let base = getenv("RSA_BENCH_N").unwrap_or("2000").to_int().unwrap_or(2000)
+    let rounds = getenv("RSA_BENCH_ROUNDS").unwrap_or("3").to_int().unwrap_or(3)
+    let mut samples = first_valid_per_group("${dir}/wycheproof_rsa_pkcs1v15.txt", false, 65537)
+    for sample in first_valid_per_group("${dir}/wycheproof_rsa_pss.txt", true, 65537) {
+        samples = samples.push(sample)
+    }
+    for sample in first_valid_per_group("${dir}/wycheproof_rsa_pkcs1v15.txt", false, 3) {
+        samples = samples.push(sample)
+    }
+    for sample in samples {
+        let bits = modulus_bits(sample.modulus)
+        let scale = bits / 1024
+        let n = base * 4 / (scale * scale) + 1
+        let mut best = 0
+        let mut ok = 0
+        for round in range(0, rounds) {
+            let started = monotonic_nanos()
+            for i in range(0, n) {
+                if verifies(sample) {
+                    ok = ok + 1
+                }
+            }
+            let took = monotonic_nanos() - started
+            if best == 0 || took < best {
+                best = took
+            }
+        }
+        print("${sample.group} bits ${bits} e ${sample.exponent} us ${per_op_us(best, n)} ok ${ok}/${n * rounds}")
+    }
+}

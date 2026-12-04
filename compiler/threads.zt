@@ -1,0 +1,1887 @@
+module threads
+
+import arm64 (Asm, ldaxr, stlxr, mul, msub, udiv, StopHandler, cmp_imm_lsl12, CONTEXT_SPAN, CONTEXT_LIMIT, SP, ZR, FP, EQ, NE, HS, LO, LE, lsl_imm, new_label, bind, here, emit, b, bl, b_cond, cbz, cbnz, tbz, tbnz, adr_code, adr_bss, adr_data, data_words, mov_imm, add_imm, sub_imm, cmp_imm, add, add_lsl, sub, subs, cmp, mov, mov_sp, and_imm, orr, orr_imm, logical_immediate, lsr_imm, ldr, str, ldar, stlr, ldr_idx, str_idx, stp, blr, ret, brk, context_base, adr_context, cmn_imm, stp_pre, ldp_post, LR)
+import rt (Rt, STATIC_BIT, SHARED_BIT, ZERO_COUNT_IGNORING_SHARED_SHIFT, RegPair, TASK_TID, TASK_STATE, TASK_RESULT, TASK_CLOSURE, TASK_SITE, TASK_STOP, TASK_CRITICAL, TASK_PENDING, TASK_ENDING, TASK_NEXT_FREE, TASK_CACHE, TASK_SNAPSHOT_COUNT, TASK_KEPT_STORE, TASK_LARGE, TASK_FD_HIGH, TASK_SPAWNS, TASK_SPAWN_INDEX, TASK_PENDING_CLOSES, TASK_NOTIFY, TASK_THREAD, SHARED_OWNER, SHARED_STACK_TOP, SHARED_WAITERS, EVERYONE_WAITS_SITE, NO_CALLER, SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, SAVED_DEPTH, THREAD_START_SYMBOL, OWNED_FD_LIMIT, SYS_CLOSE, SYS_WRITE, STATE_ABORTED, STATE_DONE, STATE_EXITED, STATE_STOPPED, DEPTH_BASE, DEPTH_CEILING, HEAP_CHUNK, REGION_LINK, LARGE_LINKED_PREFIX, LARGE_NEXT, GUARD_BYTES, SYS_MMAP, SYS_MUNMAP, SYS_MPROTECT, PROT_READ_WRITE, PROT_NONE, MAP_PRIVATE_ANONYMOUS, MAP_NORESERVE, SYS_CLONE, SYS_GETPID, SYS_RT_SIGACTION, BUFFER_SIZE, STREAM_STATE_WORDS, SYSTEM_SCRATCH_BYTES, TLS_SLOT_COUNT, YOUNG_UNSTARTED, enter, leave, syscall, darwin_call, saved_pairs, class_bytes, unmap_cached_blocks, uncharge_discarded_heap, uncharge_record_stack, set_base_depth, shift_word, record_shift_word, start_empty_span, REQUIRED_AFTER_SHIFT, rearm_depth, move_adopted_charge, unmap_large, link_large, unlink_large_for, branch_unless_own, flush_open_files, trace_capacity, branch_unless_spare, trim_if_always, save_idle_registers, restore_idle_registers, call_routine, IDLE_NANOS, IDLE_SAVED_X0, IDLE_WAIT_AGAIN)
+
+const SYS_FUTEX: Int = 98
+const WAITER_NEXT: Int = 0
+const WAITER_TRY: Int = 8
+pub const WAITER_STEP: Int = 16
+pub const WAITER_REPLY: Int = 24
+const WAITER_DONE: Int = 32
+const WAITER_COUNTED: Int = 40
+const WAITER_APPLIED: Int = 48
+const WAITER_WAKE_NEXT: Int = 56
+pub const WAITER_SP: Int = 64
+pub const WAITER_DEPTH: Int = 72
+const SHARED_TAIL: Int = 0
+const SHARED_WOKEN: Int = 8
+const DELIVER_GAP: Int = 65_536
+const DELIVER_WAITER: Int = 16
+const DELIVER_SHIFT: Int = 24
+const DELIVER_REQUIRED: Int = 32
+pub const EVERYONE_WAITS_STATUS: Int = 2
+const JOIN_FREE: Int = 0
+const JOIN_WAITED: Int = 1
+const JOIN_ENDED: Int = 2
+const ONE_ALIVE: Int = 4_294_967_296
+const ONE_BLOCKED: Int = 1
+const NANOS_PER_MILLI: Int = 1_000_000
+const NANOS_PER_SECOND: Int = 1_000_000_000
+const TIMESPEC_BYTES: Int = 16
+const SYS_TGKILL: Int = 131
+const SYS_EXIT: Int = 93
+const FUTEX_WAIT: Int = 0
+const FUTEX_WAKE: Int = 1
+const FUTEX_PRIVATE: Int = 128
+const LOCK_HELD: Int = 1
+const LOCK_CONTENDED: Int = 2
+const STOP_RESEND_NANOS: Int = 10_000_000
+pub const STOP_SIGNAL: Int = 33
+const SA_SIGINFO: Int = 4
+const SIGACTION_BYTES: Int = 32
+const SIGSET_BYTES: Int = 8
+const ARM64_UC_PC: Int = 440
+pub const DARWIN_STOP_SIGNAL: Int = 16
+const DARWIN_SA_SIGINFO: Int = 64
+const DARWIN_SIGACTION_BYTES: Int = 16
+const DARWIN_UC_MCONTEXT: Int = 48
+const DARWIN_MC_PC: Int = 272
+const CONTEXT_SHIFT: Int = 30
+const STOP_RESEND_TIMESPEC: Int = 42_949_672_960_000_000
+pub const THREAD_CLONE_FLAGS: Int = 4_001_536
+const TASK_LIMIT: Int = 4096
+const NOTIFY_RECORD_BYTES: Int = 4
+pub const TASK_LIMIT_REACHED: Int = -1_000_000
+const TABLE_COUNT: Int = 16
+const TABLE_PAIRS: Int = 32
+const TABLE_OWN_FD: Int = 24
+const PAIR_RECORD: Int = 8
+const LIST_COUNT: Int = 16
+const STREAM_START_AT: Int = 24
+const STREAM_END_AT: Int = 32
+const LIST_ITEMS: Int = 16
+const INLINE_BIT: Int = 63
+const CLOSURE_SHARE: Int = 24
+const CLOSURE_CODE: Int = 8
+const CLOSURE_DROP: Int = 16
+const EXIT_CODE_SHIFT: Int = 8
+const SMALL_OFFSET: Int = 4096
+const LOW_WORD_MASK: Int = 4_294_967_295
+const EBADF: Int = 9
+const SITE_ENTRY_TAG: Int = 0 - 9_223_372_036_854_775_807 - 1
+pub const HIDDEN_SPAWN_SITE: Int = -1
+
+pub fn emit_thread_routines(rt: Rt, asm: mut Asm, running: Option[Int]) -> Unit {
+    emit_map_task_stack(rt, mut asm)
+    emit_task_spawn(rt, mut asm, running)
+    emit_task_finish(rt, mut asm)
+    emit_task_end(rt, mut asm, running)
+    emit_task_stopped(rt, mut asm)
+    emit_stop_handler(rt, mut asm)
+    emit_join_record(rt, mut asm, running)
+    emit_idle_wait(rt, mut asm)
+    emit_task_record(rt, mut asm)
+    emit_forget_record(rt, mut asm)
+    emit_task_join(rt, mut asm)
+    emit_adopt_large(rt, mut asm)
+    emit_task_report(rt, mut asm)
+    emit_discard_record(rt, mut asm)
+    emit_release_task_refs(rt, mut asm)
+    emit_stop_record(rt, mut asm)
+    emit_task_stop(rt, mut asm)
+    emit_note_fd(rt, mut asm)
+    emit_fd_leave(rt, mut asm)
+    emit_close_owned(rt, mut asm)
+    emit_fd_borrowed(rt, mut asm)
+    emit_settle_closes(rt, mut asm)
+    emit_task_take_scalar(rt, mut asm)
+    if asm.waits {
+        emit_shared_wait_routines(rt, mut asm)
+    }
+}
+
+fn branch_unless_owned_range(asm: mut Asm, fd: Int, outside: Int) -> Unit {
+    tbnz(mut asm, fd, 63, outside)
+    emit(mut asm, cmp_imm_lsl12(fd, OWNED_FD_LIMIT / 4096))
+    b_cond(mut asm, HS, outside)
+}
+
+fn emit_note_fd(rt: Rt, asm: mut Asm) -> Unit {
+    let done = new_label(mut asm)
+    bind(mut asm, rt.note_fd)
+    branch_unless_owned_range(mut asm, 0, done)
+    adr_context(mut asm, 10, rt.task)
+    emit(mut asm, ldr(9, 10, TASK_SPAWNS))
+    emit(mut asm, add_imm(9, 9, 1))
+    adr_context(mut asm, 11, rt.owned_fds)
+    emit(mut asm, str_idx(9, 11, 0))
+    raise_fd_high(mut asm, 10, 0)
+    bind(mut asm, done)
+    emit(mut asm, ret())
+}
+
+fn raise_fd_high(asm: mut Asm, task: Int, fd: Int) -> Unit {
+    let done = new_label(mut asm)
+    emit(mut asm, ldr(9, task, TASK_FD_HIGH))
+    emit(mut asm, cmp(fd, 9))
+    b_cond(mut asm, LO, done)
+    emit(mut asm, add_imm(9, fd, 1))
+    emit(mut asm, str(9, task, TASK_FD_HIGH))
+    bind(mut asm, done)
+}
+
+fn emit_fd_leave(rt: Rt, asm: mut Asm) -> Unit {
+    bind(mut asm, rt.fd_leave)
+    adr_context(mut asm, 10, rt.task)
+    critical_leave(rt, mut asm, 10)
+    emit(mut asm, ret())
+}
+
+fn emit_fd_borrowed(rt: Rt, asm: mut Asm) -> Unit {
+    let none = new_label(mut asm)
+    bind(mut asm, rt.fd_borrowed)
+    adr_context(mut asm, 9, rt.tasks)
+    emit(mut asm, ldr(10, 9, TABLE_COUNT))
+    emit(mut asm, add_imm(11, 9, TABLE_PAIRS))
+    let next = here(mut asm)
+    cbz(mut asm, 10, none)
+    emit(mut asm, sub_imm(10, 10, 1))
+    emit(mut asm, add_lsl(12, 11, 10, 4))
+    emit(mut asm, ldr(13, 12, PAIR_RECORD))
+    emit(mut asm, add_imm(14, 13, rt.task + TASK_TID))
+    emit(mut asm, ldar(15, 14))
+    cbz(mut asm, 15, next)
+    emit(mut asm, ldr(15, 14, TASK_SPAWN_INDEX - TASK_TID))
+    emit(mut asm, cmp(15, 0))
+    b_cond(mut asm, LO, next)
+    emit(mut asm, cmp(15, 1))
+    b_cond(mut asm, HS, next)
+    mov_imm(mut asm, 0, 1)
+    emit(mut asm, ret())
+    bind(mut asm, none)
+    mov_imm(mut asm, 0, 0)
+    emit(mut asm, ret())
+}
+
+fn low_word(asm: mut Asm, rd: Int, rn: Int) -> Unit {
+    emit(mut asm, and_imm(rd, rn, logical_immediate(LOW_WORD_MASK).unwrap_or(0)))
+}
+
+fn emit_close_owned(rt: Rt, asm: mut Asm) -> Unit {
+    let pairs = saved_pairs(2)
+    let fd = 19
+    let task = 20
+    let map = 21
+    let word = 22
+    let plain = new_label(mut asm)
+    let owned = new_label(mut asm)
+    let inherited = new_label(mut asm)
+    let already = new_label(mut asm)
+    let really = new_label(mut asm)
+    let done = new_label(mut asm)
+    bind(mut asm, rt.close_owned)
+    enter(mut asm, pairs)
+    emit(mut asm, mov(fd, 0))
+    adr_context(mut asm, task, rt.task)
+    critical_enter(mut asm, task)
+    branch_unless_owned_range(mut asm, fd, plain)
+    adr_context(mut asm, map, rt.owned_fds)
+    emit(mut asm, ldr_idx(word, map, fd))
+    cbnz(mut asm, word, owned)
+    emit(mut asm, ldr(9, task, TASK_CLOSURE))
+    cbz(mut asm, 9, inherited)
+    mov_imm(mut asm, 0, 0)
+    b(mut asm, done)
+    bind(mut asm, inherited)
+    mov_imm(mut asm, word, 1)
+    bind(mut asm, owned)
+    emit(mut asm, lsr_imm(9, word, 32))
+    cbnz(mut asm, 9, already)
+    low_word(mut asm, 0, word)
+    emit(mut asm, sub_imm(0, 0, 1))
+    emit(mut asm, ldr(1, task, TASK_SPAWNS))
+    bl(mut asm, rt.fd_borrowed)
+    cbz(mut asm, 0, really)
+    emit(mut asm, ldr(9, task, TASK_SPAWNS))
+    emit(mut asm, add_imm(9, 9, 1))
+    emit(mut asm, lsl_imm(9, 9, 32))
+    emit(mut asm, orr(word, word, 9))
+    emit(mut asm, str_idx(word, map, fd))
+    raise_fd_high(mut asm, task, fd)
+    emit(mut asm, ldr(9, task, TASK_PENDING_CLOSES))
+    emit(mut asm, add_imm(9, 9, 1))
+    emit(mut asm, str(9, task, TASK_PENDING_CLOSES))
+    mov_imm(mut asm, 0, 0)
+    b(mut asm, done)
+    bind(mut asm, already)
+    mov_imm(mut asm, 0, 0 - EBADF)
+    b(mut asm, done)
+    bind(mut asm, really)
+    emit(mut asm, str_idx(ZR, map, fd))
+    bind(mut asm, plain)
+    emit(mut asm, mov(0, fd))
+    syscall(mut asm, SYS_CLOSE)
+    bind(mut asm, done)
+    emit(mut asm, mov(fd, 0))
+    critical_leave(rt, mut asm, task)
+    emit(mut asm, mov(0, fd))
+    leave(mut asm, pairs)
+}
+
+fn emit_settle_closes(rt: Rt, asm: mut Asm) -> Unit {
+    let pairs = saved_pairs(3)
+    let task = 19
+    let map = 20
+    let high = 21
+    let fd = 22
+    let word = 23
+    let closed = 24
+    let done = new_label(mut asm)
+    let quiet = new_label(mut asm)
+    bind(mut asm, rt.settle_closes)
+    enter(mut asm, pairs)
+    adr_context(mut asm, task, rt.task)
+    emit(mut asm, ldr(9, task, TASK_PENDING_CLOSES))
+    cbz(mut asm, 9, quiet)
+    critical_enter(mut asm, task)
+    adr_context(mut asm, map, rt.owned_fds)
+    emit(mut asm, ldr(high, task, TASK_FD_HIGH))
+    mov_imm(mut asm, fd, 0)
+    let top = here(mut asm)
+    let next = new_label(mut asm)
+    emit(mut asm, cmp(fd, high))
+    b_cond(mut asm, HS, done)
+    emit(mut asm, ldr_idx(word, map, fd))
+    emit(mut asm, lsr_imm(closed, word, 32))
+    cbz(mut asm, closed, next)
+    low_word(mut asm, 0, word)
+    emit(mut asm, sub_imm(0, 0, 1))
+    emit(mut asm, sub_imm(1, closed, 1))
+    bl(mut asm, rt.fd_borrowed)
+    cbnz(mut asm, 0, next)
+    emit(mut asm, str_idx(ZR, map, fd))
+    emit(mut asm, mov(0, fd))
+    syscall(mut asm, SYS_CLOSE)
+    emit(mut asm, ldr(9, task, TASK_PENDING_CLOSES))
+    emit(mut asm, sub_imm(9, 9, 1))
+    emit(mut asm, str(9, task, TASK_PENDING_CLOSES))
+    bind(mut asm, next)
+    emit(mut asm, add_imm(fd, fd, 1))
+    b(mut asm, top)
+    bind(mut asm, done)
+    critical_leave(rt, mut asm, task)
+    bind(mut asm, quiet)
+    leave(mut asm, pairs)
+}
+
+fn close_owned_fds(rt: Rt, asm: mut Asm, task: Int) -> Unit {
+    let map = 21
+    let high = 22
+    let fd = 23
+    let done = new_label(mut asm)
+    adr_context(mut asm, map, rt.owned_fds)
+    emit(mut asm, ldr(high, task, TASK_FD_HIGH))
+    mov_imm(mut asm, fd, 0)
+    let next = here(mut asm)
+    let open = new_label(mut asm)
+    emit(mut asm, cmp(fd, high))
+    b_cond(mut asm, HS, done)
+    emit(mut asm, ldr_idx(9, map, fd))
+    cbnz(mut asm, 9, open)
+    emit(mut asm, add_imm(fd, fd, 1))
+    b(mut asm, next)
+    bind(mut asm, open)
+    emit(mut asm, str_idx(ZR, map, fd))
+    emit(mut asm, mov(0, fd))
+    syscall(mut asm, SYS_CLOSE)
+    emit(mut asm, add_imm(fd, fd, 1))
+    b(mut asm, next)
+    bind(mut asm, done)
+    emit(mut asm, str(ZR, task, TASK_FD_HIGH))
+}
+
+fn notify_end(asm: mut Asm, task: Int) -> Unit {
+    let quiet = new_label(mut asm)
+    emit(mut asm, ldr(0, task, TASK_NOTIFY))
+    cbz(mut asm, 0, quiet)
+    emit(mut asm, sub_imm(0, 0, 1))
+    emit(mut asm, add_imm(1, task, TASK_TID))
+    mov_imm(mut asm, 2, NOTIFY_RECORD_BYTES)
+    syscall(mut asm, SYS_WRITE)
+    bind(mut asm, quiet)
+}
+
+pub fn offset_from(asm: mut Asm, rd: Int, base: Int, offset: Int) -> Unit {
+    if offset < SMALL_OFFSET {
+        emit(mut asm, add_imm(rd, base, offset))
+        return
+    }
+    mov_imm(mut asm, rd, offset)
+    emit(mut asm, add(rd, base, rd))
+}
+
+pub fn critical_enter(asm: mut Asm, task: Int) -> Unit {
+    emit(mut asm, ldr(9, task, TASK_CRITICAL))
+    emit(mut asm, add_imm(9, 9, 1))
+    emit(mut asm, str(9, task, TASK_CRITICAL))
+}
+
+pub fn critical_leave(rt: Rt, asm: mut Asm, task: Int) -> Unit {
+    let done = new_label(mut asm)
+    emit(mut asm, ldr(9, task, TASK_CRITICAL))
+    emit(mut asm, sub_imm(9, 9, 1))
+    emit(mut asm, str(9, task, TASK_CRITICAL))
+    cbnz(mut asm, 9, done)
+    emit(mut asm, ldr(9, task, TASK_PENDING))
+    cbz(mut asm, 9, done)
+    b(mut asm, rt.task_stopped)
+    bind(mut asm, done)
+}
+
+fn copy_context_words(asm: mut Asm, to: Int, from: Int, offset: Int, words: Int) -> Unit {
+    for index in range(0, words) {
+        emit(mut asm, ldr(9, from, offset + 8 * index))
+        emit(mut asm, str(9, to, offset + 8 * index))
+    }
+}
+
+pub fn emit_map_task_stack(rt: Rt, asm: mut Asm) -> Unit {
+    let done = new_label(mut asm)
+    let aligned = new_label(mut asm)
+    bind(mut asm, rt.map_task_stack)
+    mov_imm(mut asm, 0, 0)
+    mov_imm(mut asm, 1, 2 * CONTEXT_SPAN)
+    mov_imm(mut asm, 2, PROT_READ_WRITE)
+    mov_imm(mut asm, 3, bor(MAP_PRIVATE_ANONYMOUS, MAP_NORESERVE))
+    mov_imm(mut asm, 4, -1)
+    mov_imm(mut asm, 5, 0)
+    syscall(mut asm, SYS_MMAP)
+    tbnz(mut asm, 0, 63, done)
+    emit(mut asm, mov(9, 0))
+    mov_imm(mut asm, 11, CONTEXT_SPAN)
+    emit(mut asm, add(10, 9, 11))
+    emit(mut asm, sub_imm(10, 10, 1))
+    emit(mut asm, and_imm(10, 10, logical_immediate(0 - CONTEXT_SPAN).unwrap_or(0)))
+    emit(mut asm, subs(1, 10, 9))
+    b_cond(mut asm, EQ, aligned)
+    emit(mut asm, mov(0, 9))
+    syscall(mut asm, SYS_MUNMAP)
+    bind(mut asm, aligned)
+    emit(mut asm, add(0, 10, 11))
+    emit(mut asm, add(1, 9, 11))
+    emit(mut asm, sub(1, 1, 10))
+    syscall(mut asm, SYS_MUNMAP)
+    mov_imm(mut asm, 0, CONTEXT_LIMIT)
+    emit(mut asm, add(0, 10, 0))
+    mov_imm(mut asm, 1, GUARD_BYTES)
+    mov_imm(mut asm, 2, PROT_NONE)
+    syscall(mut asm, SYS_MPROTECT)
+    if asm.darwin {
+        create_join_semaphore(rt, mut asm, 10)
+    }
+    emit(mut asm, mov(0, 10))
+    bind(mut asm, done)
+    emit(mut asm, ret())
+}
+
+fn create_join_semaphore(rt: Rt, asm: mut Asm, base: Int) -> Unit {
+    adr_bss(mut asm, 9, rt.mach_task)
+    emit(mut asm, ldr(0, 9, 0))
+    offset_from(mut asm, 1, base, rt.join_semaphore)
+    mov_imm(mut asm, 2, 0)
+    mov_imm(mut asm, 3, 0)
+    darwin_call(mut asm, "_semaphore_create")
+}
+
+pub fn install_stop_handler(rt: Rt, asm: mut Asm) -> Unit {
+    let installed = new_label(mut asm)
+    adr_bss(mut asm, 9, rt.handler_installed)
+    emit(mut asm, ldr(10, 9, 0))
+    cbnz(mut asm, 10, installed)
+    if asm.darwin {
+        install_darwin_stop_handler(rt, mut asm)
+    } else {
+        install_linux_stop_handler(rt, mut asm)
+    }
+    adr_bss(mut asm, 9, rt.handler_installed)
+    mov_imm(mut asm, 10, 1)
+    emit(mut asm, str(10, 9, 0))
+    bind(mut asm, installed)
+}
+
+fn install_darwin_stop_handler(rt: Rt, asm: mut Asm) -> Unit {
+    emit(mut asm, sub_imm(SP, SP, DARWIN_SIGACTION_BYTES))
+    adr_code(mut asm, 10, rt.stop_handler)
+    emit(mut asm, str(10, SP, 0))
+    mov_imm(mut asm, 10, shl(DARWIN_SA_SIGINFO, 32))
+    emit(mut asm, str(10, SP, 8))
+    mov_imm(mut asm, 0, DARWIN_STOP_SIGNAL)
+    emit(mut asm, mov_sp(1, SP))
+    mov_imm(mut asm, 2, 0)
+    darwin_call(mut asm, "_sigaction")
+    emit(mut asm, add_imm(SP, SP, DARWIN_SIGACTION_BYTES))
+    darwin_call(mut asm, "_task_self_trap")
+    adr_bss(mut asm, 9, rt.mach_task)
+    emit(mut asm, str(0, 9, 0))
+}
+
+fn install_linux_stop_handler(rt: Rt, asm: mut Asm) -> Unit {
+    emit(mut asm, sub_imm(SP, SP, SIGACTION_BYTES))
+    adr_code(mut asm, 10, rt.stop_handler)
+    emit(mut asm, str(10, SP, 0))
+    mov_imm(mut asm, 10, SA_SIGINFO)
+    emit(mut asm, str(10, SP, 8))
+    emit(mut asm, stp(ZR, ZR, SP, 16))
+    mov_imm(mut asm, 0, STOP_SIGNAL)
+    emit(mut asm, mov_sp(1, SP))
+    mov_imm(mut asm, 2, 0)
+    mov_imm(mut asm, 3, SIGSET_BYTES)
+    syscall(mut asm, SYS_RT_SIGACTION)
+    emit(mut asm, add_imm(SP, SP, SIGACTION_BYTES))
+}
+
+pub fn reset_child_context(rt: Rt, asm: mut Asm, child: Int) -> Unit {
+    emit(mut asm, mov(0, child))
+    offset_from(mut asm, 1, child, rt.hot_end)
+    let zero = here(mut asm)
+    emit(mut asm, stp(ZR, ZR, 0, 0))
+    emit(mut asm, add_imm(0, 0, 16))
+    emit(mut asm, cmp(0, 1))
+    b_cond(mut asm, LO, zero)
+    let tasks_clear = new_label(mut asm)
+    let files_clear = new_label(mut asm)
+    offset_from(mut asm, 0, child, rt.tasks)
+    emit(mut asm, ldr(9, 0, TABLE_COUNT))
+    emit(mut asm, ldr(10, 0, TABLE_COUNT + 8))
+    emit(mut asm, orr(9, 9, 10))
+    cbz(mut asm, 9, tasks_clear)
+    emit(mut asm, stp(ZR, ZR, 0, TABLE_COUNT))
+    bind(mut asm, tasks_clear)
+    offset_from(mut asm, 0, child, rt.open_files)
+    emit(mut asm, ldr(9, 0, LIST_COUNT))
+    cbz(mut asm, 9, files_clear)
+    emit(mut asm, str(ZR, 0, LIST_COUNT))
+    bind(mut asm, files_clear)
+    mov_imm(mut asm, 9, YOUNG_UNSTARTED)
+    emit(mut asm, str(9, child, rt.young))
+    if asm.shares {
+        offset_from(mut asm, 9, child, rt.owned_states)
+        emit(mut asm, str(ZR, 9, 0))
+    }
+}
+
+fn copy_inherited_state(rt: Rt, asm: mut Asm, child: Int, parent: Int) -> Unit {
+    copy_context_words(mut asm, child, parent, rt.system_scratch, SYSTEM_SCRATCH_BYTES / 8)
+    copy_context_words(mut asm, child, parent, rt.tls_slots, 2 + TLS_SLOT_COUNT)
+    copy_context_words(mut asm, child, parent, rt.stdin_state, 2 + STREAM_STATE_WORDS)
+    let copied = new_label(mut asm)
+    emit(mut asm, ldr(10, parent, rt.stdin_state + STREAM_START_AT))
+    emit(mut asm, ldr(11, parent, rt.stdin_state + STREAM_END_AT))
+    emit(mut asm, subs(2, 11, 10))
+    b_cond(mut asm, LE, copied)
+    offset_from(mut asm, 0, child, rt.stdin_buffer + LIST_ITEMS)
+    emit(mut asm, add(0, 0, 10))
+    offset_from(mut asm, 1, parent, rt.stdin_buffer + LIST_ITEMS)
+    emit(mut asm, add(1, 1, 10))
+    bl(mut asm, rt.copy_bytes)
+    bind(mut asm, copied)
+}
+
+
+fn share_kept_store(rt: Rt, asm: mut Asm, child: Int) -> Unit {
+    let done = new_label(mut asm)
+    let marked = new_label(mut asm)
+    emit(mut asm, ldr(0, child, rt.tls_slots + LIST_ITEMS + 8))
+    cbz(mut asm, 0, done)
+    tbnz(mut asm, 0, INLINE_BIT, done)
+    emit(mut asm, ldr(9, 0, 0))
+    tbnz(mut asm, 9, SHARED_BIT, marked)
+    emit(mut asm, orr_imm(9, 9, logical_immediate(shl(1, SHARED_BIT)).unwrap_or(0)))
+    emit(mut asm, str(9, 0, 0))
+    bind(mut asm, marked)
+    bind(mut asm, done)
+}
+
+fn keep_store_for_child(rt: Rt, asm: mut Asm, child: Int) -> Unit {
+    let done = new_label(mut asm)
+    emit(mut asm, ldr(0, child, rt.tls_slots + LIST_ITEMS + 8))
+    cbz(mut asm, 0, done)
+    tbnz(mut asm, 0, INLINE_BIT, done)
+    bl(mut asm, rt.shared_inc)
+    emit(mut asm, add_imm(9, child, rt.task))
+    emit(mut asm, str(0, 9, TASK_KEPT_STORE))
+    bind(mut asm, done)
+}
+
+fn snapshot_parent_frames(rt: Rt, asm: mut Asm, child: Int) -> Unit {
+    let done = new_label(mut asm)
+    emit(mut asm, mov(9, FP))
+    mov_imm(mut asm, 10, 0)
+    offset_from(mut asm, 11, child, rt.snapshot)
+    mov_imm(mut asm, 13, trace_capacity())
+    let frame = here(mut asm)
+    cbz(mut asm, 9, done)
+    emit(mut asm, cmp(10, 13))
+    b_cond(mut asm, HS, done)
+    emit(mut asm, ldr(12, 9, 8))
+    emit(mut asm, str_idx(12, 11, 10))
+    emit(mut asm, add_imm(10, 10, 1))
+    emit(mut asm, ldr(9, 9, 0))
+    b(mut asm, frame)
+    bind(mut asm, done)
+    append_parent_chain(rt, mut asm, 11)
+    emit(mut asm, add_imm(9, child, rt.task))
+    emit(mut asm, str(10, 9, TASK_SNAPSHOT_COUNT))
+}
+
+fn append_parent_chain(rt: Rt, asm: mut Asm, snapshot: Int) -> Unit {
+    let parent_task = 14
+    let entry = 15
+    let total = 16
+    let from = 17
+    let done = new_label(mut asm)
+    let inherited = new_label(mut asm)
+    adr_context(mut asm, parent_task, rt.task)
+    emit(mut asm, ldr(entry, parent_task, TASK_CLOSURE))
+    cbz(mut asm, entry, done)
+    emit(mut asm, ldr(entry, parent_task, TASK_SITE))
+    tbnz(mut asm, entry, 63, inherited)
+    emit(mut asm, cmp(10, 13))
+    b_cond(mut asm, HS, done)
+    emit(mut asm, orr_imm(entry, entry, logical_immediate(SITE_ENTRY_TAG).unwrap_or(0)))
+    emit(mut asm, str_idx(entry, snapshot, 10))
+    emit(mut asm, add_imm(10, 10, 1))
+    bind(mut asm, inherited)
+    emit(mut asm, ldr(total, parent_task, TASK_SNAPSHOT_COUNT))
+    adr_context(mut asm, from, rt.snapshot)
+    mov_imm(mut asm, 12, 0)
+    let next = here(mut asm)
+    emit(mut asm, cmp(12, total))
+    b_cond(mut asm, HS, done)
+    emit(mut asm, cmp(10, 13))
+    b_cond(mut asm, HS, done)
+    emit(mut asm, ldr_idx(entry, from, 12))
+    emit(mut asm, str_idx(entry, snapshot, 10))
+    emit(mut asm, add_imm(10, 10, 1))
+    emit(mut asm, add_imm(12, 12, 1))
+    b(mut asm, next)
+    bind(mut asm, done)
+}
+
+fn emit_task_spawn(rt: Rt, asm: mut Asm, running: Option[Int]) -> Unit {
+    let pairs = saved_pairs(4)
+    let closure = 19
+    let site = 20
+    let task = 21
+    let table = 22
+    let child = 23
+    let parent = 24
+    let notify = 25
+    let full = new_label(mut asm)
+    let fresh = new_label(mut asm)
+    let have = new_label(mut asm)
+    let started = new_label(mut asm)
+    let failed_clone = new_label(mut asm)
+    let finished = new_label(mut asm)
+    let in_child = new_label(mut asm)
+    bind(mut asm, rt.task_spawn)
+    enter(mut asm, pairs)
+    emit(mut asm, mov(closure, 0))
+    emit(mut asm, mov(site, 1))
+    emit(mut asm, mov(notify, 2))
+    adr_context(mut asm, task, rt.task)
+    critical_enter(mut asm, task)
+    adr_context(mut asm, table, rt.tasks)
+    emit(mut asm, ldr(9, table, TABLE_COUNT))
+    emit(mut asm, cmp_imm_lsl12(9, TASK_LIMIT / 4096))
+    b_cond(mut asm, HS, full)
+    flush_open_files(rt, mut asm, false)
+    bl(mut asm, rt.flush_quietly)
+    install_stop_handler(rt, mut asm)
+    emit(mut asm, mov(0, closure))
+    emit(mut asm, ldr(9, 0, CLOSURE_SHARE))
+    emit(mut asm, blr(9))
+    emit(mut asm, ldr(child, task, TASK_CACHE))
+    cbz(mut asm, child, fresh)
+    emit(mut asm, add_imm(9, child, rt.task))
+    emit(mut asm, ldr(10, 9, TASK_NEXT_FREE))
+    emit(mut asm, str(10, task, TASK_CACHE))
+    b(mut asm, have)
+    bind(mut asm, fresh)
+    bl(mut asm, rt.map_task_stack)
+    tbnz(mut asm, 0, 63, finished)
+    emit(mut asm, mov(child, 0))
+    bind(mut asm, have)
+    reset_child_context(rt, mut asm, child)
+    context_base(mut asm, parent)
+    copy_inherited_state(rt, mut asm, child, parent)
+    share_kept_store(rt, mut asm, child)
+    snapshot_parent_frames(rt, mut asm, child)
+    emit(mut asm, add_imm(9, child, rt.task))
+    emit(mut asm, str(closure, 9, TASK_CLOSURE))
+    emit(mut asm, str(site, 9, TASK_SITE))
+    emit(mut asm, str(notify, 9, TASK_NOTIFY))
+    emit(mut asm, ldr(10, task, TASK_SPAWNS))
+    emit(mut asm, str(10, 9, TASK_SPAWN_INDEX))
+    emit(mut asm, add_imm(10, 10, 1))
+    emit(mut asm, str(10, task, TASK_SPAWNS))
+    if asm.shares {
+        offset_from(mut asm, 9, child, rt.joined)
+        emit(mut asm, str(ZR, 9, 0))
+        change_census(rt, mut asm, ONE_ALIVE, None)
+    }
+    if asm.darwin {
+        start_darwin_thread(rt, mut asm, child, in_child, failed_clone)
+    } else {
+        mov_imm(mut asm, 0, THREAD_CLONE_FLAGS)
+        mov_imm(mut asm, 1, CONTEXT_SPAN - 16)
+        emit(mut asm, add(1, child, 1))
+        emit(mut asm, add_imm(2, child, rt.task + TASK_TID))
+        offset_from(mut asm, 3, child, rt.translator_area)
+        emit(mut asm, mov(4, 2))
+        syscall(mut asm, SYS_CLONE)
+        cbz(mut asm, 0, in_child)
+        tbnz(mut asm, 0, 63, failed_clone)
+    }
+    emit(mut asm, mov(parent, 0))
+    add_running(mut asm, running, 1, 9, 10, 11)
+    emit(mut asm, mov(0, closure))
+    bl(mut asm, rt.shared_inc)
+    keep_store_for_child(rt, mut asm, child)
+    emit(mut asm, ldr(9, table, TABLE_COUNT))
+    emit(mut asm, add_lsl(10, table, 9, 4))
+    emit(mut asm, str(parent, 10, TABLE_PAIRS))
+    emit(mut asm, str(child, 10, TABLE_PAIRS + PAIR_RECORD))
+    emit(mut asm, add_imm(9, 9, 1))
+    emit(mut asm, str(9, table, TABLE_COUNT))
+    emit(mut asm, mov(0, parent))
+    b(mut asm, finished)
+    bind(mut asm, full)
+    mov_imm(mut asm, 0, TASK_LIMIT_REACHED)
+    b(mut asm, finished)
+    bind(mut asm, failed_clone)
+    if asm.shares {
+        change_census(rt, mut asm, 0 - ONE_ALIVE, None)
+    }
+    emit(mut asm, add_imm(9, child, rt.task))
+    emit(mut asm, ldr(10, task, TASK_CACHE))
+    emit(mut asm, str(10, 9, TASK_NEXT_FREE))
+    emit(mut asm, str(child, task, TASK_CACHE))
+    bind(mut asm, finished)
+    emit(mut asm, mov(closure, 0))
+    critical_leave(rt, mut asm, task)
+    emit(mut asm, mov(0, closure))
+    leave(mut asm, pairs)
+    bind(mut asm, in_child)
+    emit(mut asm, mov(FP, ZR))
+    set_base_depth(rt, mut asm, 9, 10)
+    if asm.darwin {
+        adr_context(mut asm, 12, rt.task)
+        critical_leave(rt, mut asm, 12)
+    }
+    adr_context(mut asm, 9, rt.task)
+    emit(mut asm, ldr(10, 9, TASK_CLOSURE))
+    emit(mut asm, ldr(8, 9, TASK_SITE))
+    emit(mut asm, sub_imm(SP, SP, 16))
+    emit(mut asm, str(10, SP, 0))
+    emit(mut asm, ldr(11, 10, CLOSURE_CODE))
+    emit(mut asm, blr(11))
+    emit(mut asm, ldr(0, SP, 0))
+    b(mut asm, rt.task_finish)
+}
+
+pub fn start_darwin_thread(rt: Rt, asm: mut Asm, child: Int, entry: Int, failed: Int) -> Unit {
+    let started = new_label(mut asm)
+    emit(mut asm, add_imm(10, child, rt.task))
+    emit(mut asm, lsr_imm(9, child, CONTEXT_SHIFT))
+    emit(mut asm, str(9, 10, TASK_TID))
+    mov_imm(mut asm, 9, 1)
+    emit(mut asm, str(9, 10, TASK_CRITICAL))
+    emit(mut asm, mov(0, child))
+    adr_code(mut asm, 1, entry)
+    emit(mut asm, add_imm(2, 10, TASK_THREAD))
+    darwin_call(mut asm, THREAD_START_SYMBOL)
+    cbz(mut asm, 0, started)
+    emit(mut asm, add_imm(10, child, rt.task))
+    emit(mut asm, str(ZR, 10, TASK_TID))
+    b(mut asm, failed)
+    bind(mut asm, started)
+    emit(mut asm, lsr_imm(0, child, CONTEXT_SHIFT))
+}
+
+fn emit_task_finish(rt: Rt, asm: mut Asm) -> Unit {
+    bind(mut asm, rt.task_finish)
+    adr_context(mut asm, 9, rt.task)
+    emit(mut asm, str(0, 9, TASK_RESULT))
+    flush_open_files(rt, mut asm, true)
+    bl(mut asm, rt.flush)
+    mov_imm(mut asm, 0, STATE_DONE)
+    b(mut asm, rt.task_end)
+}
+
+fn emit_task_end(rt: Rt, asm: mut Asm, running: Option[Int]) -> Unit {
+    bind(mut asm, rt.task_end)
+    emit(mut asm, mov(19, 0))
+    add_running(mut asm, running, -1, 9, 10, 11)
+    adr_context(mut asm, 20, rt.task)
+    mov_imm(mut asm, 9, 1)
+    emit(mut asm, str(9, 20, TASK_ENDING))
+    emit(mut asm, str(9, 20, TASK_CRITICAL))
+    bl(mut asm, rt.stop_tasks)
+    let everyone_waits = new_label(mut asm)
+    if asm.shares {
+        discard_owned_states(rt, mut asm)
+        count_own_end(rt, mut asm, everyone_waits)
+    }
+    notify_end(mut asm, 20)
+    close_owned_fds(rt, mut asm, 20)
+    emit(mut asm, add_imm(9, 20, TASK_STATE))
+    emit(mut asm, stlr(19, 9))
+    if asm.darwin {
+        end_darwin_thread(rt, mut asm, 20)
+    } else {
+        mov_imm(mut asm, 0, 0)
+        syscall(mut asm, SYS_EXIT)
+    }
+    emit(mut asm, brk())
+    if asm.shares {
+        report_everyone_waits(rt, mut asm, everyone_waits, rt.waits_after_end)
+    }
+}
+
+fn change_census(rt: Rt, asm: mut Asm, delta: Int, everyone_waits: Option[Int]) -> Unit {
+    mov_imm(mut asm, 17, delta)
+    change_census_by(rt, mut asm, 17, everyone_waits)
+}
+
+fn change_census_by(rt: Rt, asm: mut Asm, delta: Int, everyone_waits: Option[Int]) -> Unit {
+    let address = 14
+    let census = 15
+    let status = 16
+    adr_bss(mut asm, address, rt.census)
+    let again = here(mut asm)
+    emit(mut asm, ldaxr(census, address))
+    emit(mut asm, add(census, census, delta))
+    emit(mut asm, stlxr(status, census, address))
+    cbnz(mut asm, status, again)
+    match everyone_waits {
+        Some(label) => {
+            low_word(mut asm, 16, census)
+            emit(mut asm, lsr_imm(17, census, 32))
+            emit(mut asm, add_imm(17, 17, 1))
+            emit(mut asm, cmp(16, 17))
+            b_cond(mut asm, EQ, label)
+        }
+        None => {}
+    }
+}
+
+fn swap_word(asm: mut Asm, old: Int, address: Int, value: Int) -> Unit {
+    let status = 16
+    let new = 17
+    mov_imm(mut asm, new, value)
+    let again = here(mut asm)
+    emit(mut asm, ldaxr(old, address))
+    emit(mut asm, stlxr(status, new, address))
+    cbnz(mut asm, status, again)
+}
+
+fn count_own_end(rt: Rt, asm: mut Asm, everyone_waits: Int) -> Unit {
+    let not_waited = new_label(mut asm)
+    adr_context(mut asm, 9, rt.joined)
+    swap_word(mut asm, 10, 9, JOIN_ENDED)
+    mov_imm(mut asm, 17, 0 - ONE_ALIVE)
+    emit(mut asm, cmp_imm(10, JOIN_WAITED))
+    b_cond(mut asm, NE, not_waited)
+    emit(mut asm, sub_imm(17, 17, ONE_BLOCKED))
+    bind(mut asm, not_waited)
+    change_census_by(rt, mut asm, 17, Some(everyone_waits))
+}
+
+fn report_everyone_waits(rt: Rt, asm: mut Asm, label: Int, text: Int) -> Unit {
+    bind(mut asm, label)
+    adr_bss(mut asm, 9, rt.everyone_waits)
+    mov_imm(mut asm, 10, 1)
+    emit(mut asm, str(10, 9, 0))
+    mov_imm(mut asm, 0, EVERYONE_WAITS_SITE)
+    adr_data(mut asm, 1, text)
+    mov_imm(mut asm, 2, NO_CALLER)
+    bl(mut asm, rt.abort)
+}
+
+fn count_join(rt: Rt, asm: mut Asm, tid: Int, done: Int, everyone_waits: Int) -> Unit {
+    let mark = 13
+    let uncounted = new_label(mut asm)
+    emit(mut asm, ldar(2, tid))
+    cbz(mut asm, 2, done)
+    offset_from(mut asm, mark, tid, rt.joined - rt.task - TASK_TID)
+    mov_imm(mut asm, 17, JOIN_WAITED)
+    let again = here(mut asm)
+    emit(mut asm, ldaxr(10, mark))
+    cbnz(mut asm, 10, uncounted)
+    emit(mut asm, stlxr(16, 17, mark))
+    cbnz(mut asm, 16, again)
+    change_census(rt, mut asm, ONE_BLOCKED, Some(everyone_waits))
+    bind(mut asm, uncounted)
+}
+
+fn uncount_join(rt: Rt, asm: mut Asm, tid: Int) -> Unit {
+    let uncounted = new_label(mut asm)
+    offset_from(mut asm, 13, tid, rt.joined - rt.task - TASK_TID)
+    swap_word(mut asm, 10, 13, JOIN_FREE)
+    emit(mut asm, cmp_imm(10, JOIN_WAITED))
+    b_cond(mut asm, NE, uncounted)
+    change_census(rt, mut asm, 0 - ONE_BLOCKED, None)
+    bind(mut asm, uncounted)
+}
+
+fn discard_owned_states(rt: Rt, asm: mut Asm) -> Unit {
+    let list = 21
+    let done = new_label(mut asm)
+    let next = here(mut asm)
+    context_base(mut asm, 22)
+    offset_from(mut asm, list, 22, rt.owned_states)
+    emit(mut asm, ldr(0, list, 0))
+    cbz(mut asm, 0, done)
+    emit(mut asm, add_imm(9, 0, rt.task))
+    emit(mut asm, ldr(10, 9, TASK_NEXT_FREE))
+    emit(mut asm, str(10, list, 0))
+    bl(mut asm, rt.discard_record)
+    b(mut asm, next)
+    bind(mut asm, done)
+}
+
+fn end_darwin_thread(rt: Rt, asm: mut Asm, task: Int) -> Unit {
+    emit(mut asm, add_imm(9, task, TASK_TID))
+    emit(mut asm, stlr(ZR, 9))
+    adr_context(mut asm, 9, rt.join_semaphore)
+    emit(mut asm, ldr(0, 9, 0))
+    darwin_call(mut asm, "_semaphore_signal")
+    mov_imm(mut asm, 0, 0)
+    darwin_call(mut asm, "_pthread_exit")
+}
+
+pub const UNIT_STOPPED: Int = 2
+pub const UNIT_CANCELLED: Int = 3
+pub const CANCEL_REQUEST: Int = 2
+
+pub fn abandon_stopped_unit(rt: Rt, asm: mut Asm) -> Unit {
+    let outside = new_label(mut asm)
+    let cancelled = new_label(mut asm)
+    adr_context(mut asm, 9, rt.unit_stack)
+    emit(mut asm, ldr(9, 9, 0))
+    cbz(mut asm, 9, outside)
+    adr_context(mut asm, 10, rt.task)
+    emit(mut asm, ldr(11, 10, TASK_STOP))
+    emit(mut asm, cmp_imm(11, 1))
+    b_cond(mut asm, NE, cancelled)
+    emit(mut asm, str(11, 10, TASK_PENDING))
+    mov_imm(mut asm, 0, UNIT_STOPPED)
+    b(mut asm, rt.abandon_unit)
+    bind(mut asm, cancelled)
+    mov_imm(mut asm, 0, UNIT_CANCELLED)
+    b(mut asm, rt.abandon_unit)
+    bind(mut asm, outside)
+}
+
+fn emit_task_stopped(rt: Rt, asm: mut Asm) -> Unit {
+    bind(mut asm, rt.task_stopped)
+    if asm.parallel {
+        abandon_stopped_unit(rt, mut asm)
+    }
+    context_base(mut asm, 9)
+    mov_imm(mut asm, 10, CONTEXT_SPAN - 16)
+    emit(mut asm, add(10, 9, 10))
+    emit(mut asm, mov_sp(SP, 10))
+    emit(mut asm, mov(FP, ZR))
+    set_base_depth(rt, mut asm, 9, 10)
+    mov_imm(mut asm, 0, STATE_STOPPED)
+    b(mut asm, rt.task_end)
+}
+
+pub fn emit_stop_handler(rt: Rt, asm: mut Asm) -> Unit {
+    let ignore = new_label(mut asm)
+    let redirect = new_label(mut asm)
+    bind(mut asm, rt.stop_handler)
+    asm.stop_handler = Some(StopHandler { label: rt.stop_handler, resume: rt.task_stopped, stop: rt.task + TASK_STOP, critical: rt.task + TASK_CRITICAL, pending: rt.task + TASK_PENDING })
+    adr_context(mut asm, 9, rt.task)
+    emit(mut asm, ldr(10, 9, TASK_STOP))
+    cbz(mut asm, 10, ignore)
+    emit(mut asm, ldr(10, 9, TASK_CRITICAL))
+    cbz(mut asm, 10, redirect)
+    mov_imm(mut asm, 10, 1)
+    emit(mut asm, str(10, 9, TASK_PENDING))
+    bind(mut asm, ignore)
+    emit(mut asm, ret())
+    bind(mut asm, redirect)
+    adr_code(mut asm, 10, rt.task_stopped)
+    if asm.darwin {
+        emit(mut asm, ldr(11, 2, DARWIN_UC_MCONTEXT))
+        emit(mut asm, str(10, 11, DARWIN_MC_PC))
+    } else {
+        emit(mut asm, str(10, 2, ARM64_UC_PC))
+    }
+    emit(mut asm, ret())
+}
+
+fn emit_join_record(rt: Rt, asm: mut Asm, running: Option[Int]) -> Unit {
+    if asm.darwin {
+        emit_darwin_join_record(rt, mut asm, running)
+        return
+    }
+    let done = new_label(mut asm)
+    let everyone_waits = new_label(mut asm)
+    bind(mut asm, rt.join_record)
+    emit(mut asm, add_imm(9, 0, rt.task + TASK_TID))
+    if asm.shares {
+        count_join(rt, mut asm, 9, done, everyone_waits)
+    }
+    let poll = here(mut asm)
+    emit(mut asm, ldar(2, 9))
+    cbz(mut asm, 2, done)
+    add_running(mut asm, running, -1, 10, 11, 12)
+    emit(mut asm, mov(0, 9))
+    mov_imm(mut asm, 1, FUTEX_WAIT)
+    let woken = new_label(mut asm)
+    skip_wait_if_idle_woke(rt, mut asm, woken)
+    emit(mut asm, mov(0, 9))
+    mov_imm(mut asm, 3, 0)
+    syscall(mut asm, SYS_FUTEX)
+    bind(mut asm, woken)
+    add_running(mut asm, running, 1, 10, 11, 12)
+    branch_if_pending(rt, mut asm, poll)
+    b(mut asm, poll)
+    bind(mut asm, done)
+    if asm.shares {
+        uncount_join(rt, mut asm, 9)
+    }
+    emit(mut asm, ret())
+    if asm.shares {
+        report_everyone_waits(rt, mut asm, everyone_waits, rt.waits_after_join)
+    }
+}
+
+fn emit_darwin_join_record(rt: Rt, asm: mut Asm, running: Option[Int]) -> Unit {
+    let tid = 12
+    let task = 13
+    let done = new_label(mut asm)
+    let joined = new_label(mut asm)
+    let everyone_waits = new_label(mut asm)
+    bind(mut asm, rt.join_record)
+    emit(mut asm, add_imm(tid, 0, rt.task + TASK_TID))
+    if asm.shares {
+        count_join(rt, mut asm, tid, done, everyone_waits)
+    }
+    let poll = here(mut asm)
+    emit(mut asm, ldar(2, tid))
+    cbz(mut asm, 2, done)
+    add_running(mut asm, running, -1, 9, 10, 11)
+    join_semaphore_of(rt, mut asm, 0, tid)
+    let woken = new_label(mut asm)
+    skip_wait_if_idle_woke(rt, mut asm, woken)
+    join_semaphore_of(rt, mut asm, 0, tid)
+    darwin_call(mut asm, "_semaphore_wait")
+    bind(mut asm, woken)
+    add_running(mut asm, running, 1, 9, 10, 11)
+    branch_if_pending(rt, mut asm, poll)
+    b(mut asm, poll)
+    bind(mut asm, done)
+    if asm.shares {
+        uncount_join(rt, mut asm, tid)
+    }
+    emit(mut asm, ldr(0, tid, TASK_THREAD - TASK_TID))
+    cbz(mut asm, 0, joined)
+    emit(mut asm, str(ZR, tid, TASK_THREAD - TASK_TID))
+    adr_context(mut asm, task, rt.task)
+    critical_enter(mut asm, task)
+    mov_imm(mut asm, 1, 0)
+    darwin_call(mut asm, "_pthread_join")
+    critical_leave(rt, mut asm, task)
+    bind(mut asm, joined)
+    emit(mut asm, ret())
+    if asm.shares {
+        report_everyone_waits(rt, mut asm, everyone_waits, rt.waits_after_join)
+    }
+}
+
+fn add_running(asm: mut Asm, running: Option[Int], delta: Int, address: Int, count: Int, status: Int) -> Unit {
+    match running {
+        Some(word) => {
+            adr_bss(mut asm, address, word)
+            let again = here(mut asm)
+            emit(mut asm, ldaxr(count, address))
+            if delta >= 0 {
+                emit(mut asm, add_imm(count, count, delta))
+            } else {
+                emit(mut asm, sub_imm(count, count, 0 - delta))
+            }
+            emit(mut asm, stlxr(status, count, address))
+            cbnz(mut asm, status, again)
+        }
+        None => {}
+    }
+}
+
+fn join_semaphore_of(rt: Rt, asm: mut Asm, rd: Int, tid: Int) -> Unit {
+    offset_from(mut asm, rd, tid, rt.join_semaphore - rt.task - TASK_TID)
+    emit(mut asm, ldr(rd, rd, 0))
+}
+
+fn branch_if_pending(rt: Rt, asm: mut Asm, resume: Int) -> Unit {
+    adr_context(mut asm, 10, rt.task)
+    emit(mut asm, ldr(11, 10, TASK_PENDING))
+    cbz(mut asm, 11, resume)
+    emit(mut asm, ldr(11, 10, TASK_ENDING))
+    cbnz(mut asm, 11, resume)
+    b(mut asm, rt.task_stopped)
+}
+
+fn emit_task_record(rt: Rt, asm: mut Asm) -> Unit {
+    let missing = new_label(mut asm)
+    bind(mut asm, rt.task_record)
+    adr_context(mut asm, 9, rt.tasks)
+    emit(mut asm, ldr(10, 9, TABLE_COUNT))
+    let search = here(mut asm)
+    cbz(mut asm, 10, missing)
+    emit(mut asm, sub_imm(10, 10, 1))
+    emit(mut asm, add_lsl(12, 9, 10, 4))
+    emit(mut asm, ldr(13, 12, TABLE_PAIRS))
+    emit(mut asm, cmp(13, 0))
+    b_cond(mut asm, NE, search)
+    emit(mut asm, ldr(0, 12, TABLE_PAIRS + PAIR_RECORD))
+    emit(mut asm, mov(1, 10))
+    emit(mut asm, ret())
+    bind(mut asm, missing)
+    emit(mut asm, brk())
+}
+
+fn emit_forget_record(rt: Rt, asm: mut Asm) -> Unit {
+    bind(mut asm, rt.forget_record)
+    adr_context(mut asm, 9, rt.tasks)
+    emit(mut asm, ldr(10, 9, TABLE_COUNT))
+    emit(mut asm, sub_imm(10, 10, 1))
+    emit(mut asm, str(10, 9, TABLE_COUNT))
+    emit(mut asm, add_lsl(11, 9, 0, 4))
+    emit(mut asm, add_lsl(12, 9, 10, 4))
+    emit(mut asm, ldr(13, 12, TABLE_PAIRS))
+    emit(mut asm, str(13, 11, TABLE_PAIRS))
+    emit(mut asm, ldr(13, 12, TABLE_PAIRS + PAIR_RECORD))
+    emit(mut asm, str(13, 11, TABLE_PAIRS + PAIR_RECORD))
+    emit(mut asm, ret())
+}
+
+fn emit_task_join(rt: Rt, asm: mut Asm) -> Unit {
+    let pairs = saved_pairs(1)
+    let done = new_label(mut asm)
+    bind(mut asm, rt.task_join)
+    enter(mut asm, pairs)
+    bl(mut asm, rt.task_record)
+    emit(mut asm, mov(19, 0))
+    bl(mut asm, rt.join_record)
+    bl(mut asm, rt.settle_closes)
+    emit(mut asm, add_imm(9, 19, rt.task))
+    emit(mut asm, ldr(0, 9, TASK_STATE))
+    emit(mut asm, cmp_imm(0, STATE_EXITED))
+    b_cond(mut asm, NE, done)
+    emit(mut asm, ldr(10, 9, TASK_RESULT))
+    emit(mut asm, add_lsl(0, 0, 10, EXIT_CODE_SHIFT))
+    bind(mut asm, done)
+    emit(mut asm, cmp_imm(0, STATE_DONE))
+    let failed = new_label(mut asm)
+    b_cond(mut asm, NE, failed)
+    mov_imm(mut asm, 0, 0)
+    bind(mut asm, failed)
+    leave(mut asm, pairs)
+}
+
+fn give_stacks_back(rt: Rt, asm: mut Asm, record: Int, task: Int) -> Unit {
+    let done = new_label(mut asm)
+    let tail = new_label(mut asm)
+    emit(mut asm, add_imm(9, record, rt.task))
+    emit(mut asm, ldr(10, 9, TASK_CACHE))
+    emit(mut asm, ldr(11, task, TASK_CACHE))
+    emit(mut asm, str(11, 9, TASK_NEXT_FREE))
+    emit(mut asm, str(record, task, TASK_CACHE))
+    cbz(mut asm, 10, done)
+    emit(mut asm, mov(13, 10))
+    let walk = here(mut asm)
+    emit(mut asm, add_imm(12, 13, rt.task))
+    emit(mut asm, ldr(14, 12, TASK_NEXT_FREE))
+    cbz(mut asm, 14, tail)
+    emit(mut asm, mov(13, 14))
+    b(mut asm, walk)
+    bind(mut asm, tail)
+    emit(mut asm, ldr(14, task, TASK_CACHE))
+    emit(mut asm, str(14, 12, TASK_NEXT_FREE))
+    emit(mut asm, str(10, task, TASK_CACHE))
+    bind(mut asm, done)
+}
+
+fn unmap_cached_large(rt: Rt, asm: mut Asm, record: Int) -> Unit {
+    offset_from(mut asm, 10, record, rt.large_cache)
+    unmap_cached_blocks(rt, mut asm, false)
+}
+
+fn emit_adopt_large(rt: Rt, asm: mut Asm) -> Unit {
+    let pairs = saved_pairs(1)
+    let task = 19
+    let block = 0
+    let record = 1
+    bind(mut asm, rt.adopt_large)
+    enter(mut asm, pairs)
+    adr_context(mut asm, task, rt.task)
+    critical_enter(mut asm, task)
+    move_adopted_charge(rt, mut asm, block, record)
+    unlink_large_for(rt, mut asm, record)
+    link_large(rt, mut asm)
+    context_base(mut asm, 10)
+    emit(mut asm, sub_imm(11, block, LARGE_LINKED_PREFIX))
+    emit(mut asm, str(10, 11, LARGE_LINKED_PREFIX - 16))
+    emit(mut asm, ldr(9, block, 0))
+    emit(mut asm, lsr_imm(9, 9, 56))
+    emit(mut asm, lsl_imm(9, 9, 56))
+    emit(mut asm, add_imm(9, 9, 1))
+    emit(mut asm, str(9, block, 0))
+    critical_leave(rt, mut asm, task)
+    leave(mut asm, pairs)
+}
+
+fn emit_task_report(rt: Rt, asm: mut Asm) -> Unit {
+    let pairs = saved_pairs(2)
+    let record = 19
+    let task = 20
+    let report = 21
+    let empty = new_label(mut asm)
+    let have = new_label(mut asm)
+    bind(mut asm, rt.task_report)
+    enter(mut asm, pairs)
+    adr_context(mut asm, task, rt.task)
+    critical_enter(mut asm, task)
+    bl(mut asm, rt.task_record)
+    emit(mut asm, mov(record, 0))
+    emit(mut asm, mov(0, 1))
+    bl(mut asm, rt.forget_record)
+    uncharge_record_stack(rt, mut asm, record)
+    emit(mut asm, add_imm(9, record, rt.task))
+    emit(mut asm, ldr(10, 9, TASK_STATE))
+    emit(mut asm, cmp_imm(10, STATE_ABORTED))
+    b_cond(mut asm, NE, empty)
+    emit(mut asm, ldr(0, 9, TASK_RESULT))
+    tbnz(mut asm, 0, INLINE_BIT, have)
+    emit(mut asm, ldr(1, 0, 8))
+    emit(mut asm, add_imm(0, 0, LIST_ITEMS))
+    bl(mut asm, rt.str_from)
+    b(mut asm, have)
+    bind(mut asm, empty)
+    mov_imm(mut asm, 0, 0)
+    mov_imm(mut asm, 1, 0)
+    bl(mut asm, rt.str_from)
+    bind(mut asm, have)
+    emit(mut asm, mov(report, 0))
+    emit(mut asm, mov(0, record))
+    bl(mut asm, rt.discard_record)
+    critical_leave(rt, mut asm, task)
+    emit(mut asm, mov(0, report))
+    leave(mut asm, pairs)
+}
+
+fn emit_discard_record(rt: Rt, asm: mut Asm) -> Unit {
+    let pairs = saved_pairs(1)
+    let record = 19
+    let cursor = 20
+    let regions_done = new_label(mut asm)
+    let large_done = new_label(mut asm)
+    bind(mut asm, rt.discard_record)
+    enter(mut asm, pairs)
+    emit(mut asm, mov(record, 0))
+    emit(mut asm, ldr(cursor, record, rt.regions))
+    let region = here(mut asm)
+    cbz(mut asm, cursor, regions_done)
+    emit(mut asm, mov(0, cursor))
+    emit(mut asm, ldr(cursor, cursor, REGION_LINK))
+    mov_imm(mut asm, 1, HEAP_CHUNK)
+    syscall(mut asm, SYS_MUNMAP)
+    b(mut asm, region)
+    bind(mut asm, regions_done)
+    emit(mut asm, add_imm(9, record, rt.task))
+    emit(mut asm, ldr(cursor, 9, TASK_LARGE))
+    let block = here(mut asm)
+    cbz(mut asm, cursor, large_done)
+    emit(mut asm, mov(0, cursor))
+    emit(mut asm, sub_imm(9, cursor, LARGE_LINKED_PREFIX))
+    emit(mut asm, ldr(cursor, 9, LARGE_NEXT))
+    emit(mut asm, ldr(9, 0, 0))
+    emit(mut asm, lsr_imm(9, 9, 56))
+    class_bytes(rt, mut asm, 1, 9)
+    unmap_large(mut asm)
+    b(mut asm, block)
+    bind(mut asm, large_done)
+    unmap_cached_large(rt, mut asm, record)
+    uncharge_record_stack(rt, mut asm, record)
+    adr_context(mut asm, 20, rt.task)
+    give_stacks_back(rt, mut asm, record, 20)
+    emit(mut asm, mov(0, record))
+    bl(mut asm, rt.release_task_refs)
+    uncharge_discarded_heap(rt, mut asm, record)
+    leave(mut asm, pairs)
+}
+
+fn release_owned(asm: mut Asm, drop_via_closure: Bool, free: Int) -> Unit {
+    let skip = new_label(mut asm)
+    let dropped = new_label(mut asm)
+    cbz(mut asm, 0, skip)
+    tbnz(mut asm, 0, INLINE_BIT, skip)
+    emit(mut asm, ldr(9, 0, 0))
+    tbnz(mut asm, 9, STATIC_BIT, skip)
+    branch_unless_own(mut asm, 0, 9, 10, 11, skip)
+    emit(mut asm, sub_imm(9, 9, 1))
+    emit(mut asm, lsl_count(10, 9))
+    cbz(mut asm, 10, dropped)
+    emit(mut asm, str(9, 0, 0))
+    b(mut asm, skip)
+    bind(mut asm, dropped)
+    if drop_via_closure {
+        emit(mut asm, ldr(9, 0, CLOSURE_DROP))
+        emit(mut asm, blr(9))
+    } else {
+        bl(mut asm, free)
+    }
+    bind(mut asm, skip)
+}
+
+fn lsl_count(rd: Int, rn: Int) -> Int {
+    lsl_imm(rd, rn, ZERO_COUNT_IGNORING_SHARED_SHIFT)
+}
+
+fn emit_release_task_refs(rt: Rt, asm: mut Asm) -> Unit {
+    let pairs = saved_pairs(1)
+    bind(mut asm, rt.release_task_refs)
+    enter(mut asm, pairs)
+    emit(mut asm, add_imm(19, 0, rt.task))
+    emit(mut asm, ldr(0, 19, TASK_CLOSURE))
+    release_owned(mut asm, true, rt.free)
+    emit(mut asm, ldr(0, 19, TASK_KEPT_STORE))
+    release_owned(mut asm, false, rt.free)
+    leave(mut asm, pairs)
+}
+
+fn emit_stop_record(rt: Rt, asm: mut Asm) -> Unit {
+    let pairs = saved_pairs(1)
+    let record = 19
+    let ended = new_label(mut asm)
+    bind(mut asm, rt.stop_record)
+    enter(mut asm, pairs)
+    emit(mut asm, mov(record, 0))
+    emit(mut asm, add_imm(9, record, rt.task + TASK_STOP))
+    mov_imm(mut asm, 10, 1)
+    emit(mut asm, stlr(10, 9))
+    if asm.darwin {
+        stop_darwin_thread(rt, mut asm, record, ended)
+    } else {
+        signal_until_ended(rt, mut asm, record, ended)
+    }
+    bind(mut asm, ended)
+    if asm.darwin {
+        emit(mut asm, mov(0, record))
+        bl(mut asm, rt.join_record)
+    }
+    emit(mut asm, mov(0, record))
+    bl(mut asm, rt.discard_record)
+    leave(mut asm, pairs)
+}
+
+fn stop_darwin_thread(rt: Rt, asm: mut Asm, record: Int, ended: Int) -> Unit {
+    let tid = 12
+    emit(mut asm, add_imm(tid, record, rt.task + TASK_TID))
+    let signal = here(mut asm)
+    emit(mut asm, ldar(1, tid))
+    cbz(mut asm, 1, ended)
+    emit(mut asm, ldr(0, tid, TASK_THREAD - TASK_TID))
+    mov_imm(mut asm, 1, DARWIN_STOP_SIGNAL)
+    darwin_call(mut asm, "_pthread_kill")
+    emit(mut asm, ldar(1, tid))
+    cbz(mut asm, 1, ended)
+    join_semaphore_of(rt, mut asm, 0, tid)
+    mov_imm(mut asm, 1, STOP_RESEND_TIMESPEC)
+    darwin_call(mut asm, "_semaphore_timedwait")
+    branch_if_pending(rt, mut asm, signal)
+    b(mut asm, signal)
+}
+
+fn signal_until_ended(rt: Rt, asm: mut Asm, record: Int, ended: Int) -> Unit {
+    let resend_after = data_words(mut asm, [0, STOP_RESEND_NANOS])
+    let signal = here(mut asm)
+    syscall(mut asm, SYS_GETPID)
+    emit(mut asm, add_imm(9, record, rt.task + TASK_TID))
+    emit(mut asm, ldar(1, 9))
+    cbz(mut asm, 1, ended)
+    mov_imm(mut asm, 2, STOP_SIGNAL)
+    syscall(mut asm, SYS_TGKILL)
+    emit(mut asm, add_imm(0, record, rt.task + TASK_TID))
+    emit(mut asm, ldar(2, 0))
+    cbz(mut asm, 2, ended)
+    mov_imm(mut asm, 1, FUTEX_WAIT)
+    adr_data(mut asm, 3, resend_after)
+    syscall(mut asm, SYS_FUTEX)
+    branch_if_pending(rt, mut asm, signal)
+    b(mut asm, signal)
+}
+
+fn emit_task_stop(rt: Rt, asm: mut Asm) -> Unit {
+    let pairs = saved_pairs(1)
+    let index = 19
+    let task = 20
+    bind(mut asm, rt.task_stop)
+    enter(mut asm, pairs)
+    adr_context(mut asm, task, rt.task)
+    critical_enter(mut asm, task)
+    bl(mut asm, rt.task_record)
+    emit(mut asm, mov(index, 1))
+    bl(mut asm, rt.stop_record)
+    emit(mut asm, mov(0, index))
+    bl(mut asm, rt.forget_record)
+    bl(mut asm, rt.settle_closes)
+    critical_leave(rt, mut asm, task)
+    leave(mut asm, pairs)
+}
+
+fn emit_task_take_scalar(rt: Rt, asm: mut Asm) -> Unit {
+    let pairs = saved_pairs(2)
+    let record = 19
+    let task = 20
+    let result = 21
+    bind(mut asm, rt.task_take_scalar)
+    enter(mut asm, pairs)
+    adr_context(mut asm, task, rt.task)
+    critical_enter(mut asm, task)
+    bl(mut asm, rt.task_record)
+    emit(mut asm, mov(record, 0))
+    emit(mut asm, mov(0, 1))
+    bl(mut asm, rt.forget_record)
+    emit(mut asm, add_imm(9, record, rt.task))
+    emit(mut asm, ldr(result, 9, TASK_RESULT))
+    emit(mut asm, mov(0, record))
+    bl(mut asm, rt.discard_record)
+    critical_leave(rt, mut asm, task)
+    emit(mut asm, mov(0, result))
+    leave(mut asm, pairs)
+}
+
+pub fn emit_shared_make(rt: Rt, asm: mut Asm) -> Unit {
+    let task = 13
+    let state = 14
+    let fresh = new_label(mut asm)
+    let have = new_label(mut asm)
+    let done = new_label(mut asm)
+    adr_context(mut asm, task, rt.task)
+    critical_enter(mut asm, task)
+    emit(mut asm, ldr(state, task, TASK_CACHE))
+    cbz(mut asm, state, fresh)
+    emit(mut asm, add_imm(9, state, rt.task))
+    emit(mut asm, ldr(10, 9, TASK_NEXT_FREE))
+    emit(mut asm, str(10, task, TASK_CACHE))
+    b(mut asm, have)
+    bind(mut asm, fresh)
+    bl(mut asm, rt.map_task_stack)
+    emit(mut asm, mov(state, 0))
+    tbnz(mut asm, state, 63, done)
+    bind(mut asm, have)
+    reset_child_context(rt, mut asm, state)
+    context_base(mut asm, 12)
+    offset_from(mut asm, 11, 12, rt.owned_states)
+    emit(mut asm, ldr(10, 11, 0))
+    emit(mut asm, add_imm(9, state, rt.task))
+    emit(mut asm, str(10, 9, TASK_NEXT_FREE))
+    emit(mut asm, str(12, 9, SHARED_OWNER))
+    emit(mut asm, str(state, 11, 0))
+    bind(mut asm, done)
+    adr_context(mut asm, task, rt.task)
+    critical_leave(rt, mut asm, task)
+    emit(mut asm, mov(0, state))
+}
+
+fn futex_call(asm: mut Asm, word: Int, op: Int, value: Int) -> Unit {
+    emit(mut asm, mov(0, word))
+    mov_imm(mut asm, 1, bor(op, FUTEX_PRIVATE))
+    mov_imm(mut asm, 2, value)
+    mov_imm(mut asm, 3, 0)
+    syscall(mut asm, SYS_FUTEX)
+}
+
+fn wait_for_unlock(rt: Rt, asm: mut Asm, record: Int, word: Int) -> Unit {
+    if asm.darwin {
+        call_state_semaphore(rt, mut asm, record, "_semaphore_wait")
+    } else {
+        futex_call(mut asm, word, FUTEX_WAIT, LOCK_CONTENDED)
+    }
+}
+
+fn wake_one_waiter(rt: Rt, asm: mut Asm, record: Int, word: Int) -> Unit {
+    if asm.darwin {
+        call_state_semaphore(rt, mut asm, record, "_semaphore_signal")
+    } else {
+        futex_call(mut asm, word, FUTEX_WAKE, 1)
+    }
+}
+
+fn call_state_semaphore(rt: Rt, asm: mut Asm, record: Int, symbol: Str) -> Unit {
+    offset_from(mut asm, 0, record, rt.join_semaphore)
+    emit(mut asm, ldr(0, 0, 0))
+    darwin_call(mut asm, symbol)
+}
+
+pub fn emit_shared_lock(rt: Rt, asm: mut Asm, record: Int) -> Unit {
+    adr_context(mut asm, 13, rt.task)
+    critical_enter(mut asm, 13)
+    take_lock(rt, mut asm, record)
+}
+
+fn take_lock(rt: Rt, asm: mut Asm, record: Int) -> Unit {
+    let word = 14
+    let old = 10
+    let status = 11
+    let wanted = 12
+    let fast = new_label(mut asm)
+    let slow = new_label(mut asm)
+    let done = new_label(mut asm)
+    emit(mut asm, add_imm(word, record, rt.task + TASK_STATE))
+    mov_imm(mut asm, wanted, LOCK_HELD)
+    bind(mut asm, fast)
+    emit(mut asm, ldaxr(old, word))
+    cbnz(mut asm, old, slow)
+    emit(mut asm, stlxr(status, wanted, word))
+    cbnz(mut asm, status, fast)
+    b(mut asm, done)
+    bind(mut asm, slow)
+    mov_imm(mut asm, wanted, LOCK_CONTENDED)
+    let swap = here(mut asm)
+    emit(mut asm, ldaxr(old, word))
+    emit(mut asm, stlxr(status, wanted, word))
+    cbnz(mut asm, status, swap)
+    cbz(mut asm, old, done)
+    wait_for_unlock(rt, mut asm, record, word)
+    b(mut asm, slow)
+    bind(mut asm, done)
+}
+
+pub fn emit_shared_unlock(rt: Rt, asm: mut Asm, record: Int) -> Unit {
+    if asm.waits {
+        emit(mut asm, mov(0, record))
+        bl(mut asm, rt.shared_unlock)
+    } else {
+        release_lock(rt, mut asm, record)
+    }
+    adr_context(mut asm, 13, rt.task)
+    critical_leave(rt, mut asm, 13)
+}
+
+fn release_lock(rt: Rt, asm: mut Asm, record: Int) -> Unit {
+    let word = 14
+    let old = 10
+    let status = 11
+    let unlocked = 12
+    let woken = new_label(mut asm)
+    emit(mut asm, add_imm(word, record, rt.task + TASK_STATE))
+    mov_imm(mut asm, unlocked, 0)
+    let swap = here(mut asm)
+    emit(mut asm, ldaxr(old, word))
+    emit(mut asm, stlxr(status, unlocked, word))
+    cbnz(mut asm, status, swap)
+    emit(mut asm, cmp_imm(old, LOCK_CONTENDED))
+    b_cond(mut asm, NE, woken)
+    wake_one_waiter(rt, mut asm, record, word)
+    bind(mut asm, woken)
+}
+
+pub fn emit_shared_enter(rt: Rt, asm: mut Asm, record: Int, label: Int) -> Unit {
+    let top = 10
+    mov_imm(mut asm, top, CONTEXT_SPAN - SHARED_STACK_TOP)
+    emit(mut asm, add(top, record, top))
+    emit(mut asm, mov_sp(11, SP))
+    emit(mut asm, str(11, top, 0))
+    emit(mut asm, str(28, top, SAVED_DEPTH))
+    emit(mut asm, mov_sp(SP, top))
+    if asm.max_memory == 0 {
+        mov_imm(mut asm, 28, DEPTH_BASE)
+    } else {
+        record_shift_word(rt, mut asm, 11, record)
+        start_empty_span(mut asm, 11)
+        mov_imm(mut asm, 28, DEPTH_CEILING)
+    }
+    bl(mut asm, label)
+    emit(mut asm, ldr(28, SP, SAVED_DEPTH))
+    emit(mut asm, ldr(11, SP, 0))
+    emit(mut asm, mov_sp(SP, 11))
+}
+
+pub fn emit_shared_deliver(rt: Rt, asm: mut Asm, waiter: Int, copy: Int) -> Unit {
+    let below = 11
+    emit(mut asm, ldr(below, waiter, WAITER_SP))
+    mov_imm(mut asm, 10, DELIVER_GAP)
+    emit(mut asm, sub(below, below, 10))
+    emit(mut asm, mov_sp(10, SP))
+    emit(mut asm, str(10, below, 0))
+    emit(mut asm, str(28, below, SAVED_DEPTH))
+    emit(mut asm, str(waiter, below, DELIVER_WAITER))
+    emit(mut asm, ldr(28, waiter, WAITER_DEPTH))
+    emit(mut asm, mov_sp(SP, below))
+    let limited = asm.max_memory > 0
+    if limited {
+        shift_word(rt, mut asm, 10, 11)
+        emit(mut asm, ldr(12, 10, REQUIRED_AFTER_SHIFT))
+        emit(mut asm, str(12, SP, DELIVER_REQUIRED))
+        rearm_depth(mut asm, 10, 12, 11)
+        emit(mut asm, str(11, SP, DELIVER_SHIFT))
+    }
+    bl(mut asm, copy)
+    if limited {
+        shift_word(rt, mut asm, 10, 11)
+        emit(mut asm, ldr(11, SP, DELIVER_SHIFT))
+        emit(mut asm, str(11, 10, 0))
+        emit(mut asm, ldr(11, SP, DELIVER_REQUIRED))
+        emit(mut asm, str(11, 10, REQUIRED_AFTER_SHIFT))
+    }
+    emit(mut asm, ldr(9, SP, DELIVER_WAITER))
+    emit(mut asm, str(0, 9, WAITER_REPLY))
+    emit(mut asm, ldr(28, SP, SAVED_DEPTH))
+    emit(mut asm, ldr(10, SP, 0))
+    emit(mut asm, mov_sp(SP, 10))
+}
+
+pub fn emit_shared_wait_routines(rt: Rt, asm: mut Asm) -> Unit {
+    emit_shared_pass(rt, mut asm)
+    emit_shared_sleep(rt, mut asm)
+    emit_shared_unlock_routine(rt, mut asm)
+}
+
+fn emit_shared_unlock_routine(rt: Rt, asm: mut Asm) -> Unit {
+    let pairs = saved_pairs(2)
+    let record = 19
+    let woken = 20
+    let semaphore = 21
+    let none_woken = new_label(mut asm)
+    let out = new_label(mut asm)
+    bind(mut asm, rt.shared_unlock)
+    enter(mut asm, pairs)
+    emit(mut asm, mov(record, 0))
+    offset_from(mut asm, 9, record, rt.shared_links)
+    emit(mut asm, ldr(woken, 9, SHARED_WOKEN))
+    cbz(mut asm, woken, none_woken)
+    emit(mut asm, str(ZR, 9, SHARED_WOKEN))
+    bind(mut asm, none_woken)
+    release_lock(rt, mut asm, record)
+    let next = here(mut asm)
+    cbz(mut asm, woken, out)
+    if asm.darwin {
+        wait_semaphore_of(rt, mut asm, 9, woken)
+        emit(mut asm, ldr(semaphore, 9, 0))
+    }
+    emit(mut asm, mov(9, woken))
+    emit(mut asm, ldr(woken, 9, WAITER_WAKE_NEXT))
+    mov_imm(mut asm, 10, 1)
+    emit(mut asm, add_imm(11, 9, WAITER_DONE))
+    emit(mut asm, stlr(10, 11))
+    if asm.darwin {
+        emit(mut asm, mov(0, semaphore))
+        darwin_call(mut asm, "_semaphore_signal")
+    } else {
+        futex_call(mut asm, 11, FUTEX_WAKE, 1)
+    }
+    b(mut asm, next)
+    bind(mut asm, out)
+    leave(mut asm, pairs)
+}
+
+fn unlink_waiter(asm: mut Asm, waiter: Int, link: Int, links: Int) -> Unit {
+    let kept_tail = new_label(mut asm)
+    emit(mut asm, ldr(9, waiter, WAITER_NEXT))
+    emit(mut asm, str(9, link, 0))
+    cbnz(mut asm, 9, kept_tail)
+    emit(mut asm, str(link, links, SHARED_TAIL))
+    bind(mut asm, kept_tail)
+}
+
+fn wait_semaphore_of(rt: Rt, asm: mut Asm, rd: Int, waiter: Int) -> Unit {
+    offset_from(mut asm, rd, waiter, rt.wait_semaphore - rt.waiter)
+}
+
+fn emit_shared_pass(rt: Rt, asm: mut Asm) -> Unit {
+    let pairs = saved_pairs(3)
+    let record = 19
+    let waiter = 20
+    let applied = 21
+    let link = 22
+    let links = 23
+    let round_end = new_label(mut asm)
+    let skip = new_label(mut asm)
+    bind(mut asm, rt.shared_pass)
+    enter(mut asm, pairs)
+    emit(mut asm, mov(record, 0))
+    offset_from(mut asm, links, record, rt.shared_links)
+    let round = here(mut asm)
+    mov_imm(mut asm, applied, 0)
+    emit(mut asm, add_imm(link, record, rt.task + SHARED_WAITERS))
+    let next = here(mut asm)
+    emit(mut asm, ldr(waiter, link, 0))
+    cbz(mut asm, waiter, round_end)
+    emit(mut asm, mov(0, record))
+    emit(mut asm, mov(1, waiter))
+    emit(mut asm, ldr(9, waiter, WAITER_TRY))
+    emit(mut asm, blr(9))
+    cbz(mut asm, 0, skip)
+    unlink_waiter(mut asm, waiter, link, links)
+    uncount_waiter(rt, mut asm, waiter)
+    mov_imm(mut asm, 9, 1)
+    emit(mut asm, str(9, waiter, WAITER_APPLIED))
+    emit(mut asm, ldr(9, links, SHARED_WOKEN))
+    emit(mut asm, str(9, waiter, WAITER_WAKE_NEXT))
+    emit(mut asm, str(waiter, links, SHARED_WOKEN))
+    mov_imm(mut asm, applied, 1)
+    b(mut asm, next)
+    bind(mut asm, skip)
+    emit(mut asm, add_imm(link, waiter, WAITER_NEXT))
+    b(mut asm, next)
+    bind(mut asm, round_end)
+    cbnz(mut asm, applied, round)
+    leave(mut asm, pairs)
+}
+
+fn uncount_waiter(rt: Rt, asm: mut Asm, waiter: Int) -> Unit {
+    let uncounted = new_label(mut asm)
+    emit(mut asm, ldr(9, waiter, WAITER_COUNTED))
+    cbz(mut asm, 9, uncounted)
+    change_census(rt, mut asm, 0 - ONE_BLOCKED, None)
+    bind(mut asm, uncounted)
+}
+
+fn monotonic_nanos(asm: mut Asm, rd: Int) -> Unit {
+    mov_imm(mut asm, 0, CLOCK_MONOTONIC)
+    emit(mut asm, mov_sp(1, SP))
+    syscall(mut asm, SYS_CLOCK_GETTIME)
+    emit(mut asm, ldr(9, SP, 0))
+    mov_imm(mut asm, 10, NANOS_PER_SECOND)
+    emit(mut asm, mul(9, 9, 10))
+    emit(mut asm, ldr(10, SP, 8))
+    emit(mut asm, add(rd, 9, 10))
+}
+
+fn ensure_wait_semaphore(rt: Rt, asm: mut Asm, waiter: Int) -> Unit {
+    let have = new_label(mut asm)
+    let task_known = new_label(mut asm)
+    wait_semaphore_of(rt, mut asm, 9, waiter)
+    emit(mut asm, ldr(10, 9, 0))
+    cbnz(mut asm, 10, have)
+    adr_bss(mut asm, 9, rt.mach_task)
+    emit(mut asm, ldr(0, 9, 0))
+    cbnz(mut asm, 0, task_known)
+    darwin_call(mut asm, "_task_self_trap")
+    adr_bss(mut asm, 9, rt.mach_task)
+    emit(mut asm, str(0, 9, 0))
+    bind(mut asm, task_known)
+    wait_semaphore_of(rt, mut asm, 1, waiter)
+    mov_imm(mut asm, 2, 0)
+    mov_imm(mut asm, 3, 0)
+    darwin_call(mut asm, "_semaphore_create")
+    bind(mut asm, have)
+}
+
+fn sleep_until_woken(rt: Rt, asm: mut Asm, waiter: Int, deadline: Int, timed_out: Int) -> Unit {
+    let forever = new_label(mut asm)
+    let slept = new_label(mut asm)
+    tbnz(mut asm, deadline, 63, forever)
+    monotonic_nanos(mut asm, 11)
+    emit(mut asm, subs(11, deadline, 11))
+    b_cond(mut asm, LE, timed_out)
+    mov_imm(mut asm, 10, NANOS_PER_SECOND)
+    emit(mut asm, udiv(12, 11, 10))
+    emit(mut asm, msub(13, 12, 10, 11))
+    if asm.darwin {
+        wait_semaphore_of(rt, mut asm, 0, waiter)
+        emit(mut asm, ldr(0, 0, 0))
+        emit(mut asm, lsl_imm(13, 13, 32))
+        emit(mut asm, orr(1, 12, 13))
+        darwin_call(mut asm, "_semaphore_timedwait")
+    } else {
+        emit(mut asm, str(12, SP, 0))
+        emit(mut asm, str(13, SP, 8))
+        emit(mut asm, add_imm(0, waiter, WAITER_DONE))
+        mov_imm(mut asm, 1, bor(FUTEX_WAIT, FUTEX_PRIVATE))
+        mov_imm(mut asm, 2, 0)
+        emit(mut asm, mov_sp(3, SP))
+        syscall(mut asm, SYS_FUTEX)
+    }
+    b(mut asm, slept)
+    bind(mut asm, forever)
+    sleep_until_done(rt, mut asm, waiter)
+    bind(mut asm, slept)
+}
+
+fn sleep_until_done(rt: Rt, asm: mut Asm, waiter: Int) -> Unit {
+    let woken = new_label(mut asm)
+    if asm.darwin {
+        wait_semaphore_of(rt, mut asm, 0, waiter)
+        emit(mut asm, ldr(0, 0, 0))
+        skip_wait_if_idle_woke(rt, mut asm, woken)
+        wait_semaphore_of(rt, mut asm, 0, waiter)
+        emit(mut asm, ldr(0, 0, 0))
+        darwin_call(mut asm, "_semaphore_wait")
+    } else {
+        emit(mut asm, add_imm(9, waiter, WAITER_DONE))
+        emit(mut asm, mov(0, 9))
+        mov_imm(mut asm, 1, bor(FUTEX_WAIT, FUTEX_PRIVATE))
+        mov_imm(mut asm, 2, 0)
+        skip_wait_if_idle_woke(rt, mut asm, woken)
+        futex_call(mut asm, 9, FUTEX_WAIT, 0)
+    }
+    bind(mut asm, woken)
+}
+
+fn skip_wait_if_idle_woke(rt: Rt, asm: mut Asm, woken: Int) -> Unit {
+    call_routine(mut asm, rt.idle_wait)
+    emit(mut asm, cmn_imm(0, 0 - IDLE_WAIT_AGAIN))
+    b_cond(mut asm, NE, woken)
+}
+
+const SEMAPHORE_TIMED_OUT: Int = 49
+const ETIMEDOUT_MAGNITUDE: Int = 110
+
+fn emit_idle_wait(rt: Rt, asm: mut Asm) -> Unit {
+    let again = new_label(mut asm)
+    let woke = new_label(mut asm)
+    bind(mut asm, rt.idle_wait)
+    trim_if_always(rt, mut asm)
+    emit(mut asm, stp_pre(10, 11, SP, -16))
+    branch_unless_spare(rt, mut asm, 10, 11, again)
+    save_idle_registers(mut asm)
+    if asm.darwin {
+        mov_imm(mut asm, 1, shl(IDLE_NANOS, 32))
+        darwin_call(mut asm, "_semaphore_timedwait")
+        emit(mut asm, cmp_imm(0, SEMAPHORE_TIMED_OUT))
+    } else {
+        emit(mut asm, sub_imm(SP, SP, 16))
+        mov_imm(mut asm, 3, IDLE_NANOS)
+        emit(mut asm, str(ZR, SP, 0))
+        emit(mut asm, str(3, SP, 8))
+        emit(mut asm, mov_sp(3, SP))
+        syscall(mut asm, SYS_FUTEX)
+        emit(mut asm, add_imm(SP, SP, 16))
+        emit(mut asm, cmn_imm(0, ETIMEDOUT_MAGNITUDE))
+    }
+    b_cond(mut asm, NE, woke)
+    bl(mut asm, rt.trim)
+    restore_idle_registers(mut asm)
+    bind(mut asm, again)
+    emit(mut asm, ldp_post(10, 11, SP, 16))
+    mov_imm(mut asm, 0, IDLE_WAIT_AGAIN)
+    emit(mut asm, ret())
+    bind(mut asm, woke)
+    emit(mut asm, str(0, SP, IDLE_SAVED_X0))
+    restore_idle_registers(mut asm)
+    emit(mut asm, ldp_post(10, 11, SP, 16))
+    emit(mut asm, ret())
+}
+
+fn emit_shared_sleep(rt: Rt, asm: mut Asm) -> Unit {
+    let pairs = saved_pairs(3)
+    let record = 19
+    let waiter = 20
+    let deadline = 21
+    let link = 22
+    let links = 23
+    let timed = new_label(mut asm)
+    let tail = new_label(mut asm)
+    let append = new_label(mut asm)
+    let counted = new_label(mut asm)
+    let relock = new_label(mut asm)
+    let applied = new_label(mut asm)
+    let woken = new_label(mut asm)
+    let out = new_label(mut asm)
+    let everyone_waits = new_label(mut asm)
+    bind(mut asm, rt.shared_sleep)
+    enter(mut asm, pairs)
+    emit(mut asm, sub_imm(SP, SP, TIMESPEC_BYTES))
+    emit(mut asm, mov(record, 0))
+    emit(mut asm, mov(waiter, 1))
+    emit(mut asm, mov(deadline, 2))
+    offset_from(mut asm, links, record, rt.shared_links)
+    emit(mut asm, str(3, waiter, WAITER_TRY))
+    emit(mut asm, str(ZR, waiter, WAITER_NEXT))
+    emit(mut asm, str(ZR, waiter, WAITER_DONE))
+    emit(mut asm, str(ZR, waiter, WAITER_APPLIED))
+    emit(mut asm, lsr_imm(9, deadline, 63))
+    emit(mut asm, str(9, waiter, WAITER_COUNTED))
+    if asm.darwin {
+        ensure_wait_semaphore(rt, mut asm, waiter)
+    }
+    tbz(mut asm, deadline, 63, timed)
+    b(mut asm, tail)
+    bind(mut asm, timed)
+    monotonic_nanos(mut asm, 11)
+    mov_imm(mut asm, 10, NANOS_PER_MILLI)
+    emit(mut asm, mul(deadline, deadline, 10))
+    emit(mut asm, add(deadline, deadline, 11))
+    bind(mut asm, tail)
+    emit(mut asm, add_imm(link, record, rt.task + SHARED_WAITERS))
+    emit(mut asm, ldr(9, link, 0))
+    cbz(mut asm, 9, append)
+    emit(mut asm, ldr(link, links, SHARED_TAIL))
+    bind(mut asm, append)
+    emit(mut asm, str(waiter, link, 0))
+    emit(mut asm, add_imm(9, waiter, WAITER_NEXT))
+    emit(mut asm, str(9, links, SHARED_TAIL))
+    emit(mut asm, ldr(9, waiter, WAITER_COUNTED))
+    cbz(mut asm, 9, counted)
+    change_census(rt, mut asm, ONE_BLOCKED, Some(everyone_waits))
+    bind(mut asm, counted)
+    release_lock(rt, mut asm, record)
+    let sleep = here(mut asm)
+    branch_if_done(mut asm, waiter, woken)
+    adr_context(mut asm, 10, rt.task)
+    emit(mut asm, ldr(11, 10, TASK_PENDING))
+    cbnz(mut asm, 11, relock)
+    sleep_until_woken(rt, mut asm, waiter, deadline, relock)
+    b(mut asm, sleep)
+    bind(mut asm, relock)
+    take_lock(rt, mut asm, record)
+    emit(mut asm, ldr(9, waiter, WAITER_APPLIED))
+    cbnz(mut asm, 9, applied)
+    emit(mut asm, add_imm(link, record, rt.task + SHARED_WAITERS))
+    let find = here(mut asm)
+    emit(mut asm, ldr(9, link, 0))
+    emit(mut asm, cmp(9, waiter))
+    let found = new_label(mut asm)
+    b_cond(mut asm, EQ, found)
+    emit(mut asm, add_imm(link, 9, WAITER_NEXT))
+    b(mut asm, find)
+    bind(mut asm, found)
+    unlink_waiter(mut asm, waiter, link, links)
+    uncount_waiter(rt, mut asm, waiter)
+    mov_imm(mut asm, 0, 0)
+    b(mut asm, out)
+    bind(mut asm, everyone_waits)
+    adr_bss(mut asm, 9, rt.everyone_waits)
+    mov_imm(mut asm, 10, 1)
+    emit(mut asm, str(10, 9, 0))
+    mov_imm(mut asm, 0, EVERYONE_WAITS_STATUS)
+    b(mut asm, out)
+    bind(mut asm, applied)
+    release_lock(rt, mut asm, record)
+    let settle = here(mut asm)
+    branch_if_done(mut asm, waiter, woken)
+    sleep_until_done(rt, mut asm, waiter)
+    b(mut asm, settle)
+    bind(mut asm, woken)
+    adr_context(mut asm, 10, rt.task)
+    critical_leave(rt, mut asm, 10)
+    mov_imm(mut asm, 0, 1)
+    bind(mut asm, out)
+    emit(mut asm, add_imm(SP, SP, TIMESPEC_BYTES))
+    leave(mut asm, pairs)
+}
+
+fn branch_if_done(asm: mut Asm, waiter: Int, done: Int) -> Unit {
+    emit(mut asm, add_imm(9, waiter, WAITER_DONE))
+    emit(mut asm, ldar(9, 9))
+    cbnz(mut asm, 9, done)
+}

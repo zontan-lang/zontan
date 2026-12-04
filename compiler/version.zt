@@ -1,0 +1,354 @@
+module version
+
+import ast (BinaryOp)
+import types (Ty)
+import ir (Site, Op, Edge, Term, Inst, IrBlock, Func, term_edges, with_edges, term_uses, op_operands, map_operands, map_term_uses, new_value)
+import unroll (natural_loop, checked_add)
+import dominance (dominators_of, dominates)
+
+pub const INT_MIN: Int = -9223372036854775807 - 1
+
+pub struct EdgeAt {
+    block: Int,
+    at: Int,
+}
+
+pub struct SimpleLoop {
+    header: Int,
+    entry: EdgeAt,
+    latch: EdgeAt,
+    blocks: List[Int],
+}
+
+pub struct Scope {
+    func: Func,
+    defs: Map[Int, Op],
+    home: Map[Int, Int],
+}
+
+pub struct Linear {
+    base: Int,
+    offset: Int,
+}
+
+pub struct SetAt {
+    index: Int,
+    site: Site,
+}
+
+pub struct Read {
+    result: Int,
+    base: Int,
+    index: Int,
+}
+
+pub struct MemberUses {
+    members: List[Int],
+    sets: List[SetAt],
+    reads: List[Read],
+    lengths: List[Int],
+}
+
+pub struct Copy {
+    blocks: Map[Int, Int],
+    values: Map[Int, Int],
+}
+
+pub struct Emit {
+    func: Func,
+    site: Site,
+    insts: List[Inst],
+}
+
+pub fn edge_args(func: Func, at: EdgeAt) -> List[Int] {
+    term_edges(func.blocks[at.block].term)[at.at].args
+}
+
+pub fn edge_arg(func: Func, at: EdgeAt, position: Int) -> Int {
+    edge_args(func, at)[position]
+}
+
+pub fn replace_edge(term: Term, at: Int, edge: Edge) -> Term {
+    let edges = term_edges(term)
+    with_edges(term, range(0, edges.len()).map(fn(index) { if index == at { edge } else { edges[index] } }))
+}
+
+pub fn push_edge_arg(term: Term, at: Int, value: Int) -> Term {
+    let edge = term_edges(term)[at]
+    replace_edge(term, at, Edge { target: edge.target, args: edge.args.push(value) })
+}
+
+pub fn loop_contains(lp: SimpleLoop, block: Int) -> Bool {
+    lp.blocks.contains(block)
+}
+
+pub fn simple_loops(func: Func, preds: List[List[Int]]) -> List[SimpleLoop] {
+    let doms = dominators_of(func, preds)
+    let mut incoming_by_header: List[List[EdgeAt]] = func.blocks.map(fn(_) { [] })
+    for source in range(0, func.blocks.len()) {
+        let edges = term_edges(func.blocks[source].term)
+        for at in range(0, edges.len()) {
+            let target = edges[at].target
+            incoming_by_header[target] = incoming_by_header[target].push(EdgeAt { block: source, at: at })
+        }
+    }
+    let mut found: List[SimpleLoop] = []
+    for header in range(0, func.blocks.len()) {
+        let back = incoming_by_header[header].filter(fn(edge) { dominates(doms, header, edge.block) })
+        let entry = incoming_by_header[header].filter(fn(edge) { !dominates(doms, header, edge.block) })
+        if back.len() == 1 && entry.len() == 1 {
+            found = found.push(SimpleLoop { header: header, entry: entry[0], latch: back[0], blocks: natural_loop(preds, header, back[0].block) })
+        }
+    }
+    found
+}
+
+pub fn scope_of(func: Func) -> Scope {
+    let mut defs: Map[Int, Op] = empty_map()
+    let mut home: Map[Int, Int] = empty_map()
+    for id in range(0, func.blocks.len()) {
+        let block = func.blocks[id]
+        for param in block.params {
+            home = home.insert(param, id)
+        }
+        for inst in block.insts {
+            for result in inst.results {
+                home = home.insert(result, id)
+            }
+            if inst.results.len() == 1 {
+                defs = defs.insert(inst.results[0], inst.op)
+            }
+        }
+    }
+    Scope { func: func, defs: defs, home: home }
+}
+
+pub fn int_value(scope: Scope, value: Int) -> Option[Int] {
+    match scope.defs.get(value) {
+        Some(OInt(n)) => Some(n),
+        _ => None,
+    }
+}
+
+fn shifted_linear(scope: Scope, inner: Int, by: Option[Int]) -> Option[Linear] {
+    let found = linear(scope, inner)
+    let amount = by?
+    Some(Linear { base: found.base, offset: checked_add(found.offset, amount)? })
+}
+
+pub fn linear(scope: Scope, value: Int) -> Linear {
+    let found = match scope.defs.get(value) {
+        Some(OArith { op: OpAdd, lhs, rhs, .. }) => match shifted_linear(scope, lhs, int_value(scope, rhs)) {
+            Some(result) => Some(result),
+            None => shifted_linear(scope, rhs, int_value(scope, lhs)),
+        },
+        Some(OArith { op: OpSub, lhs, rhs, .. }) => {
+            let negated = match int_value(scope, rhs) {
+                Some(n) if n != INT_MIN => Some(-n),
+                _ => None,
+            }
+            shifted_linear(scope, lhs, negated)
+        }
+        _ => None,
+    }
+    found.unwrap_or(Linear { base: value, offset: 0 })
+}
+
+pub fn single_exit(func: Func, preds: List[List[Int]], lp: SimpleLoop) -> Option[Int] {
+    let mut sources: List[Int] = []
+    let mut exits: List[Edge] = []
+    for block in lp.blocks {
+        for edge in term_edges(func.blocks[block].term) {
+            if !loop_contains(lp, edge.target) {
+                sources = sources.push(block)
+                exits = exits.push(edge)
+            }
+        }
+    }
+    if exits.len() == 0 {
+        return None
+    }
+    let edge = exits[0]
+    let alone = exits.len() == 1 && sources[0] == lp.header && preds[edge.target] == [lp.header]
+    if alone && edge.args.len() == 0 && func.blocks[edge.target].params.len() == 0 { Some(edge.target) } else { None }
+}
+
+pub fn loop_size(func: Func, blocks: List[Int]) -> Int {
+    blocks.map(fn(block) { func.blocks[block].insts.len() + 1 }).sum()
+}
+
+pub fn member_uses(func: Func, lp: SimpleLoop, position: Int) -> Option[MemberUses] {
+    let table = func.blocks[lp.header].params[position]
+    let mut found = MemberUses { members: [table], sets: [], reads: [], lengths: [] }
+    let mut next = 0
+    while next < found.members.len() {
+        let member = found.members[next]
+        next += 1
+        for block in lp.blocks {
+            for inst in func.blocks[block].insts {
+                if !op_operands(inst.op).contains(member) {
+                    continue
+                }
+                match inst.op {
+                    OIndex { base, index, .. } if base == member && index != member => found.reads = found.reads.push(Read { result: inst.results[0], base: base, index: index }),
+                    OSetIndex { base, index, value, site } if base == member && index != member && value != member => {
+                        found.sets = found.sets.push(SetAt { index: index, site: site })
+                        found.members = found.members.push(inst.results[0])
+                    }
+                    OBuiltin { name, args, .. } if name == "len" && args == [member] => found.lengths = found.lengths.push(inst.results[0]),
+                    _ => return None,
+                }
+            }
+        }
+        for block in lp.blocks {
+            let term = func.blocks[block].term
+            let flows = match term {
+                TJump(_) => true,
+                TBranch { .. } => true,
+                _ => false,
+            }
+            if !flows && term_uses(term).contains(member) {
+                return None
+            }
+            for edge in term_edges(term) {
+                for at in range(0, edge.args.len()) {
+                    if edge.args[at] != member {
+                        continue
+                    }
+                    if !loop_contains(lp, edge.target) || (edge.target == lp.header && at != position) {
+                        return None
+                    }
+                    let param = func.blocks[edge.target].params[at]
+                    if !found.members.contains(param) {
+                        found.members = found.members.push(param)
+                    }
+                }
+            }
+        }
+    }
+    let members = found.members
+    let header_members = func.blocks[lp.header].params.filter(fn(param) { members.contains(param) }).len()
+    if header_members == 1 && members_flow_closed(func, lp.blocks, members) { Some(found) } else { None }
+}
+
+fn members_flow_closed(func: Func, blocks: List[Int], members: List[Int]) -> Bool {
+    for block in blocks {
+        for edge in term_edges(func.blocks[block].term) {
+            let params = func.blocks[edge.target].params
+            for at in range(0, min(params.len(), edge.args.len())) {
+                if members.contains(params[at]) && !members.contains(edge.args[at]) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+fn used_in_blocks(func: Func, blocks: List[Int], value: Int) -> Bool {
+    blocks.any(fn(id) {
+        let block = func.blocks[id]
+        block.insts.any(fn(inst) { op_operands(inst.op).contains(value) }) || term_uses(block.term).contains(value)
+    })
+}
+
+pub fn exported_params(func: Func, lp: SimpleLoop) -> Option[List[Int]] {
+    let outside = range(0, func.blocks.len()).filter(fn(id) { !loop_contains(lp, id) })
+    let header_block = func.blocks[lp.header]
+    for inst in header_block.insts {
+        for result in inst.results {
+            if used_in_blocks(func, outside, result) {
+                return None
+            }
+        }
+    }
+    Some(range(0, header_block.params.len()).filter(fn(at) { used_in_blocks(func, outside, header_block.params[at]) }))
+}
+
+pub fn copied(copy: Copy, value: Int) -> Int {
+    copy.values.get(value).unwrap_or(value)
+}
+
+pub fn clone_blocks(func: mut Func, blocks: List[Int]) -> Copy {
+    let mut copy = Copy { blocks: empty_map(), values: empty_map() }
+    for at in range(0, blocks.len()) {
+        let block = blocks[at]
+        copy.blocks = copy.blocks.insert(block, func.blocks.len() + at)
+        let original = func.blocks[block]
+        let defined = original.insts.fold(original.params, fn(found, inst) { found + inst.results })
+        for value in defined {
+            let ty = func.value_types[value]
+            copy.values = copy.values.insert(value, new_value(mut func, ty))
+        }
+    }
+    let rename = fn(value: Int) -> Int { copied(copy, value) }
+    for block in blocks {
+        let original = func.blocks[block]
+        let renamed_term = map_term_uses(original.term, rename)
+        let term = with_edges(renamed_term, term_edges(renamed_term).map(fn(edge) { Edge { target: copy.blocks.get(edge.target).unwrap_or(edge.target), args: edge.args } }))
+        func.blocks = func.blocks.push(IrBlock {
+            params: original.params.map(rename),
+            insts: original.insts.map(fn(inst) { Inst { results: inst.results.map(rename), op: map_operands(inst.op, rename) } }),
+            term: term,
+        })
+    }
+    copy
+}
+
+fn rename_outside(func: mut Func, skipped: List[Bool], rename: Map[Int, Int]) -> Unit {
+    let renamed = fn(value: Int) -> Int { rename.get(value).unwrap_or(value) }
+    for id in range(0, func.blocks.len()) {
+        if !skipped[id] {
+            let block = func.blocks[id]
+            func.blocks[id].insts = block.insts.map(fn(inst) { Inst { results: inst.results, op: map_operands(inst.op, renamed) } })
+            func.blocks[id].term = map_term_uses(block.term, renamed)
+        }
+    }
+}
+
+pub fn version_loop(func: mut Func, lp: SimpleLoop, exit: Int, exported: List[Int]) -> Copy {
+    let originals = func.blocks.len()
+    let copy = clone_blocks(mut func, lp.blocks)
+    let header_params = func.blocks[lp.header].params
+    let mut exit_params: List[Int] = []
+    for at in exported {
+        let ty = func.value_types[header_params[at]]
+        exit_params = exit_params.push(new_value(mut func, ty))
+    }
+    let mut rename: Map[Int, Int] = empty_map()
+    for position in range(0, exported.len()) {
+        rename = rename.insert(header_params[exported[position]], exit_params[position])
+    }
+    let skipped = range(0, func.blocks.len()).map(fn(id) { loop_contains(lp, id) || id >= originals })
+    rename_outside(mut func, skipped, rename)
+    func.blocks[exit].params = exit_params
+    let clone_header = copy.blocks[lp.header]
+    let clone_exports = exported.map(fn(at) { copied(copy, header_params[at]) })
+    let term = func.blocks[clone_header].term
+    func.blocks[clone_header].term = with_edges(term, term_edges(term).map(fn(edge) { if edge.target == exit { Edge { target: edge.target, args: clone_exports } } else { edge } }))
+    copy
+}
+
+pub fn emit_push(e: mut Emit, ty: Ty, op: Op) -> Int {
+    let result = new_value(mut e.func, ty)
+    e.insts = e.insts.push(Inst { results: [result], op: op })
+    result
+}
+
+pub fn emit_shifted(e: mut Emit, value: Int, by: Int) -> Int {
+    if by == 0 {
+        return value
+    }
+    if by < 0 && by != INT_MIN {
+        let amount = emit_push(mut e, TyInt, OInt(-by))
+        return emit_push(mut e, TyInt, OArith { op: OpSub, lhs: value, rhs: amount, site: e.site })
+    }
+    let amount = emit_push(mut e, TyInt, OInt(by))
+    emit_push(mut e, TyInt, OArith { op: OpAdd, lhs: value, rhs: amount, site: e.site })
+}
+
+pub fn emit_finish(e: mut Emit, term: Term) -> IrBlock {
+    let block = IrBlock { params: [], insts: e.insts, term: term }
+    e.insts = []
+    block
+}

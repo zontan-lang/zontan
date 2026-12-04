@@ -1,0 +1,61 @@
+module signals_interrupt
+
+import std.io (print)
+import std.env (wait_signal, wait_signal_within, Signal)
+import std.net (connect, listen, accept, read, write, set_timeout, close, NetError)
+import std.process (run)
+import std.task (spawn, wait)
+import std.time (sleep_millis)
+
+fn shown(found: Option[Signal]) -> Str {
+    match found {
+        Some(signal) => "${signal}",
+        None => "none",
+    }
+}
+
+fn send_later(name: Str, millis: Int) -> Unit uses io, process {
+    let delay = "0.${millis / 100}"
+    match run("sh", ["-c", "(sleep ${delay}; kill -${name} $PPID) > /dev/null 2>&1 &"]) {
+        Ok(out) => if out.status != 0 {
+            print("kill -${name}: status ${out.status} ${out.stderr}")
+        },
+        Err(why) => print("kill -${name}: ${why}"),
+    }
+}
+
+fn interrupted_read(port: Int) -> Result[Str, NetError] uses io, net, process, task, time {
+    let client = connect("127.0.0.1", port)?
+    set_timeout(client, 3000)?
+    send_later("USR1", 100)
+    let reply = read(client)?
+    close(client)
+    Ok(reply)
+}
+
+fn main() -> Result[Unit, Str] uses io, env, net, process, task, time {
+    print("claim: ${shown(wait_signal_within([User1], 0))}")
+    let listener = match listen("127.0.0.1", 0) {
+        Ok(listener) => listener,
+        Err(error) => return Err("listen failed: ${error}"),
+    }
+    let writer = spawn(fn() {
+        match accept(listener) {
+            Ok(conn) => {
+                sleep_millis(400)
+                let sent = write(conn, "late reply")
+                sleep_millis(100)
+                close(conn)
+                "${sent.is_ok()}"
+            },
+            Err(error) => "accept: ${error}",
+        }
+    })
+    match interrupted_read(listener.port) {
+        Ok(reply) => print("read through the signal: ${reply}"),
+        Err(error) => print("read failed: ${error}"),
+    }
+    print("writer sent: ${wait(writer)}")
+    print("signal kept: ${shown(wait_signal_within([User1], 1000))}")
+    Ok(())
+}

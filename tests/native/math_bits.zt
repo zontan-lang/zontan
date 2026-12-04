@@ -1,0 +1,223 @@
+module math_bits
+
+import std.io (print)
+
+fn mixed(acc: Int, x: Float) -> Int {
+    wrapping_mul(bxor(acc, float_bits(x)), 1099511628211)
+}
+
+fn halvings(n: Int) -> Float {
+    let mut x = 1.0
+    for _ in range(0, n) {
+        x = x * 0.5
+    }
+    x
+}
+
+fn doublings(n: Int) -> Float {
+    let mut x = 1.0
+    for _ in range(0, n) {
+        x = x * 2.0
+    }
+    x
+}
+
+fn specials() -> List[Float] {
+    let inf = 1.0 / 0.0
+    let tiny = halvings(1074)
+    let least_normal = halvings(1022)
+    let huge = doublings(1023) * 1.9999999999999998
+    [0.0, -0.0, inf, -inf, inf - inf, tiny, -tiny, tiny * 3.0, least_normal, least_normal * 0.75, huge, -huge, 1.0, -1.0,
+        0.5, 2.0, PI, -PI, PI / 2.0, PI / 4.0, 709.782712893384, 709.79, -745.1332191019411, -745.2, -708.4, -720.0,
+        -740.0, 0.000000003725290298461914, -0.000000003725290298461914, 0.0000000037, 1000000.0, 1073741824.0,
+        536870912.0 * PI, 10000000000000000000000.0, 1.5, 0.66, 2.414213562373095, 2.4142135623730954]
+}
+
+fn grid(start: Float, stop: Float, count: Int) -> List[Float] {
+    range(0, count).map(fn(i) { start + (stop - start) * to_float(i) / to_float(count) })
+}
+
+fn checksum(name: Str, inputs: List[Float], f: fn(Float) -> Float) -> Str {
+    let mut acc = -3750763034362895579
+    for x in inputs {
+        acc = mixed(acc, f(x))
+    }
+    "${name} ${inputs.len()} ${acc}"
+}
+
+fn special_bits(name: Str, f: fn(Float) -> Float) -> Str {
+    "${name} " + specials().map(fn(x) { "${float_bits(f(x))}" }).join(" ")
+}
+
+fn seeded_words(seed: Int, count: Int) -> List[Int] {
+    let mut state = seed
+    let mut words: List[Int] = []
+    for _ in range(0, count) {
+        state = bxor(state, shl(state, 13))
+        state = bxor(state, ushr(state, 7))
+        state = bxor(state, shl(state, 17))
+        words = words.push(state)
+    }
+    words
+}
+
+fn unit(word: Int) -> Float {
+    to_float(ushr(word, 11)) * 0.00000000000000011102230246251565
+}
+
+fn uniform(word: Int, low: Float, high: Float) -> Float {
+    low + (high - low) * unit(word)
+}
+
+fn power_of_two(exponent: Int) -> Float {
+    if exponent < 0 { halvings(-exponent) } else { doublings(exponent) }
+}
+
+fn sign_of_word(word: Int) -> Float {
+    if band(word, 64) == 0 { 1.0 } else { -1.0 }
+}
+
+fn seeded_set(name: Str, seed: Int) -> List[Float] {
+    let words = seeded_words(seed, 1000)
+    match name {
+        "exp wide" => words.map(fn(w) { uniform(w, -745.0, 709.7) }),
+        "exp unit" => words.map(fn(w) { uniform(w, -1.0, 1.0) }),
+        "exp tiny" => words.map(fn(w) { uniform(w, -0.00001, 0.00001) * power_of_two(-(band(w, 63) % 41)) }),
+        "exp subnormal results" => words.map(fn(w) { uniform(w, -745.13, -708.4) }),
+        "exp near overflow" => words.map(fn(w) { uniform(w, 700.0, 709.78) }),
+        "log all binades" => words.map(fn(w) { (1.0 + unit(w)) * power_of_two(band(w, 2047) % 2046 - 1022) }),
+        "log near 1" => words.map(fn(w) { 1.0 + sign_of_word(w) * unit(w) * power_of_two(-(1 + band(w, 63) % 50)) }),
+        "log [0.5, 2]" => words.map(fn(w) { uniform(w, 0.5, 2.0) }),
+        "log subnormal" => words.map(fn(w) { unit(w) * power_of_two(-1022) }),
+        "trig [-pi/4, pi/4]" => words.map(fn(w) { uniform(w, -0.7853981633974483, 0.7853981633974483) }),
+        "trig [-100, 100]" => words.map(fn(w) { uniform(w, -100.0, 100.0) }),
+        "trig [-2^29, 2^29]" => words.map(fn(w) { uniform(w, -536870912.0, 536870912.0) }),
+        "trig huge" => words.map(fn(w) { sign_of_word(w) * (1.0 + unit(w)) * power_of_two(29 + band(w, 1023) % 995) }),
+        "trig tiny" => words.map(fn(w) { uniform(w, -1.0, 1.0) * power_of_two(-(10 + band(w, 1023) % 591)) }),
+        "trig 2^19 boundary" => words.map(fn(w) { uniform(w, 524288.0 - 4096.0, 524288.0 + 4096.0) }),
+        "atan2 random signs" => words.map(fn(w) { sign_of_word(w) * unit(w) * power_of_two(band(w, 63) - 30) }),
+        "atan2 unit square" => words.map(fn(w) { unit(w) }),
+        _ => words.map(fn(w) { uniform(w, 0.1, 10.0) }),
+    }
+}
+
+fn seeded_digests() -> List[Str] {
+    let unary: List[fn(Float) -> Float] = [fn(x) { exp(x) }, fn(x) { log(x) }, fn(x) { sin(x) }, fn(x) { cos(x) }]
+    let mut lines: List[Str] = []
+    let mut seed = 88172645463325252
+    for at in range(0, 4) {
+        let name = ["exp", "log", "sin", "cos"][at]
+        let sets = match name {
+            "exp" => ["exp wide", "exp unit", "exp tiny", "exp subnormal results", "exp near overflow"],
+            "log" => ["log all binades", "log near 1", "log [0.5, 2]", "log subnormal"],
+            _ => ["trig [-pi/4, pi/4]", "trig [-100, 100]", "trig [-2^29, 2^29]", "trig huge", "trig tiny", "trig 2^19 boundary"],
+        }
+        for set in sets {
+            seed = seed + 1
+            lines = lines.push(checksum("${name} ${set}", seeded_set(set, seed), unary[at]))
+        }
+    }
+    for set in ["atan2 random signs", "atan2 unit square", "atan2 y near x"] {
+        let ys = seeded_set(set, seed + 1)
+        let xs = if set == "atan2 y near x" { ys.map(fn(x) { x * 1.0001 }) } else { seeded_set(set, seed + 2) }
+        seed = seed + 2
+        let mut acc = -3750763034362895579
+        for i in range(0, ys.len()) {
+            acc = mixed(acc, atan2(ys[i], xs[i]))
+        }
+        lines = lines.push("${set} ${ys.len()} ${acc}")
+    }
+    lines
+}
+
+fn from_parts(exponent: Int, fraction: Int) -> Float {
+    to_float(4503599627370496 + fraction) * power_of_two(exponent - 52)
+}
+
+fn around(exponent: Int, fraction: Int) -> List[Float] {
+    let below = if fraction == 0 {
+        to_float(9007199254740991) * power_of_two(exponent - 53)
+    } else {
+        from_parts(exponent, fraction - 1)
+    }
+    [below, from_parts(exponent, fraction), from_parts(exponent, fraction + 1)]
+}
+
+fn threshold_points() -> List[Float] {
+    let mut points: List[Float] = []
+    for pair in [[-54, 0], [9, 0], [-1, 0x5f00000000000], [-27, 0], [19, 0], [-959, 0], [1022, 0], [-60, 0], [60, 0],
+        [0, 0], [-1, 0], [1, 0], [-26, 0], [-1022, 0]] {
+        points = points + around(pair[0], pair[1])
+    }
+    for base in [-1, 0] {
+        for cell in range(0, 128) {
+            points = points + around(base, shl(cell, 45))
+        }
+    }
+    for k in range(1, 65) {
+        let nearest = to_float(k) * PI / 2.0
+        points = points + [nearest, nearest * 1.0000000000000002, nearest * 0.9999999999999999]
+    }
+    points
+}
+
+fn reduction_points() -> List[Float] {
+    let mut points: List[Float] = []
+    for exponent in range(0, 1024) {
+        if exponent < 40 || exponent % 7 == 0 || exponent > 1000 {
+            for fraction in [4503599627370495, 1, 1501199875790165, 3002399751580330] {
+                points = points.push(from_parts(exponent, fraction))
+            }
+        }
+    }
+    let worst = to_float(6381956970095103) * power_of_two(797)
+    points + [worst, to_float(6381956970095102) * power_of_two(797), to_float(6381956970095104) * power_of_two(797),
+        to_float(6381956970095103) * power_of_two(796)]
+}
+
+fn signed_both(points: List[Float]) -> List[Float] {
+    points + points.map(fn(x) { -x })
+}
+
+fn boundary_digests() -> List[Str] {
+    let thresholds = signed_both(threshold_points())
+    let reductions = signed_both(reduction_points())
+    let mut lines: List[Str] = []
+    lines = lines.push(checksum("boundary exp", thresholds, fn(x) { exp(x) }))
+    lines = lines.push(checksum("boundary log", thresholds, fn(x) { log(x) }))
+    lines = lines.push(checksum("boundary sin thresholds", thresholds, fn(x) { sin(x) }))
+    lines = lines.push(checksum("boundary cos thresholds", thresholds, fn(x) { cos(x) }))
+    lines = lines.push(checksum("boundary sin reductions", reductions, fn(x) { sin(x) }))
+    lines = lines.push(checksum("boundary cos reductions", reductions, fn(x) { cos(x) }))
+    let mut acc = -3750763034362895579
+    let mut count = 0
+    for i in range(0, thresholds.len() - 1) {
+        let a = thresholds[i]
+        for b in [1.0, -1.0, a, -a, thresholds[i + 1], -thresholds[i + 1]] {
+            acc = mixed(mixed(acc, atan2(a, b)), atan2(b, a))
+            count += 2
+        }
+    }
+    lines.push("boundary atan2 ${count} ${acc}")
+}
+
+fn main() -> Result[Unit, Str] uses io {
+    let functions: List[fn(Float) -> Float] = [fn(x) { exp(x) }, fn(x) { sin(x) }, fn(x) { cos(x) }, fn(x) { log(x) },
+        fn(x) { atan2(x, 1.5) }, fn(x) { atan2(-1.25, x) }]
+    let names = ["exp", "sin", "cos", "log", "atan2_y", "atan2_x"]
+    let ranges = [grid(-750.0, 712.0, 40000), grid(-40.0, 40.0, 40000), grid(-0.001, 0.001, 4000), grid(0.0, 12.3, 40000),
+        grid(100000.0, 100000000000.0, 4000), specials().map(fn(x) { x * 0.999999 })]
+    for at in range(0, functions.len()) {
+        print(special_bits(names[at], functions[at]))
+        for r in range(0, ranges.len()) {
+            print(checksum("${names[at]}[${r}]", ranges[r], functions[at]))
+        }
+    }
+    for line in seeded_digests() {
+        print(line)
+    }
+    for line in boundary_digests() {
+        print(line)
+    }
+    Ok(())
+}

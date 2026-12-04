@@ -1,0 +1,784 @@
+module slp
+
+import ast (BinaryOp)
+import types (Ty)
+import ir (Site, Op, Inst, Func, IrProgram, op_operands, term_uses)
+
+enum Seed {
+    SeedStore { first: Int, second: Int },
+    SeedItemFields { at: Int, slot: Int },
+    SeedSum { at: Int },
+}
+
+struct View {
+    types: List[Ty],
+    insts: List[Inst],
+    def_at: Map[Int, Int],
+    users: Map[Int, List[Int]],
+    escaping: Map[Int, Bool],
+}
+
+enum Kind {
+    KindLoad { base: Int, index: Int },
+    KindArith { op: BinaryOp, lhs: Int, rhs: Int },
+    KindSqrt(Int),
+    KindGather,
+}
+
+struct Node {
+    lanes: List[Int],
+    kind: Kind,
+}
+
+enum Operand {
+    PairOperand(Int),
+    ScalarOperand(Int),
+}
+
+struct Owned {
+    id: Int,
+    lane: Int,
+}
+
+struct PlannedSeed {
+    seed: Seed,
+    root: Int,
+}
+
+struct Plan {
+    nodes: List[Node],
+    by_lanes: Map[Str, Int],
+    owner: Map[Int, Owned],
+    summed: Map[Int, Bool],
+    seeds: List[PlannedSeed],
+}
+
+struct Item {
+    key_at: Int,
+    key_rank: Int,
+    inst: Inst,
+    pinned: Bool,
+}
+
+struct Rewritten {
+    insts: List[Inst],
+    types: List[Ty],
+}
+
+struct Heap {
+    items: List[Int],
+    size: Int,
+}
+
+const GATHER_RANK: Int = 2
+const INST_RANK: Int = 1
+const FUSED_RANK: Int = 0
+
+pub fn pair_float_operations(program: mut IrProgram) -> Unit {
+    program.funcs = program.funcs.map(pair_in_func)
+}
+
+fn pair_in_func(start: Func) -> Func {
+    let mut func = start
+    for block in range(0, func.blocks.len()) {
+        func = pair_in_block(func, block)
+    }
+    func
+}
+
+fn may_seed(func: Func, block: Int) -> Bool {
+    let float = fn(value: Int) -> Bool { func.value_types[value] == TyFloat }
+    func.blocks[block].insts.any(fn(inst) {
+        match inst.op {
+            OSetField { value, .. } => float(value),
+            OSetItemFields { values, .. } => values.any(float),
+            OArith { op: OpAdd, lhs, .. } => float(lhs),
+            _ => false,
+        }
+    })
+}
+
+fn pair_in_block(start: Func, block: Int) -> Func {
+    if !may_seed(start, block) {
+        return start
+    }
+    let view = view_of(start, block)
+    let first_value = start.value_types.len()
+    let mut plan = Plan { nodes: [], by_lanes: empty_map(), owner: empty_map(), summed: empty_map(), seeds: [] }
+    for seed in seeds(view) {
+        let mut trial = plan
+        if add(mut trial, view, seed) && gain(trial, view) > gain(plan, view) && rewrite(view, trial, first_value).is_some() {
+            plan = trial
+        }
+    }
+    if plan.seeds.len() == 0 {
+        return start
+    }
+    match rewrite(view, plan, first_value) {
+        Some(done) => {
+            let mut func = start
+            func.blocks[block].insts = done.insts
+            func.value_types = func.value_types + done.types
+            func
+        }
+        None => start,
+    }
+}
+
+fn mark_all(marked: Map[Int, Bool], values: List[Int]) -> Map[Int, Bool] {
+    values.fold(marked, fn(found, value) { found.insert(value, true) })
+}
+
+fn view_of(func: Func, block: Int) -> View {
+    let insts = func.blocks[block].insts
+    let mut def_at: Map[Int, Int] = empty_map()
+    let mut users: Map[Int, List[Int]] = empty_map()
+    let none: List[Int] = []
+    for at in range(0, insts.len()) {
+        for result in insts[at].results {
+            def_at = def_at.insert(result, at)
+        }
+        for value in op_operands(insts[at].op) {
+            users = users.insert(value, users.get(value).unwrap_or(none).push(at))
+        }
+    }
+    let mut escaping = mark_all(empty_map(), term_uses(func.blocks[block].term))
+    for index in range(0, func.blocks.len()) {
+        if index != block {
+            let other = func.blocks[index]
+            for inst in other.insts {
+                escaping = mark_all(escaping, op_operands(inst.op))
+            }
+            escaping = mark_all(escaping, term_uses(other.term))
+        }
+    }
+    View { types: func.value_types, insts: insts, def_at: def_at, users: users, escaping: escaping }
+}
+
+fn is_float(view: View, value: Int) -> Bool {
+    view.types[value] == TyFloat
+}
+
+fn def(view: View, value: Int) -> Option[Op] {
+    match view.def_at.get(value) {
+        Some(at) => Some(view.insts[at].op),
+        None => None,
+    }
+}
+
+fn users_of(view: View, value: Int) -> List[Int] {
+    let none: List[Int] = []
+    view.users.get(value).unwrap_or(none)
+}
+
+fn depends(view: View, from: Int, target: Int) -> Bool {
+    let limit = match view.def_at.get(target) {
+        Some(at) => at,
+        None => return false,
+    }
+    let mut pending = [from]
+    let mut seen: Map[Int, Bool] = empty_map()
+    while pending.len() > 0 {
+        let value = pending[pending.len() - 1]
+        pending = pending.take(pending.len() - 1)
+        if value == target {
+            return true
+        }
+        match view.def_at.get(value) {
+            Some(at) if at > limit && !seen.has_key(value) => {
+                seen = seen.insert(value, true)
+                pending = pending + op_operands(view.insts[at].op)
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn no_writes_between(view: View, a: Int, b: Int) -> Bool {
+    let first = view.def_at[a]
+    let second = view.def_at[b]
+    range(min(first, second) + 1, max(first, second)).all(fn(at) { reads_only(view.insts[at].op) })
+}
+
+fn store_seed(view: View, at: Int, base: Int, index: Int, value: Int) -> Option[Seed] {
+    let first = view.def_at.get(base)?
+    match view.insts[first].op {
+        OSetField { index: previous, value: first_value, .. } => {
+            let single_use = users_of(view, base).len() == 1 && !view.escaping.has_key(base)
+            if previous + 1 == index && is_float(view, first_value) && first_value != value && single_use {
+                Some(SeedStore { first: first, second: at })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn seeds(view: View) -> List[Seed] {
+    let mut stores: List[Seed] = []
+    let mut sums: List[Seed] = []
+    for at in range(0, view.insts.len()) {
+        match view.insts[at].op {
+            OSetField { base, index, value } if is_float(view, value) => match store_seed(view, at, base, index, value) {
+                Some(seed) => stores = stores.push(seed),
+                None => {}
+            },
+            OSetItemFields { fields, values, .. } => stores = stores + item_field_seeds(view, at, fields, values),
+            OArith { op: OpAdd, lhs, rhs, .. } if is_float(view, lhs) && lhs != rhs && def(view, lhs).is_some() && def(view, rhs).is_some() => sums = sums.push(SeedSum { at: at }),
+            _ => {}
+        }
+    }
+    stores + sums
+}
+
+fn item_field_seeds(view: View, at: Int, fields: List[Int], values: List[Int]) -> List[Seed] {
+    range(0, fields.len() - 1).filter(fn(slot) {
+        let first = values[slot]
+        let second = values[slot + 1]
+        fields[slot] + 1 == fields[slot + 1] && is_float(view, first) && is_float(view, second) && first != second
+    }).map(fn(slot) { SeedItemFields { at: at, slot: slot } })
+}
+
+fn paired_item_fields(op: Op, pairs: Map[Int, Int]) -> Op {
+    match op {
+        OSetItemFields { base, index, fields, values, site } => {
+            let mut kept_fields: List[Int] = []
+            let mut kept_values: List[Int] = []
+            let mut slot = 0
+            while slot < fields.len() {
+                kept_fields = kept_fields.push(fields[slot])
+                match pairs.get(slot) {
+                    Some(pair) => {
+                        kept_values = kept_values.push(pair)
+                        slot += 2
+                    }
+                    None => {
+                        kept_values = kept_values.push(values[slot])
+                        slot += 1
+                    }
+                }
+            }
+            OSetItemFields { base: base, index: index, fields: kept_fields, values: kept_values, site: site }
+        }
+        _ => unreachable("an item fields seed"),
+    }
+}
+
+fn set_value(op: Op) -> Int {
+    match op {
+        OSetField { value, .. } => value,
+        _ => unreachable("store seeds are field assignments"),
+    }
+}
+
+fn lanes(view: View, seed: Seed) -> List[Int] {
+    match seed {
+        SeedStore { first, second } => [set_value(view.insts[first].op), set_value(view.insts[second].op)],
+        SeedItemFields { at, slot } => match view.insts[at].op {
+            OSetItemFields { values, .. } => [values[slot], values[slot + 1]],
+            _ => unreachable("an item fields seed"),
+        },
+        SeedSum { at } => op_operands(view.insts[at].op),
+    }
+}
+
+fn reads_only(op: Op) -> Bool {
+    match op {
+        OBuiltin { name, .. } => name == "sqrt",
+        OField { .. } => true,
+        OVariantField { .. } => true,
+        OTag(_) => true,
+        OIndex { .. } => true,
+        OInt(_) => true,
+        OFloat(_) => true,
+        OBool(_) => true,
+        OUnit => true,
+        OArith { .. } => true,
+        ONeg { .. } => true,
+        ONot(_) => true,
+        OCompare { .. } => true,
+        OInlined(_) => true,
+        _ => false,
+    }
+}
+
+fn is_float_like(ty: Ty) -> Bool {
+    ty == TyFloat || ty == TyFloat2
+}
+
+fn movable(op: Op, types: List[Ty]) -> Bool {
+    match op {
+        OInt(_) => true,
+        OFloat(_) => true,
+        OBool(_) => true,
+        OUnit => true,
+        OPack(_, _) => true,
+        OLane { .. } => true,
+        OPairSum(_) => true,
+        OArith { lhs, .. } => is_float_like(types[lhs]),
+        ONeg { value, .. } => is_float_like(types[value]),
+        OBuiltin { name, .. } => name == "sqrt",
+        _ => false,
+    }
+}
+
+fn commutative(op: BinaryOp) -> Bool {
+    op == OpAdd || op == OpMul
+}
+
+fn lane_arith(op: BinaryOp) -> Bool {
+    op == OpAdd || op == OpSub || op == OpMul || op == OpDiv
+}
+
+fn fused(node: Node) -> Bool {
+    match node.kind {
+        KindGather => false,
+        _ => true,
+    }
+}
+
+fn splat(node: Node) -> Bool {
+    !fused(node) && node.lanes[0] == node.lanes[1]
+}
+
+fn lanes_key(a: Int, b: Int) -> Str {
+    "${a}:${b}"
+}
+
+fn add(plan: mut Plan, view: View, seed: Seed) -> Bool {
+    match seed {
+        SeedSum { at } => {
+            let result = view.insts[at].results[0]
+            if plan.owner.has_key(result) {
+                return false
+            }
+            plan.summed = plan.summed.insert(result, true)
+        }
+        _ => {}
+    }
+    let pair = lanes(view, seed)
+    let root = build(mut plan, view, pair[0], pair[1])
+    plan.seeds = plan.seeds.push(PlannedSeed { seed: seed, root: root })
+    fused(plan.nodes[root])
+}
+
+fn build(plan: mut Plan, view: View, a: Int, b: Int) -> Int {
+    match plan.by_lanes.get(lanes_key(a, b)) {
+        Some(id) => return id,
+        None => {}
+    }
+    let kind = if can_own(plan, view, a, b) { combine(mut plan, view, a, b) } else { KindGather }
+    let id = plan.nodes.len()
+    let node = Node { lanes: [a, b], kind: kind }
+    plan.nodes = plan.nodes.push(node)
+    plan.by_lanes = plan.by_lanes.insert(lanes_key(a, b), id)
+    if fused(node) {
+        plan.owner = plan.owner.insert(a, Owned { id: id, lane: 0 })
+        plan.owner = plan.owner.insert(b, Owned { id: id, lane: 1 })
+    }
+    id
+}
+
+fn can_own(plan: Plan, view: View, a: Int, b: Int) -> Bool {
+    let free = fn(value: Int) -> Bool { is_float(view, value) && def(view, value).is_some() && !plan.owner.has_key(value) && !plan.summed.has_key(value) }
+    a != b && free(a) && free(b) && !depends(view, a, b) && !depends(view, b, a)
+}
+
+fn combine(plan: mut Plan, view: View, a: Int, b: Int) -> Kind {
+    let right = def(view, b)
+    match def(view, a) {
+        Some(OField { base, index }) => match right {
+            Some(OField { base: other, index: next }) if base == other && index + 1 == next && no_writes_between(view, a, b) => return KindLoad { base: base, index: index },
+            _ => {}
+        },
+        Some(OArith { op, lhs, rhs, .. }) => match right {
+            Some(OArith { op: other, lhs: other_lhs, rhs: other_rhs, .. }) if op == other && lane_arith(op) => {
+                let straight = affinity(plan, view, lhs, other_lhs) + affinity(plan, view, rhs, other_rhs)
+                let crossed = affinity(plan, view, lhs, other_rhs) + affinity(plan, view, rhs, other_lhs)
+                let swapped = commutative(op) && crossed > straight
+                let second_lhs = if swapped { other_rhs } else { other_lhs }
+                let second_rhs = if swapped { other_lhs } else { other_rhs }
+                let lhs_id = build(mut plan, view, lhs, second_lhs)
+                let rhs_id = build(mut plan, view, rhs, second_rhs)
+                return KindArith { op: op, lhs: lhs_id, rhs: rhs_id }
+            }
+            _ => {}
+        },
+        Some(OBuiltin { name, args, .. }) if name == "sqrt" => match right {
+            Some(OBuiltin { name: other, args: other_args, .. }) if other == "sqrt" => {
+                let child = build(mut plan, view, args[0], other_args[0])
+                return KindSqrt(child)
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+    KindGather
+}
+
+fn affinity(plan: Plan, view: View, a: Int, b: Int) -> Int {
+    match plan.by_lanes.get(lanes_key(a, b)) {
+        Some(id) => return if fused(plan.nodes[id]) { 3 } else { 0 },
+        None => {}
+    }
+    if a == b {
+        return 2
+    }
+    let right = def(view, b)
+    let same_shape = match def(view, a) {
+        Some(OField { base, index }) => match right {
+            Some(OField { base: other, index: next }) => base == other && index + 1 == next,
+            _ => false,
+        },
+        Some(OArith { op, .. }) => match right {
+            Some(OArith { op: other, .. }) => op == other,
+            _ => false,
+        },
+        Some(OBuiltin { name, .. }) => match right {
+            Some(OBuiltin { name: other, .. }) => name == "sqrt" && other == "sqrt",
+            _ => false,
+        },
+        _ => false,
+    }
+    if same_shape { 1 } else { 0 }
+}
+
+fn operands(plan: Plan, id: Int) -> List[Operand] {
+    match plan.nodes[id].kind {
+        KindArith { op: OpMul, lhs, rhs } if splat(plan.nodes[rhs]) => [PairOperand(lhs), ScalarOperand(plan.nodes[rhs].lanes[0])],
+        KindArith { op: OpMul, lhs, rhs } if splat(plan.nodes[lhs]) => [PairOperand(rhs), ScalarOperand(plan.nodes[lhs].lanes[0])],
+        KindArith { lhs, rhs, .. } => [PairOperand(lhs), PairOperand(rhs)],
+        KindSqrt(child) => [PairOperand(child)],
+        _ => [],
+    }
+}
+
+fn emitted_nodes(plan: Plan) -> List[Bool] {
+    let mut emitted = plan.nodes.map(fused)
+    for id in range(0, plan.nodes.len()) {
+        for operand in operands(plan, id) {
+            match operand {
+                PairOperand(child) => emitted[child] = true,
+                _ => {}
+            }
+        }
+    }
+    emitted
+}
+
+fn scalar_reads(plan: Plan, emitted: List[Bool]) -> Map[Int, Bool] {
+    let mut reads: Map[Int, Bool] = empty_map()
+    for id in range(0, plan.nodes.len()) {
+        let node = plan.nodes[id]
+        if !fused(node) && emitted[id] {
+            reads = mark_all(reads, node.lanes)
+        }
+        for operand in operands(plan, id) {
+            match operand {
+                ScalarOperand(value) => reads = reads.insert(value, true),
+                _ => {}
+            }
+        }
+    }
+    reads
+}
+
+fn absorbed_positions(plan: Plan, view: View) -> Map[Int, Bool] {
+    let mut absorbed: Map[Int, Bool] = empty_map()
+    for entry in plan.owner {
+        absorbed = absorbed.insert(view.def_at[entry.key], true)
+    }
+    for planned in plan.seeds {
+        absorbed = match planned.seed {
+            SeedStore { first, second } => mark_all(absorbed, [first, second]),
+            SeedItemFields { .. } => absorbed,
+            SeedSum { at } => absorbed.insert(at, true),
+        }
+    }
+    absorbed
+}
+
+fn unpaired_item_values(plan: Plan, view: View) -> Map[Int, List[Int]] {
+    let mut paired_slots: Map[Int, List[Int]] = empty_map()
+    for planned in plan.seeds {
+        match planned.seed {
+            SeedItemFields { at, slot } => paired_slots = paired_slots.insert(at, paired_slots.get(at).unwrap_or([]).push(slot).push(slot + 1)),
+            _ => {}
+        }
+    }
+    let mut unpaired: Map[Int, List[Int]] = empty_map()
+    for entry in paired_slots {
+        match view.insts[entry.key].op {
+            OSetItemFields { base, index, values, .. } => {
+                let mut left = [base, index]
+                for slot in range(0, values.len()) {
+                    if !entry.value.contains(slot) {
+                        left = left.push(values[slot])
+                    }
+                }
+                unpaired = unpaired.insert(entry.key, left)
+            }
+            _ => unreachable("an item fields seed"),
+        }
+    }
+    unpaired
+}
+
+fn extracted_values(plan: Plan, view: View, emitted: List[Bool]) -> Map[Int, Bool] {
+    let absorbed = absorbed_positions(plan, view)
+    let unpaired = unpaired_item_values(plan, view)
+    let reads = scalar_reads(plan, emitted)
+    let mut extracted: Map[Int, Bool] = empty_map()
+    for entry in plan.owner {
+        let value = entry.key
+        let reads_scalar = fn(at: Int) -> Bool {
+            match unpaired.get(at) {
+                Some(left) => left.contains(value),
+                None => !absorbed.has_key(at),
+            }
+        }
+        if view.escaping.has_key(value) || reads.has_key(value) || users_of(view, value).any(reads_scalar) {
+            extracted = extracted.insert(value, true)
+        }
+    }
+    extracted
+}
+
+fn gain(plan: Plan, view: View) -> Int {
+    let emitted = emitted_nodes(plan)
+    let fused_count = plan.nodes.filter(fused).len()
+    let stores = plan.seeds.filter(fn(planned) {
+        match planned.seed {
+            SeedStore { .. } => true,
+            SeedItemFields { .. } => true,
+            _ => false,
+        }
+    }).len()
+    let gathers = range(0, plan.nodes.len()).filter(fn(id) { !fused(plan.nodes[id]) && emitted[id] }).len()
+    fused_count + stores - gathers - extracted_values(plan, view, emitted).len()
+}
+
+fn operand_value(pair_of: List[Int], operand: Operand) -> Int {
+    match operand {
+        PairOperand(child) => pair_of[child],
+        ScalarOperand(value) => value,
+    }
+}
+
+fn lane_site(view: View, lane: Int) -> Site {
+    match def(view, lane) {
+        Some(OArith { site, .. }) => site,
+        Some(OBuiltin { site, .. }) => site,
+        _ => unreachable("a fused lane"),
+    }
+}
+
+fn node_item(view: View, plan: Plan, pair_of: List[Int], id: Int) -> Item {
+    let node = plan.nodes[id]
+    let positions = node.lanes.filter(fn(value) { view.def_at.has_key(value) }).map(fn(value) { view.def_at[value] })
+    let gather = !fused(node)
+    let key_at = if positions.len() == 0 { 0 } else if gather { positions.fold(positions[0], fn(most, at) { max(most, at) }) } else { positions.fold(positions[0], fn(least, at) { min(least, at) }) }
+    let op = match node.kind {
+        KindLoad { base, index } => OField { base: base, index: index },
+        KindArith { op, .. } => {
+            let both = operands(plan, id)
+            OArith { op: op, lhs: operand_value(pair_of, both[0]), rhs: operand_value(pair_of, both[1]), site: lane_site(view, node.lanes[0]) }
+        }
+        KindSqrt(child) => OBuiltin { name: "sqrt", args: [pair_of[child]], site: lane_site(view, node.lanes[0]) },
+        KindGather => OPack(node.lanes[0], node.lanes[1]),
+    }
+    let pinned = match node.kind {
+        KindLoad { .. } => true,
+        _ => false,
+    }
+    Item { key_at: key_at, key_rank: if gather { GATHER_RANK } else { FUSED_RANK }, inst: Inst { results: [pair_of[id]], op: op }, pinned: pinned }
+}
+
+fn seeded_ops(view: View, plan: Plan, pair_of: List[Int]) -> Map[Int, Option[Op]] {
+    let mut seeded: Map[Int, Option[Op]] = empty_map()
+    let mut item_pairs: Map[Int, Map[Int, Int]] = empty_map()
+    for planned in plan.seeds {
+        match planned.seed {
+            SeedItemFields { at, slot } => {
+                let none: Map[Int, Int] = empty_map()
+                item_pairs = item_pairs.insert(at, item_pairs.get(at).unwrap_or(none).insert(slot, pair_of[planned.root]))
+            }
+            _ => {}
+        }
+    }
+    for entry in item_pairs {
+        seeded = seeded.insert(entry.key, Some(paired_item_fields(view.insts[entry.key].op, entry.value)))
+    }
+    for planned in plan.seeds {
+        match planned.seed {
+            SeedStore { first, second } => {
+                seeded = seeded.insert(first, None)
+                let stored = match view.insts[first].op {
+                    OSetField { base, index, .. } => OSetField { base: base, index: index, value: pair_of[planned.root] },
+                    _ => unreachable("a store seed"),
+                }
+                seeded = seeded.insert(second, Some(stored))
+            }
+            SeedItemFields { .. } => {}
+            SeedSum { at } => seeded = seeded.insert(at, Some(OPairSum(pair_of[planned.root]))),
+        }
+    }
+    seeded
+}
+
+fn rewrite(view: View, plan: Plan, first_value: Int) -> Option[Rewritten] {
+    let emitted = emitted_nodes(plan)
+    let extracted = extracted_values(plan, view, emitted)
+    let mut types: List[Ty] = []
+    let mut pair_of = plan.nodes.map(fn(_) { -1 })
+    for id in range(0, plan.nodes.len()) {
+        if emitted[id] {
+            pair_of[id] = first_value + types.len()
+            types = types + [TyFloat2, TyUnit, TyUnit]
+        }
+    }
+    let mut items = range(0, plan.nodes.len()).filter(fn(id) { emitted[id] }).map(fn(id) { node_item(view, plan, pair_of, id) })
+    let seeded = seeded_ops(view, plan, pair_of)
+    for at in range(0, view.insts.len()) {
+        let inst = view.insts[at]
+        let op = match seeded.get(at) {
+            Some(None) => continue,
+            Some(Some(found)) => found,
+            None => {
+                if inst.results.len() == 1 && plan.owner.has_key(inst.results[0]) {
+                    let result = inst.results[0]
+                    if !extracted.has_key(result) {
+                        continue
+                    }
+                    let owned = plan.owner[result]
+                    OLane { value: pair_of[owned.id], lane: owned.lane }
+                } else {
+                    inst.op
+                }
+            }
+        }
+        items = items.push(Item { key_at: at, key_rank: INST_RANK, inst: Inst { results: inst.results, op: op }, pinned: !movable(op, view.types) })
+    }
+    match schedule(items) {
+        Some(insts) => Some(Rewritten { insts: insts, types: types }),
+        None => None,
+    }
+}
+
+fn earlier(a: Item, b: Item) -> Bool {
+    a.key_at < b.key_at || (a.key_at == b.key_at && a.key_rank < b.key_rank)
+}
+
+fn schedule(items: List[Item]) -> Option[List[Inst]] {
+    let count = items.len()
+    let mut defined_by: Map[Int, Int] = empty_map()
+    for id in range(0, count) {
+        for result in items[id].inst.results {
+            defined_by = defined_by.insert(result, id)
+        }
+    }
+    let none: List[Int] = []
+    let mut waiting = items.map(fn(_) { 0 })
+    let mut next = items.map(fn(_) { none })
+    for id in range(0, count) {
+        for value in op_operands(items[id].inst.op) {
+            match defined_by.get(value) {
+                Some(from) => {
+                    next[from] = next[from].push(id)
+                    waiting[id] += 1
+                }
+                None => {}
+            }
+        }
+    }
+    let pinned = range(0, count).filter(fn(id) { items[id].pinned }).sort_by(fn(x, y) { earlier(items[x], items[y]) })
+    for k in range(1, pinned.len()) {
+        next[pinned[k - 1]] = next[pinned[k - 1]].push(pinned[k])
+        waiting[pinned[k]] += 1
+    }
+    let span = count + 1
+    let priority = fn(id: Int) -> Int { ((items[id].key_at * 3) + items[id].key_rank) * span + id }
+    let mut ready = Heap { items: [], size: 0 }
+    for id in range(0, count) {
+        if waiting[id] == 0 {
+            heap_push(mut ready, priority(id))
+        }
+    }
+    let mut order: List[Int] = []
+    while ready.size > 0 {
+        let id = heap_pop(mut ready) % span
+        order = order.push(id)
+        for to in next[id] {
+            waiting[to] -= 1
+            if waiting[to] == 0 {
+                heap_push(mut ready, priority(to))
+            }
+        }
+    }
+    if order.len() < count {
+        return None
+    }
+    Some(order.map(fn(id) { items[id].inst }))
+}
+
+fn heap_push(heap: mut Heap, value: Int) -> Unit {
+    if heap.size < heap.items.len() {
+        heap.items[heap.size] = value
+    } else {
+        heap.items = heap.items.push(value)
+    }
+    let mut child = heap.size
+    heap.size += 1
+    while child > 0 {
+        let parent = (child - 1) / 2
+        if heap.items[parent] <= heap.items[child] {
+            return
+        }
+        let held = heap.items[parent]
+        heap.items[parent] = heap.items[child]
+        heap.items[child] = held
+        child = parent
+    }
+}
+
+fn heap_pop(heap: mut Heap) -> Int {
+    let top = heap.items[0]
+    heap.size -= 1
+    heap.items[0] = heap.items[heap.size]
+    let mut parent = 0
+    let mut sifting = true
+    while sifting {
+        let left = parent * 2 + 1
+        let right = left + 1
+        let mut smallest = parent
+        if left < heap.size && heap.items[left] < heap.items[smallest] {
+            smallest = left
+        }
+        if right < heap.size && heap.items[right] < heap.items[smallest] {
+            smallest = right
+        }
+        if smallest == parent {
+            sifting = false
+        } else {
+            let held = heap.items[parent]
+            heap.items[parent] = heap.items[smallest]
+            heap.items[smallest] = held
+            parent = smallest
+        }
+    }
+    top
+}
+
+test "the heap pops in ascending order" {
+    let mut heap = Heap { items: [], size: 0 }
+    for value in [5, 1, 4, 2, 3] {
+        heap_push(mut heap, value)
+    }
+    let mut popped: List[Int] = []
+    while heap.size > 0 {
+        popped = popped.push(heap_pop(mut heap))
+    }
+    assert popped == [1, 2, 3, 4, 5]
+}

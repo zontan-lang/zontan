@@ -1,0 +1,262 @@
+module exhaustive
+
+import types (Ty, Payload, VariantDef, AdtKind, AdtDef, payload_types, struct_fields, variants_of)
+
+const MAX_WITNESSES: Int = 20
+
+pub enum Ctor {
+    CtorVariant(Int, Int),
+    CtorStruct(Int),
+    CtorBool(Bool),
+    CtorNil,
+    CtorCons,
+    CtorLit(Str),
+}
+
+pub enum Pat {
+    PatWild,
+    PatCtor(Ctor, List[Pat]),
+}
+
+fn arity(ctor: Ctor, adts: List[AdtDef]) -> Int {
+    match ctor {
+        CtorVariant(adt, index) => payload_types(variants_of(adts[adt])[index].payload).len(),
+        CtorStruct(adt) => match struct_fields(adts[adt]) {
+            Some(fields) => fields.len(),
+            None => 0,
+        },
+        CtorCons => 2,
+        _ => 0,
+    }
+}
+
+fn siblings(ctor: Ctor, adts: List[AdtDef]) -> Option[List[Ctor]] {
+    match ctor {
+        CtorVariant(adt, _) => Some(range(0, variants_of(adts[adt]).len()).map(fn(index) { CtorVariant(adt, index) })),
+        CtorStruct(adt) => Some([CtorStruct(adt)]),
+        CtorBool(_) => Some([CtorBool(true), CtorBool(false)]),
+        CtorNil => Some([CtorNil, CtorCons]),
+        CtorCons => Some([CtorNil, CtorCons]),
+        CtorLit(_) => None,
+    }
+}
+
+pub fn wildcards(count: Int) -> List[Pat] {
+    range(0, count).map(fn(_) { PatWild })
+}
+
+fn from_index(row: List[Pat], start: Int) -> List[Pat] {
+    let mut rest: List[Pat] = []
+    for i in range(start, row.len()) {
+        rest = rest.push(row[i])
+    }
+    rest
+}
+
+fn joined(front: List[Pat], back: List[Pat]) -> List[Pat] {
+    let mut all: List[Pat] = []
+    for pattern in front {
+        all = all.push(pattern)
+    }
+    for pattern in back {
+        all = all.push(pattern)
+    }
+    all
+}
+
+fn specialize(rows: List[List[Pat]], ctor: Ctor, count: Int) -> List[List[Pat]] {
+    let mut specialized: List[List[Pat]] = []
+    for row in rows {
+        if row.len() == 0 {
+            continue
+        }
+        let expanded = match row[0] {
+            PatCtor(found, args) => {
+                if found != ctor {
+                    continue
+                }
+                args
+            }
+            PatWild => wildcards(count),
+        }
+        specialized = specialized.push(joined(expanded, from_index(row, 1)))
+    }
+    specialized
+}
+
+fn rebuild(ctor: Ctor, count: Int, witness: List[Pat]) -> List[Pat] {
+    [PatCtor(ctor, witness.take(count))].concat(from_index(witness, count))
+}
+
+fn useful(rows: List[List[Pat]], query: List[Pat], adts: List[AdtDef]) -> Option[List[Pat]] {
+    if query.len() == 0 {
+        return if rows.len() == 0 { Some([]) } else { None }
+    }
+    let rest = from_index(query, 1)
+    match query[0] {
+        PatCtor(ctor, args) => {
+            let witness = useful(specialize(rows, ctor, args.len()), joined(args, rest), adts)?
+            return Some(rebuild(ctor, args.len(), witness))
+        }
+        PatWild => {}
+    }
+    let mut present: List[Ctor] = []
+    for row in rows {
+        if row.len() > 0 {
+            match row[0] {
+                PatCtor(ctor, _) => {
+                    if !present.contains(ctor) {
+                        present = present.push(ctor)
+                    }
+                }
+                PatWild => {}
+            }
+        }
+    }
+    let all = if present.len() == 0 { None } else { siblings(present[0], adts) }
+    match all {
+        Some(ctors) => {
+            if ctors.all(fn(ctor) { present.contains(ctor) }) {
+                for ctor in ctors {
+                    let count = arity(ctor, adts)
+                    match useful(specialize(rows, ctor, count), wildcards(count).concat(rest), adts) {
+                        Some(witness) => return Some(rebuild(ctor, count, witness)),
+                        None => {}
+                    }
+                }
+                return None
+            }
+        }
+        None => {}
+    }
+    let mut defaults: List[List[Pat]] = []
+    for row in rows {
+        if row.len() > 0 && row[0] == PatWild {
+            defaults = defaults.push(from_index(row, 1))
+        }
+    }
+    let witness = useful(defaults, rest, adts)?
+    let mut missing = PatWild
+    match all {
+        Some(ctors) => match ctors.find(fn(ctor) { !present.contains(ctor) }) {
+            Some(ctor) => missing = PatCtor(ctor, wildcards(arity(ctor, adts))),
+            None => {}
+        },
+        None => {}
+    }
+    Some([missing].concat(witness))
+}
+
+pub fn missing_patterns(rows: List[Pat], adts: List[AdtDef]) -> List[Pat] {
+    let mut matrix = rows.map(fn(row) { [row] })
+    let mut missing: List[Pat] = []
+    while missing.len() < MAX_WITNESSES {
+        let witness = match useful(matrix, [PatWild], adts) {
+            Some(found) => found,
+            None => break,
+        }
+        matrix = matrix.push([witness[0]])
+        missing = missing.push(witness[0])
+    }
+    missing
+}
+
+pub fn already_matched(rows: List[Pat], row: Pat, adts: List[AdtDef]) -> Bool {
+    useful(rows.map(fn(earlier) { [earlier] }), [row], adts).is_none()
+}
+
+pub fn show_pattern(pattern: Pat, adts: List[AdtDef]) -> Str {
+    match pattern {
+        PatWild => "_",
+        PatCtor(CtorVariant(adt, index), args) => {
+            let variant = variants_of(adts[adt])[index]
+            match variant.payload {
+                DefUnit => variant.name,
+                DefTuple(_) => "${variant.name}(${args.map(fn(arg) { show_pattern(arg, adts) }).join(", ")})",
+                DefRecord(fields) => show_record(variant.name, fields.map(fn(field) { field.name }), args, adts),
+            }
+        }
+        PatCtor(CtorStruct(adt), args) => {
+            let names = match struct_fields(adts[adt]) {
+                Some(fields) => fields.map(fn(field) { field.name }),
+                None => [],
+            }
+            show_record(adts[adt].name, names, args, adts)
+        }
+        PatCtor(CtorBool(value), _) => if value { "true" } else { "false" },
+        PatCtor(CtorLit(text), _) => text,
+        _ => show_list_pattern(pattern, adts),
+    }
+}
+
+fn show_record(name: Str, fields: List[Str], args: List[Pat], adts: List[AdtDef]) -> Str {
+    let mut parts: List[Str] = []
+    for i in range(0, min(fields.len(), args.len())) {
+        if args[i] != PatWild {
+            parts = parts.push("${fields[i]}: ${show_pattern(args[i], adts)}")
+        }
+    }
+    parts = parts.push("..")
+    "${name} { ${parts.join(", ")} }"
+}
+
+fn show_list_pattern(pattern: Pat, adts: List[AdtDef]) -> Str {
+    let mut items: List[Str] = []
+    let mut current = pattern
+    while true {
+        match current {
+            PatCtor(CtorCons, args) => {
+                items = items.push(show_pattern(args[0], adts))
+                current = args[1]
+            }
+            PatCtor(CtorNil, _) => break,
+            _ => {
+                items = items.push("..")
+                break
+            }
+        }
+    }
+    "[${items.join(", ")}]"
+}
+
+fn option_adt() -> List[AdtDef] {
+    let variants = [VariantDef { name: "Some", payload: DefTuple([TyParam("T")]) }, VariantDef { name: "None", payload: DefUnit }]
+    [AdtDef { name: "Option", params: ["T"], kind: AdtEnum(variants) }]
+}
+
+fn shown(rows: List[Pat], adts: List[AdtDef]) -> List[Str] {
+    missing_patterns(rows, adts).map(fn(found) { show_pattern(found, adts) })
+}
+
+test "reports every missing nested case" {
+    let adts = option_adt()
+    assert shown([PatCtor(CtorVariant(0, 0), [PatCtor(CtorBool(true), [])])], adts) == ["None", "Some(false)"]
+}
+
+test "lists need empty and non-empty" {
+    let adts = option_adt()
+    let one = PatCtor(CtorCons, [PatWild, PatCtor(CtorNil, [])])
+    assert shown([one], adts) == ["[]", "[_, _, ..]"]
+    assert shown([PatCtor(CtorNil, []), PatCtor(CtorCons, [PatWild, PatWild])], adts).len() == 0
+}
+
+test "literals need a wildcard" {
+    let adts = option_adt()
+    assert shown([PatCtor(CtorLit("1"), [])], adts) == ["_"]
+    assert shown([PatWild], adts).len() == 0
+}
+
+test "an arm is already matched when earlier arms take every value it takes" {
+    let adts = option_adt()
+    let some = PatCtor(CtorVariant(0, 0), [PatWild])
+    let none = PatCtor(CtorVariant(0, 1), [])
+    let one = PatCtor(CtorLit("1"), [])
+    assert already_matched([one], one, adts)
+    assert already_matched([PatWild], one, adts)
+    assert already_matched([some, none], PatWild, adts)
+    assert already_matched([some], PatCtor(CtorVariant(0, 0), [PatCtor(CtorBool(true), [])]), adts)
+    assert !already_matched([one], PatCtor(CtorLit("2"), []), adts)
+    assert !already_matched([one], PatWild, adts)
+    assert !already_matched([some], PatWild, adts)
+    assert !already_matched([], PatWild, adts)
+}

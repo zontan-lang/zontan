@@ -1,0 +1,62 @@
+module main
+
+import std.io (print, eprint)
+import std.env (args, exit)
+import std.fs (read_file, write_bytes, FsError)
+import std.net (http_get_bytes)
+import std.crypto (sha256, hex)
+
+fn describe(e: FsError) -> Str {
+    match e {
+        NotFound(path) => "${path}: not found",
+        PermissionDenied(path) => "${path}: permission denied",
+        Other(reason) => reason,
+    }
+}
+
+fn file_name(url: Str) -> Str {
+    url.split("/").last().unwrap_or(url)
+}
+
+fn outcome(url: Str, wanted: Str, dir: Str) -> Result[Str, Str] uses net, fs {
+    let name = file_name(url)
+    let response = http_get_bytes(url).map_err(fn(e) { "failed ${name}: ${e}" })?
+    if response.status != 200 {
+        return Err("failed ${name}: status ${response.status}")
+    }
+    if sha256(response.body).hex() != wanted.lower() {
+        return Err("mismatch ${name}")
+    }
+    write_bytes("${dir}/${name}", response.body).map_err(fn(e) { "failed ${name}: ${describe(e)}" })?
+    Ok("ok ${name} ${response.body.len()}")
+}
+
+fn main() -> Result[Unit, Str] uses io, env, net, fs {
+    let argv = args()
+    if argv.len() != 2 {
+        eprint("usage: getfiles <list> <dir>")
+        exit(2)
+    }
+    let text = match read_file(argv[0]) {
+        Ok(found) => found,
+        Err(e) => {
+            eprint("error: ${describe(e)}")
+            exit(1)
+        },
+    }
+    let mut all_ok = true
+    for line in text.split("\n").filter(fn(line) { line.trim() != "" }) {
+        let fields = line.split(" ")
+        match outcome(fields[0], fields[1], argv[1]) {
+            Ok(shown) => print(shown),
+            Err(shown) => {
+                print(shown)
+                all_ok = false
+            },
+        }
+    }
+    if !all_ok {
+        exit(1)
+    }
+    Ok(())
+}

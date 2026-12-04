@@ -1,0 +1,52 @@
+module signals
+
+import std.io (print)
+import std.env (wait_signal, wait_signal_within, Signal)
+import std.process (run)
+import std.task (spawn, wait, stop)
+import std.time (monotonic_nanos, sleep_millis)
+
+fn send(name: Str) -> Unit uses io, process {
+    match run("sh", ["-c", "kill -${name} $PPID"]) {
+        Ok(out) => if out.status != 0 {
+            print("kill -${name}: status ${out.status} ${out.stderr}")
+        },
+        Err(why) => print("kill -${name}: ${why}"),
+    }
+}
+
+fn shown(found: Option[Signal]) -> Str {
+    match found {
+        Some(signal) => "${signal}",
+        None => "none",
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io, env, process, task, time {
+    print("claim: ${shown(wait_signal_within([Terminate, Hangup, User1, User2, Interrupt], 0))}")
+    send("TERM")
+    print("after TERM: ${wait_signal([Terminate])}")
+    send("HUP")
+    send("HUP")
+    print("coalesced: ${shown(wait_signal_within([Hangup], 0))} then ${shown(wait_signal_within([Hangup], 0))}")
+    send("USR1")
+    send("USR2")
+    print("list order: ${wait_signal([User2, User1])} then ${wait_signal([User1, User2])}")
+    send("USR1")
+    print("not asked: ${shown(wait_signal_within([Hangup], 0))}, kept: ${shown(wait_signal_within([User1], 0))}")
+    let started = monotonic_nanos()
+    let waited = wait_signal_within([Interrupt], 50)
+    print("timeout: ${shown(waited)} after 50 ms: ${monotonic_nanos() - started >= 50_000_000}")
+    let waiter = spawn(fn() { "${wait_signal([Hangup])}" })
+    sleep_millis(20)
+    send("HUP")
+    print("task got: ${wait(waiter)}")
+    let blocked = spawn(fn() { "${wait_signal([User2])}" })
+    sleep_millis(20)
+    stop(blocked)
+    print("stopped a waiting task")
+    send("INT")
+    sleep_millis(5)
+    print("interrupt kept: ${shown(wait_signal_within([Interrupt], 1000))}")
+    Ok(())
+}

@@ -1,0 +1,96 @@
+module net_echo
+
+import std.io (print)
+import std.net (connect, listen, accept, read, read_all, write, set_timeout, close, close_listener, Listener, NetError)
+
+fn describe(error: NetError) -> Str {
+    match error {
+        Refused(_) => "Refused",
+        Timeout(_) => "Timeout",
+        Closed(_) => "Closed",
+        AddressInUse(_) => "AddressInUse",
+        Unreachable(_) => "Unreachable",
+        BadAddress(reason) => "BadAddress(${reason})",
+        BadRequest(reason) => "BadRequest(${reason})",
+        BadResponse(reason) => "BadResponse(${reason})",
+        NetOther(reason) => "NetOther(${reason})",
+        BadCertificate(reason) => "BadCertificate(${reason})",
+    }
+}
+
+fn shown[T](result: Result[T, NetError], ok: fn(T) -> Str) -> Str {
+    match result {
+        Ok(value) => "ok ${ok(value)}",
+        Err(error) => "err ${describe(error)}",
+    }
+}
+
+fn round_trip(listener: Listener) -> Result[Unit, NetError] uses net, io {
+    let client = connect("localhost", listener.port)?
+    print("client peer is the listener: ${client.peer == "127.0.0.1:${listener.port}"}")
+    write(client, "hellö")?
+    let server = accept(listener)?
+    print("server peer is loopback: ${server.peer.starts_with("127.0.0.1:")}")
+    print("server got ${read(server)?}")
+    write(server, "twö")?
+    print("client got ${read(client)?}")
+    close(server)
+    print("after close: \"${read(client)?}\"")
+    close(client)
+    Ok(())
+}
+
+fn whole_stream(listener: Listener) -> Result[Unit, NetError] uses net, io {
+    let client = connect("127.0.0.1", listener.port)?
+    let server = accept(listener)?
+    let mut big = ""
+    for i in range(0, 20000) {
+        big += "line ${i} ✓\n"
+    }
+    let sent = big.len()
+    write(client, big)?
+    close(client)
+    let received = read_all(server)?
+    print("read_all got ${received.len() == sent} ${received == big}")
+    close(server)
+    Ok(())
+}
+
+fn timeout(listener: Listener) -> Result[Unit, NetError] uses net, io {
+    let client = connect("127.0.0.1", listener.port)?
+    let server = accept(listener)?
+    set_timeout(server, 50)?
+    print("idle read: ${shown(read(server), fn(text) { text })}")
+    let bound = shown(set_timeout(client, -5), fn(_) { "done" })
+    print("timeout bound: ${bound == "err NetOther(${client.peer}: set_timeout(-5) needs millis >= 0)"}")
+    close(client)
+    close(server)
+    Ok(())
+}
+
+fn main() -> Result[Unit, Str] uses net, io {
+    let listener = match listen("127.0.0.1", 0) {
+        Ok(found) => found,
+        Err(error) => return Err("listen failed: ${describe(error)}"),
+    }
+    print("port picked: ${listener.port > 0}")
+    print("round trip: ${shown(round_trip(listener), fn(_) { "done" })}")
+    print("whole stream: ${shown(whole_stream(listener), fn(_) { "done" })}")
+    print("timeout: ${shown(timeout(listener), fn(_) { "done" })}")
+    let port = listener.port
+    close_listener(listener)
+    print("closed port: ${shown(connect("127.0.0.1", port), fn(conn) { conn.peer })}")
+    let named = match connect("Api.Localhost.", port) {
+        Ok(_) => "connected",
+        Err(Refused(endpoint)) => "Refused(${endpoint == "Api.Localhost.:${port}"})",
+        Err(error) => describe(error),
+    }
+    print("named closed port: ${named}")
+    print("reserved name: ${shown(connect("nothing.invalid", 80), fn(conn) { conn.peer })}")
+    print("bad name: ${shown(connect("bad_name!.com", 80), fn(conn) { conn.peer })}")
+    print("long label: ${shown(connect("${range(0, 64).map(fn(_) { "a" }).join("")}.com", 80), fn(conn) { conn.peer })}")
+    print("port range: ${shown(connect("127.0.0.1", 70000), fn(conn) { conn.peer })}")
+    print("bad ipv4: ${shown(connect("127.0.0.256", 80), fn(conn) { conn.peer })}")
+    print("bad ipv6: ${shown(connect("1::2::3", 80), fn(conn) { conn.peer })}")
+    Ok(())
+}

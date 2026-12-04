@@ -1,0 +1,1205 @@
+module x64
+
+pub const RAX: Int = 0
+pub const RCX: Int = 1
+pub const RDX: Int = 2
+pub const RBX: Int = 3
+pub const RSP: Int = 4
+pub const RBP: Int = 5
+pub const RSI: Int = 6
+pub const RDI: Int = 7
+pub const R8: Int = 8
+pub const R9: Int = 9
+pub const R10: Int = 10
+pub const R11: Int = 11
+pub const R12: Int = 12
+pub const R13: Int = 13
+pub const R14: Int = 14
+pub const R15: Int = 15
+pub const NO_INDEX: Int = -1
+
+pub const CC_O: Int = 0
+pub const CC_NO: Int = 1
+pub const CC_B: Int = 2
+pub const CC_AE: Int = 3
+pub const CC_E: Int = 4
+pub const CC_NE: Int = 5
+pub const CC_BE: Int = 6
+pub const CC_A: Int = 7
+pub const CC_S: Int = 8
+pub const CC_NS: Int = 9
+pub const CC_P: Int = 10
+pub const CC_NP: Int = 11
+pub const CC_L: Int = 12
+pub const CC_GE: Int = 13
+pub const CC_LE: Int = 14
+pub const CC_G: Int = 15
+
+pub const ADD: Int = 0
+pub const OR: Int = 1
+pub const ADC: Int = 2
+pub const SBB: Int = 3
+pub const AND: Int = 4
+pub const SUB: Int = 5
+pub const XOR: Int = 6
+pub const CMP: Int = 7
+
+pub const ROR: Int = 1
+pub const SHL: Int = 4
+pub const SHR: Int = 5
+pub const SAR: Int = 7
+
+pub const NO_PREFIX: Int = 0
+pub const P66: Int = 102
+pub const PF2: Int = 242
+const FS_SEGMENT: Int = 100
+pub const PF3: Int = 243
+
+pub const SSE_ADD: Int = 88
+pub const SSE_MUL: Int = 89
+pub const SSE_SUB: Int = 92
+pub const SSE_DIV: Int = 94
+pub const SSE_SQRT: Int = 81
+pub const SSE_AND: Int = 84
+pub const SSE_OR: Int = 86
+pub const SSE_XOR: Int = 87
+pub const SSE_UNPCKL: Int = 20
+pub const SSE_UNPCKH: Int = 21
+pub const SSE_HADD: Int = 124
+pub const SSE_UCOMI: Int = 46
+pub const SSE_MOVAPD: Int = 40
+pub const SSE_ANDN: Int = 85
+pub const SSE_CMP: Int = 194
+pub const CMP_UNORD: Int = 3
+
+pub const ROUND_TRUNC: Int = 11
+
+pub enum Target {
+    Word(Int),
+    Local(Int),
+    Data(Int),
+}
+
+pub enum Operand {
+    Reg(Int),
+    Mem { base: Int, index: Int, scale: Int, disp: Int },
+    Rip(Target),
+    Fs(Int),
+}
+
+pub struct Patch {
+    at: Int,
+    end: Int,
+    target: Target,
+}
+
+pub struct X64 {
+    bytes: List[Int],
+    patches: List[Patch],
+    locals: List[Int],
+}
+
+struct Encoding {
+    prefix: Int,
+    wide: Bool,
+    byte_regs: Bool,
+    opcode: List[Int],
+}
+
+pub fn new_x64() -> X64 {
+    X64 { bytes: [], patches: [], locals: [] }
+}
+
+pub fn new_local(x: mut X64) -> Int {
+    x.locals = x.locals.push(-1)
+    x.locals.len() - 1
+}
+
+pub fn bind_local(x: mut X64, local: Int) -> Unit {
+    x.locals[local] = x.bytes.len()
+}
+
+pub fn mem(base: Int, disp: Int) -> Operand {
+    Mem { base: base, index: NO_INDEX, scale: 1, disp: disp }
+}
+
+pub fn mem_index(base: Int, index: Int, scale: Int, disp: Int) -> Operand {
+    Mem { base: base, index: index, scale: scale, disp: disp }
+}
+
+fn byte(x: mut X64, value: Int) -> Unit {
+    x.bytes = x.bytes.push(band(value, 255))
+}
+
+fn le(x: mut X64, value: Int, size: Int) -> Unit {
+    for index in range(0, size) {
+        byte(mut x, shr(value, 8 * index))
+    }
+}
+
+fn high(reg: Int) -> Int {
+    band(shr(reg, 3), 1)
+}
+
+fn fits_i8(value: Int) -> Bool {
+    value >= -128 && value < 128
+}
+
+pub fn fits_i32(value: Int) -> Bool {
+    value >= -2_147_483_648 && value < 2_147_483_648
+}
+
+fn scale_bits(scale: Int) -> Int {
+    match scale {
+        1 => 0,
+        2 => 1,
+        4 => 2,
+        8 => 3,
+        _ => unreachable("index scale ${scale}"),
+    }
+}
+
+fn rex_bits(reg: Int, rm: Operand) -> Int {
+    let r = shl(high(reg), 2)
+    match rm {
+        Reg(b) => bor(r, high(b)),
+        Mem { base, index, .. } => {
+            let x = if index == NO_INDEX { 0 } else { shl(high(index), 1) }
+            bor(r, bor(x, high(base)))
+        }
+        Rip(_) => r,
+        Fs(_) => r,
+    }
+}
+
+fn needs_byte_rex(reg: Int, rm: Operand) -> Bool {
+    let low_byte_reg = fn(r: Int) -> Bool { r >= 4 && r < 8 }
+    match rm {
+        Reg(b) => low_byte_reg(reg) || low_byte_reg(b),
+        _ => low_byte_reg(reg),
+    }
+}
+
+fn modrm(x: mut X64, reg: Int, rm: Operand, imm_size: Int) -> Unit {
+    let field = shl(band(reg, 7), 3)
+    match rm {
+        Reg(b) => byte(mut x, bor(192, bor(field, band(b, 7)))),
+        Rip(target) => {
+            byte(mut x, bor(5, field))
+            let at = x.bytes.len()
+            le(mut x, 0, 4)
+            x.patches = x.patches.push(Patch { at: at, end: at + 4 + imm_size, target: target })
+        }
+        Fs(disp) => {
+            byte(mut x, bor(4, field))
+            byte(mut x, 37)
+            le(mut x, disp, 4)
+        }
+        Mem { base, index, scale, disp } => {
+            let size = if disp == 0 && band(base, 7) != RBP { 0 } else if fits_i8(disp) { 1 } else { 4 }
+            let mode = if size == 0 { 0 } else if size == 1 { 64 } else { 128 }
+            if index == NO_INDEX && band(base, 7) != RSP {
+                byte(mut x, bor(mode, bor(field, band(base, 7))))
+            } else {
+                byte(mut x, bor(mode, bor(field, 4)))
+                let index_bits = if index == NO_INDEX { 4 } else { band(index, 7) }
+                if index == RSP {
+                    unreachable("rsp cannot be an index")
+                }
+                byte(mut x, bor(shl(scale_bits(scale), 6), bor(shl(index_bits, 3), band(base, 7))))
+            }
+            le(mut x, disp, size)
+        }
+    }
+}
+
+fn segment_prefix(x: mut X64, rm: Operand) -> Unit {
+    match rm {
+        Fs(_) => byte(mut x, FS_SEGMENT),
+        _ => {}
+    }
+}
+
+fn encode(x: mut X64, enc: Encoding, reg: Int, rm: Operand, imm_size: Int) -> Unit {
+    segment_prefix(mut x, rm)
+    if enc.prefix != NO_PREFIX {
+        byte(mut x, enc.prefix)
+    }
+    let bits = bor(if enc.wide { 8 } else { 0 }, rex_bits(reg, rm))
+    if bits != 0 || (enc.byte_regs && needs_byte_rex(reg, rm)) {
+        byte(mut x, bor(64, bits))
+    }
+    for op in enc.opcode {
+        byte(mut x, op)
+    }
+    modrm(mut x, reg, rm, imm_size)
+}
+
+fn wide(opcode: List[Int]) -> Encoding {
+    Encoding { prefix: NO_PREFIX, wide: true, byte_regs: false, opcode: opcode }
+}
+
+fn narrow(opcode: List[Int]) -> Encoding {
+    Encoding { prefix: NO_PREFIX, wide: false, byte_regs: false, opcode: opcode }
+}
+
+fn bytewise(opcode: List[Int]) -> Encoding {
+    Encoding { prefix: NO_PREFIX, wide: false, byte_regs: true, opcode: opcode }
+}
+
+fn sse_enc(prefix: Int, wide_op: Bool, opcode: List[Int]) -> Encoding {
+    Encoding { prefix: prefix, wide: wide_op, byte_regs: false, opcode: opcode }
+}
+
+pub fn mov_load(x: mut X64, dst: Int, src: Operand) -> Unit {
+    match src {
+        Reg(r) => encode(mut x, wide([137]), r, Reg(dst), 0),
+        _ => encode(mut x, wide([139]), dst, src, 0),
+    }
+}
+
+pub fn mov_store(x: mut X64, dst: Operand, src: Int) -> Unit {
+    encode(mut x, wide([137]), src, dst, 0)
+}
+
+pub fn mov_rr(x: mut X64, dst: Int, src: Int) -> Unit {
+    mov_load(mut x, dst, Reg(src))
+}
+
+pub fn mov_imm(x: mut X64, dst: Int, value: Int) -> Unit {
+    if value >= 0 && value < 4_294_967_296 {
+        if high(dst) == 1 {
+            byte(mut x, 65)
+        }
+        byte(mut x, 184 + band(dst, 7))
+        le(mut x, value, 4)
+    } else if fits_i32(value) {
+        encode(mut x, wide([199]), 0, Reg(dst), 4)
+        le(mut x, value, 4)
+    } else {
+        byte(mut x, bor(72, high(dst)))
+        byte(mut x, 184 + band(dst, 7))
+        le(mut x, value, 8)
+    }
+}
+
+pub fn mov_store_imm(x: mut X64, dst: Operand, value: Int) -> Unit {
+    encode(mut x, wide([199]), 0, dst, 4)
+    le(mut x, value, 4)
+}
+
+pub fn movzx_byte(x: mut X64, dst: Int, src: Operand) -> Unit {
+    encode(mut x, bytewise([15, 182]), dst, src, 0)
+}
+
+pub fn mov_store_byte(x: mut X64, dst: Operand, src: Int) -> Unit {
+    encode(mut x, bytewise([136]), src, dst, 0)
+}
+
+pub fn mov_store_byte_imm(x: mut X64, dst: Operand, value: Int) -> Unit {
+    encode(mut x, narrow([198]), 0, dst, 1)
+    byte(mut x, value)
+}
+
+pub fn movzx_word(x: mut X64, dst: Int, src: Operand) -> Unit {
+    encode(mut x, narrow([15, 183]), dst, src, 0)
+}
+
+pub fn mov_store_word(x: mut X64, dst: Operand, src: Int) -> Unit {
+    encode(mut x, sse_enc(P66, false, [137]), src, dst, 0)
+}
+
+pub fn mov_store_word_imm(x: mut X64, dst: Operand, value: Int) -> Unit {
+    encode(mut x, sse_enc(P66, false, [199]), 0, dst, 2)
+    le(mut x, value, 2)
+}
+
+pub fn lea(x: mut X64, dst: Int, src: Operand) -> Unit {
+    encode(mut x, wide([141]), dst, src, 0)
+}
+
+pub fn alu_rr(x: mut X64, op: Int, dst: Int, src: Operand) -> Unit {
+    match src {
+        Reg(r) => encode(mut x, wide([8 * op + 1]), r, Reg(dst), 0),
+        _ => encode(mut x, wide([8 * op + 3]), dst, src, 0),
+    }
+}
+
+pub fn alu_rr32(x: mut X64, op: Int, dst: Int, src: Operand) -> Unit {
+    match src {
+        Reg(r) => encode(mut x, narrow([8 * op + 1]), r, Reg(dst), 0),
+        _ => encode(mut x, narrow([8 * op + 3]), dst, src, 0),
+    }
+}
+
+pub fn imul32(x: mut X64, dst: Int, src: Operand) -> Unit {
+    encode(mut x, narrow([15, 175]), dst, src, 0)
+}
+
+pub fn shift_imm32(x: mut X64, kind: Int, dst: Operand, amount: Int) -> Unit {
+    encode(mut x, narrow([193]), kind, dst, 1)
+    byte(mut x, amount)
+}
+
+pub fn shrd_imm(x: mut X64, dst: Int, src: Int, amount: Int) -> Unit {
+    encode(mut x, wide([15, 172]), src, Reg(dst), 1)
+    byte(mut x, amount)
+}
+
+pub fn cmc(x: mut X64) -> Unit {
+    byte(mut x, 245)
+}
+
+pub fn alu_imm(x: mut X64, op: Int, dst: Operand, value: Int) -> Unit {
+    if fits_i8(value) {
+        encode(mut x, wide([131]), op, dst, 1)
+        le(mut x, value, 1)
+    } else {
+        encode(mut x, wide([129]), op, dst, 4)
+        le(mut x, value, 4)
+    }
+}
+
+pub fn test_imm(x: mut X64, src: Operand, value: Int) -> Unit {
+    encode(mut x, wide([247]), 0, src, 4)
+    le(mut x, value, 4)
+}
+
+pub fn test_rr(x: mut X64, a: Int, b: Int) -> Unit {
+    encode(mut x, wide([133]), b, Reg(a), 0)
+}
+
+pub fn bt_imm(x: mut X64, src: Operand, bit: Int) -> Unit {
+    encode(mut x, wide([15, 186]), 4, src, 1)
+    byte(mut x, bit)
+}
+
+pub fn imul(x: mut X64, dst: Int, src: Operand) -> Unit {
+    encode(mut x, wide([15, 175]), dst, src, 0)
+}
+
+fn group3(x: mut X64, digit: Int, src: Operand) -> Unit {
+    encode(mut x, wide([247]), digit, src, 0)
+}
+
+pub fn neg(x: mut X64, dst: Operand) -> Unit {
+    group3(mut x, 3, dst)
+}
+
+pub fn imul_wide(x: mut X64, src: Operand) -> Unit {
+    group3(mut x, 5, src)
+}
+
+pub fn mul_wide(x: mut X64, src: Operand) -> Unit {
+    group3(mut x, 4, src)
+}
+
+pub fn div(x: mut X64, src: Operand) -> Unit {
+    group3(mut x, 6, src)
+}
+
+pub fn idiv(x: mut X64, src: Operand) -> Unit {
+    group3(mut x, 7, src)
+}
+
+pub fn cqo(x: mut X64) -> Unit {
+    byte(mut x, 72)
+    byte(mut x, 153)
+}
+
+pub fn shift_imm(x: mut X64, kind: Int, dst: Operand, amount: Int) -> Unit {
+    if amount == 1 {
+        encode(mut x, wide([209]), kind, dst, 0)
+        return
+    }
+    encode(mut x, wide([193]), kind, dst, 1)
+    byte(mut x, amount)
+}
+
+fn vex(x: mut X64, wide_op: Bool, prefix_bits: Int, dst: Int, src: Operand, count: Int) -> Unit {
+    let inverted = bxor(rex_bits(dst, src), 7)
+    segment_prefix(mut x, src)
+    byte(mut x, 196)
+    byte(mut x, bor(shl(inverted, 5), 2))
+    byte(mut x, bor(if wide_op { 128 } else { 0 }, bor(shl(bxor(count, 15), 3), prefix_bits)))
+    byte(mut x, 247)
+    modrm(mut x, dst, src, 0)
+}
+
+fn shift_prefix_bits(kind: Int) -> Int {
+    match kind {
+        4 => 1,
+        5 => 3,
+        7 => 2,
+        _ => unreachable("shift kind ${kind}"),
+    }
+}
+
+pub fn shift_reg(x: mut X64, kind: Int, dst: Int, src: Operand, count: Int) -> Unit {
+    vex(mut x, true, shift_prefix_bits(kind), dst, src, count)
+}
+
+pub fn shift_reg32(x: mut X64, kind: Int, dst: Int, src: Operand, count: Int) -> Unit {
+    vex(mut x, false, shift_prefix_bits(kind), dst, src, count)
+}
+
+pub fn mov32(x: mut X64, dst: Int, src: Operand) -> Unit {
+    match src {
+        Reg(r) => encode(mut x, narrow([137]), r, Reg(dst), 0),
+        _ => encode(mut x, narrow([139]), dst, src, 0),
+    }
+}
+
+pub fn mov_store32(x: mut X64, dst: Operand, src: Int) -> Unit {
+    encode(mut x, narrow([137]), src, dst, 0)
+}
+
+pub fn mov_store32_imm(x: mut X64, dst: Operand, value: Int) -> Unit {
+    encode(mut x, narrow([199]), 0, dst, 4)
+    le(mut x, value, 4)
+}
+
+pub fn movsxd(x: mut X64, dst: Int, src: Operand) -> Unit {
+    encode(mut x, wide([99]), dst, src, 0)
+}
+
+pub fn alu_imm32(x: mut X64, op: Int, dst: Operand, value: Int) -> Unit {
+    if fits_i8(value) {
+        encode(mut x, narrow([131]), op, dst, 1)
+        le(mut x, value, 1)
+    } else {
+        encode(mut x, narrow([129]), op, dst, 4)
+        le(mut x, value, 4)
+    }
+}
+
+pub fn lzcnt(x: mut X64, dst: Int, src: Operand) -> Unit {
+    encode(mut x, Encoding { prefix: PF3, wide: true, byte_regs: false, opcode: [15, 189] }, dst, src, 0)
+}
+
+pub fn bswap(x: mut X64, reg: Int) -> Unit {
+    byte(mut x, bor(72, high(reg)))
+    byte(mut x, 15)
+    byte(mut x, 200 + band(reg, 7))
+}
+
+pub fn setcc(x: mut X64, cc: Int, dst: Int) -> Unit {
+    encode(mut x, bytewise([15, 144 + cc]), 0, Reg(dst), 0)
+}
+
+pub fn cmov(x: mut X64, cc: Int, dst: Int, src: Operand) -> Unit {
+    encode(mut x, wide([15, 64 + cc]), dst, src, 0)
+}
+
+fn rel32(x: mut X64, target: Target) -> Unit {
+    let at = x.bytes.len()
+    le(mut x, 0, 4)
+    x.patches = x.patches.push(Patch { at: at, end: at + 4, target: target })
+}
+
+pub fn jmp(x: mut X64, target: Target) -> Unit {
+    byte(mut x, 233)
+    rel32(mut x, target)
+}
+
+pub fn jcc(x: mut X64, cc: Int, target: Target) -> Unit {
+    byte(mut x, 15)
+    byte(mut x, 128 + cc)
+    rel32(mut x, target)
+}
+
+pub fn jmp_indirect(x: mut X64, src: Operand) -> Unit {
+    encode(mut x, narrow([255]), 4, src, 0)
+}
+
+pub fn push_mem(x: mut X64, src: Operand) -> Unit {
+    encode(mut x, narrow([255]), 6, src, 0)
+}
+
+pub fn pop_mem(x: mut X64, dst: Operand) -> Unit {
+    encode(mut x, narrow([143]), 0, dst, 0)
+}
+
+pub fn pushfq(x: mut X64) -> Unit {
+    byte(mut x, 156)
+}
+
+pub fn popfq(x: mut X64) -> Unit {
+    byte(mut x, 157)
+}
+
+pub fn syscall(x: mut X64) -> Unit {
+    byte(mut x, 15)
+    byte(mut x, 5)
+}
+
+pub fn cpuid(x: mut X64) -> Unit {
+    byte(mut x, 15)
+    byte(mut x, 162)
+}
+
+pub fn mfence(x: mut X64) -> Unit {
+    byte(mut x, 15)
+    byte(mut x, 174)
+    byte(mut x, 240)
+}
+
+pub fn lock_cmpxchg(x: mut X64, dst: Operand, src: Int) -> Unit {
+    byte(mut x, 240)
+    encode(mut x, wide([15, 177]), src, dst, 0)
+}
+
+pub fn rdtsc(x: mut X64) -> Unit {
+    byte(mut x, 15)
+    byte(mut x, 49)
+}
+
+pub fn pause(x: mut X64) -> Unit {
+    byte(mut x, 243)
+    byte(mut x, 144)
+}
+
+pub fn ret(x: mut X64) -> Unit {
+    byte(mut x, 195)
+}
+
+pub fn ud2(x: mut X64) -> Unit {
+    byte(mut x, 15)
+    byte(mut x, 11)
+}
+
+pub fn movsd_load(x: mut X64, dst: Int, src: Operand) -> Unit {
+    encode(mut x, sse_enc(PF2, false, [15, 16]), dst, src, 0)
+}
+
+pub fn movsd_store(x: mut X64, dst: Operand, src: Int) -> Unit {
+    encode(mut x, sse_enc(PF2, false, [15, 17]), src, dst, 0)
+}
+
+pub fn movupd_load(x: mut X64, dst: Int, src: Operand) -> Unit {
+    encode(mut x, sse_enc(P66, false, [15, 16]), dst, src, 0)
+}
+
+pub fn movupd_store(x: mut X64, dst: Operand, src: Int) -> Unit {
+    encode(mut x, sse_enc(P66, false, [15, 17]), src, dst, 0)
+}
+
+pub fn movq_to_xmm(x: mut X64, dst: Int, src: Operand) -> Unit {
+    encode(mut x, sse_enc(P66, true, [15, 110]), dst, src, 0)
+}
+
+pub fn movq_from_xmm(x: mut X64, dst: Operand, src: Int) -> Unit {
+    encode(mut x, sse_enc(P66, true, [15, 126]), src, dst, 0)
+}
+
+pub fn sse(x: mut X64, prefix: Int, op: Int, dst: Int, src: Operand) -> Unit {
+    encode(mut x, sse_enc(prefix, false, [15, op]), dst, src, 0)
+}
+
+pub fn sse_imm(x: mut X64, prefix: Int, op: Int, dst: Int, src: Operand, imm: Int) -> Unit {
+    encode(mut x, sse_enc(prefix, false, [15, op]), dst, src, 1)
+    byte(mut x, imm)
+}
+
+pub fn movapd(x: mut X64, dst: Int, src: Int) -> Unit {
+    sse(mut x, P66, SSE_MOVAPD, dst, Reg(src))
+}
+
+pub fn movddup(x: mut X64, dst: Int, src: Operand) -> Unit {
+    sse(mut x, PF2, 18, dst, src)
+}
+
+pub fn cvtsi2sd(x: mut X64, dst: Int, src: Operand) -> Unit {
+    encode(mut x, sse_enc(PF2, true, [15, 42]), dst, src, 0)
+}
+
+pub fn cvttsd2si(x: mut X64, dst: Int, src: Operand) -> Unit {
+    encode(mut x, sse_enc(PF2, true, [15, 44]), dst, src, 0)
+}
+
+pub fn roundsd(x: mut X64, dst: Int, src: Operand, mode: Int) -> Unit {
+    encode(mut x, sse_enc(P66, false, [15, 58, 11]), dst, src, 1)
+    byte(mut x, mode)
+}
+
+struct Case {
+    text: Str,
+    want: Str,
+}
+
+fn hex(bytes: List[Int]) -> Str {
+    let digits = "0123456789abcdef".chars()
+    bytes.map(fn(b) { digits[b / 16] + digits[b % 16] }).join(" ")
+}
+
+test "encodings match GNU as" {
+    let mut x = new_x64()
+    let mut ends: List[Int] = []
+    mov_rr(mut x, RAX, RBX)
+    ends = ends.push(x.bytes.len())
+    mov_rr(mut x, R12, R13)
+    ends = ends.push(x.bytes.len())
+    mov_load(mut x, RCX, mem(RSP, 8))
+    ends = ends.push(x.bytes.len())
+    mov_load(mut x, R9, mem(R12, 0))
+    ends = ends.push(x.bytes.len())
+    mov_load(mut x, RDX, mem(RBP, 0))
+    ends = ends.push(x.bytes.len())
+    mov_load(mut x, RDX, mem(R13, 200))
+    ends = ends.push(x.bytes.len())
+    mov_load(mut x, RAX, mem(RBX, -16))
+    ends = ends.push(x.bytes.len())
+    mov_load(mut x, R11, mem_index(RSI, R10, 8, 0))
+    ends = ends.push(x.bytes.len())
+    mov_load(mut x, RAX, mem_index(R13, RCX, 1, 0))
+    ends = ends.push(x.bytes.len())
+    mov_load(mut x, RAX, mem_index(RSP, R12, 8, 32))
+    ends = ends.push(x.bytes.len())
+    mov_load(mut x, RAX, Rip(Data(0)))
+    ends = ends.push(x.bytes.len())
+    mov_store(mut x, mem(RDI, 16), R15)
+    ends = ends.push(x.bytes.len())
+    mov_store(mut x, Rip(Data(0)), RAX)
+    ends = ends.push(x.bytes.len())
+    mov_imm(mut x, RAX, 0)
+    ends = ends.push(x.bytes.len())
+    mov_imm(mut x, R11, 4294967295)
+    ends = ends.push(x.bytes.len())
+    mov_imm(mut x, RCX, -1)
+    ends = ends.push(x.bytes.len())
+    mov_imm(mut x, R9, -2147483648)
+    ends = ends.push(x.bytes.len())
+    mov_imm(mut x, R10, 4294967296)
+    ends = ends.push(x.bytes.len())
+    mov_imm(mut x, RBX, -9223372036854775807 - 1)
+    ends = ends.push(x.bytes.len())
+    mov_store_imm(mut x, mem(RSP, 0), 0)
+    ends = ends.push(x.bytes.len())
+    mov_store_imm(mut x, Rip(Data(0)), -5)
+    ends = ends.push(x.bytes.len())
+    movzx_byte(mut x, RAX, mem(RSI, 3))
+    ends = ends.push(x.bytes.len())
+    movzx_byte(mut x, R8, mem_index(RDI, R9, 1, 0))
+    ends = ends.push(x.bytes.len())
+    movzx_byte(mut x, RDX, Reg(RSI))
+    ends = ends.push(x.bytes.len())
+    movzx_byte(mut x, RAX, Reg(RAX))
+    ends = ends.push(x.bytes.len())
+    mov_store_byte(mut x, mem(RBX, 1), RSI)
+    ends = ends.push(x.bytes.len())
+    mov_store_byte(mut x, mem(RBX, 1), RAX)
+    ends = ends.push(x.bytes.len())
+    mov_store_byte(mut x, mem_index(R14, RCX, 1, 0), R12)
+    ends = ends.push(x.bytes.len())
+    mov_store_byte_imm(mut x, mem(RAX, 7), 0)
+    ends = ends.push(x.bytes.len())
+    movzx_word(mut x, RAX, mem(RSI, 3))
+    ends = ends.push(x.bytes.len())
+    movzx_word(mut x, R8, mem_index(RDI, R9, 1, 0))
+    ends = ends.push(x.bytes.len())
+    mov_store_word(mut x, mem(RBX, 1), RSI)
+    ends = ends.push(x.bytes.len())
+    mov_store_word(mut x, mem_index(R14, RCX, 1, 0), R12)
+    ends = ends.push(x.bytes.len())
+    mov_store_word_imm(mut x, mem(RAX, 7), 0)
+    ends = ends.push(x.bytes.len())
+    lea(mut x, RAX, mem(RSP, -16))
+    ends = ends.push(x.bytes.len())
+    lea(mut x, RSP, mem(RSP, 4096))
+    ends = ends.push(x.bytes.len())
+    lea(mut x, R10, mem_index(RBX, R11, 8, 0))
+    ends = ends.push(x.bytes.len())
+    lea(mut x, RCX, Rip(Word(0)))
+    ends = ends.push(x.bytes.len())
+    alu_rr(mut x, ADD, RAX, Reg(RBX))
+    ends = ends.push(x.bytes.len())
+    alu_rr(mut x, SUB, R8, Reg(R9))
+    ends = ends.push(x.bytes.len())
+    alu_rr(mut x, AND, RSI, Reg(RDI))
+    ends = ends.push(x.bytes.len())
+    alu_rr(mut x, OR, RCX, Reg(R15))
+    ends = ends.push(x.bytes.len())
+    alu_rr(mut x, XOR, R13, Reg(RDX))
+    ends = ends.push(x.bytes.len())
+    alu_rr(mut x, CMP, RAX, Reg(R12))
+    ends = ends.push(x.bytes.len())
+    alu_rr(mut x, CMP, RAX, mem(RBX, 8))
+    ends = ends.push(x.bytes.len())
+    alu_rr(mut x, CMP, R11, Rip(Data(0)))
+    ends = ends.push(x.bytes.len())
+    alu_imm(mut x, CMP, Reg(RAX), 7)
+    ends = ends.push(x.bytes.len())
+    alu_imm(mut x, CMP, Reg(R14), 4000)
+    ends = ends.push(x.bytes.len())
+    alu_imm(mut x, SUB, Reg(RSP), -1)
+    ends = ends.push(x.bytes.len())
+    alu_imm(mut x, ADD, Reg(RDX), -129)
+    ends = ends.push(x.bytes.len())
+    alu_imm(mut x, CMP, Rip(Data(0)), 1)
+    ends = ends.push(x.bytes.len())
+    imul(mut x, RAX, Reg(R9))
+    ends = ends.push(x.bytes.len())
+    imul(mut x, R12, mem(RBP, 8))
+    ends = ends.push(x.bytes.len())
+    neg(mut x, Reg(RAX))
+    ends = ends.push(x.bytes.len())
+    neg(mut x, Reg(R13))
+    ends = ends.push(x.bytes.len())
+    imul_wide(mut x, Reg(R11))
+    ends = ends.push(x.bytes.len())
+    mul_wide(mut x, Reg(R11))
+    ends = ends.push(x.bytes.len())
+    div(mut x, Reg(R11))
+    ends = ends.push(x.bytes.len())
+    idiv(mut x, Reg(RCX))
+    ends = ends.push(x.bytes.len())
+    cqo(mut x)
+    ends = ends.push(x.bytes.len())
+    shift_imm(mut x, SHL, Reg(RAX), 3)
+    ends = ends.push(x.bytes.len())
+    shift_imm(mut x, SHR, Reg(R9), 63)
+    ends = ends.push(x.bytes.len())
+    shift_imm(mut x, SAR, Reg(RDI), 1)
+    ends = ends.push(x.bytes.len())
+    shift_reg(mut x, SHL, RDX, Reg(RAX), RCX)
+    ends = ends.push(x.bytes.len())
+    shift_reg(mut x, SHR, R9, Reg(R10), R11)
+    ends = ends.push(x.bytes.len())
+    shift_reg(mut x, SAR, RAX, Reg(R15), RBX)
+    ends = ends.push(x.bytes.len())
+    shift_reg(mut x, SHL, RAX, mem(R12, 8), R13)
+    ends = ends.push(x.bytes.len())
+    lzcnt(mut x, RAX, Reg(R9))
+    ends = ends.push(x.bytes.len())
+    lzcnt(mut x, R10, Reg(RBX))
+    ends = ends.push(x.bytes.len())
+    bswap(mut x, RAX)
+    ends = ends.push(x.bytes.len())
+    bswap(mut x, R12)
+    ends = ends.push(x.bytes.len())
+    setcc(mut x, CC_E, RAX)
+    ends = ends.push(x.bytes.len())
+    setcc(mut x, CC_L, RSI)
+    ends = ends.push(x.bytes.len())
+    setcc(mut x, CC_A, R9)
+    ends = ends.push(x.bytes.len())
+    cmov(mut x, CC_NE, RAX, Reg(RBX))
+    ends = ends.push(x.bytes.len())
+    cmov(mut x, CC_GE, R10, Reg(R11))
+    ends = ends.push(x.bytes.len())
+    cmov(mut x, CC_P, RCX, mem(RSP, 8))
+    ends = ends.push(x.bytes.len())
+    jmp_indirect(mut x, Reg(RAX))
+    ends = ends.push(x.bytes.len())
+    jmp_indirect(mut x, Reg(R11))
+    ends = ends.push(x.bytes.len())
+    jmp_indirect(mut x, Rip(Data(0)))
+    ends = ends.push(x.bytes.len())
+    push_mem(mut x, Rip(Data(0)))
+    ends = ends.push(x.bytes.len())
+    pop_mem(mut x, Rip(Data(0)))
+    ends = ends.push(x.bytes.len())
+    pushfq(mut x)
+    ends = ends.push(x.bytes.len())
+    popfq(mut x)
+    ends = ends.push(x.bytes.len())
+    syscall(mut x)
+    ends = ends.push(x.bytes.len())
+    cpuid(mut x)
+    ends = ends.push(x.bytes.len())
+    ud2(mut x)
+    ends = ends.push(x.bytes.len())
+    movsd_load(mut x, 1, Reg(2))
+    ends = ends.push(x.bytes.len())
+    movsd_load(mut x, 9, mem(RSP, 8))
+    ends = ends.push(x.bytes.len())
+    movsd_load(mut x, 0, mem_index(RAX, R12, 8, 0))
+    ends = ends.push(x.bytes.len())
+    movsd_store(mut x, mem(RBP, 16), 14)
+    ends = ends.push(x.bytes.len())
+    movupd_load(mut x, 3, mem(RDI, 32))
+    ends = ends.push(x.bytes.len())
+    movupd_load(mut x, 12, Rip(Data(0)))
+    ends = ends.push(x.bytes.len())
+    movupd_store(mut x, mem(R8, -8), 5)
+    ends = ends.push(x.bytes.len())
+    movq_to_xmm(mut x, 15, Reg(RAX))
+    ends = ends.push(x.bytes.len())
+    movq_to_xmm(mut x, 2, Reg(R9))
+    ends = ends.push(x.bytes.len())
+    movq_from_xmm(mut x, Reg(R10), 4)
+    ends = ends.push(x.bytes.len())
+    movq_from_xmm(mut x, Reg(RAX), 11)
+    ends = ends.push(x.bytes.len())
+    sse(mut x, PF2, SSE_ADD, 0, Reg(1))
+    ends = ends.push(x.bytes.len())
+    sse(mut x, PF2, SSE_SUB, 8, Reg(15))
+    ends = ends.push(x.bytes.len())
+    sse(mut x, PF2, SSE_MUL, 2, mem(RAX, 8))
+    ends = ends.push(x.bytes.len())
+    sse(mut x, PF2, SSE_DIV, 3, Reg(4))
+    ends = ends.push(x.bytes.len())
+    sse(mut x, PF2, SSE_SQRT, 5, Reg(6))
+    ends = ends.push(x.bytes.len())
+    sse(mut x, P66, SSE_ADD, 0, Reg(9))
+    ends = ends.push(x.bytes.len())
+    sse(mut x, P66, SSE_SUB, 10, Reg(1))
+    ends = ends.push(x.bytes.len())
+    sse(mut x, P66, SSE_MUL, 2, Reg(3))
+    ends = ends.push(x.bytes.len())
+    sse(mut x, P66, SSE_DIV, 4, Reg(5))
+    ends = ends.push(x.bytes.len())
+    sse(mut x, P66, SSE_SQRT, 6, Reg(7))
+    ends = ends.push(x.bytes.len())
+    sse(mut x, P66, SSE_XOR, 1, Rip(Data(0)))
+    ends = ends.push(x.bytes.len())
+    sse(mut x, P66, SSE_AND, 13, Rip(Data(0)))
+    ends = ends.push(x.bytes.len())
+    sse(mut x, P66, SSE_OR, 15, Rip(Data(0)))
+    ends = ends.push(x.bytes.len())
+    sse(mut x, P66, SSE_XOR, 3, Reg(3))
+    ends = ends.push(x.bytes.len())
+    sse(mut x, P66, SSE_UNPCKL, 0, Reg(1))
+    ends = ends.push(x.bytes.len())
+    sse(mut x, P66, SSE_UNPCKH, 15, Reg(15))
+    ends = ends.push(x.bytes.len())
+    sse(mut x, P66, SSE_HADD, 2, Reg(2))
+    ends = ends.push(x.bytes.len())
+    sse(mut x, P66, SSE_UCOMI, 1, Reg(12))
+    ends = ends.push(x.bytes.len())
+    movapd(mut x, 8, 0)
+    ends = ends.push(x.bytes.len())
+    movddup(mut x, 1, Reg(14))
+    ends = ends.push(x.bytes.len())
+    cvtsi2sd(mut x, 0, Reg(R9))
+    ends = ends.push(x.bytes.len())
+    cvttsd2si(mut x, RAX, Reg(10))
+    ends = ends.push(x.bytes.len())
+    roundsd(mut x, 1, Reg(2), 9)
+    ends = ends.push(x.bytes.len())
+    roundsd(mut x, 11, Reg(15), ROUND_TRUNC)
+    ends = ends.push(x.bytes.len())
+    bt_imm(mut x, Reg(RAX), 63)
+    ends = ends.push(x.bytes.len())
+    bt_imm(mut x, Reg(R13), 2)
+    ends = ends.push(x.bytes.len())
+    bt_imm(mut x, Rip(Data(0)), 5)
+    ends = ends.push(x.bytes.len())
+    test_imm(mut x, Reg(RAX), 1)
+    ends = ends.push(x.bytes.len())
+    test_imm(mut x, Reg(R13), -8)
+    ends = ends.push(x.bytes.len())
+    test_rr(mut x, RBX, R10)
+    ends = ends.push(x.bytes.len())
+    sse_imm(mut x, PF2, SSE_CMP, 1, Reg(1), CMP_UNORD)
+    ends = ends.push(x.bytes.len())
+    sse_imm(mut x, P66, SSE_CMP, 15, Reg(9), CMP_UNORD)
+    ends = ends.push(x.bytes.len())
+    sse(mut x, P66, SSE_ANDN, 1, Reg(2))
+    ends = ends.push(x.bytes.len())
+    alu_rr32(mut x, ADD, RAX, Reg(RBX))
+    ends = ends.push(x.bytes.len())
+    alu_rr32(mut x, SUB, R8, Reg(R9))
+    ends = ends.push(x.bytes.len())
+    alu_rr32(mut x, XOR, R13, mem(RSP, 8))
+    ends = ends.push(x.bytes.len())
+    alu_rr32(mut x, ADD, RCX, Rip(Data(0)))
+    ends = ends.push(x.bytes.len())
+    imul32(mut x, RAX, Reg(R9))
+    ends = ends.push(x.bytes.len())
+    imul32(mut x, R12, mem(RBP, 8))
+    ends = ends.push(x.bytes.len())
+    shift_imm32(mut x, ROR, Reg(RAX), 7)
+    ends = ends.push(x.bytes.len())
+    shift_imm32(mut x, ROR, Reg(R11), 16)
+    ends = ends.push(x.bytes.len())
+    shrd_imm(mut x, RAX, RBX, 51)
+    ends = ends.push(x.bytes.len())
+    shrd_imm(mut x, R9, R14, 1)
+    ends = ends.push(x.bytes.len())
+    alu_rr(mut x, ADC, RAX, Reg(R10))
+    ends = ends.push(x.bytes.len())
+    alu_rr(mut x, SBB, R12, Reg(RDX))
+    ends = ends.push(x.bytes.len())
+    alu_rr(mut x, ADC, RCX, mem(RSP, 16))
+    ends = ends.push(x.bytes.len())
+    cmc(mut x)
+    ends = ends.push(x.bytes.len())
+    mov_load(mut x, RCX, Fs(1040))
+    ends = ends.push(x.bytes.len())
+    mov_store(mut x, Fs(8), R12)
+    ends = ends.push(x.bytes.len())
+    mov_store_imm(mut x, Fs(16), -5)
+    ends = ends.push(x.bytes.len())
+    movupd_load(mut x, 12, Fs(272))
+    ends = ends.push(x.bytes.len())
+    movupd_store(mut x, Fs(848), 3)
+    ends = ends.push(x.bytes.len())
+    push_mem(mut x, Fs(256))
+    ends = ends.push(x.bytes.len())
+    pop_mem(mut x, Fs(256))
+    ends = ends.push(x.bytes.len())
+    mfence(mut x)
+    ends = ends.push(x.bytes.len())
+    lock_cmpxchg(mut x, mem(RBX, 0), R12)
+    ends = ends.push(x.bytes.len())
+    lock_cmpxchg(mut x, mem(R13, 8), RSI)
+    ends = ends.push(x.bytes.len())
+    rdtsc(mut x)
+    ends = ends.push(x.bytes.len())
+    pause(mut x)
+    ends = ends.push(x.bytes.len())
+    shift_reg(mut x, SHL, RAX, Fs(16), R13)
+    ends = ends.push(x.bytes.len())
+    lzcnt(mut x, RCX, Fs(24))
+    ends = ends.push(x.bytes.len())
+    cvtsi2sd(mut x, 1, Fs(32))
+    ends = ends.push(x.bytes.len())
+    bt_imm(mut x, Fs(40), 5)
+    ends = ends.push(x.bytes.len())
+    imul(mut x, RDX, Fs(48))
+    ends = ends.push(x.bytes.len())
+    cmov(mut x, CC_L, RAX, Fs(56))
+    ends = ends.push(x.bytes.len())
+    alu_rr(mut x, ADD, R9, Fs(64))
+    ends = ends.push(x.bytes.len())
+    let texts = [
+        Case { text: "mov rax, rbx", want: "48 89 d8" },
+        Case { text: "mov r12, r13", want: "4d 89 ec" },
+        Case { text: "mov rcx, [rsp+8]", want: "48 8b 4c 24 08" },
+        Case { text: "mov r9, [r12]", want: "4d 8b 0c 24" },
+        Case { text: "mov rdx, [rbp+0]", want: "48 8b 55 00" },
+        Case { text: "mov rdx, [r13+200]", want: "49 8b 95 c8 00 00 00" },
+        Case { text: "mov rax, [rbx-16]", want: "48 8b 43 f0" },
+        Case { text: "mov r11, [rsi+r10*8]", want: "4e 8b 1c d6" },
+        Case { text: "mov rax, [r13+rcx]", want: "49 8b 44 0d 00" },
+        Case { text: "mov rax, [rsp+r12*8+32]", want: "4a 8b 44 e4 20" },
+        Case { text: "mov rax, [rip+0]", want: "48 8b 05 00 00 00 00" },
+        Case { text: "mov [rdi+16], r15", want: "4c 89 7f 10" },
+        Case { text: "mov [rip+0], rax", want: "48 89 05 00 00 00 00" },
+        Case { text: "mov eax, 0", want: "b8 00 00 00 00" },
+        Case { text: "mov r11d, 4294967295", want: "41 bb ff ff ff ff" },
+        Case { text: "mov rcx, -1", want: "48 c7 c1 ff ff ff ff" },
+        Case { text: "mov r9, -2147483648", want: "49 c7 c1 00 00 00 80" },
+        Case { text: "movabs r10, 4294967296", want: "49 ba 00 00 00 00 01 00 00 00" },
+        Case { text: "movabs rbx, -9223372036854775808", want: "48 bb 00 00 00 00 00 00 00 80" },
+        Case { text: "mov qword ptr [rsp], 0", want: "48 c7 04 24 00 00 00 00" },
+        Case { text: "mov qword ptr [rip+0], -5", want: "48 c7 05 00 00 00 00 fb ff ff ff" },
+        Case { text: "movzx eax, byte ptr [rsi+3]", want: "0f b6 46 03" },
+        Case { text: "movzx r8d, byte ptr [rdi+r9]", want: "46 0f b6 04 0f" },
+        Case { text: "movzx edx, sil", want: "40 0f b6 d6" },
+        Case { text: "movzx eax, al", want: "0f b6 c0" },
+        Case { text: "mov byte ptr [rbx+1], sil", want: "40 88 73 01" },
+        Case { text: "mov byte ptr [rbx+1], al", want: "88 43 01" },
+        Case { text: "mov byte ptr [r14+rcx], r12b", want: "45 88 24 0e" },
+        Case { text: "mov byte ptr [rax+7], 0", want: "c6 40 07 00" },
+        Case { text: "movzx eax, word ptr [rsi+3]", want: "0f b7 46 03" },
+        Case { text: "movzx r8d, word ptr [rdi+r9]", want: "46 0f b7 04 0f" },
+        Case { text: "mov word ptr [rbx+1], si", want: "66 89 73 01" },
+        Case { text: "mov word ptr [r14+rcx], r12w", want: "66 45 89 24 0e" },
+        Case { text: "mov word ptr [rax+7], 0", want: "66 c7 40 07 00 00" },
+        Case { text: "lea rax, [rsp-16]", want: "48 8d 44 24 f0" },
+        Case { text: "lea rsp, [rsp+4096]", want: "48 8d a4 24 00 10 00 00" },
+        Case { text: "lea r10, [rbx+r11*8]", want: "4e 8d 14 db" },
+        Case { text: "lea rcx, [rip+0]", want: "48 8d 0d 00 00 00 00" },
+        Case { text: "add rax, rbx", want: "48 01 d8" },
+        Case { text: "sub r8, r9", want: "4d 29 c8" },
+        Case { text: "and rsi, rdi", want: "48 21 fe" },
+        Case { text: "or rcx, r15", want: "4c 09 f9" },
+        Case { text: "xor r13, rdx", want: "49 31 d5" },
+        Case { text: "cmp rax, r12", want: "4c 39 e0" },
+        Case { text: "cmp rax, [rbx+8]", want: "48 3b 43 08" },
+        Case { text: "cmp r11, [rip+0]", want: "4c 3b 1d 00 00 00 00" },
+        Case { text: "cmp rax, 7", want: "48 83 f8 07" },
+        Case { text: "cmp r14, 4000", want: "49 81 fe a0 0f 00 00" },
+        Case { text: "sub rsp, -1", want: "48 83 ec ff" },
+        Case { text: "add rdx, -129", want: "48 81 c2 7f ff ff ff" },
+        Case { text: "cmp qword ptr [rip+0], 1", want: "48 83 3d 00 00 00 00 01" },
+        Case { text: "imul rax, r9", want: "49 0f af c1" },
+        Case { text: "imul r12, [rbp+8]", want: "4c 0f af 65 08" },
+        Case { text: "neg rax", want: "48 f7 d8" },
+        Case { text: "neg r13", want: "49 f7 dd" },
+        Case { text: "imul r11", want: "49 f7 eb" },
+        Case { text: "mul r11", want: "49 f7 e3" },
+        Case { text: "div r11", want: "49 f7 f3" },
+        Case { text: "idiv rcx", want: "48 f7 f9" },
+        Case { text: "cqo", want: "48 99" },
+        Case { text: "shl rax, 3", want: "48 c1 e0 03" },
+        Case { text: "shr r9, 63", want: "49 c1 e9 3f" },
+        Case { text: "sar rdi, 1", want: "48 d1 ff" },
+        Case { text: "shlx rdx, rax, rcx", want: "c4 e2 f1 f7 d0" },
+        Case { text: "shrx r9, r10, r11", want: "c4 42 a3 f7 ca" },
+        Case { text: "sarx rax, r15, rbx", want: "c4 c2 e2 f7 c7" },
+        Case { text: "shlx rax, [r12+8], r13", want: "c4 c2 91 f7 44 24 08" },
+        Case { text: "lzcnt rax, r9", want: "f3 49 0f bd c1" },
+        Case { text: "lzcnt r10, rbx", want: "f3 4c 0f bd d3" },
+        Case { text: "bswap rax", want: "48 0f c8" },
+        Case { text: "bswap r12", want: "49 0f cc" },
+        Case { text: "sete al", want: "0f 94 c0" },
+        Case { text: "setl sil", want: "40 0f 9c c6" },
+        Case { text: "seta r9b", want: "41 0f 97 c1" },
+        Case { text: "cmovne rax, rbx", want: "48 0f 45 c3" },
+        Case { text: "cmovge r10, r11", want: "4d 0f 4d d3" },
+        Case { text: "cmovp rcx, [rsp+8]", want: "48 0f 4a 4c 24 08" },
+        Case { text: "jmp rax", want: "ff e0" },
+        Case { text: "jmp r11", want: "41 ff e3" },
+        Case { text: "jmp qword ptr [rip+0]", want: "ff 25 00 00 00 00" },
+        Case { text: "push qword ptr [rip+0]", want: "ff 35 00 00 00 00" },
+        Case { text: "pop qword ptr [rip+0]", want: "8f 05 00 00 00 00" },
+        Case { text: "pushfq", want: "9c" },
+        Case { text: "popfq", want: "9d" },
+        Case { text: "syscall", want: "0f 05" },
+        Case { text: "cpuid", want: "0f a2" },
+        Case { text: "ud2", want: "0f 0b" },
+        Case { text: "movsd xmm1, xmm2", want: "f2 0f 10 ca" },
+        Case { text: "movsd xmm9, qword ptr [rsp+8]", want: "f2 44 0f 10 4c 24 08" },
+        Case { text: "movsd xmm0, qword ptr [rax+r12*8]", want: "f2 42 0f 10 04 e0" },
+        Case { text: "movsd qword ptr [rbp+16], xmm14", want: "f2 44 0f 11 75 10" },
+        Case { text: "movupd xmm3, [rdi+32]", want: "66 0f 10 5f 20" },
+        Case { text: "movupd xmm12, [rip+0]", want: "66 44 0f 10 25 00 00 00 00" },
+        Case { text: "movupd [r8-8], xmm5", want: "66 41 0f 11 68 f8" },
+        Case { text: "movq xmm15, rax", want: "66 4c 0f 6e f8" },
+        Case { text: "movq xmm2, r9", want: "66 49 0f 6e d1" },
+        Case { text: "movq r10, xmm4", want: "66 49 0f 7e e2" },
+        Case { text: "movq rax, xmm11", want: "66 4c 0f 7e d8" },
+        Case { text: "addsd xmm0, xmm1", want: "f2 0f 58 c1" },
+        Case { text: "subsd xmm8, xmm15", want: "f2 45 0f 5c c7" },
+        Case { text: "mulsd xmm2, qword ptr [rax+8]", want: "f2 0f 59 50 08" },
+        Case { text: "divsd xmm3, xmm4", want: "f2 0f 5e dc" },
+        Case { text: "sqrtsd xmm5, xmm6", want: "f2 0f 51 ee" },
+        Case { text: "addpd xmm0, xmm9", want: "66 41 0f 58 c1" },
+        Case { text: "subpd xmm10, xmm1", want: "66 44 0f 5c d1" },
+        Case { text: "mulpd xmm2, xmm3", want: "66 0f 59 d3" },
+        Case { text: "divpd xmm4, xmm5", want: "66 0f 5e e5" },
+        Case { text: "sqrtpd xmm6, xmm7", want: "66 0f 51 f7" },
+        Case { text: "xorpd xmm1, [rip+0]", want: "66 0f 57 0d 00 00 00 00" },
+        Case { text: "andpd xmm13, [rip+0]", want: "66 44 0f 54 2d 00 00 00 00" },
+        Case { text: "orpd xmm15, [rip+0]", want: "66 44 0f 56 3d 00 00 00 00" },
+        Case { text: "xorpd xmm3, xmm3", want: "66 0f 57 db" },
+        Case { text: "unpcklpd xmm0, xmm1", want: "66 0f 14 c1" },
+        Case { text: "unpckhpd xmm15, xmm15", want: "66 45 0f 15 ff" },
+        Case { text: "haddpd xmm2, xmm2", want: "66 0f 7c d2" },
+        Case { text: "ucomisd xmm1, xmm12", want: "66 41 0f 2e cc" },
+        Case { text: "movapd xmm8, xmm0", want: "66 44 0f 28 c0" },
+        Case { text: "movddup xmm1, xmm14", want: "f2 41 0f 12 ce" },
+        Case { text: "cvtsi2sd xmm0, r9", want: "f2 49 0f 2a c1" },
+        Case { text: "cvttsd2si rax, xmm10", want: "f2 49 0f 2c c2" },
+        Case { text: "roundsd xmm1, xmm2, 9", want: "66 0f 3a 0b ca 09" },
+        Case { text: "roundsd xmm11, xmm15, 11", want: "66 45 0f 3a 0b df 0b" },
+        Case { text: "bt rax, 63", want: "48 0f ba e0 3f" },
+        Case { text: "bt r13, 2", want: "49 0f ba e5 02" },
+        Case { text: "bt qword ptr [rip+0], 5", want: "48 0f ba 25 00 00 00 00 05" },
+        Case { text: "test rax, 1", want: "48 f7 c0 01 00 00 00" },
+        Case { text: "test r13, -8", want: "49 f7 c5 f8 ff ff ff" },
+        Case { text: "test rbx, r10", want: "4c 85 d3" },
+        Case { text: "cmpunordsd xmm1, xmm1", want: "f2 0f c2 c9 03" },
+        Case { text: "cmpunordpd xmm15, xmm9", want: "66 45 0f c2 f9 03" },
+        Case { text: "andnpd xmm1, xmm2", want: "66 0f 55 ca" },
+        Case { text: "add eax, ebx", want: "01 d8" },
+        Case { text: "sub r8d, r9d", want: "45 29 c8" },
+        Case { text: "xor r13d, dword ptr [rsp+8]", want: "44 33 6c 24 08" },
+        Case { text: "add ecx, dword ptr [rip+0]", want: "03 0d 00 00 00 00" },
+        Case { text: "imul eax, r9d", want: "41 0f af c1" },
+        Case { text: "imul r12d, dword ptr [rbp+8]", want: "44 0f af 65 08" },
+        Case { text: "ror eax, 7", want: "c1 c8 07" },
+        Case { text: "ror r11d, 16", want: "41 c1 cb 10" },
+        Case { text: "shrd rax, rbx, 51", want: "48 0f ac d8 33" },
+        Case { text: "shrd r9, r14, 1", want: "4d 0f ac f1 01" },
+        Case { text: "adc rax, r10", want: "4c 11 d0" },
+        Case { text: "sbb r12, rdx", want: "49 19 d4" },
+        Case { text: "adc rcx, qword ptr [rsp+16]", want: "48 13 4c 24 10" },
+        Case { text: "cmc", want: "f5" },
+        Case { text: "mov rcx, qword ptr fs:[1040]", want: "64 48 8b 0c 25 10 04 00 00" },
+        Case { text: "mov qword ptr fs:[8], r12", want: "64 4c 89 24 25 08 00 00 00" },
+        Case { text: "mov qword ptr fs:[16], -5", want: "64 48 c7 04 25 10 00 00 00 fb ff ff ff" },
+        Case { text: "movupd xmm12, xmmword ptr fs:[272]", want: "64 66 44 0f 10 24 25 10 01 00 00" },
+        Case { text: "movupd xmmword ptr fs:[848], xmm3", want: "64 66 0f 11 1c 25 50 03 00 00" },
+        Case { text: "push qword ptr fs:[256]", want: "64 ff 34 25 00 01 00 00" },
+        Case { text: "pop qword ptr fs:[256]", want: "64 8f 04 25 00 01 00 00" },
+        Case { text: "mfence", want: "0f ae f0" },
+        Case { text: "lock cmpxchg qword ptr [rbx], r12", want: "f0 4c 0f b1 23" },
+        Case { text: "lock cmpxchg qword ptr [r13+8], rsi", want: "f0 49 0f b1 75 08" },
+        Case { text: "rdtsc", want: "0f 31" },
+        Case { text: "pause", want: "f3 90" },
+        Case { text: "shlx rax, qword ptr fs:[16], r13", want: "64 c4 e2 91 f7 04 25 10 00 00 00" },
+        Case { text: "lzcnt rcx, qword ptr fs:[24]", want: "64 f3 48 0f bd 0c 25 18 00 00 00" },
+        Case { text: "cvtsi2sd xmm1, qword ptr fs:[32]", want: "64 f2 48 0f 2a 0c 25 20 00 00 00" },
+        Case { text: "bt qword ptr fs:[40], 5", want: "64 48 0f ba 24 25 28 00 00 00 05" },
+        Case { text: "imul rdx, qword ptr fs:[48]", want: "64 48 0f af 14 25 30 00 00 00" },
+        Case { text: "cmovl rax, qword ptr fs:[56]", want: "64 48 0f 4c 04 25 38 00 00 00" },
+        Case { text: "add r9, qword ptr fs:[64]", want: "64 4c 03 0c 25 40 00 00 00" },
+    ]
+    let mut start = 0
+    let mut wrong: List[Str] = []
+    for index in range(0, texts.len()) {
+        let got = hex(x.bytes.drop(start).take(ends[index] - start))
+        if got != texts[index].want {
+            wrong = wrong.push("${texts[index].text}: ${got} want ${texts[index].want}")
+        }
+        start = ends[index]
+    }
+    assert wrong == []
+}
+
+test "wasm engine encodings match GNU as" {
+    let mut x = new_x64()
+    let mut ends: List[Int] = []
+    mov32(mut x, RAX, Reg(RBX))
+    ends = ends.push(x.bytes.len())
+    mov32(mut x, R9, Reg(R13))
+    ends = ends.push(x.bytes.len())
+    mov32(mut x, RDX, mem(RSP, 8))
+    ends = ends.push(x.bytes.len())
+    movsxd(mut x, RAX, Reg(RCX))
+    ends = ends.push(x.bytes.len())
+    movsxd(mut x, R11, mem(R12, -16))
+    ends = ends.push(x.bytes.len())
+    alu_imm32(mut x, CMP, Reg(RSI), 5)
+    ends = ends.push(x.bytes.len())
+    alu_imm32(mut x, CMP, Reg(R10), 4095)
+    ends = ends.push(x.bytes.len())
+    alu_rr32(mut x, CMP, R8, Reg(RDI))
+    ends = ends.push(x.bytes.len())
+    shift_reg32(mut x, SHL, RDX, Reg(RAX), RCX)
+    ends = ends.push(x.bytes.len())
+    shift_reg32(mut x, SHL, R9, mem(R12, 8), R13)
+    ends = ends.push(x.bytes.len())
+    mov_store32(mut x, mem(RBX, 4096), RSI)
+    ends = ends.push(x.bytes.len())
+    mov_store32(mut x, mem(R12, 8), R9)
+    ends = ends.push(x.bytes.len())
+    mov_store32_imm(mut x, mem(RAX, 7), 0)
+    ends = ends.push(x.bytes.len())
+    let texts = [
+        Case { text: "mov eax, ebx", want: "89 d8" },
+        Case { text: "mov r9d, r13d", want: "45 89 e9" },
+        Case { text: "mov edx, [rsp+8]", want: "8b 54 24 08" },
+        Case { text: "movsxd rax, ecx", want: "48 63 c1" },
+        Case { text: "movsxd r11, dword ptr [r12-16]", want: "4d 63 5c 24 f0" },
+        Case { text: "cmp esi, 5", want: "83 fe 05" },
+        Case { text: "cmp r10d, 4095", want: "41 81 fa ff 0f 00 00" },
+        Case { text: "cmp r8d, edi", want: "41 39 f8" },
+        Case { text: "shlx edx, eax, ecx", want: "c4 e2 71 f7 d0" },
+        Case { text: "shlx r9d, [r12+8], r13d", want: "c4 42 11 f7 4c 24 08" },
+        Case { text: "mov dword ptr [rbx+4096], esi", want: "89 b3 00 10 00 00" },
+        Case { text: "mov dword ptr [r12+8], r9d", want: "45 89 4c 24 08" },
+        Case { text: "mov dword ptr [rax+7], 0", want: "c7 40 07 00 00 00 00" },
+    ]
+    let mut start = 0
+    let mut wrong: List[Str] = []
+    for index in range(0, texts.len()) {
+        let got = hex(x.bytes.drop(start).take(ends[index] - start))
+        if got != texts[index].want {
+            wrong = wrong.push("${texts[index].text}: ${got} want ${texts[index].want}")
+        }
+        start = ends[index]
+    }
+    assert wrong == []
+}
+
+test "rip-relative patches end after the immediate" {
+    let mut x = new_x64()
+    mov_store_imm(mut x, Rip(Data(8)), 1)
+    jmp(mut x, Local(0))
+    assert x.patches == [Patch { at: 3, end: 11, target: Data(8) }, Patch { at: 12, end: 16, target: Local(0) }]
+}

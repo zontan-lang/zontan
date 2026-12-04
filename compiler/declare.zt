@@ -1,0 +1,675 @@
+module declare
+
+import diag (Span, Diagnostic, make_error, with_fix, new_span)
+import ast (Ast, Module, Import, Ident, Item, ItemKind, FieldDecl, FnDecl, TypeExprKind, VariantPayload)
+import types (Ty, Origin, Constraint, FieldDef, Payload, VariantDef, AdtKind, AdtDef, TypeParam, FnSig, NO_EFFECTS, effect_names, effect_from_name, constraint_for_builtin_param, variants_of)
+import program (Symbol, Export, ModuleInfo, Program, Ctx, is_internal, is_stream_adt, is_function, overload_sigs, std_import_for, common_std_module, lookup, show_in, symbol_names)
+import suggest (closest, import_fix)
+
+pub struct Declared {
+    ctx: Ctx,
+    exports: Map[Str, Export],
+    diagnostics: List[Diagnostic],
+    fn_sigs: Map[Int, Int],
+    const_tys: Map[Int, Ty],
+}
+
+struct Declarer {
+    ctx: Ctx,
+    is_prelude: Bool,
+    module_index: Option[Int],
+    diagnostics: List[Diagnostic],
+}
+
+pub fn reserved_type_names() -> List[Str] {
+    ["Int", "Float", "Bool", "Str", "Bytes", "Unit", "List", "Map"]
+}
+
+pub fn declare_module(start: Ctx, imports: List[Option[ModuleInfo]], is_prelude: Bool, module_index: Option[Int]) -> Declared {
+    let mut d = Declarer { ctx: start, is_prelude: is_prelude, module_index: module_index, diagnostics: [] }
+    let adt_ids = register_types(mut d)
+    import_names(mut d, imports)
+    fill_types(mut d, adt_ids)
+    reject_stored_streams(mut d)
+    let mut fn_sigs: Map[Int, Int] = empty_map()
+    let mut const_tys: Map[Int, Ty] = empty_map()
+    declare_values(mut d, mut fn_sigs, mut const_tys)
+    let exports = exports_of(d, adt_ids, fn_sigs, const_tys)
+    Declared { ctx: d.ctx, exports: exports, diagnostics: d.diagnostics, fn_sigs: fn_sigs, const_tys: const_tys }
+}
+
+fn origin_of(d: Declarer, item: Int) -> Origin {
+    match d.module_index {
+        Some(module_index) => OriginItem(module_index, item),
+        None => OriginBuiltin,
+    }
+}
+
+fn report_declared(d: mut Declarer, at: Span, message: Str) -> Unit {
+    d.diagnostics = d.diagnostics.push(make_error("E0203", at, message))
+}
+
+fn define(d: mut Declarer, ident: Ident, symbol: Symbol) -> Unit {
+    let name = ident.text
+    if reserved_type_names().contains(name) {
+        report_declared(mut d, ident.span, "`${name}` is a built-in type name; choose another name (§3)")
+    } else if !d.is_prelude && d.ctx.program.prelude.has_key(name) {
+        report_declared(mut d, ident.span, "`${name}` is a prelude name; choose another name such as `${name}_of` and rename its calls (§9)")
+    }
+    match d.ctx.scope.get(name) {
+        None => d.ctx.scope[name] = symbol,
+        Some(existing) => {
+            if is_function(existing) && is_function(symbol) && (d.is_prelude || standard_versions(d, existing, symbol)) {
+                d.ctx.scope[name] = merge_overloads(existing, symbol)
+            } else {
+                report_declared(mut d, ident.span, "`${name}` is already declared in this module (§1)")
+            }
+        }
+    }
+}
+
+fn standard_versions(d: Declarer, existing: Symbol, added: Symbol) -> Bool {
+    let program = d.ctx.program
+    let earlier = overload_sigs(existing)
+    let later = overload_sigs(added)
+    let declared_by_standard = fn(sig: Int) -> Bool {
+        match program.fns[sig].origin {
+            OriginBuiltin => true,
+            OriginItem(module_index, _) => program.std_body_modules.contains(module_index),
+            OriginVariant(_, _) => false,
+        }
+    }
+    earlier.concat(later).all(declared_by_standard) && !later.any(fn(sig) { earlier.contains(sig) })
+}
+
+fn merge_overloads(existing: Symbol, added: Symbol) -> Symbol {
+    SymOverloads(overload_sigs(existing).concat(overload_sigs(added)))
+}
+
+fn register_types(d: mut Declarer) -> Map[Int, Int] {
+    let items = d.ctx.tree.items
+    let mut ids: Map[Int, Int] = empty_map()
+    for index in range(0, items.len()) {
+        match items[index].kind {
+            IStruct(decl) => {
+                let id = add_adt(mut d, decl.name, decl.type_params, AdtStruct([]))
+                ids[index] = id
+                define(mut d, decl.name, SymType(id))
+            }
+            IEnum(decl) => {
+                let placeholders = decl.variants.map(fn(variant) { VariantDef { name: variant.name.text, payload: DefUnit } })
+                let id = add_adt(mut d, decl.name, decl.type_params, AdtEnum(placeholders))
+                ids[index] = id
+                define(mut d, decl.name, SymType(id))
+                for variant_index in range(0, decl.variants.len()) {
+                    define(mut d, decl.variants[variant_index].name, SymVariant(id, variant_index))
+                }
+            }
+            _ => {}
+        }
+    }
+    ids
+}
+
+fn add_adt(d: mut Declarer, name: Ident, params: List[Ident], kind: AdtKind) -> Int {
+    d.ctx.program.adts = d.ctx.program.adts.push(AdtDef { name: name.text, params: ident_texts(params), kind: kind })
+    d.ctx.program.adts.len() - 1
+}
+
+fn import_names(d: mut Declarer, imports: List[Option[ModuleInfo]]) -> Unit {
+    let tree_imports = d.ctx.tree.imports
+    for i in range(0, tree_imports.len()) {
+        let listed = tree_imports[i].names
+        for name in listed {
+            match imports[i] {
+                Some(info) => import_name(mut d, tree_imports[i], info, name),
+                None => define(mut d, name, SymUnknown),
+            }
+        }
+    }
+}
+
+fn import_name(d: mut Declarer, import_decl: Import, info: ModuleInfo, name: Ident) -> Unit {
+    let path = import_decl.path.map(fn(part) { part.text }).join(".")
+    let listed = import_decl.names
+    let export = match info.exports.get(name.text) {
+        Some(found) => found,
+        None => {
+            if info.error_summary.is_none() {
+                missing_export(mut d, import_decl, info, name)
+            }
+            define(mut d, name, SymUnknown)
+            return
+        }
+    }
+    match export.symbol {
+        SymVariant(adt, _) => {
+            if !variant_beside_enum(mut d, adt, name, listed) {
+                define(mut d, name, export.symbol)
+            }
+            return
+        }
+        _ => {}
+    }
+    if !export.is_pub {
+        let message = "`${name.text}` is not `pub` in module `${path}` (§1)"
+        d.diagnostics = d.diagnostics.push(make_error("E0205", name.span, message))
+    }
+    define(mut d, name, export.symbol)
+    match export.symbol {
+        SymType(adt) => define_variants(mut d, adt, name.span),
+        _ => {}
+    }
+}
+
+const NO_UNICODE_TABLES: Str = "character classes and case mapping beyond ASCII are not in std: the prelude's `lower`, `upper`, `is_alpha`, `is_digit` and `is_space` cover ASCII, and a program that needs more carries its own table"
+
+fn unicode_table_names() -> List[Str] {
+    ["to_lower", "to_upper", "lower", "upper", "casefold", "fold", "category", "is_letter", "is_alpha", "is_alphabetic", "is_alphanumeric", "is_upper", "is_lower", "is_digit", "is_number", "is_numeric", "is_decimal", "is_mark", "is_punct", "is_punctuation", "is_symbol", "is_space", "is_whitespace", "is_control", "is_print", "is_graphic", "is_title", "to_title", "normalize", "UNICODE_VERSION"]
+}
+
+fn regex_names() -> List[List[Str]] {
+    [
+        ["compile", "compile_regex"], ["new", "compile_regex"], ["must_compile", "regex"],
+        ["match_string", "is_match"], ["test", "is_match"],
+        ["find", "find_first"], ["search", "find_first"], ["find_string", "find_first"], ["captures", "find_first"], ["exec", "find_first"],
+        ["findall", "find_all"], ["find_iter", "find_all"], ["captures_iter", "find_all"], ["find_all_string", "find_all"],
+        ["sub", "replace_all"], ["gsub", "replace_all"], ["replace_all_string", "replace_all"], ["replace", "replace_first"],
+        ["split", "split_text"], ["escape", "escape_regex"], ["quote_meta", "escape_regex"],
+    ]
+}
+
+fn regex_name_for(name: Str) -> Option[Str] {
+    for pair in regex_names() {
+        if pair[0] == name {
+            return Some(pair[1])
+        }
+    }
+    None
+}
+
+fn missing_regex_export(message: Str, name: Ident) -> Option[Diagnostic] {
+    if name.text == "fullmatch" {
+        return Some(make_error("E0205", name.span, "${message}; use `is_match` with the pattern inside `^(?:` and `)$` (§9)"))
+    }
+    let wanted = regex_name_for(name.text)?
+    Some(with_fix(make_error("E0205", name.span, "${message}; use `${wanted}` (§9)"), name.span, wanted))
+}
+
+fn missing_export(d: mut Declarer, import_decl: Import, info: ModuleInfo, name: Ident) -> Unit {
+    let path = import_decl.path.map(fn(part) { part.text }).join(".")
+    let message = "module `${path}` has no item `${name.text}`"
+    if path == "std.regex" {
+        match missing_regex_export(message, name) {
+            Some(diagnostic) => {
+                d.diagnostics = d.diagnostics.push(diagnostic)
+                return
+            }
+            None => {}
+        }
+    }
+    if path.starts_with("std.") {
+        match std_import_for(d.ctx.program, name.text) {
+            Some(found) if found.path != path => {
+                let elsewhere = make_error("E0205", name.span, "${message}; it is in `${found.path}` (§9)")
+                let path_span = new_span(import_decl.path[0].span.start, import_decl.path[import_decl.path.len() - 1].span.end)
+                let listed = import_decl.names.map(fn(listed_name) { listed_name.text })
+                let diagnostic = if common_std_module(d.ctx.program, listed) == Some(found.path) { with_fix(elsewhere, path_span, found.path) } else { elsewhere }
+                d.diagnostics = d.diagnostics.push(diagnostic)
+                return
+            }
+            _ => {}
+        }
+    }
+    if (path == "std.unicode" || path == "std.text") && unicode_table_names().contains(name.text) {
+        d.diagnostics = d.diagnostics.push(make_error("E0205", name.span, "${message}; ${NO_UNICODE_TABLES} (§9)"))
+        return
+    }
+    let candidates = info.exports.entries().filter(fn(entry) { entry.value.is_pub }).map(fn(entry) { entry.key })
+    let diagnostic = match closest(name.text, candidates) {
+        Some(close) => with_fix(make_error("E0205", name.span, "${message}; did you mean `${close}`? (§1)"), name.span, close),
+        None => make_error("E0205", name.span, "${message} (§1)"),
+    }
+    d.diagnostics = d.diagnostics.push(diagnostic)
+}
+
+fn variant_beside_enum(d: mut Declarer, adt: Int, name: Ident, listed: List[Ident]) -> Bool {
+    let enum_name = d.ctx.program.adts[adt].name
+    let beside_enum = listed.any(fn(other) { other.text == enum_name })
+    let diagnostic = if beside_enum {
+        let message = "`${name.text}` is a variant; importing its enum `${enum_name}` already brings it in, so delete it from the list (§1)"
+        with_fix(make_error("E0205", name.span, message), listed_name_span(listed, name), "")
+    } else {
+        with_fix(make_error("E0205", name.span, "`${name.text}` is a variant; import its enum `${enum_name}` (§1)"), name.span, enum_name)
+    }
+    d.diagnostics = d.diagnostics.push(diagnostic)
+    beside_enum
+}
+
+fn listed_name_span(listed: List[Ident], name: Ident) -> Span {
+    let index = range(0, listed.len()).find(fn(at) { listed[at].span == name.span }).unwrap_or(0)
+    if index == 0 && listed.len() > 1 {
+        return new_span(name.span.start, listed[1].span.start)
+    }
+    if index == 0 {
+        return name.span
+    }
+    new_span(listed[index - 1].span.end, name.span.end)
+}
+
+fn define_variants(d: mut Declarer, adt: Int, at: Span) -> Unit {
+    let enum_name = d.ctx.program.adts[adt].name
+    let variants = variants_of(d.ctx.program.adts[adt])
+    for index in range(0, variants.len()) {
+        let name = variants[index].name
+        if d.ctx.scope.has_key(name) {
+            let message = "`${name}`, a variant of the imported `${enum_name}`, is already declared in this module: an import brings in every variant of its enum, so rename the other `${name}` (§1)"
+            report_declared(mut d, at, message)
+        } else {
+            define(mut d, Ident { text: name, span: at }, SymVariant(adt, index))
+        }
+    }
+}
+
+struct FilledAdt {
+    id: Int,
+    kind: AdtKind,
+}
+
+fn fill_types(d: mut Declarer, adt_ids: Map[Int, Int]) -> Unit {
+    let items = d.ctx.tree.items
+    let mut filled: List[FilledAdt] = []
+    for index in range(0, items.len()) {
+        let id = match adt_ids.get(index) {
+            Some(found) => found,
+            None => continue,
+        }
+        match items[index].kind {
+            IStruct(decl) => {
+                let params = ident_texts(decl.type_params)
+                let fields = field_defs(d.ctx, decl.fields, params, mut d.diagnostics)
+                filled = filled.push(FilledAdt { id: id, kind: AdtStruct(fields) })
+            }
+            IEnum(decl) => {
+                let params = ident_texts(decl.type_params)
+                let mut variants: List[VariantDef] = []
+                for variant in decl.variants {
+                    let defined = payload_def(d.ctx, variant.payload, params, mut d.diagnostics)
+                    variants = variants.push(VariantDef { name: variant.name.text, payload: defined })
+                }
+                filled = filled.push(FilledAdt { id: id, kind: AdtEnum(variants) })
+            }
+            _ => {}
+        }
+    }
+    for adt in filled {
+        d.ctx.program.adts[adt.id].kind = adt.kind
+    }
+}
+
+fn declare_values(d: mut Declarer, fn_sigs: mut Map[Int, Int], const_tys: mut Map[Int, Ty]) -> Unit {
+    let items = d.ctx.tree.items
+    for index in range(0, items.len()) {
+        match items[index].kind {
+            IFn(decl) => {
+                let sig = fn_sig(d.ctx, decl, d.is_prelude || d.module_index == None, origin_of(d, index), mut d.diagnostics)
+                d.ctx.program.fns = d.ctx.program.fns.push(sig)
+                fn_sigs[index] = d.ctx.program.fns.len() - 1
+            }
+            IConst(decl) => {
+                const_tys[index] = resolve_type(d.ctx, decl.ty, [], mut d.diagnostics)
+            }
+            _ => {}
+        }
+    }
+    for index in range(0, items.len()) {
+        match items[index].kind {
+            IFn(decl) => define(mut d, decl.name, SymFn(fn_sigs[index])),
+            IConst(decl) => define(mut d, decl.name, SymConst(const_tys[index], origin_of(d, index))),
+            _ => {}
+        }
+    }
+}
+
+fn exports_of(d: Declarer, adt_ids: Map[Int, Int], fn_sigs: Map[Int, Int], const_tys: Map[Int, Ty]) -> Map[Str, Export] {
+    let items = d.ctx.tree.items
+    let mut exports: Map[Str, Export] = empty_map()
+    for index in range(0, items.len()) {
+        let is_pub = items[index].is_pub
+        match items[index].kind {
+            IFn(decl) => {
+                let symbol = match exports.get(decl.name.text) {
+                    Some(earlier) if (d.module_index == None || is_internal(d.ctx)) && is_function(earlier.symbol) => merge_overloads(earlier.symbol, SymFn(fn_sigs[index])),
+                    _ => SymFn(fn_sigs[index]),
+                }
+                exports[decl.name.text] = Export { symbol: symbol, is_pub: is_pub }
+            }
+            IConst(decl) => exports[decl.name.text] = Export { symbol: SymConst(const_tys[index], origin_of(d, index)), is_pub: is_pub },
+            IStruct(decl) => exports[decl.name.text] = Export { symbol: SymType(adt_ids[index]), is_pub: is_pub },
+            IEnum(decl) => {
+                let id = adt_ids[index]
+                exports[decl.name.text] = Export { symbol: SymType(id), is_pub: is_pub }
+                for variant_index in range(0, decl.variants.len()) {
+                    exports[decl.variants[variant_index].name.text] = Export { symbol: SymVariant(id, variant_index), is_pub: is_pub }
+                }
+            }
+            ITest(_) => {}
+        }
+    }
+    exports
+}
+
+const STREAM_RULE: Str = "a stream stays in the function that opened it"
+
+fn reject_stored_streams(d: mut Declarer) -> Unit {
+    if d.is_prelude || d.module_index == None || is_internal(d.ctx) {
+        return
+    }
+    for item in d.ctx.tree.items {
+        match item.kind {
+            IFn(decl) => {
+                let name = decl.name.text
+                for param in decl.params {
+                    reject_stream_type(mut d, param.ty, fn(stream) { "`${stream}` cannot be a parameter type: ${STREAM_RULE}; pass the path and call `${opener(stream)}` in `${name}`, or pass each ${item_word(stream)} (§9)" })
+                }
+                reject_stream_type(mut d, decl.ret, fn(stream) { "`${stream}` cannot be a result type: ${STREAM_RULE}; return the ${item_word(stream)}s you need, or the path (§9)" })
+            }
+            IStruct(decl) => {
+                for field in decl.fields {
+                    reject_stream_type(mut d, field.ty, fn(stream) { "`${stream}` cannot be a struct field: ${STREAM_RULE}; store the path or the ${item_word(stream)}s (§9)" })
+                }
+            }
+            IEnum(decl) => {
+                let message = fn(stream: Str) -> Str { "`${stream}` cannot be an enum payload: ${STREAM_RULE}; store the path or the ${item_word(stream)}s (§9)" }
+                for variant in decl.variants {
+                    let type_ids = match variant.payload {
+                        PayloadUnit => [],
+                        PayloadTuple(ids) => ids,
+                        PayloadRecord(fields) => fields.map(fn(field) { field.ty }),
+                    }
+                    for id in type_ids {
+                        reject_stream_type(mut d, id, message)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn opener(stream: Str) -> Str {
+    if stream == "Chunks" { "read_chunks" } else if stream == "File" { "create" } else { "read_lines" }
+}
+
+pub fn source_of(opaque: Str) -> Str {
+    if opaque == "Conn" {
+        "`connect` or `accept`"
+    } else if opaque == "Listener" {
+        "`listen`"
+    } else if opaque == "Task" {
+        "`spawn`"
+    } else if opaque == "Shared" {
+        "`share`"
+    } else if opaque == "Html" {
+        "`el`, `text` or `map_msg`"
+    } else if opaque == "Attr" {
+        "`attr`, `flag`, `key` or an `on_*` function"
+    } else if opaque == "App" {
+        "`app`"
+    } else if opaque == "Page" {
+        "`open`"
+    } else if opaque == "Postgres" {
+        "`connect_postgres`"
+    } else if opaque == "Regex" {
+        "`regex` or `compile_regex`"
+    } else if opaque == "Cmd" {
+        "the command functions of `std.web`"
+    } else {
+        "`${opener(opaque)}`"
+    }
+}
+
+pub fn item_word(stream: Str) -> Str {
+    if stream == "Chunks" { "chunk" } else { "line" }
+}
+
+fn reject_stream_type(d: mut Declarer, id: Int, message: fn(Str) -> Str) -> Unit {
+    match mentioned_stream(d.ctx, id) {
+        Some(stream) => d.diagnostics = d.diagnostics.push(make_error("E0247", d.ctx.ast.types[id].span, message(stream))),
+        None => {}
+    }
+}
+
+fn mentioned_stream(ctx: Ctx, id: Int) -> Option[Str] {
+    match ctx.ast.types[id].kind {
+        TFn { params, ret } => {
+            for param in params {
+                match mentioned_stream(ctx, param) {
+                    Some(found) => return Some(found),
+                    None => {}
+                }
+            }
+            mentioned_stream(ctx, ret)
+        }
+        TNamed { name, args } => {
+            match lookup(ctx, name.text) {
+                Some(SymType(adt)) if is_stream_adt(ctx.program.builtins, adt) => return Some(name.text),
+                _ => {}
+            }
+            for arg in args {
+                match mentioned_stream(ctx, arg) {
+                    Some(found) => return Some(found),
+                    None => {}
+                }
+            }
+            None
+        }
+    }
+}
+
+fn ident_texts(idents: List[Ident]) -> List[Str] {
+    idents.map(fn(ident) { ident.text })
+}
+
+fn field_defs(ctx: Ctx, fields: List[FieldDecl], params: List[Str], diags: mut List[Diagnostic]) -> List[FieldDef] {
+    let mut defs: List[FieldDef] = []
+    for field in fields {
+        defs = defs.push(FieldDef { name: field.name.text, ty: resolve_type(ctx, field.ty, params, mut diags) })
+    }
+    defs
+}
+
+fn payload_def(ctx: Ctx, payload: VariantPayload, params: List[Str], diags: mut List[Diagnostic]) -> Payload {
+    match payload {
+        PayloadUnit => DefUnit,
+        PayloadTuple(type_ids) => DefTuple(resolve_types(ctx, type_ids, params, mut diags)),
+        PayloadRecord(fields) => DefRecord(field_defs(ctx, fields, params, mut diags)),
+    }
+}
+
+fn resolve_types(ctx: Ctx, ids: List[Int], type_params: List[Str], diags: mut List[Diagnostic]) -> List[Ty] {
+    let mut resolved: List[Ty] = []
+    for id in ids {
+        resolved = resolved.push(resolve_type(ctx, id, type_params, mut diags))
+    }
+    resolved
+}
+
+fn fn_sig(ctx: Ctx, decl: FnDecl, is_prelude: Bool, origin: Origin, diags: mut List[Diagnostic]) -> FnSig {
+    let params = ident_texts(decl.type_params)
+    let type_params = params.map(fn(name) {
+        TypeParam { name: name, constraint: if is_prelude { constraint_for_builtin_param(decl.name.text, name) } else { AnyType } }
+    })
+    let param_types = resolve_types(ctx, decl.params.map(fn(param) { param.ty }), params, mut diags)
+    let ret = resolve_type(ctx, decl.ret, params, mut diags)
+    let effects = effects_of(decl.effects, mut diags)
+    FnSig {
+        name: decl.name.text,
+        origin: origin,
+        type_params: type_params,
+        params: param_types,
+        mut_params: decl.params.map(fn(param) { param.mutable }),
+        ret: ret,
+        effects: effects,
+    }
+}
+
+pub fn effects_of(declared: List[Ident], diags: mut List[Diagnostic]) -> Int {
+    let mut effects = NO_EFFECTS
+    for effect in declared {
+        match effect_from_name(effect.text) {
+            Some(known) => effects = bor(effects, known),
+            None => diags = diags.push(unknown_effect(effect)),
+        }
+    }
+    effects
+}
+
+fn unknown_effect(effect: Ident) -> Diagnostic {
+    let known = effect_names().join(", ")
+    let diagnostic = make_error("E0301", effect.span, "unknown effect `${effect.text}`; the effects are ${known} (§7)")
+    match closest(effect.text, effect_names()) {
+        Some(close) => with_fix(diagnostic, effect.span, close),
+        None => diagnostic,
+    }
+}
+
+pub fn resolve_type(ctx: Ctx, id: Int, type_params: List[Str], diags: mut List[Diagnostic]) -> Ty {
+    let type_expr = ctx.ast.types[id]
+    match type_expr.kind {
+        TFn { params, ret } => {
+            let param_types = resolve_types(ctx, params, type_params, mut diags)
+            TyFn(param_types, resolve_type(ctx, ret, type_params, mut diags))
+        }
+        TNamed { name, args } => {
+            let resolved = resolve_types(ctx, args, type_params, mut diags)
+            resolve_named(ctx, NamedType { name: name, args: resolved, arg_ids: args, at: type_expr.span }, type_params, mut diags)
+        }
+    }
+}
+
+struct NamedType {
+    name: Ident,
+    args: List[Ty],
+    arg_ids: List[Int],
+    at: Span,
+}
+
+fn resolve_named(ctx: Ctx, named: NamedType, type_params: List[Str], diags: mut List[Diagnostic]) -> Ty {
+    let text = named.name.text
+    match primitive(text) {
+        Some(found) => return if has_arity(named, 0, mut diags) { found } else { TyError },
+        None => {}
+    }
+    if text == "List" {
+        return if has_arity(named, 1, mut diags) { TyList(named.args[0]) } else { TyError }
+    }
+    if text == "Map" {
+        return map_type(ctx, named, mut diags)
+    }
+    if type_params.contains(text) {
+        return if has_arity(named, 0, mut diags) { TyParam(text) } else { TyError }
+    }
+    match lookup(ctx, text) {
+        Some(SymType(adt)) => {
+            if has_arity(named, ctx.program.adts[adt].params.len(), mut diags) { TyAdt(adt, named.args) } else { TyError }
+        }
+        Some(SymUnknown) => TyError,
+        Some(SymVariant(adt, _)) => {
+            let enum_name = ctx.program.adts[adt].name
+            let message = "`${text}` is a variant, not a type; use its enum `${enum_name}` (§3)"
+            diags = diags.push(with_fix(make_error("E0201", named.name.span, message), named.name.span, enum_name))
+            TyError
+        }
+        Some(SymConst(_, _)) => {
+            diags = diags.push(make_error("E0201", named.name.span, "`${text}` is a constant, not a type (§3)"))
+            TyError
+        }
+        _ => {
+            diags = diags.push(unknown_type(ctx, named.name, type_params))
+            TyError
+        }
+    }
+}
+
+fn has_arity(named: NamedType, wanted: Int, diags: mut List[Diagnostic]) -> Bool {
+    if named.args.len() == wanted {
+        return true
+    }
+    let plural = if wanted == 1 { "" } else { "s" }
+    let message = "`${named.name.text}` takes ${wanted} type argument${plural}, found ${named.args.len()} (§3)"
+    diags = diags.push(make_error("E0222", named.at, message))
+    false
+}
+
+fn map_type(ctx: Ctx, named: NamedType, diags: mut List[Diagnostic]) -> Ty {
+    if !has_arity(named, 2, mut diags) {
+        return TyError
+    }
+    let key = named.args[0]
+    let value = named.args[1]
+    let key_span = ctx.ast.types[named.arg_ids[0]].span
+    let declaring_prelude = ctx.program.prelude.len() == 0
+    let message = match key {
+        TyInt => None,
+        TyStr => None,
+        TyBytes => None,
+        TyError => None,
+        TyParam(_) if declaring_prelude => None,
+        TyParam(param) => Some("map keys must be `Int`, `Str` or `Bytes`; the type parameter `${param}` could be anything (§3)"),
+        other => Some("map keys must be `Int`, `Str` or `Bytes`, found `${show_in(ctx, other)}` (§3)"),
+    }
+    match message {
+        None => TyMap(key, value),
+        Some(text) => {
+            diags = diags.push(make_error("E0228", key_span, text))
+            TyMap(TyError, value)
+        }
+    }
+}
+
+fn primitive(name: Str) -> Option[Ty] {
+    if name == "Int" {
+        Some(TyInt)
+    } else if name == "Float" {
+        Some(TyFloat)
+    } else if name == "Bool" {
+        Some(TyBool)
+    } else if name == "Str" {
+        Some(TyStr)
+    } else if name == "Bytes" {
+        Some(TyBytes)
+    } else if name == "Unit" {
+        Some(TyUnit)
+    } else {
+        None
+    }
+}
+
+fn is_type_symbol(symbol: Symbol) -> Bool {
+    match symbol {
+        SymType(_) => true,
+        _ => false,
+    }
+}
+
+pub fn unknown_type(ctx: Ctx, name: Ident, type_params: List[Str]) -> Diagnostic {
+    let text = name.text
+    match std_import_for(ctx.program, text) {
+        Some(found) => {
+            let fix = import_fix(ctx.tree, found.path, found.name)
+            let message = "unknown type `${text}`; it is in `${found.path}`: import it (§9)"
+            return with_fix(make_error("E0201", name.span, message), fix.at, fix.replacement)
+        }
+        None => {}
+    }
+    if text == "Entry" {
+        let message = "unknown type `Entry`; the entries of a `Map` are `MapEntry[K, V]` (§9)"
+        return with_fix(make_error("E0201", name.span, message), name.span, "MapEntry")
+    }
+    let type_names = symbol_names(ctx, is_type_symbol).concat(reserved_type_names()).concat(type_params)
+    match closest(text, type_names) {
+        Some(close) => with_fix(make_error("E0201", name.span, "unknown type `${text}`; did you mean `${close}`? (§3)"), name.span, close),
+        None => make_error("E0201", name.span, "unknown type `${text}` (§3)"),
+    }
+}

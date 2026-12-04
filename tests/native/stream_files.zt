@@ -1,0 +1,103 @@
+module stream_files
+
+import std.io (print)
+import std.fs (read_lines, write_file, write_bytes, make_dir, remove_file, exists, FsError)
+
+const ROOT: Str = "/tmp/zontan-fixture-stream-files"
+const OPENS: Int = 5000
+
+fn shown(error: FsError) -> Str {
+    "${error}"
+}
+
+fn lines_of(path: Str) -> Result[List[Str], Str] uses fs {
+    let mut found: List[Str] = []
+    for line in read_lines(path).map_err(shown)? {
+        found = found.push(line)
+    }
+    Ok(found)
+}
+
+fn show_lines(name: Str) -> Result[Unit, Str] uses io, fs {
+    print("${name}: ${lines_of("${ROOT}/${name}")?}")
+    Ok(())
+}
+
+fn repeated(text: Str, count: Int) -> Str {
+    range(0, count).map(fn(_) { text }).join("")
+}
+
+fn write_fixtures() -> Result[Unit, FsError] uses fs {
+    if !exists(ROOT) {
+        make_dir(ROOT)?
+    }
+    write_file("${ROOT}/crlf.txt", "one\r\ntwo\r\n")?
+    write_file("${ROOT}/no_final_newline.txt", "alpha\nbeta")?
+    write_file("${ROOT}/empty.txt", "")?
+    write_file("${ROOT}/blank.txt", "\n\na\n\n")?
+    write_file("${ROOT}/carriage_returns.txt", "x\ry\r\r\nz\r")?
+    write_file("${ROOT}/long.txt", "${repeated("é", 40000)}\n${repeated("ab", 40000)}x\nshort\n${repeated("é", 33000)}")?
+    write_file("${ROOT}/counted.txt", "1\n2\n3\n4\n")?
+    write_bytes("${ROOT}/invalid.txt", b"hi\xffh\xe2\x82\n\xf0\x9f\x98\n\xed\xa0\x80\n\xc0\xaf!\n\xc3")?
+    Ok(())
+}
+
+fn long_lines() -> Result[Unit, Str] uses io, fs {
+    for line in read_lines("${ROOT}/long.txt").map_err(shown)? {
+        print("long: ${line.len()} chars, ${line.byte_len()} bytes, ends ${line.slice(line.len() - 2, line.len())}")
+    }
+    Ok(())
+}
+
+fn position_is_kept() -> Result[Unit, Str] uses io, fs {
+    let lines = read_lines("${ROOT}/counted.txt").map_err(shown)?
+    for line in lines {
+        print("first loop: ${line}")
+        if line == "2" {
+            break
+        }
+    }
+    let copy = lines
+    for line in copy {
+        print("second loop: ${line}")
+    }
+    for line in lines {
+        print("third loop: ${line}")
+    }
+    Ok(())
+}
+
+fn descriptors_are_closed() -> Result[Unit, Str] uses io, fs {
+    let path = "${ROOT}/counted.txt"
+    let mut firsts = 0
+    for _ in range(0, OPENS) {
+        for line in read_lines(path).map_err(shown)? {
+            firsts += line.to_int().unwrap_or(0)
+            break
+        }
+        let unused = read_lines(path).map_err(shown)?
+    }
+    print("opened ${2 * OPENS} streams, first lines sum to ${firsts}")
+    Ok(())
+}
+
+fn errors() -> Unit uses io, fs {
+    for path in [ROOT, "${ROOT}/missing.txt"] {
+        match read_lines(path) {
+            Ok(_) => print("unexpected stream for ${path}"),
+            Err(error) => print("error: ${error}"),
+        }
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io, fs {
+    write_fixtures().map_err(shown)?
+    for name in ["crlf.txt", "no_final_newline.txt", "empty.txt", "blank.txt", "carriage_returns.txt", "invalid.txt"] {
+        show_lines(name)?
+    }
+    long_lines()?
+    position_is_kept()?
+    descriptors_are_closed()?
+    errors()
+    Ok(())
+}

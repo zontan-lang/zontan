@@ -1,0 +1,600 @@
+module scalarize
+
+import ast (BinaryOp)
+import types (Ty, AdtDef, AdtKind, substitute, substitution, payload_types)
+import ir (Op, Target, Edge, Term, Inst, IrBlock, Func, IrProgram, is_entry_point, func_params, term_edges, op_operands)
+import rc (is_heap)
+import elements (substitute_aliases)
+
+const MAX_SLOTS: Int = 8
+const SUCCESS_VARIANT: Int = 0
+
+struct Layout {
+    tagged: Bool,
+    variants: List[List[Ty]],
+}
+
+struct Plan {
+    params: Map[Str, Bool],
+    results: Map[Str, Bool],
+}
+
+struct Settled {
+    plan: Plan,
+    split: List[List[Bool]],
+}
+
+struct Rewriter {
+    func: Func,
+    layouts: List[Option[Layout]],
+    split: List[Bool],
+    slots: Map[Int, List[Int]],
+    alias: Map[Int, Int],
+    defs: Map[Int, Op],
+}
+
+struct Current {
+    at: Int,
+    params: List[Int],
+    insts: List[Inst],
+}
+
+struct Continuation {
+    next: Current,
+    term: Term,
+}
+
+pub fn scalarize_aggregates(program: mut IrProgram) -> Unit {
+    let adts = program.adts
+    let layouts = program.funcs.map(fn(func) { func.value_types.map(fn(ty) { layout(adts, ty) }) })
+    let settled = settle_plan(program, layouts)
+    let plan = settled.plan
+    let touched = touched_funcs(plan)
+    for f in range(0, layouts.len()) {
+        let split = settled.split[f]
+        if split.any(fn(value) { value }) || touched.has_key(f) {
+            let result_types = split_result_types(adts, program.funcs[f], f, plan)
+            program.funcs[f] = rewrite(program.funcs[f], f, layouts[f], split, plan, result_types)
+        }
+    }
+}
+
+fn key(f: Int, index: Int) -> Str {
+    "${f}:${index}"
+}
+
+fn touched_funcs(plan: Plan) -> Map[Int, Bool] {
+    let mut touched: Map[Int, Bool] = empty_map()
+    for k in plan.params.keys() + plan.results.keys() {
+        touched = touched.insert(key_func(k), true)
+    }
+    touched
+}
+
+fn direct_callees(func: Func) -> List[Int] {
+    let mut found: List[Int] = []
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OCall { func: callee, .. } => found = found.push(callee),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+fn slot_types(found: Layout) -> List[Ty] {
+    let tag = if found.tagged { [TyInt] } else { [] }
+    found.variants.fold(tag, fn(types, fields) { types + fields })
+}
+
+fn field_slot(found: Layout, variant: Int, index: Int) -> Int {
+    let tag = if found.tagged { 1 } else { 0 }
+    tag + found.variants.take(variant).map(fn(fields) { fields.len() }).sum() + index
+}
+
+fn has_single_payload_success(found: Layout) -> Bool {
+    found.tagged && found.variants.len() > 0 && found.variants[0].len() == 1
+}
+
+fn erase(ty: Ty) -> Ty {
+    match ty {
+        TyVar(_) => TyUnit,
+        TyNever => TyUnit,
+        TyError => TyUnit,
+        TyParam(_) => TyUnit,
+        TyList(element) => TyList(erase(element)),
+        TyMap(key_ty, value) => TyMap(erase(key_ty), erase(value)),
+        TyFn(params, ret) => TyFn(params.map(erase), erase(ret)),
+        TyTuple(items) => TyTuple(items.map(erase)),
+        TyAdt(id, args) => TyAdt(id, args.map(erase)),
+        other => other,
+    }
+}
+
+fn mentions_map(ty: Ty) -> Bool {
+    match ty {
+        TyMap(_, _) => true,
+        TyList(element) => mentions_map(element),
+        TyFn(params, ret) => params.any(mentions_map) || mentions_map(ret),
+        TyTuple(items) => items.any(mentions_map),
+        TyAdt(_, items) => items.any(mentions_map),
+        _ => false,
+    }
+}
+
+fn layout(adts: List[AdtDef], ty: Ty) -> Option[Layout] {
+    let found = match ty {
+        TyTuple(items) => Layout { tagged: false, variants: [items] },
+        TyAdt(id, args) => {
+            let def = adts[id]
+            let bindings = substitution(def, args)
+            match def.kind {
+                AdtStruct(fields) => Layout { tagged: false, variants: [fields.map(fn(field) { erase(substitute(field.ty, bindings)) })] },
+                AdtEnum(variants) => {
+                    let payloads = variants.map(fn(variant) { payload_types(variant.payload).map(fn(field) { erase(substitute(field, bindings)) }) })
+                    if payloads.any(fn(fields) { fields.any(is_heap) }) {
+                        return None
+                    }
+                    Layout { tagged: true, variants: payloads }
+                }
+            }
+        }
+        _ => return None,
+    }
+    let slots = slot_types(found)
+    if slots.len() <= MAX_SLOTS && !slots.any(mentions_map) { Some(found) } else { None }
+}
+
+fn closure_targets(program: IrProgram) -> List[Int] {
+    let mut found: List[Int] = []
+    for func in program.funcs {
+        for block in func.blocks {
+            for inst in block.insts {
+                match inst.op {
+                    OClosure { target: TargetFunc(target), .. } => found = found.push(target),
+                    OParallel { unit, .. } => found = found.push(unit),
+                    _ => {}
+                }
+            }
+        }
+    }
+    found
+}
+
+fn initial_plan(program: IrProgram, layouts: List[List[Option[Layout]]]) -> Plan {
+    let excluded = closure_targets(program)
+    let mut plan = Plan { params: empty_map(), results: empty_map() }
+    for f in range(0, program.funcs.len()) {
+        if is_entry_point(program, f) || excluded.contains(f) {
+            continue
+        }
+        let func = program.funcs[f]
+        let params = func_params(func)
+        for index in range(0, params.len()) {
+            if layouts[f][params[index]].is_some() {
+                plan.params = plan.params.insert(key(f, index), true)
+            }
+        }
+        for index in range(0, func.results.len()) {
+            if layout(program.adts, func.results[index]).is_some() {
+                plan.results = plan.results.insert(key(f, index), true)
+            }
+        }
+    }
+    plan
+}
+
+fn key_func(k: Str) -> Int {
+    let parts = k.split(":")
+    to_int(parts[0]).unwrap_or(0)
+}
+
+fn key_index(k: Str) -> Int {
+    let parts = k.split(":")
+    to_int(parts[1]).unwrap_or(0)
+}
+
+fn settle_plan(program: IrProgram, layouts: List[List[Option[Layout]]]) -> Settled {
+    let mut plan = initial_plan(program, layouts)
+    let callees = program.funcs.map(direct_callees)
+    let mut split = range(0, program.funcs.len()).map(fn(f) { split_values(program.funcs[f], f, layouts[f], plan) })
+    while true {
+        let mut dropped_params: List[Str] = []
+        let mut dropped_results: List[Str] = []
+        for entry in plan.params {
+            let g = key_func(entry.key)
+            if !split[g][func_params(program.funcs[g])[key_index(entry.key)]] {
+                dropped_params = dropped_params.push(entry.key)
+            }
+        }
+        for entry in plan.results {
+            let g = key_func(entry.key)
+            let index = key_index(entry.key)
+            let returns_split = program.funcs[g].blocks.all(fn(block) {
+                match block.term {
+                    TReturn(values) => split[g][values[index]],
+                    _ => true,
+                }
+            })
+            if !returns_split {
+                dropped_results = dropped_results.push(entry.key)
+            }
+        }
+        for f in range(0, program.funcs.len()) {
+            for block in program.funcs[f].blocks {
+                for inst in block.insts {
+                    match inst.op {
+                        OCall { func, args, .. } => {
+                            for index in range(0, args.len()) {
+                                if plan.params.has_key(key(func, index)) && !split[f][args[index]] {
+                                    dropped_params = dropped_params.push(key(func, index))
+                                }
+                            }
+                            for index in range(0, inst.results.len()) {
+                                if plan.results.has_key(key(func, index)) && !split[f][inst.results[index]] {
+                                    dropped_results = dropped_results.push(key(func, index))
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if dropped_params.len() == 0 && dropped_results.len() == 0 {
+            return Settled { plan: plan, split: split }
+        }
+        let mut narrowed: Map[Int, Bool] = empty_map()
+        for k in dropped_params {
+            plan.params = plan.params.remove(k)
+            narrowed = narrowed.insert(key_func(k), true)
+        }
+        for k in dropped_results {
+            plan.results = plan.results.remove(k)
+            narrowed = narrowed.insert(key_func(k), true)
+        }
+        for f in range(0, program.funcs.len()) {
+            if narrowed.has_key(f) || callees[f].any(fn(callee) { narrowed.has_key(callee) }) {
+                split[f] = split_values(program.funcs[f], f, layouts[f], plan)
+            }
+        }
+    }
+    Settled { plan: plan, split: split }
+}
+
+fn tag_test(name: Str) -> Option[BinaryOp] {
+    if name == "is_some" || name == "is_ok" {
+        Some(OpEq)
+    } else if name == "is_none" || name == "is_err" {
+        Some(OpNotEq)
+    } else {
+        None
+    }
+}
+
+fn unsplit(split: mut List[Bool], value: Int) -> Bool {
+    if !split[value] {
+        return false
+    }
+    split[value] = false
+    true
+}
+
+fn split_values(func: Func, f: Int, layouts: List[Option[Layout]], plan: Plan) -> List[Bool] {
+    let mut split = layouts.map(fn(found) { found.is_some() })
+    let params = func_params(func)
+    for index in range(0, params.len()) {
+        if !plan.params.has_key(key(f, index)) {
+            split[params[index]] = false
+        }
+    }
+    for block in func.blocks {
+        for inst in block.insts {
+            for index in range(0, inst.results.len()) {
+                let defined_here = match inst.op {
+                    OMake { .. } => index == 0,
+                    OTuple(_) => index == 0,
+                    OUndef => index == 0,
+                    OSetField { .. } => index == 0,
+                    OCall { func, .. } => plan.results.has_key(key(func, index)),
+                    _ => false,
+                }
+                if !defined_here {
+                    split[inst.results[index]] = false
+                }
+            }
+        }
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        for block in func.blocks {
+            for inst in block.insts {
+                for value in unsupported_operands(inst.op, layouts, plan) {
+                    if unsplit(mut split, value) {
+                        changed = true
+                    }
+                }
+                match inst.op {
+                    OSetField { base, .. } if split[base] != split[inst.results[0]] => {
+                        if unsplit(mut split, base) {
+                            changed = true
+                        }
+                        if unsplit(mut split, inst.results[0]) {
+                            changed = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let held = match block.term {
+                TReturn(values) => range(0, values.len()).filter(fn(index) { !plan.results.has_key(key(f, index)) }).map(fn(index) { values[index] }),
+                TBranch { cond, .. } => [cond],
+                TAbort { message, .. } => [message],
+                _ => [],
+            }
+            for value in held {
+                if unsplit(mut split, value) {
+                    changed = true
+                }
+            }
+            for edge in term_edges(block.term) {
+                let target_params = func.blocks[edge.target].params
+                for position in range(0, min(edge.args.len(), target_params.len())) {
+                    let arg = edge.args[position]
+                    let param = target_params[position]
+                    if split[arg] != split[param] {
+                        if unsplit(mut split, arg) {
+                            changed = true
+                        }
+                        if unsplit(mut split, param) {
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    split
+}
+
+fn is_tagged(layouts: List[Option[Layout]], value: Int) -> Bool {
+    match layouts[value] {
+        Some(found) => found.tagged,
+        None => false,
+    }
+}
+
+fn unsupported_operands(op: Op, layouts: List[Option[Layout]], plan: Plan) -> List[Int] {
+    match op {
+        OField { base, .. } => if is_tagged(layouts, base) { [base] } else { [] },
+        OVariantField { base, .. } => if is_tagged(layouts, base) { [] } else { [base] },
+        OTag(base) => if is_tagged(layouts, base) { [] } else { [base] },
+        OSetField { base, value, .. } => if is_tagged(layouts, base) { [base, value] } else { [value] },
+        OBuiltin { name, args, .. } if name == "unwrap_or" && args.len() == 2 => {
+            let fits = match layouts[args[0]] {
+                Some(found) => has_single_payload_success(found),
+                None => false,
+            }
+            if fits { [args[1]] } else { [args[0], args[1]] }
+        }
+        OBuiltin { name, args, .. } if tag_test(name).is_some() && args.len() == 1 => if is_tagged(layouts, args[0]) { [] } else { [args[0]] },
+        OCall { func, args, .. } => range(0, args.len()).filter(fn(index) { !plan.params.has_key(key(func, index)) }).map(fn(index) { args[index] }),
+        other => op_operands(other),
+    }
+}
+
+fn expected_layout(rw: Rewriter, value: Int) -> Layout {
+    match rw.layouts[value] {
+        Some(found) => found,
+        None => unreachable("a split value has a layout"),
+    }
+}
+
+fn fresh_value(rw: mut Rewriter, ty: Ty) -> Int {
+    rw.func.value_types = rw.func.value_types.push(ty)
+    rw.func.value_types.len() - 1
+}
+
+fn fresh_slots(rw: mut Rewriter, value: Int) -> List[Int] {
+    let mut slots: List[Int] = []
+    for ty in slot_types(expected_layout(rw, value)) {
+        slots = slots.push(fresh_value(mut rw, ty))
+    }
+    slots
+}
+
+fn slots_of(rw: mut Rewriter, value: Int) -> List[Int] {
+    match rw.slots.get(value) {
+        Some(found) => return found,
+        None => {}
+    }
+    let slots = match rw.defs.get(value) {
+        Some(OMake { variant, fields, .. }) => {
+            let start = field_slot(expected_layout(rw, value), variant, 0)
+            let fresh = fresh_slots(mut rw, value)
+            fresh.take(start) + fields + fresh.drop(start + fields.len())
+        }
+        Some(OTuple(items)) => items,
+        Some(OSetField { base, index, value: field }) => {
+            let mut based = slots_of(mut rw, base)
+            based[index] = field
+            based
+        }
+        _ => fresh_slots(mut rw, value),
+    }
+    rw.slots = rw.slots.insert(value, slots)
+    slots
+}
+
+fn expand(rw: mut Rewriter, values: List[Int], keep: List[Bool]) -> List[Int] {
+    let mut out: List[Int] = []
+    for index in range(0, values.len()) {
+        let value = values[index]
+        if rw.split[value] && keep[index] {
+            out = out + slots_of(mut rw, value)
+        } else {
+            out = out.push(value)
+        }
+    }
+    out
+}
+
+fn emit(rw: mut Rewriter, insts: mut List[Inst], op: Op, ty: Ty) -> Int {
+    let result = fresh_value(mut rw, ty)
+    insts = insts.push(Inst { results: [result], op: op })
+    result
+}
+
+fn materialize(rw: mut Rewriter, insts: mut List[Inst], value: Int) -> Unit {
+    let found = expected_layout(rw, value)
+    let slots = slots_of(mut rw, value)
+    let made = match rw.defs.get(value) {
+        Some(OMake { variant, fields, .. }) => {
+            let start = field_slot(found, variant, 0)
+            range(0, slots.len()).filter(fn(index) { index < start || index >= start + fields.len() }).map(fn(index) { slots[index] })
+        }
+        Some(OUndef) => slots,
+        _ => [],
+    }
+    let tag_variant = match rw.defs.get(value) {
+        Some(OMake { variant, .. }) if found.tagged => variant,
+        _ => -1,
+    }
+    for slot in made {
+        let op = if tag_variant >= 0 && slot == slots[0] { OInt(tag_variant) } else { OUndef }
+        insts = insts.push(Inst { results: [slot], op: op })
+    }
+}
+
+fn split_result_types(adts: List[AdtDef], func: Func, f: Int, plan: Plan) -> List[Ty] {
+    let mut types: List[Ty] = []
+    for index in range(0, func.results.len()) {
+        let ty = func.results[index]
+        match layout(adts, ty) {
+            Some(found) if plan.results.has_key(key(f, index)) => types = types + slot_types(found),
+            _ => types = types.push(ty),
+        }
+    }
+    types
+}
+
+fn is_aggregate_def(op: Op) -> Bool {
+    match op {
+        OMake { .. } => true,
+        OTuple(_) => true,
+        OSetField { .. } => true,
+        OUndef => true,
+        _ => false,
+    }
+}
+
+fn all_kept(values: List[Int]) -> List[Bool] {
+    values.map(fn(_) { true })
+}
+
+fn place(built: mut List[IrBlock], at: Int, block: IrBlock) -> Unit {
+    if at < built.len() {
+        built[at] = block
+    } else {
+        built = built.push(block)
+    }
+}
+
+fn rewrite(start: Func, f: Int, layouts: List[Option[Layout]], split: List[Bool], plan: Plan, result_types: List[Ty]) -> Func {
+    let mut defs: Map[Int, Op] = empty_map()
+    for block in start.blocks {
+        for inst in block.insts {
+            if is_aggregate_def(inst.op) && split[inst.results[0]] {
+                defs = defs.insert(inst.results[0], inst.op)
+            }
+        }
+    }
+    let blocks = start.blocks
+    let mut rw = Rewriter { func: start, layouts: layouts, split: split, slots: empty_map(), alias: empty_map(), defs: defs }
+    rw.func.blocks = []
+    let mut built: List[IrBlock] = blocks.map(fn(_) { IrBlock { params: [], insts: [], term: TUnreachable } })
+    let mut next_block = blocks.len()
+    for index in range(0, blocks.len()) {
+        let block = blocks[index]
+        let params = expand(mut rw, block.params, all_kept(block.params))
+        let mut current = Current { at: index, params: params, insts: [] }
+        for inst in block.insts {
+            match rewrite_inst(mut rw, plan, inst, mut current.insts, next_block) {
+                Some(continued) => {
+                    next_block += 1
+                    place(mut built, current.at, IrBlock { params: current.params, insts: current.insts, term: continued.term })
+                    current = continued.next
+                }
+                None => {}
+            }
+        }
+        let term = rewrite_term(mut rw, plan, f, block.term)
+        place(mut built, current.at, IrBlock { params: current.params, insts: current.insts, term: term })
+    }
+    rw.func.blocks = built
+    rw.func.results = result_types
+    substitute_aliases(rw.func, rw.alias)
+}
+
+fn rewrite_inst(rw: mut Rewriter, plan: Plan, inst: Inst, insts: mut List[Inst], next_block: Int) -> Option[Continuation] {
+    let split_result = inst.results.len() > 0 && rw.split[inst.results[0]]
+    match inst.op {
+        OMake { .. } if split_result => materialize(mut rw, mut insts, inst.results[0]),
+        OTuple(_) if split_result => materialize(mut rw, mut insts, inst.results[0]),
+        OUndef if split_result => materialize(mut rw, mut insts, inst.results[0]),
+        OSetField { .. } if split_result => {}
+        OField { base, index } if rw.split[base] => {
+            let slots = slots_of(mut rw, base)
+            rw.alias = rw.alias.insert(inst.results[0], slots[index])
+        }
+        OVariantField { base, variant, index } if rw.split[base] => {
+            let slot = field_slot(expected_layout(rw, base), variant, index)
+            let slots = slots_of(mut rw, base)
+            rw.alias = rw.alias.insert(inst.results[0], slots[slot])
+        }
+        OTag(base) if rw.split[base] => {
+            let slots = slots_of(mut rw, base)
+            rw.alias = rw.alias.insert(inst.results[0], slots[0])
+        }
+        OBuiltin { name, args, .. } if args.len() == 1 && rw.split[args[0]] && tag_test(name).is_some() => {
+            let op = tag_test(name).unwrap_or(OpEq)
+            let tag = slots_of(mut rw, args[0])[0]
+            let success = emit(mut rw, mut insts, OInt(SUCCESS_VARIANT), TyInt)
+            insts = insts.push(Inst { results: inst.results, op: OCompare { op: op, lhs: tag, rhs: success } })
+        }
+        OBuiltin { name, args, .. } if name == "unwrap_or" && rw.split[args[0]] => {
+            let slots = slots_of(mut rw, args[0])
+            let payload = slots[field_slot(expected_layout(rw, args[0]), SUCCESS_VARIANT, 0)]
+            let success = emit(mut rw, mut insts, OInt(SUCCESS_VARIANT), TyInt)
+            let cond = emit(mut rw, mut insts, OCompare { op: OpEq, lhs: slots[0], rhs: success }, TyBool)
+            let term = TBranch { cond: cond, then_edge: Edge { target: next_block, args: [payload] }, else_edge: Edge { target: next_block, args: [args[1]] } }
+            return Some(Continuation { next: Current { at: next_block, params: [inst.results[0]], insts: [] }, term: term })
+        }
+        OCall { func, args, site } => {
+            let expanded_args = expand(mut rw, args, range(0, args.len()).map(fn(index) { plan.params.has_key(key(func, index)) }))
+            let results = expand(mut rw, inst.results, range(0, inst.results.len()).map(fn(index) { plan.results.has_key(key(func, index)) }))
+            insts = insts.push(Inst { results: results, op: OCall { func: func, args: expanded_args, site: site } })
+        }
+        _ => insts = insts.push(inst),
+    }
+    None
+}
+
+fn rewrite_term(rw: mut Rewriter, plan: Plan, f: Int, term: Term) -> Term {
+    match term {
+        TJump(edge) => TJump(rewrite_edge(mut rw, edge)),
+        TBranch { cond, then_edge, else_edge } => {
+            let then_rewritten = rewrite_edge(mut rw, then_edge)
+            TBranch { cond: cond, then_edge: then_rewritten, else_edge: rewrite_edge(mut rw, else_edge) }
+        }
+        TReturn(values) => TReturn(expand(mut rw, values, range(0, values.len()).map(fn(index) { plan.results.has_key(key(f, index)) }))),
+        other => other,
+    }
+}
+
+fn rewrite_edge(rw: mut Rewriter, edge: Edge) -> Edge {
+    Edge { target: edge.target, args: expand(mut rw, edge.args, all_kept(edge.args)) }
+}

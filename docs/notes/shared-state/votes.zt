@@ -1,0 +1,54 @@
+module votes
+
+import std.io (eprint)
+import std.net (listen, serve, set_timeout, read_request, write_response, Conn, HttpRequest)
+import shared (Shared, Change, share, change)
+
+struct Reply {
+    status: Int,
+    body: Str,
+}
+
+fn route(request: HttpRequest, votes: mut Map[Str, Int]) -> Reply {
+    match request.path {
+        "/vote" => {
+            votes[request.query] = votes.get(request.query).unwrap_or(0) + 1
+            Reply { status: 200, body: "${votes[request.query]}\n" }
+        }
+        "/results" => Reply { status: 200, body: votes.entries().map(fn(e) { "${e.key} ${e.value}\n" }).join("") },
+        _ => Reply { status: 404, body: "not found\n" },
+    }
+}
+
+fn answer(votes: Map[Str, Int], request: HttpRequest) -> Change[Map[Str, Int], Reply] {
+    let mut next = votes
+    let reply = route(request, mut next)
+    Change { state: next, reply: reply }
+}
+
+fn handle(conn: Conn, votes: Shared[Map[Str, Int]]) -> Unit uses net, task {
+    match set_timeout(conn, 2000).and_then(fn(_) { read_request(conn) }) {
+        Ok(request) => {
+            let reply = votes.change(fn(v) { answer(v, request) })
+            let _ = write_response(conn, reply.status, ["Content-Type: text/plain; charset=utf-8"], reply.body)
+        }
+        Err(_) => {}
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io, net, task {
+    let listener = listen("127.0.0.1", 8080).map_err(fn(e) { "cannot listen: ${to_str(e)}" })?
+    eprint("listening on 127.0.0.1:${listener.port}")
+    let empty: Map[Str, Int] = empty_map()
+    let votes = share(empty)
+    serve(listener, 64, fn(conn) { handle(conn, votes) })
+    Ok(())
+}
+
+test "routes" {
+    let empty: Map[Str, Int] = empty_map()
+    let request = HttpRequest { method: "POST", path: "/vote", query: "tea", headers: empty_map(), body: "", keep_alive: false }
+    let first = answer(empty, request)
+    assert first.reply == Reply { status: 200, body: "1\n" }
+    assert answer(first.state, request).reply.body == "2\n"
+}

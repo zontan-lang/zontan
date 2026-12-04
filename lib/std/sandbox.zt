@@ -1,0 +1,564 @@
+module sandbox
+
+import std.native (str_from_bytes, raw_byte_at)
+
+pub const LANDLOCK_EXECUTE: Int = 1
+pub const LANDLOCK_WRITE_FILE: Int = 2
+pub const LANDLOCK_READ_FILE: Int = 4
+pub const LANDLOCK_READ_DIR: Int = 8
+const LANDLOCK_REMOVE_DIR: Int = 16
+const LANDLOCK_REMOVE_FILE: Int = 32
+const LANDLOCK_MAKE_DIR: Int = 128
+const LANDLOCK_MAKE_REG: Int = 256
+const LANDLOCK_MAKE_SYM: Int = 4096
+const LANDLOCK_REFER: Int = 8192
+pub const LANDLOCK_TRUNCATE: Int = 16384
+const FS_RIGHTS_ABI1: Int = 8191
+const FS_RIGHTS_ABI2: Int = 16383
+const FS_RIGHTS_ABI3: Int = 32767
+const FS_RIGHTS_ABI5: Int = 65535
+const NET_RIGHTS: Int = 3
+const SCOPES: Int = 3
+const FIRST_NET_ABI: Int = 4
+const FIRST_SCOPE_ABI: Int = 6
+const PATH_RULE_BYTES: Int = 12
+
+const BPF_LOAD_WORD: Int = 0x20
+const BPF_JEQ: Int = 0x15
+const BPF_JGE: Int = 0x35
+const BPF_JGT: Int = 0x25
+const BPF_RET: Int = 0x06
+const SECCOMP_RET_ALLOW: Int = 0x7fff_0000
+const SECCOMP_RET_ERRNO: Int = 0x0005_0000
+const EACCES: Int = 13
+const DATA_NR: Int = 0
+const DATA_ARCH: Int = 4
+const DATA_ARGS: Int = 16
+const AUDIT_ARCH_AARCH64: Int = 0xc000_00b7
+const AUDIT_ARCH_X86_64: Int = 0xc000_003e
+const X32_SYSCALL_BIT: Int = 0x4000_0000
+const AF_INET: Int = 2
+const AF_INET6: Int = 10
+const TIOCSTI: Int = 0x5412
+const TIOCLINUX: Int = 0x541c
+const IO_URING_SETUP: Int = 425
+const BPF_INSTRUCTION_BYTES: Int = 8
+const LOW_WORD: Int = 0xffff_ffff
+
+pub struct Filter {
+    code: Int,
+    jt: Int,
+    jf: Int,
+    k: Int,
+}
+
+struct Kernel {
+    arch: Int,
+    socket: Int,
+    ioctl: Int,
+    refused_ranges: List[List[Int]],
+}
+
+pub fn handled_fs(abi: Int) -> Int {
+    if abi >= 5 {
+        FS_RIGHTS_ABI5
+    } else if abi >= 3 {
+        FS_RIGHTS_ABI3
+    } else if abi == 2 {
+        FS_RIGHTS_ABI2
+    } else {
+        FS_RIGHTS_ABI1
+    }
+}
+
+pub fn read_rights(file: Bool, abi: Int) -> Int {
+    let base = bor(LANDLOCK_READ_FILE, LANDLOCK_EXECUTE)
+    band(if file { base } else { bor(base, LANDLOCK_READ_DIR) }, handled_fs(abi))
+}
+
+pub fn write_rights(file: Bool, abi: Int) -> Int {
+    let base = bor(LANDLOCK_WRITE_FILE, LANDLOCK_TRUNCATE)
+    let dir = bor(bor(bor(LANDLOCK_MAKE_REG, LANDLOCK_MAKE_DIR), bor(LANDLOCK_MAKE_SYM, LANDLOCK_REMOVE_FILE)), bor(LANDLOCK_REMOVE_DIR, LANDLOCK_REFER))
+    band(if file { base } else { bor(base, dir) }, handled_fs(abi))
+}
+
+pub fn handles_net(abi: Int) -> Bool {
+    abi >= FIRST_NET_ABI
+}
+
+pub fn ruleset_attr(abi: Int, net: Bool) -> Str {
+    let mut words = [handled_fs(abi)]
+    if abi >= FIRST_NET_ABI {
+        words = words.push(if net { NET_RIGHTS } else { 0 })
+    }
+    if abi >= FIRST_SCOPE_ABI {
+        words = words.push(SCOPES)
+    }
+    let mut bytes: List[Int] = []
+    for word in words {
+        bytes = bytes + le_bytes(word, 8)
+    }
+    str_from_bytes(bytes, 0, bytes.len())
+}
+
+pub fn path_rule(rights: Int, fd: Int) -> Str {
+    let bytes = le_bytes(rights, 8) + le_bytes(fd, 4)
+    str_from_bytes(bytes, 0, PATH_RULE_BYTES)
+}
+
+pub fn port_rule(port: Int) -> Str {
+    let bytes = le_bytes(NET_RIGHTS, 8) + le_bytes(port, 8)
+    str_from_bytes(bytes, 0, bytes.len())
+}
+
+pub fn port_rules_apply(ports: List[Int]) -> Bool {
+    for port in ports {
+        if port < 0 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn distinct_ports(ports: List[Int]) -> List[Int] {
+    let mut seen: List[Int] = []
+    for port in ports {
+        if !listed_port(seen, port) {
+            seen = seen.push(port)
+        }
+    }
+    seen
+}
+
+fn listed_port(ports: List[Int], wanted: Int) -> Bool {
+    for port in ports {
+        if port == wanted {
+            return true
+        }
+    }
+    false
+}
+
+pub fn system_paths() -> List[Str] {
+    ["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/opt", "/nix/store", "/etc"]
+}
+
+pub fn read_devices() -> List[Str] {
+    ["/dev/zero", "/dev/random", "/dev/urandom"]
+}
+
+pub fn null_device_rights(abi: Int) -> Int {
+    band(bor(bor(LANDLOCK_READ_FILE, LANDLOCK_WRITE_FILE), LANDLOCK_TRUNCATE), handled_fs(abi))
+}
+
+pub struct SeatbeltPath {
+    path: Str,
+    subpath: Bool,
+}
+
+pub struct SeatbeltPort {
+    loopback: Bool,
+    port: Int,
+}
+
+pub struct SeatbeltRules {
+    executable: List[SeatbeltPath],
+    readable: List[SeatbeltPath],
+    writable: List[SeatbeltPath],
+    run: Bool,
+    net: Bool,
+    net_all: Bool,
+    ports: List[SeatbeltPort],
+    resolves: Bool,
+}
+
+pub fn seatbelt_system_paths() -> List[SeatbeltPath] {
+    let mut paths = [SeatbeltPath { path: "/", subpath: false }]
+    for dir in ["/usr", "/bin", "/sbin", "/System", "/opt/homebrew", "/Library/Developer/CommandLineTools", "/private/etc", "/private/var/db/timezone", "/private/var/select"] {
+        paths = paths.push(SeatbeltPath { path: dir, subpath: true })
+    }
+    paths
+}
+
+pub fn seatbelt_devices() -> List[Str] {
+    ["/dev/null", "/dev/zero", "/dev/random", "/dev/urandom"]
+}
+
+pub const XCODE_SELECT_LINK: Str = "/private/var/db/xcode_select_link"
+const MDNS_SOCKET: Str = "/private/var/run/mDNSResponder"
+const LIBINFO_SERVICE: Str = "com.apple.system.opendirectoryd.libinfo"
+const TRUST_SERVICE: Str = "com.apple.TrustEvaluationAgent"
+const QUOTE: Int = 34
+const BACKSLASH: Int = 92
+
+pub fn sbpl_string(text: Str) -> Str {
+    let mut bytes = [QUOTE]
+    for i in range(0, byte_len(text)) {
+        let byte = raw_byte_at(text, i)
+        if byte == QUOTE || byte == BACKSLASH {
+            bytes = bytes.push(BACKSLASH)
+        }
+        bytes = bytes.push(byte)
+    }
+    bytes = bytes.push(QUOTE)
+    str_from_bytes(bytes, 0, bytes.len())
+}
+
+fn path_filter(path: SeatbeltPath) -> Str {
+    "(" + (if path.subpath { "subpath " } else { "literal " }) + sbpl_string(path.path) + ")"
+}
+
+fn filters_of(paths: List[SeatbeltPath]) -> Str {
+    let mut text = ""
+    for path in paths {
+        text = text + " " + path_filter(path)
+    }
+    text
+}
+
+fn allow_on(operation: Str, filters: Str) -> Str {
+    if byte_len(filters) == 0 {
+        return ""
+    }
+    "(allow " + operation + filters + ")\n"
+}
+
+fn services(rules: SeatbeltRules) -> List[Str] {
+    if !rules.run {
+        return []
+    }
+    let mut names = [LIBINFO_SERVICE]
+    if rules.net {
+        names = names.push(TRUST_SERVICE)
+    }
+    names
+}
+
+fn service_filters(names: List[Str]) -> Str {
+    let mut text = ""
+    for name in names {
+        text = text + " (global-name " + sbpl_string(name) + ")"
+    }
+    text
+}
+
+fn endpoint(port: SeatbeltPort) -> Str {
+    let host = if port.loopback { "localhost" } else { "*" }
+    let number = if port.port < 0 { "*" } else { "${port.port}" }
+    sbpl_string(host + ":" + number)
+}
+
+fn network_rules(rules: SeatbeltRules) -> Str {
+    if !rules.net {
+        return ""
+    }
+    let mut outbound = ""
+    let mut inbound = ""
+    if rules.net_all {
+        outbound = " (remote ip \"*:*\")"
+        inbound = " (local ip \"*:*\")"
+    }
+    for port in rules.ports {
+        outbound = outbound + " (remote tcp " + endpoint(port) + ")"
+        inbound = inbound + " (local tcp " + endpoint(port) + ")"
+    }
+    if rules.resolves {
+        outbound = outbound + " (remote udp \"*:53\")"
+        if rules.run {
+            outbound = outbound + " (remote unix-socket (path-literal " + sbpl_string(MDNS_SOCKET) + "))"
+        }
+    }
+    allow_on("network-outbound", outbound) + allow_on("network-bind network-inbound", inbound)
+}
+
+pub fn seatbelt_profile(rules: SeatbeltRules) -> Str {
+    let mut profile = "(version 1)\n(deny default)\n(allow process-fork)\n(allow signal (target same-sandbox))\n(allow sysctl-read)\n(allow file-read-metadata)\n"
+    profile = profile + allow_on("file-read*", filters_of(rules.executable + rules.readable))
+    if rules.run {
+        let executable = filters_of(rules.executable)
+        profile = profile + allow_on("process-exec", executable) + allow_on("file-map-executable", executable)
+    }
+    profile = profile + allow_on("mach-lookup", service_filters(services(rules)))
+    profile = profile + "(allow file-write* (literal \"/dev/null\")" + filters_of(rules.writable) + ")\n"
+    profile + network_rules(rules)
+}
+
+fn le_bytes(value: Int, width: Int) -> List[Int] {
+    let mut bytes: List[Int] = []
+    for i in range(0, width) {
+        bytes = bytes.push(band(shr(value, 8 * i), 255))
+    }
+    bytes
+}
+
+fn statement(code: Int, k: Int) -> Filter {
+    Filter { code: code, jt: 0, jf: 0, k: k }
+}
+
+fn jump(code: Int, k: Int, jt: Int, jf: Int) -> Filter {
+    Filter { code: code, jt: jt, jf: jf, k: k }
+}
+
+fn refuse() -> Filter {
+    statement(BPF_RET, SECCOMP_RET_ERRNO + EACCES)
+}
+
+fn allow() -> Filter {
+    statement(BPF_RET, SECCOMP_RET_ALLOW)
+}
+
+fn load(offset: Int) -> Filter {
+    statement(BPF_LOAD_WORD, offset)
+}
+
+fn kernel_of(x86: Bool) -> Kernel {
+    if x86 {
+        return Kernel { arch: AUDIT_ARCH_X86_64, socket: 41, ioctl: 16, refused_ranges: [[29, 31], [64, 71], [220, 220], [248, 250]] }
+    }
+    Kernel { arch: AUDIT_ARCH_AARCH64, socket: 198, ioctl: 29, refused_ranges: [[186, 197], [217, 219]] }
+}
+
+fn refused_range(low: Int, high: Int) -> List[Filter] {
+    if low == high {
+        return [jump(BPF_JEQ, low, 0, 1), refuse()]
+    }
+    [jump(BPF_JGE, low, 0, 2), jump(BPF_JGT, high, 1, 0), refuse()]
+}
+
+fn socket_rule(kernel: Kernel, net: Bool) -> List[Filter] {
+    if !net {
+        return [jump(BPF_JEQ, kernel.socket, 0, 1), refuse()]
+    }
+    [jump(BPF_JEQ, kernel.socket, 0, 5), load(DATA_ARGS), jump(BPF_JEQ, AF_INET, 2, 0), jump(BPF_JEQ, AF_INET6, 1, 0), refuse(), allow()]
+}
+
+fn ioctl_rule(kernel: Kernel) -> List[Filter] {
+    [jump(BPF_JEQ, kernel.ioctl, 0, 5), load(DATA_ARGS + 8), jump(BPF_JEQ, TIOCSTI, 2, 0), jump(BPF_JEQ, TIOCLINUX, 1, 0), allow(), refuse()]
+}
+
+pub fn seccomp_program(x86: Bool, net: Bool) -> List[Filter] {
+    let kernel = kernel_of(x86)
+    let mut program = [load(DATA_ARCH), jump(BPF_JEQ, kernel.arch, 1, 0), refuse(), load(DATA_NR)]
+    if x86 {
+        program = program + [jump(BPF_JGE, X32_SYSCALL_BIT, 0, 1), refuse()]
+    }
+    program = program + socket_rule(kernel, net) + ioctl_rule(kernel) + refused_range(IO_URING_SETUP, IO_URING_SETUP)
+    for range_pair in kernel.refused_ranges {
+        program = program + refused_range(range_pair[0], range_pair[1])
+    }
+    program.push(allow())
+}
+
+pub fn program_bytes(program: List[Filter]) -> Str {
+    let mut bytes: List[Int] = []
+    for filter in program {
+        bytes = bytes + le_bytes(filter.code, 2) + [filter.jt, filter.jf] + le_bytes(filter.k, 4)
+    }
+    str_from_bytes(bytes, 0, bytes.len())
+}
+
+fn data_word(nr: Int, arch: Int, args: List[Int], offset: Int) -> Int {
+    if offset == DATA_NR {
+        return nr
+    }
+    if offset == DATA_ARCH {
+        return arch
+    }
+    let index = (offset - DATA_ARGS) / 8
+    let value = if index < args.len() { args[index] } else { 0 }
+    if (offset - DATA_ARGS) % 8 == 0 { band(value, LOW_WORD) } else { band(shr(value, 32), LOW_WORD) }
+}
+
+fn evaluated(program: List[Filter], nr: Int, arch: Int, args: List[Int]) -> Int {
+    let mut accumulator = 0
+    let mut pc = 0
+    while pc < program.len() {
+        let filter = program[pc]
+        if filter.code == BPF_RET {
+            return filter.k
+        }
+        if filter.code == BPF_LOAD_WORD {
+            accumulator = data_word(nr, arch, args, filter.k)
+            pc += 1
+            continue
+        }
+        let taken = if filter.code == BPF_JEQ { accumulator == filter.k } else if filter.code == BPF_JGE { accumulator >= filter.k } else { accumulator > filter.k }
+        pc += 1 + if taken { filter.jt } else { filter.jf }
+    }
+    -1
+}
+
+fn verdict(program: List[Filter], nr: Int, arch: Int, args: List[Int]) -> Str {
+    let result = evaluated(program, nr, arch, args)
+    if result == SECCOMP_RET_ALLOW {
+        "allow"
+    } else if result == SECCOMP_RET_ERRNO + EACCES {
+        "refuse"
+    } else {
+        "bad"
+    }
+}
+
+fn verdicts(x86: Bool, net: Bool) -> List[Str] {
+    let program = seccomp_program(x86, net)
+    let kernel = kernel_of(x86)
+    let arch = kernel.arch
+    let read_nr = if x86 { 0 } else { 63 }
+    let keyctl = if x86 { 250 } else { 219 }
+    let wrong_arch = if x86 { AUDIT_ARCH_AARCH64 } else { AUDIT_ARCH_X86_64 }
+    [
+        verdict(program, read_nr, wrong_arch, []),
+        verdict(program, bor(X32_SYSCALL_BIT, read_nr), arch, []),
+        verdict(program, kernel.socket, arch, [1, 1, 0]),
+        verdict(program, kernel.socket, arch, [AF_INET, 1, 0]),
+        verdict(program, kernel.socket, arch, [AF_INET6, 1, 0]),
+        verdict(program, kernel.socket, arch, [16, 3, 0]),
+        verdict(program, kernel.socket, arch, [shl(1, 32) + 1, 1, 0]),
+        verdict(program, kernel.ioctl, arch, [0, TIOCSTI]),
+        verdict(program, kernel.ioctl, arch, [0, TIOCLINUX]),
+        verdict(program, kernel.ioctl, arch, [0, 0x5401]),
+        verdict(program, kernel.ioctl, arch, [0, shl(1, 32) + TIOCSTI]),
+        verdict(program, IO_URING_SETUP, arch, []),
+        verdict(program, keyctl, arch, []),
+        verdict(program, read_nr, arch, []),
+    ]
+}
+
+fn range_verdicts(x86: Bool) -> List[Str] {
+    let program = seccomp_program(x86, true)
+    let arch = kernel_of(x86).arch
+    let mut found: List[Str] = []
+    for range_pair in kernel_of(x86).refused_ranges {
+        for nr in [range_pair[0] - 1, range_pair[0], range_pair[1], range_pair[1] + 1] {
+            found = found.push("${nr} ${verdict(program, nr, arch, [])}")
+        }
+    }
+    found
+}
+
+test "seccomp program decisions on arm64" {
+    assert verdicts(false, true) == ["refuse", "allow", "refuse", "allow", "allow", "refuse", "refuse", "refuse", "refuse", "allow", "refuse", "refuse", "refuse", "allow"]
+    assert verdicts(false, false) == ["refuse", "allow", "refuse", "refuse", "refuse", "refuse", "refuse", "refuse", "refuse", "allow", "refuse", "refuse", "refuse", "allow"]
+    assert range_verdicts(false) == ["185 allow", "186 refuse", "197 refuse", "198 refuse", "216 allow", "217 refuse", "219 refuse", "220 allow"]
+}
+
+test "seccomp program decisions on x86-64" {
+    assert verdicts(true, true) == ["refuse", "refuse", "refuse", "allow", "allow", "refuse", "refuse", "refuse", "refuse", "allow", "refuse", "refuse", "refuse", "allow"]
+    assert verdicts(true, false) == ["refuse", "refuse", "refuse", "refuse", "refuse", "refuse", "refuse", "refuse", "refuse", "allow", "refuse", "refuse", "refuse", "allow"]
+    assert range_verdicts(true) == ["28 allow", "29 refuse", "31 refuse", "32 allow", "63 allow", "64 refuse", "71 refuse", "72 allow", "219 allow", "220 refuse", "220 refuse", "221 allow", "247 allow", "248 refuse", "250 refuse", "251 allow"]
+}
+
+test "seccomp program bytes are classic BPF instructions" {
+    let program = seccomp_program(false, true)
+    let bytes = program_bytes(program)
+    assert byte_len(bytes) == BPF_INSTRUCTION_BYTES * program.len()
+    assert raw_byte_at(bytes, 0) == BPF_LOAD_WORD
+    assert raw_byte_at(bytes, 4) == DATA_ARCH
+    assert raw_byte_at(bytes, 8) == BPF_JEQ
+    assert raw_byte_at(bytes, 10) == 1
+    assert raw_byte_at(bytes, 12) == 0xb7
+    assert raw_byte_at(bytes, 15) == 0xc0
+    assert raw_byte_at(bytes, byte_len(bytes) - 2) == 0xff
+    assert raw_byte_at(bytes, byte_len(bytes) - 1) == 0x7f
+}
+
+test "landlock rights follow the kernel ABI" {
+    assert read_rights(false, 1) == 13
+    assert read_rights(true, 4) == 5
+    assert write_rights(true, 1) == 2
+    assert write_rights(true, 3) == 16386
+    assert write_rights(false, 1) == 4530
+    assert write_rights(false, 2) == 12722
+    assert write_rights(false, 4) == 29106
+    assert null_device_rights(2) == 6
+    assert null_device_rights(6) == 16390
+    assert handled_fs(5) == 65535
+}
+
+test "landlock ruleset sizes follow the kernel ABI" {
+    assert byte_len(ruleset_attr(1, true)) == 8
+    assert byte_len(ruleset_attr(3, true)) == 8
+    assert byte_len(ruleset_attr(4, true)) == 16
+    assert byte_len(ruleset_attr(6, false)) == 24
+    assert raw_byte_at(ruleset_attr(4, true), 8) == NET_RIGHTS
+    assert raw_byte_at(ruleset_attr(4, false), 8) == 0
+    assert raw_byte_at(ruleset_attr(6, false), 16) == SCOPES
+}
+
+test "landlock rules are packed" {
+    let rule = path_rule(13, 7)
+    assert byte_len(rule) == PATH_RULE_BYTES
+    assert raw_byte_at(rule, 0) == 13
+    assert raw_byte_at(rule, 8) == 7
+    let port = port_rule(8080)
+    assert byte_len(port) == 16
+    assert raw_byte_at(port, 0) == NET_RIGHTS
+    assert raw_byte_at(port, 8) == 0x90
+    assert raw_byte_at(port, 9) == 0x1f
+}
+
+test "port rules apply only when every grant names a port" {
+    assert port_rules_apply([])
+    assert port_rules_apply([80, 443, 80])
+    assert !port_rules_apply([80, -1])
+    assert distinct_ports([80, 443, 80]) == [80, 443]
+}
+
+fn no_rules() -> SeatbeltRules {
+    SeatbeltRules { executable: [], readable: [], writable: [], run: false, net: false, net_all: false, ports: [], resolves: false }
+}
+
+fn profile_lines(rules: SeatbeltRules) -> List[Str] {
+    let lines = split(seatbelt_profile(rules), "\n")
+    lines.take(lines.len() - 1).drop(6)
+}
+
+test "seatbelt profile starts from deny default" {
+    let profile = seatbelt_profile(no_rules())
+    assert profile == "(version 1)\n(deny default)\n(allow process-fork)\n(allow signal (target same-sandbox))\n(allow sysctl-read)\n(allow file-read-metadata)\n(allow file-write* (literal \"/dev/null\"))\n"
+}
+
+test "seatbelt read and write grants" {
+    let mut rules = no_rules()
+    rules.executable = [SeatbeltPath { path: "/Users/a/tree", subpath: true }, SeatbeltPath { path: "/private/tmp/f.txt", subpath: false }, SeatbeltPath { path: "/Users/a/missing/out", subpath: true }]
+    rules.writable = [SeatbeltPath { path: "/", subpath: true }]
+    assert profile_lines(rules) == ["(allow file-read* (subpath \"/Users/a/tree\") (literal \"/private/tmp/f.txt\") (subpath \"/Users/a/missing/out\"))", "(allow file-write* (literal \"/dev/null\") (subpath \"/\"))"]
+}
+
+test "seatbelt run grants add exec and the libinfo service" {
+    let mut rules = no_rules()
+    rules.run = true
+    rules.executable = [SeatbeltPath { path: "/usr/bin/git", subpath: false }]
+    rules.readable = [SeatbeltPath { path: "/dev/zero", subpath: false }]
+    assert profile_lines(rules) == ["(allow file-read* (literal \"/usr/bin/git\") (literal \"/dev/zero\"))", "(allow process-exec (literal \"/usr/bin/git\"))", "(allow file-map-executable (literal \"/usr/bin/git\"))", "(allow mach-lookup (global-name \"com.apple.system.opendirectoryd.libinfo\"))", "(allow file-write* (literal \"/dev/null\"))"]
+}
+
+test "seatbelt network rules" {
+    let mut rules = no_rules()
+    rules.net = true
+    rules.ports = [SeatbeltPort { loopback: true, port: 8080 }, SeatbeltPort { loopback: false, port: -1 }]
+    assert profile_lines(rules) == ["(allow file-write* (literal \"/dev/null\"))", "(allow network-outbound (remote tcp \"localhost:8080\") (remote tcp \"*:*\"))", "(allow network-bind network-inbound (local tcp \"localhost:8080\") (local tcp \"*:*\"))"]
+    rules.ports = []
+    rules.net_all = true
+    rules.resolves = true
+    rules.run = true
+    let lines = profile_lines(rules)
+    assert lines[0] == "(allow mach-lookup (global-name \"com.apple.system.opendirectoryd.libinfo\") (global-name \"com.apple.TrustEvaluationAgent\"))"
+    assert lines[2] == "(allow network-outbound (remote ip \"*:*\") (remote udp \"*:53\") (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\")))"
+    assert lines[3] == "(allow network-bind network-inbound (local ip \"*:*\"))"
+}
+
+test "seatbelt names without run resolve over udp only" {
+    let mut rules = no_rules()
+    rules.net = true
+    rules.resolves = true
+    rules.ports = [SeatbeltPort { loopback: false, port: 443 }]
+    assert profile_lines(rules)[1] == "(allow network-outbound (remote tcp \"*:443\") (remote udp \"*:53\"))"
+}
+
+test "seatbelt strings escape quote and backslash" {
+    assert sbpl_string("/a\"b\\c") == "\"/a\\\"b\\\\c\""
+    let mut rules = no_rules()
+    rules.readable = [SeatbeltPath { path: "/x\"y", subpath: true }]
+    assert profile_lines(rules)[0] == "(allow file-read* (subpath \"/x\\\"y\"))"
+}

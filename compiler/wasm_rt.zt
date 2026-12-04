@@ -1,0 +1,1606 @@
+module wasm_rt
+
+import diag (Span, LineIndex, line_index, position)
+import types (Ty, type_key)
+import ir (IrProgram, Site, InlineSite, called_builtins, product_field)
+import stdlib (runtime_roots)
+import sort_keys (SortKey, KeyKind)
+import rt (exact_class, ALLOCATION_TOO_LARGE, OUT_OF_MEMORY, HASH_FOLD, HASH_MULTIPLIER, MAX_DEPTH, STACK_OVERFLOW, trace_capacity)
+import wasm_encode (I32, I64, F64, ELSE, END, RETURN, SELECT, UNREACHABLE, I32_EQZ, I32_EQ, I32_LE_S, I32_GE_U, I32_ADD, I32_AND, I32_OR, I32_SHL, I64_EQZ, I64_EQ, I64_NE, I64_LT_S, I64_LT_U, I64_GT_S, I64_GT_U, I64_LE_U, I64_GE_U, I64_CLZ, I64_POPCNT, I64_ADD, I64_SUB, I64_MUL, I64_AND, I64_OR, I64_XOR, I64_SHL, I64_SHR_U, I64_ROTL, I32_WRAP_I64, I64_EXTEND_I32_U, FuncType, Body, WasmModule, new_module, func_type, type_of, import_func, reserve, le_bytes, text_bytes, local_get, local_set, local_tee, global_get, global_set, call, call_indirect, i32_const, i64_const, load, store, load8, store8, load_as, store_as, addr, memory_grow, memory_copy, memory_fill, begin_block, begin_loop, begin_if, begin_if_result, br, br_if, new_body, new_local, emit, FuncName, Global, Segment, export_memory, export_func, finish)
+
+pub const USER: Int = 0
+pub const RUNTIME: Int = 1
+const STATIC_RC: Int = 63_050_394_783_186_944
+
+pub const FREE_LISTS: Int = 16
+const OUT_BUF: Int = 1024
+const BUFFER: Int = 65536
+const IN_BUF: Int = 66560
+const TRACE_LIST: Int = 132096
+
+const HEAP_TOP: Int = 0
+const HEAP_END: Int = 1
+pub const DEPTH: Int = 2
+const OUT_LEN: Int = 4
+const IN_POS: Int = 5
+const IN_END: Int = 6
+const SITES: Int = 7
+pub const RANDOM_STATE: Int = 8
+pub const RANDOM_SEEDED: Int = 9
+
+pub const WRITE: Int = 0
+pub const READ: Int = 1
+pub const EXIT: Int = 2
+pub const TRACE: Int = 3
+pub const ARG_COUNT: Int = 4
+pub const ARG_LEN: Int = 5
+pub const ARG_COPY: Int = 6
+pub const OPEN: Int = 7
+pub const READ_FD: Int = 8
+pub const WRITE_FD: Int = 9
+pub const CLOSE: Int = 10
+pub const FCHMOD: Int = 11
+pub const EXEC: Int = 12
+pub const SPAWN_TEST: Int = 13
+pub const WAIT_TEST: Int = 14
+pub const CLOCK: Int = 15
+pub const ENTROPY: Int = 16
+pub const ACCESS: Int = 17
+pub const MKDIR: Int = 18
+pub const UNLINK: Int = 19
+pub const RMDIR: Int = 20
+pub const GETDENTS: Int = 21
+pub const SLEEP: Int = 22
+const FAILURE_FD: Int = 100
+
+pub const NO_CALLER: Int = -1
+const MIN_CLASS: Int = 16
+const SATURATED_WORD_SHIFT: Int = 44
+const CLASS_LIMIT: Int = 126
+const MEMORY_SITE: Int = 0
+const GROW_PAGES: Int = 256
+const PAGE_SHIFT: Int = 16
+const UNDEF_WORDS: Int = 16
+const ASCII_CHARS: Int = 128
+const SHORT_COPY: Int = 16
+const LOW_BITS: Int = 72_340_172_838_076_673
+const BYTE_PAIRS: Int = 71_777_214_294_589_695
+const HALF_PAIRS: Int = 281_470_681_808_895
+
+pub enum Routine {
+    RAlloc,
+    RAllocClass,
+    RBump,
+    RFree,
+    RClone,
+    RDupItems,
+    RGiveUpSource,
+    RNewList,
+    RStrFrom,
+    RStrFromWords,
+    RConcat,
+    RListConcat,
+    RListPush,
+    RListSlice,
+    RRange,
+    RStrEq,
+    RStrCmp,
+    RStrHash,
+    RStrChars,
+    RCopyBytes,
+    ROkOr,
+    ROut,
+    RFlush,
+    RPrint,
+    RWriteStr,
+    RReadLine,
+    RAbort,
+    RListReserve,
+    RViewsOf,
+    RBoxesOf,
+    RGather,
+}
+
+pub enum SortOrder {
+    SortInt,
+    SortBy(Int),
+}
+
+pub enum Key {
+    KeyFunc { p: Int, f: Int },
+    KeyDrop { p: Int, ty: Ty },
+    KeyThunk { p: Int, f: Int, captures: Int },
+    KeyThunkDrop { p: Int, f: Int, captures: Int },
+    KeyMap { element: Int, result: Int },
+    KeySort(SortOrder),
+    KeyKeyedSort(List[SortKey]),
+    KeyRt(Routine),
+}
+
+pub struct Queued {
+    key: Key,
+    index: Int,
+}
+
+pub struct Data {
+    bytes: List[Int],
+    strs: Map[Str, Int],
+}
+
+pub struct Statics {
+    newline: Int,
+    none: Int,
+    undef: Int,
+    ascii: Int,
+    error_prefix: Int,
+    overflow: Int,
+    too_large: Int,
+}
+
+pub struct Codegen {
+    programs: List[IrProgram],
+    roots: List[Int],
+    wasm: WasmModule,
+    statics: Statics,
+    data: Data,
+    line_indexes: Map[Int, LineIndex],
+    sites: List[Str],
+    site_ids: Map[Str, Int],
+    caller_chains: Map[Str, Int],
+    funcs: Map[Str, Int],
+    queue: List[Queued],
+    slots: Map[Int, Int],
+    known_lengths: List[List[Map[Int, Int]]],
+    testing: Bool,
+    web_imports: Int,
+    web_slots: Int,
+}
+
+pub const NO_WEB: Int = -1
+pub const WEB_SLOT_COUNT: Int = 3
+
+pub struct WebImport {
+    field: Str,
+    params: Int,
+    answers: Bool,
+}
+
+pub fn web_import_list() -> List[WebImport] {
+    [
+        WebImport { field: "web_apply", params: 1, answers: false },
+        WebImport { field: "web_park", params: 0, answers: false },
+        WebImport { field: "web_fetch", params: 5, answers: false },
+        WebImport { field: "web_timer", params: 2, answers: false },
+        WebImport { field: "web_focus", params: 1, answers: false },
+        WebImport { field: "web_listen", params: 2, answers: false },
+        WebImport { field: "web_item_get", params: 1, answers: true },
+        WebImport { field: "web_item_set", params: 2, answers: false },
+        WebImport { field: "web_item_remove", params: 1, answers: false },
+        WebImport { field: "web_path", params: 0, answers: true },
+        WebImport { field: "web_go", params: 1, answers: false },
+        WebImport { field: "web_title", params: 1, answers: false },
+        WebImport { field: "web_read", params: 1, answers: false },
+    ]
+}
+
+pub struct Generated {
+    ty: FuncType,
+    body: Body,
+}
+
+fn routine_name(routine: Routine) -> Str {
+    match routine {
+        RAlloc => "Alloc",
+        RAllocClass => "AllocClass",
+        RBump => "Bump",
+        RFree => "Free",
+        RClone => "Clone",
+        RDupItems => "DupItems",
+        RGiveUpSource => "GiveUpSource",
+        RNewList => "NewList",
+        RStrFrom => "StrFrom",
+        RStrFromWords => "StrFromWords",
+        RConcat => "Concat",
+        RListConcat => "ListConcat",
+        RListPush => "ListPush",
+        RListSlice => "ListSlice",
+        RRange => "Range",
+        RStrEq => "StrEq",
+        RStrCmp => "StrCmp",
+        RStrHash => "StrHash",
+        RStrChars => "StrChars",
+        RCopyBytes => "CopyBytes",
+        ROkOr => "OkOr",
+        ROut => "Out",
+        RFlush => "Flush",
+        RPrint => "Print",
+        RWriteStr => "WriteStr",
+        RReadLine => "ReadLine",
+        RAbort => "Abort",
+        RListReserve => "ListReserve",
+        RViewsOf => "ViewsOf",
+        RBoxesOf => "BoxesOf",
+        RGather => "Gather",
+    }
+}
+
+fn routine_params(routine: Routine) -> List[Int] {
+    match routine {
+        RAlloc => [I64],
+        RAllocClass => [I64],
+        RBump => [I64],
+        RNewList => [I64],
+        RStrHash => [I64],
+        RStrChars => [I64],
+        RFree => [I64],
+        RPrint => [I64],
+        RCopyBytes => [I64, I64, I64],
+        RStrFromWords => [I64, I64, I64],
+        RListConcat => [I64, I64, I64, I64],
+        RListPush => [I64, I64, I64],
+        RListSlice => [I64, I64, I64, I64, I64, I64],
+        RGather => [I64, I64, I64, I64],
+        RGiveUpSource => [I64, I64, I64, I64],
+        RFlush => [],
+        RReadLine => [],
+        RAbort => [I64, I64, I64, I32],
+        _ => [I64, I64],
+    }
+}
+
+fn routine_results(routine: Routine) -> List[Int] {
+    match routine {
+        RFree => [],
+        RPrint => [],
+        RDupItems => [],
+        ROut => [],
+        RWriteStr => [],
+        RCopyBytes => [],
+        RGiveUpSource => [],
+        RFlush => [],
+        RAbort => [],
+        _ => [I64],
+    }
+}
+
+fn sort_order_text(order: SortOrder) -> Str {
+    match order {
+        SortInt => "i",
+        SortBy(ty) => "b${ty}",
+    }
+}
+
+fn sort_key_text(key: SortKey) -> Str {
+    let kind = match key.kind {
+        KeyInt => "i",
+        KeyStr => "s",
+    }
+    "${key.path.map(to_str).join(".")}${kind}${if key.descending { "d" } else { "a" }}"
+}
+
+fn key_text(key: Key) -> Str {
+    match key {
+        KeyFunc { p, f } => "f${p}:${f}",
+        KeyDrop { p, ty } => "d${p}:${type_key(ty)}",
+        KeyThunk { p, f, captures } => "t${p}:${f}:${captures}",
+        KeyThunkDrop { p, f, captures } => "u${p}:${f}:${captures}",
+        KeyMap { element, result } => "m${element}:${result}",
+        KeySort(order) => "s${sort_order_text(order)}",
+        KeyKeyedSort(sort_keys) => "k${sort_keys.map(sort_key_text).join(",")}",
+        KeyRt(routine) => "r${routine_name(routine)}",
+    }
+}
+
+fn key_name(cg: Codegen, key: Key) -> Str {
+    match key {
+        KeyFunc { p, f } => cg.programs[p].funcs[f].name,
+        KeyDrop { .. } => "drop",
+        KeyThunk { p, f, .. } => "thunk ${cg.programs[p].funcs[f].name}",
+        KeyThunkDrop { p, f, .. } => "thunk drop ${cg.programs[p].funcs[f].name}",
+        KeyMap { .. } => "map",
+        KeySort(_) => "sort",
+        KeyKeyedSort(_) => "keyed sort",
+        KeyRt(routine) => routine_name(routine),
+    }
+}
+
+fn data_bytes(data: mut Data, bytes: List[Int]) -> Int {
+    let at = data_start() + data.bytes.len()
+    data.bytes = data.bytes + bytes
+    while data.bytes.len() % 8 != 0 {
+        data.bytes = data.bytes.push(0)
+    }
+    at
+}
+
+fn words_bytes(words: List[Int]) -> List[Int] {
+    let mut bytes: List[Int] = []
+    for word in words {
+        bytes = bytes + le_bytes(word, 8)
+    }
+    bytes
+}
+
+fn data_words(data: mut Data, words: List[Int]) -> Int {
+    data_bytes(mut data, words_bytes(words))
+}
+
+fn data_str(data: mut Data, text: Str) -> Int {
+    match data.strs.get(text) {
+        Some(at) => return at,
+        None => {}
+    }
+    let at = data_bytes(mut data, words_bytes([STATIC_RC, byte_len(text)]) + text_bytes(text))
+    data.strs = data.strs.insert(text, at)
+    at
+}
+
+fn env_import(m: mut WasmModule, field: Str, params: List[Int], results: List[Int]) -> Unit {
+    let _ = import_func(mut m, "env", field, func_type(params, results))
+}
+
+fn host_builtins() -> List[Str] {
+    ["sys_fchmod", "sys_exec", "spawn_test", "wait_test", "now_nanos", "monotonic_nanos", "next_random", "sys_access", "sys_mkdir", "sys_unlink", "sys_rmdir",
+        "sys_getdents", "sleep_millis"]
+}
+
+pub fn new_codegen(user: IrProgram, runtime: IrProgram, roots: List[Int], user_lengths: List[Map[Int, Int]]) -> Codegen {
+    let mut m = new_module()
+    env_import(mut m, "write", [I32, I32, I32], [])
+    env_import(mut m, "read", [I32, I32], [I32])
+    env_import(mut m, "exit", [I32], [])
+    env_import(mut m, "trace", [I32, I32], [I32])
+    env_import(mut m, "arg_count", [], [I32])
+    env_import(mut m, "arg_len", [I32], [I32])
+    env_import(mut m, "arg_copy", [I32, I32], [])
+    env_import(mut m, "open", [I32, I32, I32], [I32])
+    env_import(mut m, "read_fd", [I32, I32, I32], [I32])
+    env_import(mut m, "write_fd", [I32, I32, I32], [I32])
+    env_import(mut m, "close", [I32], [I32])
+    if (called_builtins(user) + called_builtins(runtime)).any(fn(name) { host_builtins().contains(name) }) {
+        env_import(mut m, "fchmod", [I32, I32], [I32])
+        env_import(mut m, "exec", [I32, I32, I32, I32, I32], [I32])
+        env_import(mut m, "spawn_test", [I32], [I32])
+        env_import(mut m, "wait_test", [], [I32])
+        env_import(mut m, "clock", [I32], [I64])
+        env_import(mut m, "entropy", [], [I64])
+        env_import(mut m, "access", [I32, I32, I32], [I32])
+        env_import(mut m, "mkdir", [I32, I32, I32], [I32])
+        env_import(mut m, "unlink", [I32, I32], [I32])
+        env_import(mut m, "rmdir", [I32, I32], [I32])
+        env_import(mut m, "getdents", [I32, I32, I32], [I32])
+        env_import(mut m, "sleep", [I64], [])
+    }
+    let mut web_base = NO_WEB
+    if user.web_entries.len() > 0 {
+        web_base = m.imports.len()
+        for entry in web_import_list() {
+            env_import(mut m, entry.field, range(0, entry.params).map(fn(_) { I32 }), if entry.answers { [I32] } else { [] })
+        }
+    }
+    let mut data = Data { bytes: [], strs: empty_map() }
+    let mut undef = range(0, UNDEF_WORDS).map(fn(_) { 0 })
+    undef[0] = STATIC_RC
+    let mut ascii: List[Int] = []
+    for byte in range(0, ASCII_CHARS) {
+        ascii = ascii + [STATIC_RC, 1, byte]
+    }
+    let none = data_words(mut data, [STATIC_RC, 1])
+    let undef_at = data_words(mut data, undef)
+    let ascii_at = data_words(mut data, ascii)
+    let newline = data_str(mut data, "\n")
+    let error_prefix = data_str(mut data, "error: ")
+    let _ = data_str(mut data, "live objects: ")
+    let overflow = data_str(mut data, STACK_OVERFLOW)
+    let too_large = data_str(mut data, ALLOCATION_TOO_LARGE)
+    let testing = user.main == None
+    let memory_site = if testing { "1:1:${OUT_OF_MEMORY}:1:1" } else { OUT_OF_MEMORY }
+    let runtime_unknown: List[Map[Int, Int]] = runtime.funcs.map(fn(_) { empty_map() })
+    Codegen {
+        programs: [user, runtime],
+        roots: roots,
+        wasm: m,
+        statics: Statics {
+            newline: newline,
+            none: none,
+            undef: undef_at,
+            ascii: ascii_at,
+            error_prefix: error_prefix,
+            overflow: overflow,
+            too_large: too_large,
+        },
+        data: data,
+        line_indexes: empty_map(),
+        sites: [memory_site],
+        site_ids: empty_map().insert(memory_site, MEMORY_SITE),
+        caller_chains: empty_map(),
+        funcs: empty_map(),
+        queue: [],
+        slots: empty_map(),
+        known_lengths: [user_lengths, runtime_unknown],
+        testing: testing,
+        web_imports: web_base,
+        web_slots: NO_WEB,
+    }
+}
+
+pub fn func_of(cg: mut Codegen, key: Key) -> Int {
+    let text = key_text(key)
+    match cg.funcs.get(text) {
+        Some(index) => return index,
+        None => {}
+    }
+    let index = reserve(mut cg.wasm)
+    cg.wasm.names = cg.wasm.names.push(FuncName { index: index, name: key_name(cg, key) })
+    cg.funcs = cg.funcs.insert(text, index)
+    cg.queue = cg.queue.push(Queued { key: key, index: index })
+    index
+}
+
+pub fn slot_of(cg: mut Codegen, key: Key) -> Int {
+    let func = func_of(mut cg, key)
+    match cg.slots.get(func) {
+        Some(slot) => return slot,
+        None => {}
+    }
+    cg.wasm.table = cg.wasm.table.push(func)
+    let slot = cg.wasm.table.len() - 1
+    cg.slots = cg.slots.insert(func, slot)
+    slot
+}
+
+pub fn rt_func(cg: mut Codegen, routine: Routine) -> Int {
+    func_of(mut cg, KeyRt(routine))
+}
+
+pub fn runtime_func(cg: mut Codegen, name: Str) -> Int {
+    let roots = runtime_roots()
+    for root in range(0, roots.len()) {
+        if roots[root] == name {
+            return func_of(mut cg, KeyFunc { p: RUNTIME, f: cg.roots[root] })
+        }
+    }
+    unreachable("a runtime root")
+}
+
+pub fn static_object(cg: mut Codegen, words: List[Int]) -> Int {
+    data_words(mut cg.data, [STATIC_RC] + words)
+}
+
+pub fn str_const(cg: mut Codegen, text: Str) -> Int {
+    data_str(mut cg.data, text)
+}
+
+pub fn site_id(cg: mut Codegen, p: Int, module_index: Int, span: Span) -> Int {
+    let file = cg.programs[p].files[module_index]
+    let key = p * 4_294_967_296 + module_index
+    let lines = match cg.line_indexes.get(key) {
+        Some(index) => index,
+        None => {
+            let made = line_index(file.source)
+            cg.line_indexes = cg.line_indexes.insert(key, made)
+            made
+        }
+    }
+    let at = position(lines, span.start)
+    let mut text = "${file.name}:${at.line}:${at.col}"
+    if cg.testing {
+        let end = position(lines, span.end)
+        text = "${end.line}:${end.col}:${text}"
+    }
+    match cg.site_ids.get(text) {
+        Some(id) => return id,
+        None => {}
+    }
+    let id = cg.sites.len()
+    cg.sites = cg.sites.push(text)
+    cg.site_ids = cg.site_ids.insert(text, id)
+    id
+}
+
+pub fn caller_chain(cg: mut Codegen, p: Int, callers: List[InlineSite]) -> Int {
+    if callers.len() == 0 {
+        return NO_CALLER
+    }
+    let mut ids: List[Int] = []
+    for caller in callers {
+        ids = ids.push(site_id(mut cg, p, caller.module_index, caller.at))
+    }
+    let key = ids.map(fn(id) { "${id}" }).join(",")
+    match cg.caller_chains.get(key) {
+        Some(at) => return at,
+        None => {}
+    }
+    let at = data_words(mut cg.data, ids.push(NO_CALLER))
+    cg.caller_chains = cg.caller_chains.insert(key, at)
+    at
+}
+
+pub fn finish_module(cg: mut Codegen, start: Int) -> List[Int] {
+    let texts = cg.sites
+    cg.sites = []
+    let mut table = [STATIC_RC, texts.len()]
+    for text in texts {
+        table = table.push(data_str(mut cg.data, text))
+    }
+    let sites = data_words(mut cg.data, table)
+    let heap = next_multiple(data_start() + cg.data.bytes.len(), 16)
+    let pages = (heap + 65535) / 65536 + 16
+    cg.wasm.memory_pages = pages
+    cg.wasm.globals = [
+        Global { ty: I64, init: heap },
+        Global { ty: I64, init: pages * 65536 },
+        Global { ty: I32, init: 0 },
+        Global { ty: I64, init: 0 },
+        Global { ty: I64, init: 0 },
+        Global { ty: I64, init: 0 },
+        Global { ty: I64, init: 0 },
+        Global { ty: I64, init: sites },
+        Global { ty: I64, init: 0 },
+        Global { ty: I32, init: 0 },
+    ]
+    cg.wasm.data = cg.wasm.data.push(Segment { offset: data_start(), bytes: cg.data.bytes })
+    cg.data.bytes = []
+    export_memory(mut cg.wasm, "memory")
+    export_func(mut cg.wasm, "start", start)
+    finish(cg.wasm)
+}
+
+fn data_start() -> Int {
+    next_multiple(TRACE_LIST + 16 + 8 * trace_capacity(), 16)
+}
+
+fn next_multiple(value: Int, step: Int) -> Int {
+    (value + step - 1) / step * step
+}
+
+pub fn inc_rc(object: Int) -> List[Int] {
+    addr(object) + addr(object) + load(0) + i64_const(1) + [I64_ADD] + store(0)
+}
+
+pub fn dec_rc(object: Int) -> List[Int] {
+    addr(object) + addr(object) + load(0) + i64_const(1) + [I64_SUB] + store(0)
+}
+
+pub fn shared(object: Int) -> List[Int] {
+    addr(object) + load(0) + i64_const(8) + [I64_SHL] + i64_const(256) + [I64_NE]
+}
+
+pub fn release(object: Int, scratch: Int, drop_func: Int) -> List[Int] {
+    addr(object) + load(0) + i64_const(1) + [I64_SUB] + local_tee(scratch) + i64_const(8) + [I64_SHL, I64_EQZ] +
+        begin_if() + local_get(object) + call(drop_func) + [ELSE] + addr(object) + local_get(scratch) + store(0) + [END]
+}
+
+pub fn item_address(list: Int, index: Int) -> List[Int] {
+    local_get(list) + [I32_WRAP_I64] + local_get(index) + [I32_WRAP_I64] + i32_const(3) + [I32_SHL, I32_ADD]
+}
+
+pub fn room_for_item(list: Int, count: Int, words: Int) -> List[Int] {
+    shared(list) + [I32_EQZ] + local_get(count) + i64_const(1) + [I64_ADD] + i64_const(words) + [I64_MUL] + capacity_bytes(list) + i64_const(3) + [I64_SHR_U, I64_LE_U, I32_AND]
+}
+
+pub fn room_to_push(list: Int, count: Int) -> List[Int] {
+    shared(list) + [I32_EQZ] + local_get(count) + i64_const(1) + [I64_ADD] + capacity_bytes(list) + i64_const(3) + [I64_SHR_U, I64_LE_U, I32_AND]
+}
+
+fn at(object: Int, offset: Int) -> List[Int] {
+    local_get(object) + i64_const(offset) + [I64_ADD, I32_WRAP_I64]
+}
+
+pub fn counted_start(index: Int, count: Int) -> List[Int] {
+    i64_const(0) + local_set(index) + begin_block() + begin_loop() + local_get(index) + local_get(count) + [I64_GE_U] + br_if(1)
+}
+
+pub fn counted_end(index: Int) -> List[Int] {
+    local_get(index) + i64_const(1) + [I64_ADD] + local_set(index) + br(0) + [END, END]
+}
+
+pub fn depth_exceeded(depth: Int) -> List[Int] {
+    local_get(depth) + i32_const(MAX_DEPTH) + [I32_GE_U]
+}
+
+fn published_depth(b: mut Body) -> Int {
+    let depth = new_local(mut b, I32)
+    emit(mut b, global_get(DEPTH) + local_set(depth))
+    depth
+}
+
+fn capacity_bytes(object: Int) -> List[Int] {
+    class_bytes(addr(object) + load(0) + i64_const(56) + [I64_SHR_U]) + i64_const(16) + [I64_SUB]
+}
+
+fn class_bytes(class: List[Int]) -> List[Int] {
+    i64_const(4) + class + i64_const(3) + [I64_AND, I64_ADD] + class + i64_const(2) + [I64_SHR_U] + i64_const(2) + [I64_SUB, I64_SHL]
+}
+
+pub fn alloc_fixed(alloc_class_func: Int, bytes: Int) -> List[Int] {
+    i64_const(exact_class(bytes)) + call(alloc_class_func)
+}
+
+fn words_to_bytes(words: Int, extra: Int) -> List[Int] {
+    count_to_bytes(local_get(words), extra)
+}
+
+pub fn count_to_bytes(count: List[Int], extra: Int) -> List[Int] {
+    let words = count + i64_const(extra) + [I64_ADD]
+    words + i64_const(3) + [I64_SHL] + i64_const(0) + words + i64_const(SATURATED_WORD_SHIFT) + [I64_SHR_U, I64_EQZ, SELECT]
+}
+
+fn unique_with_room(object: Int, needed: List[Int], words: Bool) -> List[Int] {
+    let scaled = if words { i64_const(3) + [I64_SHR_U] } else { [] }
+    shared(object) + [I32_EQZ] + begin_if() + needed + capacity_bytes(object) + scaled + [I64_LE_U] + begin_if()
+}
+
+fn flag_set(flag: Int) -> List[Int] {
+    local_get(flag) + i64_const(0) + [I64_NE]
+}
+
+fn while_start() -> List[Int] {
+    begin_block() + begin_loop()
+}
+
+fn while_body() -> List[Int] {
+    [I32_EQZ] + br_if(1)
+}
+
+fn while_end() -> List[Int] {
+    br(0) + [END, END]
+}
+
+fn min_into(target: Int, first: Int, second: Int, limit: Int) -> List[Int] {
+    local_get(first) + local_get(second) + [I64_ADD] + local_tee(target) + local_get(limit) + local_get(target) + local_get(limit) + [I64_LT_U, SELECT] + local_set(target)
+}
+
+fn increment(local: Int) -> List[Int] {
+    local_get(local) + i64_const(1) + [I64_ADD] + local_set(local)
+}
+
+fn copy_run(dst: Int, to: Int, src: Int, from: Int, end: Int) -> List[Int] {
+    item_address(dst, to) + i32_const(16) + [I32_ADD] + item_address(src, from) + i32_const(16) + [I32_ADD] +
+        local_get(end) + local_get(from) + [I64_SUB] + i64_const(3) + [I64_SHL, I32_WRAP_I64] + memory_copy() +
+        local_get(to) + local_get(end) + [I64_ADD] + local_get(from) + [I64_SUB] + local_set(to)
+}
+
+struct Comparator {
+    element: Int,
+    thunk: Int,
+    closure: Int,
+    site: Int,
+    owned: Int,
+    src: Int,
+    i: Int,
+    j: Int,
+    left: Int,
+    right: Int,
+    depth: Int,
+}
+
+fn call_comparator(c: Comparator) -> List[Int] {
+    let mut code: List[Int] = []
+    if c.element == I64 {
+        code = code + flag_set(c.owned) + begin_if() + inc_rc(c.right) + inc_rc(c.left) + [END]
+    }
+    code = code + local_get(c.closure) + local_get(c.site) + local_get(c.depth)
+    if c.element == I64 {
+        code = code + local_get(c.right) + local_get(c.left)
+    } else {
+        code = code + item_address(c.src, c.j) + load_as(c.element, 16) + item_address(c.src, c.i) + load_as(c.element, 16)
+    }
+    code + addr(c.closure) + load(8) + [I32_WRAP_I64] + call_indirect(c.thunk) + i64_const(0) + [I64_NE]
+}
+
+pub fn routine(cg: mut Codegen, r: Routine) -> Generated {
+    let params = routine_params(r)
+    let mut b = new_body(params)
+    match r {
+        RAlloc => {
+            let bump_func = rt_func(mut cg, RBump)
+            let abort_func = rt_func(mut cg, RAbort)
+            alloc(mut b, bump_func, abort_func, cg.statics.too_large)
+        }
+        RAllocClass => {
+            let bump_func = rt_func(mut cg, RBump)
+            alloc_from(mut b, 0, bump_func)
+        }
+        RBump => bump(mut b, cg.web_imports != NO_WEB),
+        RFree => free(mut b),
+        RClone => clone_object(mut cg, mut b),
+        RDupItems => dup_items(mut b),
+        RGiveUpSource => give_up_source(mut cg, mut b),
+        RNewList => new_list(mut cg, mut b),
+        RStrFrom => str_from(mut cg, mut b),
+        RStrFromWords => str_from_words(mut cg, mut b),
+        RConcat => concat_routine(mut cg, mut b),
+        RListConcat => list_concat(mut cg, mut b),
+        RListPush => list_push(mut cg, mut b),
+        RListSlice => list_slice(mut cg, mut b),
+        RRange => range_routine(mut cg, mut b),
+        RStrEq => str_eq(mut b),
+        RStrCmp => str_cmp(mut b),
+        RStrHash => str_hash(mut b),
+        RStrChars => str_chars(mut b),
+        RCopyBytes => copy_bytes(mut b),
+        ROkOr => ok_or_routine(mut cg, mut b),
+        ROut => out(mut cg, mut b),
+        RFlush => emit(mut b, flush_code()),
+        RPrint => print_routine(mut cg, mut b),
+        RWriteStr => emit(mut b, write_str_code()),
+        RReadLine => read_line(mut cg, mut b),
+        RAbort => abort(mut cg, mut b),
+        RListReserve => list_reserve(mut cg, mut b),
+        RViewsOf => views_of(mut cg, mut b),
+        RBoxesOf => boxes_of(mut cg, mut b),
+        RGather => gather(mut cg, mut b),
+    }
+    Generated { ty: func_type(params, routine_results(r)), body: b }
+}
+
+pub fn map_routine(cg: mut Codegen, element: Int, result: Int) -> Generated {
+    let list = 0
+    let closure = 1
+    let site = 2
+    let flag = 3
+    let params = [I64, I64, I64, I64]
+    let mut b = new_body(params)
+    let count = new_local(mut b, I64)
+    let out_list = new_local(mut b, I64)
+    let index = new_local(mut b, I64)
+    let item = new_local(mut b, I64)
+    let alloc_func = rt_func(mut cg, RAlloc)
+    let thunk = type_of(mut cg.wasm, func_type([I64, I64, I32, element], [result]))
+    let depth = published_depth(mut b)
+    emit(mut b, addr(list) + load(8) + local_set(count))
+    emit(mut b, words_to_bytes(count, 2) + call(alloc_func) + local_set(out_list))
+    emit(mut b, addr(out_list) + local_get(count) + store(8))
+    emit(mut b, counted_start(index, count))
+    emit(mut b, item_address(out_list, index) + local_get(closure) + local_get(site) + local_get(depth))
+    emit(mut b, item_address(list, index) + load_as(element, 16))
+    if element == I64 {
+        emit(mut b, local_set(item) + flag_set(flag) + begin_if() + inc_rc(item) + [END] + local_get(item))
+    }
+    emit(mut b, addr(closure) + load(8) + [I32_WRAP_I64] + call_indirect(thunk) + store_as(result, 16))
+    emit(mut b, counted_end(index))
+    emit(mut b, local_get(out_list))
+    Generated { ty: func_type(params, [I64]), body: b }
+}
+
+fn copy_for_sort(cg: mut Codegen, b: mut Body, list: Int, flag: Int, count: Int, out_list: Int) -> Unit {
+    let alloc_func = rt_func(mut cg, RAlloc)
+    let dup_items_func = rt_func(mut cg, RDupItems)
+    emit(mut b, addr(list) + load(8) + local_set(count))
+    emit(mut b, words_to_bytes(count, 2) + call(alloc_func) + local_set(out_list))
+    emit(mut b, addr(out_list) + local_get(count) + store(8))
+    emit(mut b, at(out_list, 16) + at(list, 16) + local_get(count) + i64_const(3) + [I64_SHL, I32_WRAP_I64] + memory_copy())
+    emit(mut b, flag_set(flag) + begin_if() + local_get(out_list) + i64_const(16) + [I64_ADD] + local_get(count) + call(dup_items_func) + [END])
+    emit(mut b, local_get(count) + i64_const(2) + [I64_LT_U] + begin_if() + local_get(out_list) + [RETURN, END])
+}
+
+fn new_locals(b: mut Body, count: Int) -> List[Int] {
+    let mut made: List[Int] = []
+    for _ in range(0, count) {
+        made = made.push(new_local(mut b, I64))
+    }
+    made
+}
+
+struct Record {
+    sort_keys: List[SortKey],
+    offsets: List[Int],
+    element: Int,
+    bytes: Int,
+}
+
+fn new_record(sort_keys: List[SortKey]) -> Record {
+    let mut offsets: List[Int] = []
+    let mut offset = 0
+    for key in sort_keys {
+        offsets = offsets.push(offset)
+        offset = offset + match key.kind {
+            KeyInt => 8,
+            KeyStr => 16,
+        }
+    }
+    Record { sort_keys: sort_keys, offsets: offsets, element: offset, bytes: offset + 8 }
+}
+
+fn record_address(record: Record, target: Int, records: Int, index: Int) -> List[Int] {
+    local_get(records) + local_get(index) + i64_const(record.bytes) + [I64_MUL, I64_ADD] + local_set(target)
+}
+
+fn record_fill(record: Record, slot: Int, item: Int, value: Int, scratch: Int) -> List[Int] {
+    let mut code: List[Int] = []
+    for index in range(0, record.sort_keys.len()) {
+        let key = record.sort_keys[index]
+        let offset = record.offsets[index]
+        code = code + local_get(item) + local_set(value)
+        for field in key.path {
+            code = code + addr(value) + load(product_field(field)) + local_set(value)
+        }
+        code = code + addr(slot)
+        code = code + match key.kind {
+            KeyInt => local_get(value),
+            KeyStr => addr(slot) + local_get(value) + store(offset + 8) + str_prefix(value, scratch),
+        }
+        if key.descending {
+            code = code + i64_const(-1) + [I64_XOR]
+        }
+        code = code + store(offset)
+    }
+    code + addr(slot) + local_get(item) + store(record.element)
+}
+
+fn record_right_first(record: Record, right: Int, left: Int, x: Int, y: Int, verdict: Int, str_cmp_func: Int) -> List[Int] {
+    let mut code = i32_const(0) + local_set(verdict) + begin_block()
+    let count = record.sort_keys.len()
+    for index in range(0, count) {
+        let key = record.sort_keys[index]
+        let offset = record.offsets[index]
+        let last = index + 1 == count
+        let is_int = key.kind == KeyInt
+        let less = if is_int { I64_LT_S } else { I64_LT_U }
+        code = code + addr(right) + load(offset) + local_tee(x) + addr(left) + load(offset) + local_tee(y) + [less] + local_tee(verdict) + br_if(0)
+        if is_int && last {
+            break
+        }
+        code = code + local_get(x) + local_get(y) + [I64_NE] + br_if(0)
+        if is_int {
+            continue
+        }
+        let first = if key.descending { left } else { right }
+        let second = if key.descending { right } else { left }
+        code = code + addr(first) + load(offset + 8) + local_set(x) + addr(second) + load(offset + 8) + local_set(y)
+        code = code + compare_tied_prefixes(x, y, str_cmp_func)
+        code = code + local_tee(x) + i64_const(0) + [I64_LT_S] + local_tee(verdict) + br_if(0)
+        if !last {
+            code = code + local_get(x) + i64_const(0) + [I64_NE] + br_if(0)
+        }
+    }
+    code + [END] + local_get(verdict)
+}
+
+fn record_take(record: Record, to: Int, from: Int) -> List[Int] {
+    let mut code: List[Int] = []
+    for word in range(0, record.bytes / 8) {
+        code = code + addr(to) + addr(from) + load(8 * word) + store(8 * word)
+    }
+    code + local_get(from) + i64_const(record.bytes) + [I64_ADD] + local_set(from)
+}
+
+fn compare_tied_prefixes(first: Int, second: Int, str_cmp_func: Int) -> List[Int] {
+    let covers = fn(text: Int) -> List[Int] { addr(text) + load(8) + i64_const(8) + [I64_LE_U] }
+    covers(first) + covers(second) + [I32_OR] + begin_if_result(I64) +
+        addr(first) + load(8) + addr(second) + load(8) + [I64_GT_U, I64_EXTEND_I32_U] +
+        addr(first) + load(8) + addr(second) + load(8) + [I64_LT_U, I64_EXTEND_I32_U, I64_SUB] +
+        [ELSE] + local_get(first) + local_get(second) + call(str_cmp_func) + [END]
+}
+
+fn str_prefix(text: Int, shift: Int) -> List[Int] {
+    let word = text
+    let mut code = addr(text) + load(8) + local_tee(shift) + [I64_EQZ] + begin_if_result(I64) + i64_const(0) + [ELSE]
+    code = code + i64_const(64) + local_get(shift) + i64_const(8) + local_get(shift) + i64_const(8) + [I64_LT_U, SELECT] + i64_const(3) + [I64_SHL, I64_SUB] + local_set(shift)
+    code = code + addr(text) + load(16) + local_set(word)
+    for bits in [8, 16] {
+        let mask = if bits == 8 { BYTE_PAIRS } else { HALF_PAIRS }
+        code = code + local_get(word) + i64_const(bits) + [I64_SHR_U] + i64_const(mask) + [I64_AND]
+        code = code + local_get(word) + i64_const(mask) + [I64_AND] + i64_const(bits) + [I64_SHL, I64_OR] + local_set(word)
+    }
+    code + local_get(word) + i64_const(32) + [I64_ROTL] + local_get(shift) + [I64_SHR_U] + local_get(shift) + [I64_SHL, END]
+}
+
+pub fn keyed_sort_routine(cg: mut Codegen, sort_keys: List[SortKey]) -> Generated {
+    let list = 0
+    let flag = 1
+    let params = [I64, I64]
+    let mut b = new_body(params)
+    let l = new_locals(mut b, 16)
+    let count = l[0]
+    let out_list = l[1]
+    let scratch = l[2]
+    let bytes = l[3]
+    let src = l[4]
+    let dst = l[5]
+    let end = l[6]
+    let width = l[7]
+    let left = l[8]
+    let left_end = l[9]
+    let right = l[10]
+    let right_end = l[11]
+    let to = l[12]
+    let item = l[13]
+    let x = l[14]
+    let y = l[15]
+    let take_right = new_local(mut b, I32)
+    let record = new_record(sort_keys)
+    let alloc_func = rt_func(mut cg, RAlloc)
+    let free_func = rt_func(mut cg, RFree)
+    let str_cmp_func = rt_func(mut cg, RStrCmp)
+    copy_for_sort(mut cg, mut b, list, flag, count, out_list)
+    emit(mut b, local_get(count) + i64_const(record.bytes) + [I64_MUL] + local_set(bytes))
+    emit(mut b, local_get(bytes) + i64_const(1) + [I64_SHL] + i64_const(16) + [I64_ADD] + call(alloc_func) + local_tee(scratch))
+    emit(mut b, i64_const(16) + [I64_ADD] + local_tee(src) + local_get(bytes) + [I64_ADD] + local_set(dst))
+    emit(mut b, counted_start(left, count))
+    emit(mut b, item_address(out_list, left) + load(16) + local_set(item))
+    emit(mut b, record_address(record, to, src, left) + record_fill(record, to, item, x, y))
+    emit(mut b, counted_end(left))
+    emit(mut b, i64_const(record.bytes) + local_set(width))
+    emit(mut b, while_start() + local_get(width) + local_get(bytes) + [I64_LT_U] + while_body())
+    emit(mut b, local_get(src) + local_tee(right_end) + local_get(bytes) + [I64_ADD] + local_set(end))
+    emit(mut b, while_start() + local_get(right_end) + local_get(end) + [I64_LT_U] + while_body())
+    emit(mut b, local_get(right_end) + local_tee(left) + local_get(src) + [I64_SUB] + local_get(dst) + [I64_ADD] + local_set(to))
+    emit(mut b, min_into(left_end, left, width, end) + min_into(right_end, left_end, width, end))
+    emit(mut b, local_get(left_end) + local_set(right))
+    emit(mut b, while_start() + local_get(left) + local_get(left_end) + [I64_LT_U] + local_get(right) + local_get(right_end) + [I64_LT_U, I32_AND] + while_body())
+    emit(mut b, record_right_first(record, right, left, x, y, take_right, str_cmp_func))
+    emit(mut b, begin_if() + record_take(record, to, right) + [ELSE] + record_take(record, to, left) + [END])
+    emit(mut b, local_get(to) + i64_const(record.bytes) + [I64_ADD] + local_set(to))
+    emit(mut b, while_end())
+    for run in [0, 1] {
+        let from = if run == 0 { left } else { right }
+        let until = if run == 0 { left_end } else { right_end }
+        emit(mut b, addr(to) + addr(from) + local_get(until) + local_get(from) + [I64_SUB, I32_WRAP_I64] + memory_copy())
+        emit(mut b, local_get(to) + local_get(until) + [I64_ADD] + local_get(from) + [I64_SUB] + local_set(to))
+    }
+    emit(mut b, while_end())
+    emit(mut b, local_get(src) + local_get(dst) + local_set(src) + local_set(dst))
+    emit(mut b, local_get(width) + i64_const(1) + [I64_SHL] + local_set(width))
+    emit(mut b, while_end())
+    emit(mut b, counted_start(left, count))
+    emit(mut b, item_address(out_list, left) + record_address(record, to, src, left) + addr(to) + load(record.element) + store(16))
+    emit(mut b, counted_end(left))
+    emit(mut b, local_get(scratch) + call(free_func) + local_get(out_list))
+    Generated { ty: func_type(params, [I64]), body: b }
+}
+
+pub fn sort_routine(cg: mut Codegen, order: SortOrder) -> Generated {
+    let list = 0
+    let closure = 1
+    let site = 2
+    let flag = 3
+    let owned = 4
+    let params = [I64, I64, I64, I64, I64]
+    let mut b = new_body(params)
+    let l = new_locals(mut b, 14)
+    let count = l[0]
+    let out_list = l[1]
+    let scratch = l[2]
+    let src = l[3]
+    let dst = l[4]
+    let width = l[5]
+    let lo = l[6]
+    let mid = l[7]
+    let hi = l[8]
+    let i = l[9]
+    let j = l[10]
+    let k = l[11]
+    let left = l[12]
+    let right = l[13]
+    let alloc_func = rt_func(mut cg, RAlloc)
+    let free_func = rt_func(mut cg, RFree)
+    copy_for_sort(mut cg, mut b, list, flag, count, out_list)
+    emit(mut b, words_to_bytes(count, 2) + call(alloc_func) + local_tee(scratch) + local_set(dst))
+    emit(mut b, local_get(out_list) + local_set(src))
+    emit(mut b, i64_const(1) + local_set(width))
+    let depth = published_depth(mut b)
+    let right_first = match order {
+        SortInt => local_get(right) + local_get(left) + [I64_LT_S],
+        SortBy(element) => {
+            let thunk = type_of(mut cg.wasm, func_type([I64, I64, I32, element, element], [I64]))
+            call_comparator(Comparator {
+                element: element,
+                thunk: thunk,
+                closure: closure,
+                site: site,
+                owned: owned,
+                src: src,
+                i: i,
+                j: j,
+                left: left,
+                right: right,
+                depth: depth,
+            })
+        }
+    }
+    emit(mut b, while_start() + local_get(width) + local_get(count) + [I64_LT_U] + while_body())
+    emit(mut b, i64_const(0) + local_set(lo))
+    emit(mut b, while_start() + local_get(lo) + local_get(count) + [I64_LT_U] + while_body())
+    emit(mut b, local_get(lo) + local_tee(i) + local_set(k))
+    emit(mut b, min_into(mid, lo, width, count) + min_into(hi, mid, width, count))
+    emit(mut b, local_get(mid) + local_set(j))
+    emit(mut b, while_start() + local_get(i) + local_get(mid) + [I64_LT_U] + local_get(j) + local_get(hi) + [I64_LT_U, I32_AND] + while_body())
+    emit(mut b, item_address(src, j) + load(16) + local_set(right))
+    emit(mut b, item_address(src, i) + load(16) + local_set(left))
+    emit(mut b, right_first)
+    emit(mut b, begin_if() + item_address(dst, k) + local_get(right) + store(16) + increment(j))
+    emit(mut b, [ELSE] + item_address(dst, k) + local_get(left) + store(16) + increment(i) + [END])
+    emit(mut b, increment(k))
+    emit(mut b, while_end())
+    emit(mut b, copy_run(dst, k, src, i, mid) + copy_run(dst, k, src, j, hi))
+    emit(mut b, local_get(hi) + local_set(lo))
+    emit(mut b, while_end())
+    emit(mut b, local_get(src) + local_get(dst) + local_set(src) + local_set(dst))
+    emit(mut b, local_get(width) + i64_const(1) + [I64_SHL] + local_set(width))
+    emit(mut b, while_end())
+    emit(mut b, local_get(src) + local_get(out_list) + [I64_NE] + begin_if())
+    emit(mut b, at(out_list, 16) + at(src, 16) + local_get(count) + i64_const(3) + [I64_SHL, I32_WRAP_I64] + memory_copy() + [END])
+    emit(mut b, local_get(scratch) + call(free_func) + local_get(out_list))
+    Generated { ty: func_type(params, [I64]), body: b }
+}
+
+fn clone_object(cg: mut Codegen, b: mut Body) -> Unit {
+    let source = 0
+    let words = 1
+    let alloc_class_func = rt_func(mut cg, RAllocClass)
+    let object = new_local(mut b, I64)
+    let rounded = new_local(mut b, I64)
+    let leading = new_local(mut b, I64)
+    emit(mut b, local_get(words) + i64_const(3) + [I64_SHL] + i64_const(1) + [I64_SUB] + i64_const(7) + [I64_OR] + local_tee(rounded) + [I64_CLZ] + local_set(leading))
+    emit(mut b, local_get(rounded) + i64_const(61) + local_get(leading) + [I64_SUB, I64_SHR_U] + i64_const(249) + [I64_ADD] + local_get(leading) + i64_const(2) + [I64_SHL, I64_SUB])
+    emit(mut b, call(alloc_class_func) + local_set(object))
+    emit(mut b, at(object, 8) + at(source, 8) + local_get(words) + i64_const(1) + [I64_SUB] + i64_const(3) + [I64_SHL, I32_WRAP_I64] + memory_copy())
+    emit(mut b, local_get(object))
+}
+
+fn give_up_source(cg: mut Codegen, b: mut Body) -> Unit {
+    let source = 0
+    let copied = 1
+    let count = 2
+    let flag = 3
+    let dup_items_func = rt_func(mut cg, RDupItems)
+    let free_func = rt_func(mut cg, RFree)
+    emit(mut b, shared(source) + begin_if() + flag_set(flag) + begin_if() + local_get(copied) + local_get(count) + call(dup_items_func) + [END])
+    emit(mut b, dec_rc(source) + [ELSE] + local_get(source) + call(free_func) + [END])
+}
+
+fn new_list(cg: mut Codegen, b: mut Body) -> Unit {
+    let count = 0
+    let alloc_func = rt_func(mut cg, RAlloc)
+    let list = new_local(mut b, I64)
+    emit(mut b, words_to_bytes(count, 2) + call(alloc_func) + local_set(list))
+    emit(mut b, addr(list) + local_get(count) + store(8))
+    emit(mut b, at(list, 16) + i32_const(0) + local_get(count) + i64_const(3) + [I64_SHL, I32_WRAP_I64] + memory_fill())
+    emit(mut b, local_get(list))
+}
+
+fn str_from(cg: mut Codegen, b: mut Body) -> Unit {
+    let bytes = 0
+    let len = 1
+    let alloc_func = rt_func(mut cg, RAlloc)
+    let text = new_local(mut b, I64)
+    emit(mut b, local_get(len) + i64_const(16) + [I64_ADD] + call(alloc_func) + local_set(text))
+    emit(mut b, addr(text) + local_get(len) + store(8))
+    emit(mut b, at(text, 16) + addr(bytes) + addr(len) + memory_copy())
+    emit(mut b, local_get(text))
+}
+
+fn str_from_words(cg: mut Codegen, b: mut Body) -> Unit {
+    let list = 0
+    let start = 1
+    let end = 2
+    let alloc_func = rt_func(mut cg, RAlloc)
+    let count = new_local(mut b, I64)
+    let text = new_local(mut b, I64)
+    let index = new_local(mut b, I64)
+    emit(mut b, local_get(end) + local_get(start) + [I64_SUB] + local_set(count))
+    emit(mut b, local_get(count) + i64_const(16) + [I64_ADD] + call(alloc_func) + local_set(text))
+    emit(mut b, addr(text) + local_get(count) + store(8))
+    emit(mut b, counted_start(index, count))
+    emit(mut b, local_get(text) + local_get(index) + [I64_ADD, I32_WRAP_I64])
+    emit(mut b, local_get(list) + local_get(start) + local_get(index) + [I64_ADD] + i64_const(3) + [I64_SHL, I64_ADD, I32_WRAP_I64] + load(16))
+    emit(mut b, store8(16))
+    emit(mut b, counted_end(index))
+    emit(mut b, local_get(text))
+}
+
+fn concat_routine(cg: mut Codegen, b: mut Body) -> Unit {
+    let left = 0
+    let right = 1
+    let alloc_func = rt_func(mut cg, RAlloc)
+    let free_func = rt_func(mut cg, RFree)
+    let left_len = new_local(mut b, I64)
+    let right_len = new_local(mut b, I64)
+    let total = new_local(mut b, I64)
+    let text = new_local(mut b, I64)
+    let scratch = new_local(mut b, I64)
+    emit(mut b, addr(left) + load(8) + local_set(left_len))
+    emit(mut b, addr(right) + load(8) + local_set(right_len))
+    emit(mut b, local_get(left_len) + local_get(right_len) + [I64_ADD] + local_set(total))
+    emit(mut b, unique_with_room(left, local_get(total), false))
+    emit(mut b, local_get(left) + i64_const(16) + [I64_ADD] + local_get(left_len) + [I64_ADD, I32_WRAP_I64] + at(right, 16) + addr(right_len) + memory_copy())
+    emit(mut b, addr(left) + local_get(total) + store(8) + local_get(left) + [RETURN, END, END])
+    emit(mut b, local_get(total) + i64_const(16) + [I64_ADD] + call(alloc_func) + local_set(text))
+    emit(mut b, addr(text) + local_get(total) + store(8))
+    emit(mut b, at(text, 16) + at(left, 16) + addr(left_len) + memory_copy())
+    emit(mut b, local_get(text) + i64_const(16) + [I64_ADD] + local_get(left_len) + [I64_ADD, I32_WRAP_I64] + at(right, 16) + addr(right_len) + memory_copy())
+    emit(mut b, release(left, scratch, free_func) + local_get(text))
+}
+
+fn list_concat(cg: mut Codegen, b: mut Body) -> Unit {
+    let left = 0
+    let right = 1
+    let flag = 2
+    let words = 3
+    let alloc_func = rt_func(mut cg, RAlloc)
+    let dup_items_func = rt_func(mut cg, RDupItems)
+    let give_up = rt_func(mut cg, RGiveUpSource)
+    let left_len = new_local(mut b, I64)
+    let right_len = new_local(mut b, I64)
+    let total = new_local(mut b, I64)
+    let list = new_local(mut b, I64)
+    let tail = new_local(mut b, I64)
+    let left_words = new_local(mut b, I64)
+    let right_words = new_local(mut b, I64)
+    let total_words = new_local(mut b, I64)
+    let append = fn(target: Int) -> List[Int] {
+        local_get(target) + i64_const(16) + [I64_ADD] + local_get(left_words) + i64_const(3) + [I64_SHL, I64_ADD] + local_set(tail) +
+            addr(tail) + at(right, 16) + local_get(right_words) + i64_const(3) + [I64_SHL, I32_WRAP_I64] + memory_copy() +
+            flag_set(flag) + begin_if() + local_get(tail) + local_get(right_len) + call(dup_items_func) + [END]
+    }
+    emit(mut b, addr(left) + load(8) + local_tee(left_len) + local_get(words) + [I64_MUL] + local_set(left_words))
+    emit(mut b, addr(right) + load(8) + local_tee(right_len) + local_get(words) + [I64_MUL] + local_set(right_words))
+    emit(mut b, local_get(left_len) + local_get(right_len) + [I64_ADD] + local_set(total))
+    emit(mut b, local_get(left_words) + local_get(right_words) + [I64_ADD] + local_set(total_words))
+    emit(mut b, unique_with_room(left, local_get(total_words), true))
+    emit(mut b, append(left))
+    emit(mut b, addr(left) + local_get(total) + store(8) + local_get(left) + [RETURN, END, END])
+    emit(mut b, words_to_bytes(total_words, 2) + call(alloc_func) + local_set(list))
+    emit(mut b, addr(list) + local_get(total) + store(8))
+    emit(mut b, at(list, 16) + at(left, 16) + local_get(left_words) + i64_const(3) + [I64_SHL, I32_WRAP_I64] + memory_copy())
+    emit(mut b, append(list))
+    emit(mut b, local_get(left) + local_get(list) + i64_const(16) + [I64_ADD] + local_get(left_words) + local_get(flag) + call(give_up))
+    emit(mut b, local_get(list))
+}
+
+fn list_push(cg: mut Codegen, b: mut Body) -> Unit {
+    let source = 0
+    let item = 1
+    let flag = 2
+    let alloc_func = rt_func(mut cg, RAlloc)
+    let give_up = rt_func(mut cg, RGiveUpSource)
+    let count = new_local(mut b, I64)
+    let grown = new_local(mut b, I64)
+    let list = new_local(mut b, I64)
+    emit(mut b, addr(source) + load(8) + local_tee(count) + i64_const(1) + [I64_ADD] + local_set(grown))
+    emit(mut b, unique_with_room(source, local_get(grown), true))
+    emit(mut b, item_address(source, count) + local_get(item) + store(16))
+    emit(mut b, addr(source) + local_get(grown) + store(8) + local_get(source) + [RETURN, END, END])
+    emit(mut b, words_to_bytes(grown, 2) + call(alloc_func) + local_set(list))
+    emit(mut b, addr(list) + local_get(grown) + store(8))
+    emit(mut b, at(list, 16) + at(source, 16) + local_get(count) + i64_const(3) + [I64_SHL, I32_WRAP_I64] + memory_copy())
+    emit(mut b, item_address(list, count) + local_get(item) + store(16))
+    emit(mut b, local_get(source) + local_get(list) + i64_const(16) + [I64_ADD] + local_get(count) + local_get(flag) + call(give_up))
+    emit(mut b, local_get(list))
+}
+
+fn list_slice(cg: mut Codegen, b: mut Body) -> Unit {
+    let source = 0
+    let start = 1
+    let end = 2
+    let flag = 3
+    let words = 4
+    let drop = 5
+    let alloc_func = rt_func(mut cg, RAlloc)
+    let dup_items_func = rt_func(mut cg, RDupItems)
+    let drop_type = type_of(mut cg.wasm, func_type([I64], []))
+    let count = new_local(mut b, I64)
+    let list = new_local(mut b, I64)
+    let copied = new_local(mut b, I64)
+    let len = new_local(mut b, I64)
+    let index = new_local(mut b, I64)
+    let item = new_local(mut b, I64)
+    let scratch = new_local(mut b, I64)
+    let items = ReleasedItems { list: source, index: index, item: item, scratch: scratch, drop: drop, drop_type: drop_type }
+    emit(mut b, local_get(end) + local_get(start) + [I64_SUB] + local_tee(count) + local_get(words) + [I64_MUL] + local_set(copied))
+    emit(mut b, addr(source) + load(8) + local_set(len))
+    emit(mut b, local_get(start) + [I64_EQZ] + local_get(end) + local_get(len) + [I64_EQ, I32_AND] + begin_if() + local_get(source) + [RETURN, END])
+    emit(mut b, shared(source) + [I32_EQZ] + begin_if())
+    emit(mut b, flag_set(flag) + begin_if() + release_items_between(items, local_get(start) + local_set(index), start) + release_items_between(items, local_get(end) + local_set(index), len) + [END])
+    emit(mut b, local_get(start) + i64_const(0) + [I64_NE] + begin_if() + at(source, 16) + slice_start(source, start, words) + local_get(copied) + i64_const(3) + [I64_SHL, I32_WRAP_I64] + memory_copy() + [END])
+    emit(mut b, addr(source) + local_get(count) + store(8) + local_get(source) + [RETURN, END])
+    emit(mut b, words_to_bytes(copied, 2) + call(alloc_func) + local_set(list))
+    emit(mut b, addr(list) + local_get(count) + store(8))
+    emit(mut b, at(list, 16) + slice_start(source, start, words))
+    emit(mut b, local_get(copied) + i64_const(3) + [I64_SHL, I32_WRAP_I64] + memory_copy())
+    emit(mut b, flag_set(flag) + begin_if() + local_get(list) + i64_const(16) + [I64_ADD] + local_get(count) + call(dup_items_func) + [END])
+    emit(mut b, dec_rc(source) + local_get(list))
+}
+
+struct ReleasedItems {
+    list: Int,
+    index: Int,
+    item: Int,
+    scratch: Int,
+    drop: Int,
+    drop_type: Int,
+}
+
+fn slice_start(source: Int, start: Int, words: Int) -> List[Int] {
+    local_get(source) + local_get(start) + local_get(words) + [I64_MUL] + i64_const(3) + [I64_SHL, I64_ADD] + i64_const(16) + [I64_ADD, I32_WRAP_I64]
+}
+
+fn release_items_between(items: ReleasedItems, set_first: List[Int], stop: Int) -> List[Int] {
+    let item = items.item
+    set_first + begin_block() + begin_loop() + local_get(items.index) + local_get(stop) + [I64_GE_U] + br_if(1) +
+        item_address(items.list, items.index) + load(16) + local_set(item) +
+        addr(item) + load(0) + i64_const(1) + [I64_SUB] + local_tee(items.scratch) + i64_const(8) + [I64_SHL, I64_EQZ] +
+        begin_if() + local_get(item) + local_get(items.drop) + [I32_WRAP_I64] + call_indirect(items.drop_type) + [ELSE] + addr(item) + local_get(items.scratch) + store(0) + [END] +
+        counted_end(items.index)
+}
+
+fn list_reserve(cg: mut Codegen, b: mut Body) -> Unit {
+    let source = 0
+    let words = 1
+    let alloc_func = rt_func(mut cg, RAlloc)
+    let give_up = rt_func(mut cg, RGiveUpSource)
+    let count = new_local(mut b, I64)
+    let used = new_local(mut b, I64)
+    let needed = new_local(mut b, I64)
+    let list = new_local(mut b, I64)
+    emit(mut b, addr(source) + load(8) + local_tee(count) + local_get(words) + [I64_MUL] + local_tee(used) + local_get(words) + [I64_ADD] + local_set(needed))
+    emit(mut b, unique_with_room(source, local_get(needed), true) + local_get(source) + [RETURN, END, END])
+    emit(mut b, words_to_bytes(needed, 2) + call(alloc_func) + local_set(list))
+    emit(mut b, addr(list) + local_get(count) + store(8))
+    emit(mut b, at(list, 16) + at(source, 16) + local_get(used) + i64_const(3) + [I64_SHL, I32_WRAP_I64] + memory_copy())
+    emit(mut b, local_get(source) + local_get(list) + i64_const(16) + [I64_ADD] + local_get(used) + i64_const(0) + call(give_up))
+    emit(mut b, local_get(list))
+}
+
+fn view_at(list: Int, index: Int, words: Int) -> List[Int] {
+    local_get(list) + local_get(index) + local_get(words) + [I64_MUL] + i64_const(3) + [I64_SHL, I64_ADD] + i64_const(8) + [I64_ADD]
+}
+
+fn word_list(cg: mut Codegen, b: mut Body, source: Int, count: Int, list: Int) -> Unit {
+    let alloc_func = rt_func(mut cg, RAlloc)
+    emit(mut b, addr(source) + load(8) + local_set(count))
+    emit(mut b, words_to_bytes(count, 2) + call(alloc_func) + local_set(list))
+    emit(mut b, addr(list) + local_get(count) + store(8))
+}
+
+fn views_of(cg: mut Codegen, b: mut Body) -> Unit {
+    let source = 0
+    let words = 1
+    let count = new_local(mut b, I64)
+    let list = new_local(mut b, I64)
+    let index = new_local(mut b, I64)
+    word_list(mut cg, mut b, source, count, list)
+    emit(mut b, counted_start(index, count) + item_address(list, index) + view_at(source, index, words) + store(16) + counted_end(index))
+    emit(mut b, local_get(list))
+}
+
+fn boxes_of(cg: mut Codegen, b: mut Body) -> Unit {
+    let source = 0
+    let words = 1
+    let clone = rt_func(mut cg, RClone)
+    let count = new_local(mut b, I64)
+    let list = new_local(mut b, I64)
+    let index = new_local(mut b, I64)
+    word_list(mut cg, mut b, source, count, list)
+    emit(mut b, counted_start(index, count) + item_address(list, index))
+    emit(mut b, view_at(source, index, words) + local_get(words) + i64_const(1) + [I64_ADD] + call(clone) + store(16) + counted_end(index))
+    emit(mut b, local_get(list))
+}
+
+fn gather(cg: mut Codegen, b: mut Body) -> Unit {
+    let sorted = 0
+    let temp = 1
+    let words = 2
+    let boxed = 3
+    let alloc_func = rt_func(mut cg, RAlloc)
+    let free_func = rt_func(mut cg, RFree)
+    let count = new_local(mut b, I64)
+    let list = new_local(mut b, I64)
+    let index = new_local(mut b, I64)
+    let item = new_local(mut b, I64)
+    let scratch = new_local(mut b, I64)
+    emit(mut b, addr(sorted) + load(8) + local_tee(count) + local_get(words) + [I64_MUL] + i64_const(2) + [I64_ADD] + i64_const(3) + [I64_SHL] + call(alloc_func) + local_set(list))
+    emit(mut b, addr(list) + local_get(count) + store(8))
+    emit(mut b, counted_start(index, count))
+    emit(mut b, view_at(list, index, words) + i64_const(8) + [I64_ADD, I32_WRAP_I64] + item_address(sorted, index) + load(16) + i64_const(8) + [I64_ADD, I32_WRAP_I64])
+    emit(mut b, local_get(words) + i64_const(3) + [I64_SHL, I32_WRAP_I64] + memory_copy() + counted_end(index))
+    emit(mut b, flag_set(boxed) + begin_if())
+    for owner in [sorted, temp] {
+        emit(mut b, counted_start(index, count) + item_address(owner, index) + load(16) + local_set(item) + release(item, scratch, free_func) + counted_end(index))
+    }
+    emit(mut b, [END] + local_get(sorted) + call(free_func) + local_get(temp) + call(free_func) + local_get(list))
+}
+
+fn range_routine(cg: mut Codegen, b: mut Body) -> Unit {
+    let from = 0
+    let to = 1
+    let alloc_func = rt_func(mut cg, RAlloc)
+    let count = new_local(mut b, I64)
+    let list = new_local(mut b, I64)
+    let index = new_local(mut b, I64)
+    emit(mut b, local_get(to) + local_get(from) + [I64_SUB] + i64_const(0) + local_get(to) + local_get(from) + [I64_GT_S, SELECT] + local_set(count))
+    emit(mut b, words_to_bytes(count, 2) + call(alloc_func) + local_set(list))
+    emit(mut b, addr(list) + local_get(count) + store(8))
+    emit(mut b, counted_start(index, count))
+    emit(mut b, item_address(list, index) + local_get(from) + local_get(index) + [I64_ADD] + store(16))
+    emit(mut b, counted_end(index))
+    emit(mut b, local_get(list))
+}
+
+fn ok_or_routine(cg: mut Codegen, b: mut Body) -> Unit {
+    let option = 0
+    let error = 1
+    let alloc_func = rt_func(mut cg, RAlloc)
+    let result = new_local(mut b, I64)
+    let tag = new_local(mut b, I64)
+    emit(mut b, i64_const(24) + call(alloc_func) + local_set(result))
+    emit(mut b, addr(result) + addr(option) + load(8) + local_tee(tag) + store(8))
+    emit(mut b, addr(result) + addr(option) + load(16) + local_get(error) + local_get(tag) + [I64_EQZ, SELECT] + store(16))
+    emit(mut b, local_get(result))
+}
+
+fn out(cg: mut Codegen, b: mut Body) -> Unit {
+    let bytes = 0
+    let len = 1
+    let flush_func = rt_func(mut cg, RFlush)
+    emit(mut b, global_get(OUT_LEN) + local_get(len) + [I64_ADD] + i64_const(BUFFER) + [I64_GT_U] + begin_if())
+    emit(mut b, call(flush_func))
+    emit(mut b, local_get(len) + i64_const(BUFFER) + [I64_GE_U] + begin_if())
+    emit(mut b, i32_const(1) + addr(bytes) + addr(len) + call(WRITE) + [RETURN])
+    emit(mut b, [END, END])
+    emit(mut b, global_get(OUT_LEN) + [I32_WRAP_I64] + i32_const(OUT_BUF) + [I32_ADD] + addr(bytes) + addr(len) + memory_copy())
+    emit(mut b, global_get(OUT_LEN) + local_get(len) + [I64_ADD] + global_set(OUT_LEN))
+}
+
+fn print_routine(cg: mut Codegen, b: mut Body) -> Unit {
+    let text = 0
+    let out_func = rt_func(mut cg, ROut)
+    let newline = cg.statics.newline
+    emit(mut b, local_get(text) + i64_const(16) + [I64_ADD] + addr(text) + load(8) + call(out_func))
+    emit(mut b, i64_const(newline + 16) + i64_const(1) + call(out_func))
+}
+
+fn read_line(cg: mut Codegen, b: mut Body) -> Unit {
+    let str_from_func = rt_func(mut cg, RStrFrom)
+    let concat_func = rt_func(mut cg, RConcat)
+    let free_func = rt_func(mut cg, RFree)
+    let alloc_func = rt_func(mut cg, RAlloc)
+    let none = cg.statics.none
+    let line = new_local(mut b, I64)
+    let read = new_local(mut b, I32)
+    let index = new_local(mut b, I64)
+    let piece = new_local(mut b, I64)
+    let len = new_local(mut b, I64)
+    let result = new_local(mut b, I64)
+    let take_piece = fn(end: List[Int]) -> List[Int] {
+        global_get(IN_POS) + i64_const(IN_BUF) + [I64_ADD] + end + global_get(IN_POS) + [I64_SUB] + call(str_from_func) + local_set(piece) +
+            local_get(line) + [I64_EQZ] + begin_if() + local_get(piece) + local_set(line) + [ELSE] +
+            local_get(line) + local_get(piece) + call(concat_func) + local_set(line) + local_get(piece) + call(free_func) + [END]
+    }
+    emit(mut b, begin_block() + begin_block() + begin_loop())
+    emit(mut b, global_get(IN_POS) + global_get(IN_END) + [I64_GE_U] + begin_if())
+    emit(mut b, i32_const(IN_BUF) + i32_const(BUFFER) + call(READ) + local_tee(read) + i32_const(0) + [I32_LE_S] + br_if(2))
+    emit(mut b, i64_const(0) + global_set(IN_POS) + local_get(read) + [I64_EXTEND_I32_U] + global_set(IN_END) + br(1))
+    emit(mut b, [END])
+    emit(mut b, global_get(IN_POS) + local_set(index))
+    emit(mut b, begin_block() + begin_loop())
+    emit(mut b, local_get(index) + global_get(IN_END) + [I64_GE_U] + br_if(1))
+    emit(mut b, local_get(index) + [I32_WRAP_I64] + load8(IN_BUF) + i64_const(10) + [I64_EQ] + begin_if())
+    emit(mut b, take_piece(local_get(index)))
+    emit(mut b, local_get(index) + i64_const(1) + [I64_ADD] + global_set(IN_POS))
+    emit(mut b, br(5) + [END])
+    emit(mut b, local_get(index) + i64_const(1) + [I64_ADD] + local_set(index) + br(0))
+    emit(mut b, [END, END])
+    emit(mut b, take_piece(global_get(IN_END)))
+    emit(mut b, global_get(IN_END) + global_set(IN_POS) + br(0))
+    emit(mut b, [END, END])
+    emit(mut b, local_get(line) + [I64_EQZ] + begin_if() + i64_const(none) + [RETURN, END])
+    emit(mut b, [END])
+    emit(mut b, addr(line) + load(8) + local_tee(len) + i64_const(0) + [I64_NE] + begin_if())
+    emit(mut b, local_get(line) + local_get(len) + [I64_ADD, I32_WRAP_I64] + load8(15) + i64_const(13) + [I64_EQ] + begin_if())
+    emit(mut b, addr(line) + local_get(len) + i64_const(1) + [I64_SUB] + store(8))
+    emit(mut b, [END, END])
+    emit(mut b, i64_const(24) + call(alloc_func) + local_set(result))
+    emit(mut b, addr(result) + i64_const(0) + store(8))
+    emit(mut b, addr(result) + local_get(line) + store(16))
+    emit(mut b, local_get(result))
+}
+
+fn abort(cg: mut Codegen, b: mut Body) -> Unit {
+    let site = 0
+    let message = 1
+    let caller = 2
+    let depth_param = 3
+    let render = runtime_func(mut cg, if cg.testing { "render_test_failure" } else { "render_abort" })
+    let flush_func = rt_func(mut cg, RFlush)
+    let write = rt_func(mut cg, RWriteStr)
+    let count = new_local(mut b, I32)
+    let text = new_local(mut b, I64)
+    let entry = new_local(mut b, I64)
+    emit(mut b, i32_const(0) + i64_const(STATIC_RC) + store(TRACE_LIST))
+    emit(mut b, i32_const(0) + local_set(count))
+    emit(mut b, begin_block() + begin_loop())
+    emit(mut b, local_get(caller) + i64_const(NO_CALLER) + [I64_EQ] + br_if(1))
+    emit(mut b, addr(caller) + load(0) + local_tee(entry) + i64_const(NO_CALLER) + [I64_EQ] + br_if(1))
+    emit(mut b, local_get(count) + i32_const(3) + [I32_SHL] + local_get(entry) + store(TRACE_LIST + 16))
+    emit(mut b, local_get(count) + i32_const(1) + [I32_ADD] + local_set(count))
+    emit(mut b, local_get(caller) + i64_const(8) + [I64_ADD] + local_set(caller) + br(0))
+    emit(mut b, [END, END])
+    emit(mut b, local_get(count) + i32_const(3) + [I32_SHL] + i32_const(TRACE_LIST + 16) + [I32_ADD])
+    emit(mut b, local_get(depth_param) + call(TRACE) + local_get(count) + [I32_ADD] + local_set(count))
+    emit(mut b, i32_const(0) + local_get(count) + [I64_EXTEND_I32_U] + store(TRACE_LIST + 8))
+    emit(mut b, local_get(depth_param) + global_get(SITES) + local_get(site) + local_get(message) + i64_const(TRACE_LIST) + call(render) + local_set(text))
+    emit(mut b, call(flush_func))
+    emit(mut b, i64_const(if cg.testing { FAILURE_FD } else { 2 }) + local_get(text) + call(write))
+    emit(mut b, i32_const(1) + call(EXIT) + [UNREACHABLE])
+}
+
+fn alloc(b: mut Body, bump_func: Int, abort_func: Int, too_large: Int) -> Unit {
+    let size = 0
+    let class = new_local(mut b, I64)
+    emit(mut b, i64_const(64) + local_get(size) + i64_const(1) + [I64_SUB, I64_CLZ, I64_SUB] + i64_const(2) + [I64_SHL] + local_set(class))
+    emit(mut b, i64_const(MIN_CLASS) + local_get(class) + local_get(class) + i64_const(MIN_CLASS) + [I64_LT_U, SELECT] + local_set(class))
+    emit(mut b, local_get(class) + i64_const(CLASS_LIMIT) + [I64_GE_U] + begin_if())
+    emit(mut b, i64_const(MEMORY_SITE) + i64_const(too_large) + i64_const(NO_CALLER) + global_get(DEPTH) + call(abort_func) + [UNREACHABLE, END])
+    alloc_from(mut b, class, bump_func)
+}
+
+fn alloc_from(b: mut Body, class: Int, bump_func: Int) -> Unit {
+    let slot = new_local(mut b, I32)
+    let object = new_local(mut b, I64)
+    emit(mut b, local_get(class) + [I32_WRAP_I64] + i32_const(3) + [I32_SHL] + local_tee(slot) + load(FREE_LISTS) + local_tee(object) + [I64_EQZ])
+    emit(mut b, begin_if() + local_get(class) + call(bump_func) + local_set(object))
+    emit(mut b, [ELSE] + local_get(slot) + addr(object) + load(8) + store(FREE_LISTS) + [END])
+    emit(mut b, addr(object) + local_get(class) + i64_const(56) + [I64_SHL] + i64_const(1) + [I64_OR] + store(0))
+    emit(mut b, local_get(object))
+}
+
+fn bump(b: mut Body, doubling: Bool) -> Unit {
+    let class = 0
+    let object = new_local(mut b, I64)
+    let end = new_local(mut b, I64)
+    let pages = new_local(mut b, I64)
+    emit(mut b, global_get(HEAP_TOP) + local_tee(object) + class_bytes(local_get(class)) + [I64_ADD] + local_tee(end))
+    emit(mut b, global_get(HEAP_END) + [I64_GT_U] + begin_if())
+    emit(mut b, local_get(end) + global_get(HEAP_END) + [I64_SUB] + i64_const(65535) + [I64_ADD])
+    emit(mut b, i64_const(PAGE_SHIFT) + [I64_SHR_U] + local_set(pages))
+    let step = if doubling { grown_step() } else { i64_const(GROW_PAGES) }
+    emit(mut b, step + local_get(pages) + local_get(pages) + step + [I64_LT_U, SELECT] + local_set(pages))
+    emit(mut b, local_get(pages) + [I32_WRAP_I64] + memory_grow() + i32_const(-1) + [I32_EQ] + begin_if() + [UNREACHABLE, END])
+    emit(mut b, global_get(HEAP_END) + local_get(pages) + i64_const(PAGE_SHIFT) + [I64_SHL, I64_ADD] + global_set(HEAP_END))
+    emit(mut b, [END])
+    emit(mut b, local_get(end) + global_set(HEAP_TOP))
+    emit(mut b, local_get(object))
+}
+
+fn grown_step() -> List[Int] {
+    let current = global_get(HEAP_END) + i64_const(PAGE_SHIFT) + [I64_SHR_U]
+    current + i64_const(GROW_PAGES) + current + i64_const(GROW_PAGES) + [I64_LT_U, SELECT]
+}
+
+fn free(b: mut Body) -> Unit {
+    let object = 0
+    let slot = new_local(mut b, I32)
+    emit(mut b, addr(object) + load(0) + i64_const(56) + [I64_SHR_U, I32_WRAP_I64] + i32_const(3) + [I32_SHL] + local_set(slot))
+    emit(mut b, addr(object) + local_get(slot) + load(FREE_LISTS) + store(8))
+    emit(mut b, local_get(slot) + local_get(object) + store(FREE_LISTS))
+}
+
+fn dup_items(b: mut Body) -> Unit {
+    let first = 0
+    let count = 1
+    let index = new_local(mut b, I64)
+    let item = new_local(mut b, I64)
+    emit(mut b, counted_start(index, count) + item_address(first, index) + load(0) + local_set(item) + inc_rc(item) + counted_end(index))
+}
+
+fn str_eq(b: mut Body) -> Unit {
+    let left = 0
+    let right = 1
+    let l = new_locals(mut b, 4)
+    let len = l[0]
+    let words = l[1]
+    let index = l[2]
+    let tail = l[3]
+    emit(mut b, addr(left) + load(8) + local_tee(len) + addr(right) + load(8) + [I64_NE] + begin_if() + i64_const(0) + [RETURN, END])
+    emit(mut b, local_get(len) + i64_const(3) + [I64_SHR_U] + local_set(words))
+    emit(mut b, counted_start(index, words))
+    emit(mut b, item_address(left, index) + load(16) + item_address(right, index) + load(16) + [I64_NE] + begin_if() + i64_const(0) + [RETURN, END])
+    emit(mut b, counted_end(index))
+    emit(mut b, local_get(len) + i64_const(7) + [I64_AND] + local_tee(tail) + [I64_EQZ] + begin_if() + i64_const(1) + [RETURN, END])
+    emit(mut b, item_address(left, words) + load(16) + item_address(right, words) + load(16) + [I64_XOR])
+    emit(mut b, keep_low_bytes(tail) + [I64_EQZ, I64_EXTEND_I32_U])
+}
+
+fn str_cmp(b: mut Body) -> Unit {
+    let left = 0
+    let right = 1
+    let l = new_locals(mut b, 6)
+    let left_len = l[0]
+    let right_len = l[1]
+    let count = l[2]
+    let index = l[3]
+    let x = l[4]
+    let y = l[5]
+    emit(mut b, addr(left) + load(8) + local_set(left_len))
+    emit(mut b, addr(right) + load(8) + local_set(right_len))
+    emit(mut b, local_get(left_len) + local_get(right_len) + local_get(left_len) + local_get(right_len) + [I64_LT_U, SELECT] + local_set(count))
+    emit(mut b, counted_start(index, count))
+    emit(mut b, local_get(left) + local_get(index) + [I64_ADD, I32_WRAP_I64] + load8(16) + local_set(x))
+    emit(mut b, local_get(right) + local_get(index) + [I64_ADD, I32_WRAP_I64] + load8(16) + local_set(y))
+    emit(mut b, local_get(x) + local_get(y) + [I64_NE] + begin_if())
+    emit(mut b, i64_const(-1) + i64_const(1) + local_get(x) + local_get(y) + [I64_LT_U, SELECT, RETURN])
+    emit(mut b, [END])
+    emit(mut b, counted_end(index))
+    emit(mut b, local_get(left_len) + local_get(right_len) + [I64_GT_U, I64_EXTEND_I32_U])
+    emit(mut b, local_get(left_len) + local_get(right_len) + [I64_LT_U, I64_EXTEND_I32_U, I64_SUB])
+}
+
+fn str_hash(b: mut Body) -> Unit {
+    let text = 0
+    let l = new_locals(mut b, 5)
+    let len = l[0]
+    let hash = l[1]
+    let words = l[2]
+    let index = l[3]
+    let tail = l[4]
+    emit(mut b, addr(text) + load(8) + local_tee(len) + local_tee(hash) + i64_const(3) + [I64_SHR_U] + local_set(words))
+    emit(mut b, counted_start(index, words))
+    emit(mut b, local_get(hash) + item_address(text, index) + load(16) + [I64_XOR] + i64_const(HASH_MULTIPLIER) + [I64_MUL] + local_set(hash))
+    emit(mut b, counted_end(index))
+    emit(mut b, local_get(len) + i64_const(7) + [I64_AND] + local_tee(tail) + i64_const(0) + [I64_NE] + begin_if())
+    emit(mut b, local_get(hash) + item_address(text, words) + load(16) + keep_low_bytes(tail))
+    emit(mut b, [I64_XOR] + i64_const(HASH_MULTIPLIER) + [I64_MUL] + local_set(hash))
+    emit(mut b, [END])
+    emit(mut b, local_get(hash) + local_get(hash) + i64_const(HASH_FOLD) + [I64_SHR_U, I64_XOR])
+    emit(mut b, i64_const(HASH_MULTIPLIER) + [I64_MUL] + local_tee(hash) + local_get(hash) + i64_const(HASH_FOLD) + [I64_SHR_U, I64_XOR])
+}
+
+fn str_chars(b: mut Body) -> Unit {
+    let text = 0
+    let l = new_locals(mut b, 5)
+    let len = l[0]
+    let words = l[1]
+    let index = l[2]
+    let tail = l[3]
+    let continuations = l[4]
+    emit(mut b, addr(text) + load(8) + local_tee(len) + i64_const(3) + [I64_SHR_U] + local_set(words))
+    emit(mut b, i64_const(0) + local_set(continuations))
+    emit(mut b, counted_start(index, words) + item_address(text, index) + load(16))
+    add_continuation_bytes(mut b, continuations)
+    emit(mut b, counted_end(index))
+    emit(mut b, local_get(len) + i64_const(7) + [I64_AND] + local_tee(tail) + i64_const(0) + [I64_NE] + begin_if())
+    emit(mut b, item_address(text, words) + load(16) + keep_low_bytes(tail))
+    add_continuation_bytes(mut b, continuations)
+    emit(mut b, [END])
+    emit(mut b, local_get(len) + local_get(continuations) + [I64_SUB])
+}
+
+fn copy_bytes(b: mut Body) -> Unit {
+    let dst = 0
+    let src = 1
+    let len = 2
+    let index = new_local(mut b, I64)
+    emit(mut b, local_get(len) + i64_const(SHORT_COPY) + [I64_GT_U] + begin_if())
+    emit(mut b, addr(dst) + addr(src) + addr(len) + memory_copy() + [RETURN])
+    emit(mut b, [END])
+    emit(mut b, counted_start(index, len))
+    emit(mut b, local_get(dst) + local_get(index) + [I64_ADD, I32_WRAP_I64])
+    emit(mut b, local_get(src) + local_get(index) + [I64_ADD, I32_WRAP_I64] + load8(0) + store8(0))
+    emit(mut b, counted_end(index))
+}
+
+fn keep_low_bytes(bytes: Int) -> List[Int] {
+    i64_const(1) + local_get(bytes) + i64_const(3) + [I64_SHL, I64_SHL] + i64_const(1) + [I64_SUB, I64_AND]
+}
+
+fn add_continuation_bytes(b: mut Body, continuations: Int) -> Unit {
+    let word = new_local(mut b, I64)
+    emit(mut b, local_set(word))
+    emit(mut b, local_get(word) + i64_const(7) + [I64_SHR_U] + local_get(word) + i64_const(6) + [I64_SHR_U] + i64_const(-1) + [I64_XOR, I64_AND])
+    emit(mut b, i64_const(LOW_BITS) + [I64_AND, I64_POPCNT] + local_get(continuations) + [I64_ADD] + local_set(continuations))
+}
+
+fn flush_code() -> List[Int] {
+    global_get(OUT_LEN) + i64_const(0) + [I64_NE] + begin_if() +
+        i32_const(1) + i32_const(OUT_BUF) + global_get(OUT_LEN) + [I32_WRAP_I64] + call(WRITE) +
+        i64_const(0) + global_set(OUT_LEN) + [END]
+}
+
+fn write_str_code() -> List[Int] {
+    let fd = 0
+    let text = 1
+    local_get(fd) + [I32_WRAP_I64] + at(text, 16) + addr(text) + load(8) + [I32_WRAP_I64] + call(WRITE)
+}

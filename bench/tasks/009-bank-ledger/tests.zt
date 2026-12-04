@@ -1,0 +1,77 @@
+module ledger_test
+
+import ledger (Reason, Rejection, Ledger, run_ledger)
+
+fn rejected(line: Int, reason: Reason) -> Rejection {
+    Rejection { line: line, reason: reason }
+}
+
+fn one(name: Str, balance: Int) -> Map[Str, Int] {
+    empty_map().insert(name, balance)
+}
+
+test "moves money between accounts" {
+    let result = run_ledger("open alice 0\nopen bob 50\ndeposit alice 100\nwithdraw alice 30\ntransfer alice bob 20\nwithdraw bob 60")
+    assert result.balances == one("alice", 50).insert("bob", -40)
+    assert result.rejections == []
+}
+
+test "empty script" {
+    assert run_ledger("") == Ledger { balances: empty_map(), rejections: [] }
+}
+
+test "overdraft limit" {
+    let result = run_ledger("open a 10\nwithdraw a 10\nwithdraw a 1\ndeposit a 5\nwithdraw a 5")
+    assert result.balances == one("a", -10)
+    assert result.rejections == [rejected(3, InsufficientFunds("a"))]
+}
+
+test "bad commands" {
+    let script = "open a 0\nopen b\nopen B 0\ndeposit a 0\ndeposit a 1.5\nfly a 1\ndeposit a 5 6\nwithdraw a +5\nclose\ndeposit zz 5"
+    let result = run_ledger(script)
+    assert result.balances == one("a", 0)
+    let expected = range(2, 10).map(fn(line) { rejected(line, BadCommand) }).push(rejected(10, UnknownAccount("zz")))
+    assert result.rejections == expected
+}
+
+test "comments, blank lines and spacing" {
+    assert run_ledger("# setup\n\n   open  x   5  \ndeposit x 7").balances == one("x", 7)
+    assert run_ledger("# c\nopen a 0\n\nwithdraw a 1").rejections == [rejected(4, InsufficientFunds("a"))]
+}
+
+test "names cannot be reopened" {
+    let result = run_ledger("open a 0\nopen a 5\nclose a\nopen a 0\ndeposit a 1")
+    assert result.balances == empty_map()
+    assert result.rejections == [
+        rejected(2, AccountExists("a")),
+        rejected(4, AccountExists("a")),
+        rejected(5, AccountClosed("a")),
+    ]
+}
+
+test "transfer checks run in order" {
+    let script = "open a 0\nopen b 0\nopen c 0\nclose c\ntransfer x c 5\ntransfer c x 5\ntransfer a c 5\ntransfer a a 5\ntransfer a b 5\ntransfer b a 0\ntransfer q q 1"
+    let result = run_ledger(script)
+    assert result.balances == one("a", 0).insert("b", 0)
+    assert result.rejections == [
+        rejected(5, UnknownAccount("x")),
+        rejected(6, AccountClosed("c")),
+        rejected(7, AccountClosed("c")),
+        rejected(8, SameAccount),
+        rejected(9, InsufficientFunds("a")),
+        rejected(10, BadCommand),
+        rejected(11, UnknownAccount("q")),
+    ]
+}
+
+test "close needs a zero balance" {
+    let result = run_ledger("open a 0\ndeposit a 5\nclose a\nwithdraw a 5\nclose a\ndeposit a 1")
+    assert result.balances == empty_map()
+    assert result.rejections == [rejected(3, NonZeroBalance("a")), rejected(6, AccountClosed("a"))]
+}
+
+test "a failed command changes nothing" {
+    let result = run_ledger("open a 0\nopen b 0\ndeposit a 3\ntransfer a b 4\ntransfer a b 3")
+    assert result.balances == one("a", 0).insert("b", 3)
+    assert result.rejections == [rejected(4, InsufficientFunds("a"))]
+}

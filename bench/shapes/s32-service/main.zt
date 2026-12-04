@@ -1,0 +1,98 @@
+module main
+
+import std.io (print)
+import std.env (wait_signal, wait_signal_within, Signal)
+import std.fs (read_file, write_file)
+import std.net (listen, serve, read_request, write_response, close, http_get, Conn, Listener)
+import std.process (run)
+import std.task (spawn, wait, stop, Task)
+import std.time (sleep_millis)
+
+const GREETING_FILE: Str = "fixtures/greeting.txt"
+const STATE_FILE: Str = "state.txt"
+
+fn load_greeting() -> Result[Str, Str] uses fs {
+    match read_file(GREETING_FILE) {
+        Ok(text) => Ok(trim(text)),
+        Err(_) => Err("cannot read ${GREETING_FILE}"),
+    }
+}
+
+fn answer(conn: Conn, greeting: Str) -> Unit uses net {
+    match read_request(conn) {
+        Ok(_) => {
+            let _ = write_response(conn, 200, [], greeting)
+        },
+        Err(_) => {},
+    }
+    close(conn)
+}
+
+fn start_server(listener: Listener, greeting: Str) -> Task[Unit] uses task {
+    spawn(fn() { serve(listener, 4, fn(conn) { answer(conn, greeting) }) })
+}
+
+fn fetch(port: Int) -> Str uses net {
+    match http_get("http://127.0.0.1:${port}/") {
+        Ok(response) => response.body,
+        Err(_) => "no answer",
+    }
+}
+
+fn send(name: Str) -> Unit uses process {
+    let _ = run("sh", ["-c", "kill -${name} $PPID"])
+}
+
+fn fetch_until(port: Int, wanted: Str) -> Str uses net, time {
+    let mut tries = 0
+    let mut body = fetch(port)
+    while body != wanted && tries < 200 {
+        sleep_millis(10)
+        body = fetch(port)
+        tries += 1
+    }
+    body
+}
+
+fn drive(port: Int) -> List[Str] uses net, fs, process, time {
+    let mut seen = [fetch(port)]
+    let _ = write_file(GREETING_FILE, "bonjour\n")
+    send("HUP")
+    seen = seen.push(fetch_until(port, "bonjour"))
+    send("TERM")
+    seen
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs, net, process, task, time {
+    let _ = wait_signal_within([Hangup, Interrupt, Terminate], 0)
+    let listener = match listen("127.0.0.1", 0) {
+        Ok(found) => found,
+        Err(_) => return Err("cannot listen"),
+    }
+    let mut greeting = load_greeting()?
+    let mut server = start_server(listener, greeting)
+    let driver = spawn(fn() { drive(listener.port) })
+    let mut reloads = 0
+    while true {
+        match wait_signal([Hangup, Interrupt, Terminate]) {
+            Hangup => {
+                greeting = load_greeting()?
+                stop(server)
+                server = start_server(listener, greeting)
+                reloads += 1
+            },
+            _ => break,
+        }
+    }
+    stop(server)
+    for body in wait(driver)? {
+        print("served: ${body}")
+    }
+    match write_file(STATE_FILE, "reloads ${reloads}, last greeting ${greeting}\n") {
+        Ok(_) => {},
+        Err(_) => return Err("cannot write ${STATE_FILE}"),
+    }
+    print("state: ${trim(read_file(STATE_FILE).unwrap_or(""))}")
+    print("stopped")
+    Ok(())
+}

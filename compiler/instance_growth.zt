@@ -1,0 +1,121 @@
+module instance_growth
+
+import diag (Diagnostic, make_error)
+import ast (Ast)
+import types (Ty, AdtDef, Origin, show)
+import body (GlobalEntry)
+
+pub struct GenericBody {
+    item: Int,
+    name: Str,
+    type_params: List[Str],
+    globals: List[GlobalEntry],
+}
+
+struct ParamEdge {
+    from: Int,
+    to: Int,
+    grows: Bool,
+    call: Int,
+    callee: Str,
+    param: Str,
+    arg: Ty,
+    caller: Str,
+}
+
+pub fn growing_instances(ast: Ast, adts: List[AdtDef], module_index: Int, bodies: List[GenericBody]) -> List[Diagnostic] {
+    let edges = param_edges(module_index, bodies)
+    let mut reported: List[Int] = []
+    let mut found: List[Diagnostic] = []
+    for edge in edges {
+        if !edge.grows || reported.contains(edge.call) || !reaches(edges, edge.to, edge.from) {
+            continue
+        }
+        reported = reported.push(edge.call)
+        let message = "`${edge.caller}` calls itself with a growing type: this call to `${edge.callee}` passes `${show(edge.arg, adts)}` for `${edge.param}`, so every copy needs a bigger one and building never ends; recurse with the same type arguments (§4)"
+        found = found.push(make_error("E0253", ast.exprs[edge.call].span, message))
+    }
+    found
+}
+
+fn param_edges(module_index: Int, bodies: List[GenericBody]) -> List[ParamEdge] {
+    let mut edges: List[ParamEdge] = []
+    for caller in bodies {
+        for entry in caller.globals {
+            let callee = match callee_body(bodies, module_index, entry.global.origin) {
+                Some(found) => found,
+                None => continue,
+            }
+            for k in range(0, min(callee.type_params.len(), entry.global.type_args.len())) {
+                let arg = entry.global.type_args[k]
+                for param in caller.type_params {
+                    if !mentions(arg, param) {
+                        continue
+                    }
+                    edges = edges.push(ParamEdge {
+                        from: node(bodies, caller.item, param),
+                        to: node(bodies, callee.item, callee.type_params[k]),
+                        grows: arg != TyParam(param),
+                        call: entry.id,
+                        callee: callee.name,
+                        param: callee.type_params[k],
+                        arg: arg,
+                        caller: caller.name,
+                    })
+                }
+            }
+        }
+    }
+    edges
+}
+
+fn callee_body(bodies: List[GenericBody], module_index: Int, origin: Origin) -> Option[GenericBody] {
+    match origin {
+        OriginItem(owner, item) if owner == module_index => bodies.find(fn(body) { body.item == item }),
+        _ => None,
+    }
+}
+
+fn node(bodies: List[GenericBody], item: Int, param: Str) -> Int {
+    let mut index = 0
+    for body in bodies {
+        for name in body.type_params {
+            if body.item == item && name == param {
+                return index
+            }
+            index += 1
+        }
+    }
+    index
+}
+
+fn mentions(ty: Ty, param: Str) -> Bool {
+    match ty {
+        TyParam(name) => name == param,
+        TyList(element) => mentions(element, param),
+        TyMap(key, value) => mentions(key, param) || mentions(value, param),
+        TyFn(params, ret) => params.any(fn(each) { mentions(each, param) }) || mentions(ret, param),
+        TyAdt(_, args) => args.any(fn(each) { mentions(each, param) }),
+        TyTuple(items) => items.any(fn(each) { mentions(each, param) }),
+        _ => false,
+    }
+}
+
+fn reaches(edges: List[ParamEdge], start: Int, goal: Int) -> Bool {
+    let mut seen: List[Int] = [start]
+    let mut frontier: List[Int] = [start]
+    while frontier.len() > 0 {
+        let at = frontier[frontier.len() - 1]
+        frontier = frontier.take(frontier.len() - 1)
+        if at == goal {
+            return true
+        }
+        for edge in edges {
+            if edge.from == at && !seen.contains(edge.to) {
+                seen = seen.push(edge.to)
+                frontier = frontier.push(edge.to)
+            }
+        }
+    }
+    false
+}

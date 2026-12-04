@@ -1,0 +1,75 @@
+module certparse
+
+import std.io (print)
+import std.env (getenv)
+import std.fs (read_bytes)
+import std.time (monotonic_nanos)
+import std.crypto (from_base64)
+import std.tls_cert (parse_certificate)
+
+fn text_of(path: Str) -> Str uses fs {
+    match read_bytes(path) {
+        Ok(data) => to_text(data).unwrap_or(""),
+        Err(_) => "",
+    }
+}
+
+fn pem_ders(text: Str) -> List[Bytes] {
+    let mut ders: List[Bytes] = []
+    let mut body = ""
+    let mut inside = false
+    for line in text.split("\n") {
+        if line.starts_with("-----BEGIN") {
+            inside = true
+            body = ""
+        } else if line.starts_with("-----END") {
+            inside = false
+            match from_base64(body) {
+                Ok(der) => ders = ders.push(der),
+                Err(_) => {}
+            }
+        } else if inside {
+            body = body + line.trim()
+        }
+    }
+    ders
+}
+
+fn chain_ders(dir: Str, names: Str) -> List[Bytes] uses fs {
+    let mut ders: List[Bytes] = []
+    for name in names.split(",") {
+        for der in pem_ders(text_of("${dir}/${name}")) {
+            ders = ders.push(der)
+        }
+    }
+    ders
+}
+
+fn per_op_us(started: Int, n: Int) -> Str {
+    let hundredths = (monotonic_nanos() - started) / n / 10
+    "${hundredths / 100}.${hundredths / 10 % 10}${hundredths % 10}"
+}
+
+test "parse bench (X509_BENCH_SPEC, X509_BENCH_DIR, X509_BENCH_N)" uses fs, env, time, io {
+    let spec = getenv("X509_BENCH_SPEC").unwrap_or("")
+    if spec == "" {
+        return
+    }
+    let dir = getenv("X509_BENCH_DIR").unwrap_or("")
+    let n = getenv("X509_BENCH_N").unwrap_or("1000").to_int().unwrap_or(1000)
+    for line in text_of(spec).trim().split("\n") {
+        let fields = line.split(" ")
+        let ders = chain_ders(dir, fields[4])
+        let mut parsed = 0
+        let started = monotonic_nanos()
+        for i in range(0, n) {
+            for der in ders {
+                if parse_certificate(der).is_ok() {
+                    parsed = parsed + 1
+                }
+            }
+        }
+        let new_us = per_op_us(started, n)
+        print("${fields[0]} certs ${ders.len()} new_parse_us ${new_us} ok ${parsed / n}")
+    }
+}

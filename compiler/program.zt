@@ -1,0 +1,273 @@
+module program
+
+import diag (Span)
+import ast (Ast, Module, ItemKind, TypeExprKind)
+import types (Ty, AdtDef, FnSig, Origin, show, holds_adt)
+import parser (parse)
+import stdlib (StdSource, std_bodies)
+
+pub const NO_ADT: Int = -1
+
+pub enum Symbol {
+    SymFn(Int),
+    SymOverloads(List[Int]),
+    SymConst(Ty, Origin),
+    SymVariant(Int, Int),
+    SymType(Int),
+    SymUnknown,
+}
+
+pub struct Export {
+    symbol: Symbol,
+    is_pub: Bool,
+}
+
+pub struct ModuleInfo {
+    exports: Map[Str, Export],
+    error_summary: Option[Str],
+}
+
+pub struct StdModule {
+    path: Str,
+    info: ModuleInfo,
+}
+
+pub struct StdImport {
+    path: Str,
+    name: Str,
+}
+
+pub struct Builtins {
+    option: Int,
+    result: Int,
+    entry: Int,
+    lines: Int,
+    chunks: Int,
+    file: Int,
+    conn: Int,
+    listener: Int,
+    task: Int,
+    shared: Int,
+    web: List[Int],
+    std_opaque: List[Int],
+}
+
+pub struct Program {
+    adts: List[AdtDef],
+    fns: List[FnSig],
+    prelude: Map[Str, Symbol],
+    std_modules: List[StdModule],
+    std_body_modules: List[Int],
+    builtins: Builtins,
+    adt_files: Map[Int, Str],
+    const_ints: Map[Str, Int],
+}
+
+pub struct Ctx {
+    program: Program,
+    scope: Map[Str, Symbol],
+    tree: Module,
+    ast: Ast,
+    source: Str,
+}
+
+pub fn empty_program() -> Program {
+    Program {
+        adts: [],
+        fns: [],
+        prelude: empty_map(),
+        std_modules: [],
+        std_body_modules: [],
+        builtins: Builtins { option: 0, result: 0, entry: 0, lines: 0, chunks: 0, file: NO_ADT, conn: NO_ADT, listener: NO_ADT, task: NO_ADT, shared: NO_ADT, web: [], std_opaque: [] },
+        adt_files: empty_map(),
+        const_ints: empty_map(),
+    }
+}
+
+pub fn is_stream_adt(builtins: Builtins, adt: Int) -> Bool {
+    adt == builtins.lines || adt == builtins.chunks
+}
+
+pub fn is_handle_adt(builtins: Builtins, adt: Int) -> Bool {
+    adt != NO_ADT && (adt == builtins.conn || adt == builtins.listener || adt == builtins.task || adt == builtins.shared)
+}
+
+pub fn is_opaque_adt(builtins: Builtins, adt: Int) -> Bool {
+    is_stream_adt(builtins, adt) || adt == builtins.file || is_handle_adt(builtins, adt) || builtins.web.contains(adt) || builtins.std_opaque.contains(adt)
+}
+
+pub fn holds_stream(builtins: Builtins, ty: Ty) -> Bool {
+    holds_adt(ty, builtins.lines) || holds_adt(ty, builtins.chunks)
+}
+
+pub fn is_function(symbol: Symbol) -> Bool {
+    match symbol {
+        SymFn(_) => true,
+        SymOverloads(_) => true,
+        _ => false,
+    }
+}
+
+pub fn is_internal(ctx: Ctx) -> Bool {
+    ctx.tree.imports.any(fn(found) { found.path.map(fn(part) { part.text }) == ["std", "native"] })
+}
+
+pub fn overload_sigs(symbol: Symbol) -> List[Int] {
+    match symbol {
+        SymFn(sig) => [sig],
+        SymOverloads(sigs) => sigs,
+        _ => [],
+    }
+}
+
+pub fn std_module(program: Program, path: Str) -> Option[ModuleInfo] {
+    match program.std_modules.find(fn(candidate) { candidate.path == path }) {
+        Some(found) => Some(found.info),
+        None => None,
+    }
+}
+
+pub fn std_import_for(program: Program, name: Str) -> Option[StdImport] {
+    for module_entry in program.std_modules {
+        match module_entry.info.exports.get(name) {
+            Some(export) => {
+                let import_name = match export.symbol {
+                    SymVariant(adt, _) => program.adts[adt].name,
+                    _ => name,
+                }
+                return Some(StdImport { path: module_entry.path, name: import_name })
+            }
+            None => {}
+        }
+    }
+    for body in importable_std_bodies() {
+        match body_export(body, name) {
+            Some(import_name) => return Some(StdImport { path: body.path, name: import_name }),
+            None => {}
+        }
+    }
+    None
+}
+
+pub fn std_sigs(program: Program, name: Str) -> List[Int] {
+    let mut sigs: List[Int] = []
+    for module_entry in program.std_modules {
+        match module_entry.info.exports.get(name) {
+            Some(export) => sigs = sigs.concat(overload_sigs(export.symbol)),
+            None => {}
+        }
+    }
+    sigs
+}
+
+pub fn std_body_fits(name: Str, arity: Int, first_type: Str) -> Bool {
+    for body in importable_std_bodies() {
+        let parsed = parse(body.source)
+        for item in parsed.tree.items {
+            match item.kind {
+                IFn(decl) if item.is_pub && decl.name.text == name && decl.params.len() == arity => {
+                    if arity == 0 {
+                        return true
+                    }
+                    let param_type = declared_type_name(parsed.ast, decl.params[0].ty)
+                    if param_type == first_type || decl.type_params.any(fn(param) { param.text == param_type }) {
+                        return true
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+fn declared_type_name(ast: Ast, id: Int) -> Str {
+    match ast.types[id].kind {
+        TNamed { name, .. } => name.text,
+        TFn { .. } => "fn",
+    }
+}
+
+pub fn common_std_module(program: Program, names: List[Str]) -> Option[Str] {
+    if names.len() == 0 {
+        return None
+    }
+    let first = std_import_for(program, names[0])?
+    if names.all(fn(name) { std_import_for(program, name).map(fn(found) { found.path }) == Some(first.path) }) { Some(first.path) } else { None }
+}
+
+fn body_export(body: StdSource, name: Str) -> Option[Str] {
+    for item in parse(body.source).tree.items {
+        if !item.is_pub {
+            continue
+        }
+        match item.kind {
+            IFn(decl) if decl.name.text == name => return Some(name),
+            IStruct(decl) if decl.name.text == name => return Some(name),
+            IConst(decl) if decl.name.text == name => return Some(name),
+            IEnum(decl) => {
+                if decl.name.text == name || decl.variants.any(fn(variant) { variant.name.text == name }) {
+                    return Some(decl.name.text)
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+pub fn option_of(program: Program, ty: Ty) -> Ty {
+    TyAdt(program.builtins.option, [ty])
+}
+
+pub fn result_of(program: Program, ok: Ty, err: Ty) -> Ty {
+    TyAdt(program.builtins.result, [ok, err])
+}
+
+pub fn lookup(ctx: Ctx, name: Str) -> Option[Symbol] {
+    match ctx.scope.get(name) {
+        Some(symbol) => Some(symbol),
+        None => ctx.program.prelude.get(name),
+    }
+}
+
+pub fn text_at(ctx: Ctx, at: Span) -> Str {
+    byte_slice(ctx.source, at.start, at.end)
+}
+
+pub fn show_in(ctx: Ctx, ty: Ty) -> Str {
+    show(ty, ctx.program.adts)
+}
+
+pub fn visible_names(ctx: Ctx) -> List[Str] {
+    ctx.scope.keys().concat(ctx.program.prelude.keys())
+}
+
+pub fn symbol_names(ctx: Ctx, wanted: fn(Symbol) -> Bool) -> List[Str] {
+    let mut names: List[Str] = []
+    for entry in ctx.scope.entries().concat(ctx.program.prelude.entries()) {
+        if wanted(entry.value) {
+            names = names.push(entry.key)
+        }
+    }
+    names
+}
+
+pub const CALENDAR_MODULE: Str = "std.calendar"
+pub const TIME_MODULE: Str = "std.time"
+
+pub fn is_internal_std(dotted: Str) -> Bool {
+    dotted.starts_with("std.tls") || dotted == "std.sandbox" || dotted == "std.web_dom" || dotted == CALENDAR_MODULE
+}
+
+fn importable_std_bodies() -> List[StdSource] {
+    let mut found: List[StdSource] = []
+    for body in std_bodies() {
+        if body.path == CALENDAR_MODULE {
+            found = found.push(StdSource { path: TIME_MODULE, source: body.source })
+        } else if !is_internal_std(body.path) {
+            found = found.push(body)
+        }
+    }
+    found
+}

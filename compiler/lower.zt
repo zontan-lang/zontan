@@ -1,0 +1,2055 @@
+module lower
+
+import diag (Span, new_span)
+import ast (Ast, ItemKind, FnDecl, TestDecl, ContractKind, ExprKind, StrSegment, FieldInit, UnaryOp, BinaryOp, Lambda, MatchArm, Block, Stmt, StmtKind, Place, PlaceStep, AssignOp, PatternKind, FieldPattern, ListRest, is_comparison, place_fields, is_true_literal)
+import types (Ty, type_key, AdtDef, AdtKind, Payload, FieldDef, FnSig, Binding, GlobalRef, Origin, show, substitute, substitution, struct_fields, variants_of, payload_types)
+import check (Checked, LoadedModule)
+import legalize (DEEP_EQUAL, DEEP_NOT_EQUAL, is_scalar)
+import ir (web_entry_names, Site, Target, Op, Edge, Term, Inst, IrBlock, Func, SourceFile, IrProgram, NO_HOOK_ENTRY, tls_hooks, term_edges, with_edges, map_operands, map_term_uses, aborts_or_calls_back)
+
+const SUCCESS: Int = 0
+const FAILURE: Int = 1
+const SHOWN_PARAM_CHARS: Int = 100
+const SHOWN_ASSERT_CHARS: Int = 1000
+
+struct InstanceKey {
+    module_index: Int,
+    item: Int,
+    type_args: List[Ty],
+}
+
+struct Work {
+    key: InstanceKey,
+    id: Int,
+}
+
+struct BlockState {
+    sealed: Bool,
+    preds: List[Int],
+    defs: Map[Int, Int],
+    incomplete: List[Int],
+}
+
+struct FnParam {
+    name: Str,
+    var: Int,
+    entry: Int,
+    mutable: Bool,
+}
+
+struct PlacePath {
+    root: Int,
+    fields: List[Str],
+}
+
+struct NamedPlace {
+    root: Str,
+    fields: List[Str],
+}
+
+enum Piece {
+    PieceText(Str),
+    PieceValue(Int),
+    PieceShow(Int, Int),
+}
+
+enum PathStep {
+    PathField(Int),
+    PathAt(Int),
+}
+
+struct ScopeEntry {
+    name: Str,
+    var: Int,
+}
+
+struct LoopTargets {
+    next: Int,
+    exit: Int,
+}
+
+struct TailTarget {
+    key: InstanceKey,
+    header: Int,
+}
+
+struct ContractBinding {
+    name: Str,
+    value: Int,
+    ty: Ty,
+}
+
+struct FieldSlot {
+    index: Int,
+    ty: Ty,
+}
+
+struct Join {
+    block: Int,
+    param: Option[Int],
+}
+
+struct LoopRange {
+    first: Int,
+    length: Int,
+    items: Option[Int],
+}
+
+struct RangeBounds {
+    start: Int,
+    end: Int,
+}
+
+struct PlaceChain {
+    values: List[Int],
+    indexes: List[Int],
+    types: List[Ty],
+}
+
+struct FnState {
+    func: Func,
+    states: List[BlockState],
+    current: Int,
+    var_types: List[Ty],
+    scope: List[ScopeEntry],
+    loops: List[LoopTargets],
+    module_index: Int,
+    subst: List[Binding],
+    ret: Ty,
+    decl: Option[FnDecl],
+    params: List[FnParam],
+    tail: Option[TailTarget],
+    in_test: Bool,
+}
+
+struct Lowerer {
+    checked: Checked,
+    funcs: List[Func],
+    instances: Map[Str, Int],
+    worklist: List[Work],
+    lambda_count: Int,
+    f: FnState,
+    hosted: Bool,
+    builtin_effects: Map[Str, Int],
+}
+
+pub struct LoweredRoots {
+    program: IrProgram,
+    roots: List[Option[Int]],
+}
+
+const TLS_MODULE_PATH: Str = "<std>/tls.zt"
+const WEB_MODULE_PATH: Str = "<std>/web.zt"
+const WEB_HOSTED: Str = "web_hosted"
+
+pub fn lower_program(checked: Checked) -> IrProgram {
+    lowered_main(new_lowerer(checked))
+}
+
+pub fn lower_web_program(checked: Checked) -> IrProgram {
+    let mut l = new_lowerer(checked)
+    l.hosted = true
+    lowered_main(l)
+}
+
+fn lowered_main(start: Lowerer) -> IrProgram {
+    let mut l = start
+    let main = root_instance(mut l, "main")
+    let hooks = root_hooks(mut l)
+    let entries = if l.hosted { root_web_entries(mut l) } else { [] }
+    let mut program = finish_program(mut l)
+    program.main = main
+    program.hooks = hooks
+    program.web_entries = entries
+    program.called_from_outside = entries
+    program
+}
+
+fn root_web_entries(l: mut Lowerer) -> List[Int] {
+    for module_index in range(0, l.checked.modules.len()) {
+        if l.checked.modules[module_index].path == WEB_MODULE_PATH {
+            let mut entries: List[Int] = []
+            for name in web_entry_names() {
+                entries = entries.push(module_instance(mut l, module_index, name).unwrap_or(NO_HOOK_ENTRY))
+            }
+            return entries
+        }
+    }
+    []
+}
+
+fn root_hooks(l: mut Lowerer) -> List[Int] {
+    for module_index in range(0, l.checked.modules.len()) {
+        if l.checked.modules[module_index].path == TLS_MODULE_PATH {
+            let mut entries: List[Int] = []
+            for pair in tls_hooks() {
+                entries = entries.push(module_instance(mut l, module_index, pair[1]).unwrap_or(NO_HOOK_ENTRY))
+            }
+            return entries
+        }
+    }
+    []
+}
+
+pub fn lower_roots(checked: Checked, names: List[Str]) -> LoweredRoots {
+    let mut l = new_lowerer(checked)
+    let mut roots: List[Option[Int]] = []
+    for name in names {
+        roots = roots.push(root_instance(mut l, name))
+    }
+    let mut program = finish_program(mut l)
+    program.called_from_outside = roots.filter(fn(root) { root.is_some() }).map(fn(root) { root.unwrap_or(0) })
+    LoweredRoots { program: program, roots: roots }
+}
+
+pub fn lower_tests(checked: Checked) -> IrProgram {
+    let mut l = new_lowerer(checked)
+    let decls = root_tests(l.checked)
+    let mut tests: List[Int] = []
+    for decl in decls {
+        tests = tests.push(lower_test(mut l, decl))
+    }
+    let hooks = root_hooks(mut l)
+    let mut program = finish_program(mut l)
+    program.tests = tests
+    program.hooks = hooks
+    program.test_names = decls.map(fn(decl) { decl.name })
+    program
+}
+
+fn effects_by_builtin(fns: List[FnSig]) -> Map[Str, Int] {
+    let mut effects: Map[Str, Int] = empty_map()
+    for sig in fns {
+        match sig.origin {
+            OriginBuiltin => if sig.effects != 0 {
+                effects = effects.insert(sig.name, bor(effects.get(sig.name).unwrap_or(0), sig.effects))
+            },
+            _ => {}
+        }
+    }
+    effects
+}
+
+fn new_lowerer(checked: Checked) -> Lowerer {
+    Lowerer { checked: checked, funcs: [], instances: empty_map(), worklist: [], lambda_count: 0, f: new_fn_state("", 0, [], TyUnit, None), hosted: false, builtin_effects: effects_by_builtin(checked.fns) }
+}
+
+fn finish_program(l: mut Lowerer) -> IrProgram {
+    while l.worklist.len() > 0 {
+        let work = l.worklist[l.worklist.len() - 1]
+        l.worklist = l.worklist.take(l.worklist.len() - 1)
+        lower_instance(mut l, work.key, work.id)
+    }
+    let files = l.checked.modules.map(fn(loaded) { SourceFile { name: loaded.shown_path, source: loaded.source } })
+    IrProgram { funcs: l.funcs, adts: l.checked.adts, builtins: l.checked.builtins, files: files, main: None, tests: [], test_names: [], hooks: [], called_from_outside: [], threads: false, shares: false, waits: false, parallel: 0, web_entries: [], guard_heap: false, trim_always: false, level_b_units: [], all_shared: false, check_text: false, report_charged: false }
+}
+
+fn root_tests(checked: Checked) -> List[TestDecl] {
+    if checked.modules.len() == 0 {
+        return []
+    }
+    let mut decls: List[TestDecl] = []
+    for item in checked.modules[checked.modules.len() - 1].tree.items {
+        match item.kind {
+            ITest(decl) => decls = decls.push(decl),
+            _ => {}
+        }
+    }
+    decls
+}
+
+fn lower_test(l: mut Lowerer, decl: TestDecl) -> Int {
+    let module_index = l.checked.modules.len() - 1
+    let id = l.funcs.len()
+    let name = "test ${id}"
+    l.funcs = l.funcs.push(Func { name: name, module_index: module_index, results: [TyUnit], value_types: [], blocks: [], transparent: false, borrowed_params: [], effects: 0 })
+    l.f = new_fn_state(name, module_index, [], TyUnit, None)
+    l.f.in_test = true
+    let entry = sealed_block(mut l.f)
+    switch_to(mut l.f, entry)
+    let value = lower_expr(mut l, decl.body, true)
+    emit_return(mut l, value)
+    let state = l.f
+    l.f = new_fn_state("", 0, [], TyUnit, None)
+    let mut func = finish_fn(state)
+    func.results = [TyUnit]
+    l.funcs[id] = func
+    id
+}
+
+fn root_instance(l: mut Lowerer, name: Str) -> Option[Int] {
+    if l.checked.modules.len() == 0 {
+        return None
+    }
+    module_instance(mut l, l.checked.modules.len() - 1, name)
+}
+
+fn module_instance(l: mut Lowerer, module_index: Int, name: Str) -> Option[Int] {
+    let items = l.checked.modules[module_index].tree.items
+    for item in range(0, items.len()) {
+        match items[item].kind {
+            IFn(decl) if decl.name.text == name => return Some(instance(mut l, module_index, item, [])),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn erase(ty: Ty) -> Ty {
+    match ty {
+        TyVar(_) => TyUnit,
+        TyNever => TyUnit,
+        TyError => TyUnit,
+        TyParam(_) => TyUnit,
+        TyList(element) => TyList(erase(element)),
+        TyMap(key, value) => TyMap(erase(key), erase(value)),
+        TyFn(params, ret) => TyFn(params.map(erase), erase(ret)),
+        TyAdt(id, args) => TyAdt(id, args.map(erase)),
+        other => other,
+    }
+}
+
+fn concrete(ty: Ty, subst: List[Binding]) -> Ty {
+    erase(substitute(ty, subst))
+}
+
+fn fn_decl(loaded: LoadedModule, item: Int) -> FnDecl {
+    match loaded.tree.items[item].kind {
+        IFn(decl) => decl,
+        _ => unreachable("the checker resolved item ${item} to a function"),
+    }
+}
+
+fn field_names(def: AdtDef, variant: Int) -> List[Str] {
+    let fields = match def.kind {
+        AdtStruct(found) => found,
+        AdtEnum(variants) => match variants[variant].payload {
+            DefRecord(found) => found,
+            _ => return [],
+        },
+    }
+    fields.map(fn(field) { field.name })
+}
+
+fn position_of_name(names: List[Str], wanted: Str) -> Int {
+    for i in range(0, names.len()) {
+        if names[i] == wanted {
+            return i
+        }
+    }
+    unreachable("the checker verified the field `${wanted}`")
+}
+
+fn variant_index(def: AdtDef, name: Str) -> Int {
+    position_of_name(variants_of(def).map(fn(variant) { variant.name }), name)
+}
+
+fn receiver_place(ast: Ast, id: Int) -> Option[NamedPlace] {
+    match ast.exprs[id].kind {
+        EField { base, field } => {
+            let inner = receiver_place(ast, base)?
+            Some(NamedPlace { root: inner.root, fields: inner.fields.push(field.text) })
+        }
+        EName(name) => Some(NamedPlace { root: name, fields: [] }),
+        _ => None,
+    }
+}
+
+fn names_in_exprs(ast: Ast, ids: List[Int], out: mut List[Str]) -> Unit {
+    for id in ids {
+        names_in_expr(ast, id, mut out)
+    }
+}
+
+fn names_in_expr(ast: Ast, id: Int, out: mut List[Str]) -> Unit {
+    match ast.exprs[id].kind {
+        EName(name) => out = out.push(name),
+        EStr(segments) => {
+            for segment in segments {
+                match segment {
+                    SegExpr(inner) => names_in_expr(ast, inner, mut out),
+                    SegText(_) => {}
+                }
+            }
+        }
+        EList(items) => names_in_exprs(ast, items, mut out),
+        EStructLit { fields, .. } => names_in_exprs(ast, fields.map(fn(init) { init.value }), mut out),
+        EParen(inner) => names_in_expr(ast, inner, mut out),
+        ETry(inner) => names_in_expr(ast, inner, mut out),
+        EUnary { operand, .. } => names_in_expr(ast, operand, mut out),
+        EBinary { lhs, rhs, .. } => names_in_exprs(ast, [lhs, rhs], mut out),
+        ECall { callee, args } => names_in_exprs(ast, [callee].concat(args), mut out),
+        EMethodCall { receiver, args, .. } => names_in_exprs(ast, [receiver].concat(args), mut out),
+        EField { base, .. } => names_in_expr(ast, base, mut out),
+        EIndex { base, index } => names_in_exprs(ast, [base, index], mut out),
+        EMutArg(place) => names_in_place(ast, place, mut out),
+        ELambda(lambda) => names_in_expr(ast, lambda.body, mut out),
+        EIf { cond, then_block, else_branch } => {
+            names_in_exprs(ast, [cond, then_block], mut out)
+            match else_branch {
+                Some(other) => names_in_expr(ast, other, mut out),
+                None => {}
+            }
+        }
+        EMatch { scrutinee, arms } => {
+            names_in_expr(ast, scrutinee, mut out)
+            for arm in arms {
+                match arm.guard {
+                    Some(guard) => names_in_expr(ast, guard, mut out),
+                    None => {}
+                }
+                names_in_expr(ast, arm.body, mut out)
+            }
+        }
+        EBlock(block) => names_in_block(ast, block, mut out),
+        _ => {}
+    }
+}
+
+fn names_in_place(ast: Ast, place: Place, out: mut List[Str]) -> Unit {
+    out = out.push(place.root.text)
+    for step in place.path {
+        match step {
+            StepIndex(index) => names_in_expr(ast, index, mut out),
+            StepField(_) => {}
+        }
+    }
+}
+
+fn names_in_block(ast: Ast, block: Block, out: mut List[Str]) -> Unit {
+    for stmt in block.stmts {
+        match stmt.kind {
+            SLet { value, .. } => names_in_expr(ast, value, mut out),
+            SAssign { target, value, .. } => {
+                names_in_place(ast, target, mut out)
+                names_in_expr(ast, value, mut out)
+            }
+            SFor { iterable, body, .. } => names_in_exprs(ast, [iterable, body], mut out),
+            SWhile { cond, body } => names_in_exprs(ast, [cond, body], mut out),
+            SReturn(Some(value)) => names_in_expr(ast, value, mut out),
+            SAssert(value) => names_in_expr(ast, value, mut out),
+            SExpr(value) => names_in_expr(ast, value, mut out),
+            _ => {}
+        }
+    }
+    match block.tail {
+        Some(tail) => names_in_expr(ast, tail, mut out),
+        None => {}
+    }
+}
+
+fn new_fn_state(name: Str, module_index: Int, subst: List[Binding], ret: Ty, decl: Option[FnDecl]) -> FnState {
+    FnState {
+        func: Func { name: name, module_index: module_index, results: [], value_types: [], blocks: [], transparent: false, borrowed_params: [], effects: 0 },
+        states: [],
+        current: 0,
+        var_types: [],
+        scope: [],
+        loops: [],
+        module_index: module_index,
+        subst: subst,
+        ret: ret,
+        decl: decl,
+        params: [],
+        tail: None,
+        in_test: false,
+    }
+}
+
+fn new_val(f: mut FnState, ty: Ty) -> Int {
+    f.func.value_types = f.func.value_types.push(ty)
+    f.func.value_types.len() - 1
+}
+
+fn new_block(f: mut FnState) -> Int {
+    f.func.blocks = f.func.blocks.push(IrBlock { params: [], insts: [], term: TUnreachable })
+    f.states = f.states.push(BlockState { sealed: false, preds: [], defs: empty_map(), incomplete: [] })
+    f.func.blocks.len() - 1
+}
+
+fn block_param(f: mut FnState, block: Int, ty: Ty) -> Int {
+    let param = new_val(mut f, ty)
+    f.func.blocks[block].params = f.func.blocks[block].params.push(param)
+    param
+}
+
+fn emit_multi(f: mut FnState, op: Op, types: List[Ty]) -> List[Int] {
+    let mut results: List[Int] = []
+    for ty in types {
+        results = results.push(new_val(mut f, ty))
+    }
+    f.func.blocks[f.current].insts = f.func.blocks[f.current].insts.push(Inst { results: results, op: op })
+    results
+}
+
+fn emit(f: mut FnState, op: Op, ty: Ty) -> Int {
+    emit_multi(mut f, op, [ty])[0]
+}
+
+fn terminate(f: mut FnState, term: Term) -> Unit {
+    for edge in term_edges(term) {
+        f.states[edge.target].preds = f.states[edge.target].preds.push(f.current)
+    }
+    f.func.blocks[f.current].term = term
+}
+
+fn plain_edge(target: Int) -> Edge {
+    Edge { target: target, args: [] }
+}
+
+fn jump(f: mut FnState, target: Int, args: List[Int]) -> Unit {
+    terminate(mut f, TJump(Edge { target: target, args: args }))
+}
+
+fn branch(f: mut FnState, cond: Int, then_edge: Edge, else_edge: Edge) -> Unit {
+    terminate(mut f, TBranch { cond: cond, then_edge: then_edge, else_edge: else_edge })
+}
+
+fn switch_to(f: mut FnState, block: Int) -> Unit {
+    f.current = block
+}
+
+fn dead_block(f: mut FnState) -> Unit {
+    let block = new_block(mut f)
+    f.states[block].sealed = true
+    f.current = block
+}
+
+fn sealed_block(f: mut FnState) -> Int {
+    let block = new_block(mut f)
+    seal(mut f, block)
+    block
+}
+
+fn seal(f: mut FnState, block: Int) -> Unit {
+    let incomplete = f.states[block].incomplete
+    f.states[block].incomplete = []
+    for var in incomplete {
+        let preds = f.states[block].preds
+        for pred in preds {
+            let arg = read_var_in(mut f, var, pred)
+            append_arg(mut f, pred, block, arg)
+        }
+    }
+    f.states[block].sealed = true
+}
+
+fn append_arg(f: mut FnState, pred: Int, target: Int, arg: Int) -> Unit {
+    let term = f.func.blocks[pred].term
+    let edges = term_edges(term).map(fn(edge) { if edge.target == target { Edge { target: target, args: edge.args.push(arg) } } else { edge } })
+    f.func.blocks[pred].term = with_edges(term, edges)
+}
+
+fn declare(f: mut FnState, name: Str, ty: Ty) -> Int {
+    f.var_types = f.var_types.push(ty)
+    let var = f.var_types.len() - 1
+    if name != "_" {
+        f.scope = f.scope.push(ScopeEntry { name: name, var: var })
+    }
+    var
+}
+
+fn write_var(f: mut FnState, var: Int, value: Int) -> Unit {
+    f.states[f.current].defs[var] = value
+}
+
+fn read_var(f: mut FnState, var: Int) -> Int {
+    read_var_in(mut f, var, f.current)
+}
+
+fn read_var_in(f: mut FnState, var: Int, block: Int) -> Int {
+    match f.states[block].defs.get(var) {
+        Some(value) => return value,
+        None => {}
+    }
+    let ty = f.var_types[var]
+    let preds = f.states[block].preds
+    let value = if !f.states[block].sealed {
+        let param = block_param(mut f, block, ty)
+        f.states[block].incomplete = f.states[block].incomplete.push(var)
+        param
+    } else if preds.len() == 1 {
+        read_var_in(mut f, var, preds[0])
+    } else if preds.len() == 0 {
+        let undef = new_val(mut f, ty)
+        f.func.blocks[block].insts = [Inst { results: [undef], op: OUndef }].concat(f.func.blocks[block].insts)
+        undef
+    } else {
+        let param = block_param(mut f, block, ty)
+        f.states[block].defs[var] = param
+        for pred in preds {
+            let arg = read_var_in(mut f, var, pred)
+            append_arg(mut f, pred, block, arg)
+        }
+        param
+    }
+    f.states[block].defs[var] = value
+    value
+}
+
+fn lookup_var(f: FnState, name: Str) -> Option[Int] {
+    let mut i = f.scope.len() - 1
+    while i >= 0 {
+        if f.scope[i].name == name {
+            return Some(f.scope[i].var)
+        }
+        i -= 1
+    }
+    None
+}
+
+fn truncate_scope(f: mut FnState, base: Int) -> Unit {
+    f.scope = f.scope.take(base)
+}
+
+fn finish_fn(f: FnState) -> Func {
+    remove_trivial_params(remove_unreachable(f.func))
+}
+
+pub fn remove_unreachable(start: Func) -> Func {
+    let count = start.blocks.len()
+    let mut seen: List[Bool] = range(0, count).map(fn(_) { false })
+    seen[0] = true
+    let mut queue: List[Int] = [0]
+    let mut head = 0
+    while head < queue.len() {
+        let block = queue[head]
+        head += 1
+        for edge in term_edges(start.blocks[block].term) {
+            if !seen[edge.target] {
+                seen[edge.target] = true
+                queue = queue.push(edge.target)
+            }
+        }
+    }
+    let mut renumbered: List[Int] = range(0, count).map(fn(_) { -1 })
+    let mut live = 0
+    for block in range(0, count) {
+        if seen[block] {
+            renumbered[block] = live
+            live += 1
+        }
+    }
+    let numbers = renumbered
+    let mut blocks: List[IrBlock] = []
+    for block in range(0, count) {
+        if seen[block] {
+            let kept = start.blocks[block]
+            let edges = term_edges(kept.term).map(fn(edge) { Edge { target: numbers[edge.target], args: edge.args } })
+            blocks = blocks.push(IrBlock { params: kept.params, insts: kept.insts, term: with_edges(kept.term, edges) })
+        }
+    }
+    let mut func = start
+    func.blocks = blocks
+    func
+}
+
+fn resolve_val(replaced: Map[Int, Int], value: Int) -> Int {
+    let mut current = value
+    while true {
+        match replaced.get(current) {
+            Some(next) => current = next,
+            None => return current,
+        }
+    }
+    current
+}
+
+fn trivial_value(func: Func, replaced: Map[Int, Int], block: Int, position: Int) -> Option[Int] {
+    let param = func.blocks[block].params[position]
+    let mut unique: Option[Int] = None
+    for pred in func.blocks {
+        for edge in term_edges(pred.term) {
+            if edge.target != block {
+                continue
+            }
+            let arg = resolve_val(replaced, edge.args[position])
+            if arg == param || Some(arg) == unique {
+                continue
+            }
+            if unique.is_some() {
+                return None
+            }
+            unique = Some(arg)
+        }
+    }
+    unique
+}
+
+fn without_index[T](items: List[T], position: Int) -> List[T] {
+    let mut kept: List[T] = []
+    for i in range(0, items.len()) {
+        if i != position {
+            kept = kept.push(items[i])
+        }
+    }
+    kept
+}
+
+fn remove_param_args(term: Term, block: Int, position: Int) -> Term {
+    let edges = term_edges(term).map(fn(edge) { if edge.target == block { Edge { target: block, args: without_index(edge.args, position) } } else { edge } })
+    with_edges(term, edges)
+}
+
+pub fn remove_trivial_params(start: Func) -> Func {
+    let mut func = start
+    let mut replaced: Map[Int, Int] = empty_map()
+    let mut changed = true
+    while changed {
+        changed = false
+        for block in range(1, func.blocks.len()) {
+            let mut position = 0
+            while position < func.blocks[block].params.len() {
+                let value = match trivial_value(func, replaced, block, position) {
+                    Some(found) => found,
+                    None => {
+                        position += 1
+                        continue
+                    }
+                }
+                let param = func.blocks[block].params[position]
+                func.blocks[block].params = without_index(func.blocks[block].params, position)
+                replaced[param] = value
+                for pred in range(0, func.blocks.len()) {
+                    func.blocks[pred].term = remove_param_args(func.blocks[pred].term, block, position)
+                }
+                changed = true
+            }
+        }
+    }
+    let resolved = replaced
+    let follow = fn(value: Int) { resolve_val(resolved, value) }
+    for block in range(0, func.blocks.len()) {
+        func.blocks[block].insts = func.blocks[block].insts.map(fn(inst) { Inst { results: inst.results, op: map_operands(inst.op, follow) } })
+        func.blocks[block].term = map_term_uses(func.blocks[block].term, follow)
+    }
+    func
+}
+
+fn current_ast(l: Lowerer) -> Ast {
+    l.checked.modules[l.f.module_index].ast
+}
+
+fn expr_ty(l: Lowerer, id: Int) -> Ty {
+    match l.checked.modules[l.f.module_index].exprs[id] {
+        Some(found) => concrete(found, l.f.subst),
+        None => unreachable("the checker typed `${source_text(l, expr_span(l, id))}`"),
+    }
+}
+
+fn pattern_ty(l: Lowerer, id: Int) -> Ty {
+    match l.checked.modules[l.f.module_index].patterns[id] {
+        Some(found) => concrete(found, l.f.subst),
+        None => unreachable("the checker typed every pattern"),
+    }
+}
+
+fn global_at(l: Lowerer, id: Int) -> Option[GlobalRef] {
+    l.checked.modules[l.f.module_index].globals[id]
+}
+
+fn expr_span(l: Lowerer, id: Int) -> Span {
+    current_ast(l).exprs[id].span
+}
+
+fn site_at(l: Lowerer, at: Span) -> Site {
+    Site { module_index: l.f.module_index, at: at, inlined_at: [] }
+}
+
+fn source_text(l: Lowerer, at: Span) -> Str {
+    byte_slice(l.checked.modules[l.f.module_index].source, at.start, at.end)
+}
+
+fn instance_key_text(key: InstanceKey) -> Str {
+    "${key.module_index}/${key.item}/${key.type_args.map(type_key).join(",")}"
+}
+
+fn sig_of(l: Lowerer, module_index: Int, item: Int) -> FnSig {
+    l.checked.fns[l.checked.modules[module_index].fn_sigs[item]]
+}
+
+fn version_name(l: Lowerer, module_index: Int, item: Int, decl: FnDecl) -> Str {
+    let items = l.checked.modules[module_index].tree.items
+    let name = decl.name.text
+    let earlier_versions = range(0, item).filter(fn(other) {
+        match items[other].kind {
+            IFn(found) => found.name.text == name,
+            _ => false,
+        }
+    })
+    if earlier_versions.len() == 0 {
+        return name
+    }
+    let first = first_param_head(l, module_index, item)
+    if earlier_versions.any(fn(other) { first_param_head(l, module_index, other) == first }) {
+        return "${name}\$${first}\$${sig_of(l, module_index, item).params.len()}"
+    }
+    "${name}\$${first}"
+}
+
+fn first_param_head(l: Lowerer, module_index: Int, item: Int) -> Str {
+    let sig = sig_of(l, module_index, item)
+    if sig.params.len() > 0 { show(sig.params[0], l.checked.adts).split("[")[0] } else { "Unit" }
+}
+
+fn type_bindings(sig: FnSig, type_args: List[Ty]) -> List[Binding] {
+    let mut bindings: List[Binding] = []
+    for i in range(0, min(sig.type_params.len(), type_args.len())) {
+        bindings = bindings.push(Binding { name: sig.type_params[i].name, ty: type_args[i] })
+    }
+    bindings
+}
+
+fn instance(l: mut Lowerer, module_index: Int, item: Int, type_args: List[Ty]) -> Int {
+    let key = InstanceKey { module_index: module_index, item: item, type_args: type_args }
+    let key_text = instance_key_text(key)
+    match l.instances.get(key_text) {
+        Some(id) => return id,
+        None => {}
+    }
+    let decl = fn_decl(l.checked.modules[module_index], item)
+    let sig = sig_of(l, module_index, item)
+    let subst = type_bindings(sig, type_args)
+    let mut results = [concrete(sig.ret, subst)]
+    for i in range(0, min(decl.params.len(), sig.params.len())) {
+        if decl.params[i].mutable {
+            results = results.push(concrete(sig.params[i], subst))
+        }
+    }
+    let adts = l.checked.adts
+    let base = version_name(l, module_index, item, decl)
+    let name = if type_args.len() == 0 {
+        base
+    } else {
+        "${base}[${type_args.map(fn(arg) { show(arg, adts) }).join(", ")}]"
+    }
+    let id = l.funcs.len()
+    l.funcs = l.funcs.push(Func { name: name, module_index: module_index, results: results, value_types: [], blocks: [], transparent: false, borrowed_params: [], effects: sig.effects })
+    l.instances[key_text] = id
+    l.worklist = l.worklist.push(Work { key: key, id: id })
+    id
+}
+
+fn lower_instance(l: mut Lowerer, key: InstanceKey, id: Int) -> Unit {
+    let decl = fn_decl(l.checked.modules[key.module_index], key.item)
+    let sig = sig_of(l, key.module_index, key.item)
+    let subst = type_bindings(sig, key.type_args)
+    l.f = new_fn_state(l.funcs[id].name, key.module_index, subst, concrete(sig.ret, subst), Some(decl))
+    let entry = sealed_block(mut l.f)
+    switch_to(mut l.f, entry)
+    for i in range(0, min(decl.params.len(), sig.params.len())) {
+        let param = decl.params[i]
+        let ty = concrete(sig.params[i], subst)
+        let value = block_param(mut l.f, entry, ty)
+        let var = declare(mut l.f, param.name.text, ty)
+        write_var(mut l.f, var, value)
+        l.f.params = l.f.params.push(FnParam { name: param.name.text, var: var, entry: value, mutable: param.mutable })
+    }
+    let has_ensures = decl.contracts.any(fn(contract) { contract.kind == CEnsures })
+    let header: Option[Int] = if has_ensures {
+        None
+    } else {
+        let block = new_block(mut l.f)
+        jump(mut l.f, block, [])
+        switch_to(mut l.f, block)
+        l.f.tail = Some(TailTarget { key: key, header: block })
+        Some(block)
+    }
+    for contract in decl.contracts {
+        if contract.kind != CRequires {
+            continue
+        }
+        let params = l.f.params
+        let mut bindings: List[ContractBinding] = []
+        for param in params {
+            bindings = bindings.push(ContractBinding { name: param.name, value: read_var(mut l.f, param.var), ty: l.f.var_types[param.var] })
+        }
+        check_contract(mut l, CRequires, contract.expr, bindings)
+    }
+    let value = lower_expr(mut l, decl.body, true)
+    emit_return(mut l, value)
+    match header {
+        Some(block) => seal(mut l.f, block),
+        None => {}
+    }
+    let state = l.f
+    l.f = new_fn_state("", 0, [], TyUnit, None)
+    let results = l.funcs[id].results
+    let declared = l.funcs[id].effects
+    let mut func = finish_fn(state)
+    func.results = results
+    func.effects = bor(declared, func.effects)
+    l.funcs[id] = func
+}
+
+fn check_contract(l: mut Lowerer, kind: ContractKind, expr: Int, bindings: List[ContractBinding]) -> Unit {
+    let saved_scope = l.f.scope
+    l.f.scope = []
+    for binding in bindings {
+        let var = declare(mut l.f, binding.name, binding.ty)
+        write_var(mut l.f, var, binding.value)
+    }
+    let cond = lower_expr(mut l, expr, false)
+    l.f.scope = saved_scope
+    let keyword = match kind {
+        CRequires => "requires",
+        CEnsures => "ensures",
+    }
+    let fn_name = match l.f.decl {
+        Some(decl) => decl.name.text,
+        None => unreachable("contracts belong to functions"),
+    }
+    let at = expr_span(l, expr)
+    let mut pieces = [PieceText("${keyword} failed: `${source_text(l, at)}` in `${fn_name}` with ")]
+    for index in range(0, bindings.len()) {
+        let separator = if index == 0 { "" } else { ", " }
+        pieces = pieces.push(PieceText("${separator}${bindings[index].name} = ")).push(PieceShow(bindings[index].value, SHOWN_PARAM_CHARS))
+    }
+    abort_unless(mut l, cond, at, pieces)
+}
+
+fn abort_unless(l: mut Lowerer, cond: Int, at: Span, message: List[Piece]) -> Unit {
+    let passed = new_block(mut l.f)
+    let failed = new_block(mut l.f)
+    branch(mut l.f, cond, plain_edge(passed), plain_edge(failed))
+    seal(mut l.f, passed)
+    seal(mut l.f, failed)
+    switch_to(mut l.f, failed)
+    let text = concat_pieces(mut l, message)
+    let site = site_at(l, at)
+    terminate(mut l.f, TAbort { site: site, message: text })
+    switch_to(mut l.f, passed)
+}
+
+fn emit_return(l: mut Lowerer, value: Int) -> Unit {
+    let postconditions: List[Int] = match l.f.decl {
+        Some(decl) => decl.contracts.filter(fn(contract) { contract.kind == CEnsures }).map(fn(contract) { contract.expr }),
+        None => [],
+    }
+    let params = l.f.params
+    if postconditions.len() > 0 {
+        let mut bindings: List[ContractBinding] = []
+        for param in params {
+            let param_value = if param.mutable { read_var(mut l.f, param.var) } else { param.entry }
+            bindings = bindings.push(ContractBinding { name: param.name, value: param_value, ty: l.f.var_types[param.var] })
+        }
+        bindings = bindings.push(ContractBinding { name: "result", value: value, ty: l.f.ret })
+        for expr in postconditions {
+            check_contract(mut l, CEnsures, expr, bindings)
+        }
+    }
+    let mut returned = [value]
+    for param in params {
+        if param.mutable {
+            returned = returned.push(read_var(mut l.f, param.var))
+        }
+    }
+    terminate(mut l.f, TReturn(returned))
+    dead_block(mut l.f)
+}
+
+fn merge_text(merged: List[Piece], piece: Piece) -> Option[Str] {
+    if merged.len() == 0 {
+        return None
+    }
+    match merged[merged.len() - 1] {
+        PieceText(previous) => match piece {
+            PieceText(text) => Some(previous + text),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn concat_pieces(l: mut Lowerer, pieces: List[Piece]) -> Int {
+    let mut merged: List[Piece] = []
+    for piece in pieces {
+        match merge_text(merged, piece) {
+            Some(text) => merged[merged.len() - 1] = PieceText(text),
+            None => merged = merged.push(piece),
+        }
+    }
+    let mut acc: Option[Int] = None
+    for piece in merged {
+        let value = match piece {
+            PieceText(text) => emit(mut l.f, OStr(text), TyStr),
+            PieceValue(found) => found,
+            PieceShow(shown, limit) => emit(mut l.f, OShow { value: shown, limit: limit }, TyStr),
+        }
+        acc = match acc {
+            None => Some(value),
+            Some(lhs) => Some(emit(mut l.f, OConcat { lhs: lhs, rhs: value }, TyStr)),
+        }
+    }
+    match acc {
+        Some(found) => found,
+        None => emit(mut l.f, OStr(""), TyStr),
+    }
+}
+
+fn lower_exprs(l: mut Lowerer, ids: List[Int]) -> List[Int] {
+    let mut lowered: List[Int] = []
+    for id in ids {
+        lowered = lowered.push(lower_expr(mut l, id, false))
+    }
+    lowered
+}
+
+fn constant_list(l: Lowerer, items: List[Int], ty: Ty) -> Option[Op] {
+    let element = match ty {
+        TyList(inner) if inner == TyInt || inner == TyFloat || inner == TyBool => inner,
+        _ => return None,
+    }
+    if items.len() == 0 {
+        return None
+    }
+    let mut words: List[Int] = []
+    for item in items {
+        words = words.push(literal_word(l, item, element, false)?)
+    }
+    Some(OConstList { element: element, words: words })
+}
+
+fn literal_word(l: Lowerer, id: Int, element: Ty, negated: Bool) -> Option[Int] {
+    match current_ast(l).exprs[id].kind {
+        EInt(value) if element == TyInt => Some(if negated { -value } else { value }),
+        EFloat(value) if element == TyFloat => Some(float_bits(if negated { -value } else { value })),
+        EBool(value) if element == TyBool && !negated => Some(if value { 1 } else { 0 }),
+        EParen(inner) => literal_word(l, inner, element, negated),
+        EUnary { op, operand } if op == OpNeg && !negated => literal_word(l, operand, element, true),
+        _ => None,
+    }
+}
+
+fn lower_expr(l: mut Lowerer, id: Int, tail: Bool) -> Int {
+    let expr = current_ast(l).exprs[id]
+    let at = expr.span
+    match expr.kind {
+        EInt(value) => emit(mut l.f, OInt(value), TyInt),
+        EFloat(value) => emit(mut l.f, OFloat(value), TyFloat),
+        EBool(value) => emit(mut l.f, OBool(value), TyBool),
+        EUnit => emit(mut l.f, OUnit, TyUnit),
+        EStr(segments) => interpolate(mut l, segments),
+        EBytes(bytes) => emit(mut l.f, OBytes(bytes), TyBytes),
+        EName(name) => lower_name(mut l, id, name),
+        EList(items) => {
+            let ty = expr_ty(l, id)
+            match constant_list(l, items, ty) {
+                Some(op) => emit(mut l.f, op, ty),
+                None => {
+                    let item_values = lower_exprs(mut l, items)
+                    emit(mut l.f, OList(item_values), ty)
+                }
+            }
+        }
+        EStructLit { name, fields } => struct_literal(mut l, id, name.text, fields),
+        EParen(inner) => lower_expr(mut l, inner, tail),
+        EUnary { op, operand } => {
+            let value = lower_expr(mut l, operand, false)
+            let ty = expr_ty(l, id)
+            let lowered = match op {
+                OpNeg => ONeg { value: value, site: site_at(l, at) },
+                OpNot => ONot(value),
+            }
+            emit(mut l.f, lowered, ty)
+        }
+        EBinary { op, lhs, rhs } => binary(mut l, id, op, lhs, rhs),
+        ECall { callee, args } => lower_call(mut l, id, callee, args, tail),
+        EMethodCall { receiver, args, .. } => global_call(mut l, id, [receiver].concat(args), tail),
+        EField { base, field } => {
+            let value = lower_expr(mut l, base, false)
+            let slot = struct_field(l, expr_ty(l, base), field.text)
+            emit(mut l.f, OField { base: value, index: slot.index }, slot.ty)
+        }
+        EIndex { base, index } => {
+            let base_value = lower_expr(mut l, base, false)
+            let index_value = lower_expr(mut l, index, false)
+            let ty = expr_ty(l, id)
+            emit(mut l.f, OIndex { base: base_value, index: index_value, site: site_at(l, at) }, ty)
+        }
+        ETry(inner) => try_expr(mut l, id, inner),
+        EMutArg(place) => {
+            let root = match lookup_var(l.f, place.root.text) {
+                Some(found) => found,
+                None => unreachable("the checker verified a local `mut` place"),
+            }
+            read_place(mut l, PlacePath { root: root, fields: place_fields(place).map(fn(field) { field.text }) })
+        }
+        ELambda(lambda) => lower_lambda(mut l, id, lambda),
+        EIf { cond, then_block, else_branch } => if_expr(mut l, id, cond, then_block, else_branch, tail),
+        EMatch { scrutinee, arms } => match_expr(mut l, id, scrutinee, arms, tail),
+        EBlock(block) => lower_block(mut l, block, tail),
+        EError => unreachable("programs with parse errors are never lowered"),
+    }
+}
+
+fn interpolate(l: mut Lowerer, segments: List[StrSegment]) -> Int {
+    let mut pieces: List[Piece] = []
+    for segment in segments {
+        match segment {
+            SegText(text) => pieces = pieces.push(PieceText(text)),
+            SegExpr(inner) => {
+                let value = lower_expr(mut l, inner, false)
+                let site = site_at(l, expr_span(l, inner))
+                let text = emit(mut l.f, OBuiltin { name: "to_str", args: [value], site: site }, TyStr)
+                pieces = pieces.push(PieceValue(text))
+            }
+        }
+    }
+    concat_pieces(mut l, pieces)
+}
+
+fn lower_name(l: mut Lowerer, id: Int, name: Str) -> Int {
+    match lookup_var(l.f, name) {
+        Some(var) => return read_var(mut l.f, var),
+        None => {}
+    }
+    let global = match global_at(l, id) {
+        Some(found) => found,
+        None => unreachable("the checker resolved `${name}`"),
+    }
+    let ty = expr_ty(l, id)
+    match global.origin {
+        OriginItem(module_index, item) => match l.checked.modules[module_index].tree.items[item].kind {
+            IFn(_) => {
+                let subst = l.f.subst
+                let type_args = global.type_args.map(fn(arg) { concrete(arg, subst) })
+                let func = instance(mut l, module_index, item, type_args)
+                emit(mut l.f, OClosure { target: TargetFunc(func), captures: [] }, ty)
+            }
+            IConst(decl) => const_value(mut l, module_index, decl.value),
+            _ => unreachable("the checker resolved `${name}` to a function or constant"),
+        },
+        OriginBuiltin => {
+            if name == "PI" {
+                emit(mut l.f, OFloat(PI), TyFloat)
+            } else if reports_at_reference(name, ty) {
+                builtin_lambda(mut l, id, name, ty)
+            } else {
+                emit(mut l.f, OClosure { target: TargetBuiltin(name), captures: [] }, ty)
+            }
+        }
+        OriginVariant(adt, index) => {
+            if payload_types(variants_of(l.checked.adts[adt])[index].payload).len() == 0 {
+                emit(mut l.f, OMake { adt: adt, variant: index, fields: [] }, ty)
+            } else {
+                emit(mut l.f, OClosure { target: TargetVariant { adt: adt, variant: index }, captures: [] }, ty)
+            }
+        }
+    }
+}
+
+fn const_value(l: mut Lowerer, module_index: Int, expr: Int) -> Int {
+    let saved_module = l.f.module_index
+    let saved_scope = l.f.scope
+    l.f.module_index = module_index
+    l.f.scope = []
+    let value = lower_expr(mut l, expr, false)
+    l.f.module_index = saved_module
+    l.f.scope = saved_scope
+    value
+}
+
+fn struct_literal(l: mut Lowerer, id: Int, name: Str, inits: List[FieldInit]) -> Int {
+    let ty = expr_ty(l, id)
+    let adt = match ty {
+        TyAdt(found, _) => found,
+        _ => unreachable("the checker typed `${name} { .. }` as a data type"),
+    }
+    let def = l.checked.adts[adt]
+    let variant = match def.kind {
+        AdtStruct(_) => 0,
+        AdtEnum(_) => variant_index(def, name),
+    }
+    let names = field_names(def, variant)
+    let mut fields: List[Int] = names.map(fn(_) { -1 })
+    for init in inits {
+        let value = lower_expr(mut l, init.value, false)
+        fields[position_of_name(names, init.name.text)] = value
+    }
+    emit(mut l.f, OMake { adt: adt, variant: variant, fields: fields }, ty)
+}
+
+fn struct_field(l: Lowerer, base: Ty, field: Str) -> FieldSlot {
+    match base {
+        TyAdt(adt, args) => {
+            let def = l.checked.adts[adt]
+            let fields = match struct_fields(def) {
+                Some(found) => found,
+                None => unreachable("the checker verified a struct"),
+            }
+            let index = position_of_name(fields.map(fn(known) { known.name }), field)
+            FieldSlot { index: index, ty: erase(substitute(fields[index].ty, substitution(def, args))) }
+        }
+        _ => unreachable("the checker verified a field access on a struct"),
+    }
+}
+
+fn variant_field_types(l: Lowerer, ty: Ty, variant: Int) -> List[Ty] {
+    match ty {
+        TyAdt(adt, args) => {
+            let def = l.checked.adts[adt]
+            let types = match def.kind {
+                AdtStruct(fields) => fields.map(fn(field) { field.ty }),
+                AdtEnum(variants) => payload_types(variants[variant].payload),
+            }
+            let bindings = substitution(def, args)
+            types.map(fn(field_ty) { erase(substitute(field_ty, bindings)) })
+        }
+        _ => unreachable("the checker verified a data type"),
+    }
+}
+
+fn arith(l: mut Lowerer, op: BinaryOp, lhs: Int, rhs: Int, ty: Ty, at: Span) -> Int {
+    let joins = match ty {
+        TyStr => true,
+        TyBytes => true,
+        TyList(_) => true,
+        _ => false,
+    }
+    if op == OpAdd && joins {
+        return emit(mut l.f, OConcat { lhs: lhs, rhs: rhs }, ty)
+    }
+    emit(mut l.f, OArith { op: op, lhs: lhs, rhs: rhs, site: site_at(l, at) }, ty)
+}
+
+fn binary(l: mut Lowerer, id: Int, op: BinaryOp, lhs: Int, rhs: Int) -> Int {
+    if op == OpAnd || op == OpOr {
+        return short_circuit(mut l, op, lhs, rhs)
+    }
+    let left = lower_expr(mut l, lhs, false)
+    let right = lower_expr(mut l, rhs, false)
+    if is_comparison(op) {
+        return compare(mut l, op, left, right, expr_span(l, id))
+    }
+    let ty = expr_ty(l, id)
+    arith(mut l, op, left, right, ty, expr_span(l, id))
+}
+
+fn compare(l: mut Lowerer, op: BinaryOp, left: Int, right: Int, at: Span) -> Int {
+    let deep = (op == OpEq || op == OpNotEq) && !is_scalar(l.f.func.value_types[left])
+    if !deep {
+        return emit(mut l.f, OCompare { op: op, lhs: left, rhs: right }, TyBool)
+    }
+    let name = if op == OpEq { DEEP_EQUAL } else { DEEP_NOT_EQUAL }
+    emit(mut l.f, OBuiltin { name: name, args: [left, right], site: site_at(l, at) }, TyBool)
+}
+
+fn short_circuit(l: mut Lowerer, op: BinaryOp, lhs: Int, rhs: Int) -> Int {
+    let left = lower_expr(mut l, lhs, false)
+    let decided = emit(mut l.f, OBool(op == OpOr), TyBool)
+    let right_block = new_block(mut l.f)
+    let join = new_block(mut l.f)
+    let result = block_param(mut l.f, join, TyBool)
+    let to_right = plain_edge(right_block)
+    let to_join = Edge { target: join, args: [decided] }
+    if op == OpAnd {
+        branch(mut l.f, left, to_right, to_join)
+    } else {
+        branch(mut l.f, left, to_join, to_right)
+    }
+    seal(mut l.f, right_block)
+    switch_to(mut l.f, right_block)
+    let right = lower_expr(mut l, rhs, false)
+    jump(mut l.f, join, [right])
+    seal(mut l.f, join)
+    switch_to(mut l.f, join)
+    result
+}
+
+fn lower_call(l: mut Lowerer, id: Int, callee: Int, args: List[Int], tail: Bool) -> Int {
+    if global_at(l, id).is_some() {
+        return global_call(mut l, id, args, tail)
+    }
+    let callee_value = lower_expr(mut l, callee, false)
+    let arg_values = lower_exprs(mut l, args)
+    let ty = expr_ty(l, id)
+    emit(mut l.f, OCallClosure { callee: callee_value, args: arg_values, site: site_at(l, expr_span(l, id)) }, ty)
+}
+
+fn global_call(l: mut Lowerer, id: Int, args: List[Int], tail: Bool) -> Int {
+    let global = match global_at(l, id) {
+        Some(found) => found,
+        None => unreachable("the checker resolved the called function"),
+    }
+    let ty = expr_ty(l, id)
+    let site = site_at(l, expr_span(l, id))
+    match global.origin {
+        OriginBuiltin => {
+            l.f.func.effects = bor(l.f.func.effects, l.builtin_effects.get(global.name).unwrap_or(0))
+            let arg_values = lower_exprs(mut l, args)
+            let first = if args.len() > 0 { Some(expr_ty(l, args[0])) } else { None }
+            emit(mut l.f, OBuiltin { name: builtin_version(global.name, first, l.checked.builtins.file), args: arg_values, site: site }, ty)
+        }
+        OriginVariant(adt, index) => {
+            let fields = lower_exprs(mut l, args)
+            emit(mut l.f, OMake { adt: adt, variant: index, fields: fields }, ty)
+        }
+        OriginItem(module_index, item) => {
+            let subst = l.f.subst
+            let type_args = global.type_args.map(fn(arg) { concrete(arg, subst) })
+            item_call(mut l, InstanceKey { module_index: module_index, item: item, type_args: type_args }, args, ty, site, tail)
+        }
+    }
+}
+
+fn builtin_version(name: Str, first: Option[Ty], file: Int) -> Str {
+    match first {
+        None => if name == "read_lines" || name == "read_all" || name == "read_chunks" { "${name}_input" } else { name },
+        Some(TyStr) => name,
+        Some(TyAdt(adt, _)) if adt == file && (name == "write" || name == "write_bytes" || name == "close") => "file_${name}",
+        Some(TyAdt(_, _)) if name == "run" => "run_command",
+        Some(_) => if name == "read_bytes" || name == "write_bytes" { "net_${name}" } else { name },
+    }
+}
+
+fn mut_place(l: Lowerer, arg: Int) -> Option[PlacePath] {
+    let ast = current_ast(l)
+    let named = match ast.exprs[arg].kind {
+        EMutArg(place) => NamedPlace { root: place.root.text, fields: place_fields(place).map(fn(field) { field.text }) },
+        _ => receiver_place(ast, arg)?,
+    }
+    let root = lookup_var(l.f, named.root)?
+    Some(PlacePath { root: root, fields: named.fields })
+}
+
+fn place_chain(l: mut Lowerer, place: PlacePath) -> PlaceChain {
+    let mut values = [read_var(mut l.f, place.root)]
+    let mut types = [l.f.var_types[place.root]]
+    let mut indexes: List[Int] = []
+    for field in place.fields {
+        let slot = struct_field(l, types[types.len() - 1], field)
+        values = values.push(emit(mut l.f, OField { base: values[values.len() - 1], index: slot.index }, slot.ty))
+        types = types.push(slot.ty)
+        indexes = indexes.push(slot.index)
+    }
+    PlaceChain { values: values, indexes: indexes, types: types }
+}
+
+fn read_place(l: mut Lowerer, place: PlacePath) -> Int {
+    let chain = place_chain(mut l, place)
+    chain.values[chain.values.len() - 1]
+}
+
+fn write_chain(l: mut Lowerer, root: Int, chain: PlaceChain, value: Int) -> Unit {
+    let mut current = value
+    let mut step = chain.indexes.len() - 1
+    while step >= 0 {
+        current = emit(mut l.f, OSetField { base: chain.values[step], index: chain.indexes[step], value: current }, chain.types[step])
+        step -= 1
+    }
+    write_var(mut l.f, root, current)
+}
+
+fn passes_own_params(l: Lowerer, key: InstanceKey, places: List[Option[PlacePath]]) -> Bool {
+    let own = match l.f.tail {
+        Some(target) => target.key == key,
+        None => false,
+    }
+    if !own {
+        return false
+    }
+    for i in range(0, min(l.f.params.len(), places.len())) {
+        let param = l.f.params[i]
+        if !param.mutable {
+            continue
+        }
+        let passes = match places[i] {
+            Some(place) => place.root == param.var && place.fields.len() == 0,
+            None => false,
+        }
+        if !passes {
+            return false
+        }
+    }
+    true
+}
+
+fn item_call(l: mut Lowerer, key: InstanceKey, args: List[Int], ty: Ty, site: Site, tail: Bool) -> Int {
+    let decl = fn_decl(l.checked.modules[key.module_index], key.item)
+    let count = min(args.len(), decl.params.len())
+    let mut places: List[Option[PlacePath]] = []
+    for i in range(0, count) {
+        places = places.push(if decl.params[i].mutable { mut_place(l, args[i]) } else { None })
+    }
+    let mut arg_values: List[Int] = []
+    for i in range(0, count) {
+        let value = match places[i] {
+            Some(_) => -1,
+            None => lower_expr(mut l, args[i], false),
+        }
+        arg_values = arg_values.push(value)
+    }
+    let is_tail = tail && passes_own_params(l, key, places)
+    let mut chains: List[Option[PlaceChain]] = []
+    for i in range(0, count) {
+        let chain = match places[i] {
+            Some(place) => Some(place_chain(mut l, place)),
+            None => None,
+        }
+        match chain {
+            Some(found) => arg_values[i] = found.values[found.values.len() - 1],
+            None => {}
+        }
+        chains = chains.push(chain)
+    }
+    if is_tail {
+        let header = match l.f.tail {
+            Some(target) => target.header,
+            None => unreachable("a tail call has a header"),
+        }
+        let params = l.f.params
+        for i in range(0, min(params.len(), arg_values.len())) {
+            if !params[i].mutable {
+                write_var(mut l.f, params[i].var, arg_values[i])
+            }
+        }
+        jump(mut l.f, header, [])
+        dead_block(mut l.f)
+        return emit(mut l.f, OUndef, ty)
+    }
+    let func = instance(mut l, key.module_index, key.item, key.type_args)
+    let results = emit_multi(mut l.f, OCall { func: func, args: arg_values, site: site }, l.funcs[func].results)
+    let mut next_final = 1
+    for i in range(0, count) {
+        if !decl.params[i].mutable {
+            continue
+        }
+        let last = results[next_final]
+        next_final += 1
+        match places[i] {
+            Some(place) => match chains[i] {
+                Some(chain) => write_chain(mut l, place.root, chain, last),
+                None => {}
+            },
+            None => {}
+        }
+    }
+    results[0]
+}
+
+fn try_expr(l: mut Lowerer, id: Int, inner: Int) -> Int {
+    let value = lower_expr(mut l, inner, false)
+    let inner_ty = expr_ty(l, inner)
+    let tag = emit(mut l.f, OTag(value), TyInt)
+    let success = emit(mut l.f, OInt(SUCCESS), TyInt)
+    let ok = emit(mut l.f, OCompare { op: OpEq, lhs: tag, rhs: success }, TyBool)
+    let passed = new_block(mut l.f)
+    let failed = new_block(mut l.f)
+    branch(mut l.f, ok, plain_edge(passed), plain_edge(failed))
+    seal(mut l.f, passed)
+    seal(mut l.f, failed)
+    switch_to(mut l.f, failed)
+    if l.f.in_test {
+        fail_test_on_try(mut l, id, value, inner_ty)
+    } else {
+        return_failure(mut l, value, inner_ty)
+    }
+    switch_to(mut l.f, passed)
+    let ty = expr_ty(l, id)
+    emit(mut l.f, OVariantField { base: value, variant: SUCCESS, index: 0 }, ty)
+}
+
+fn fail_test_on_try(l: mut Lowerer, id: Int, value: Int, inner_ty: Ty) -> Unit {
+    let pieces = match inner_ty {
+        TyAdt(inner_adt, inner_args) if inner_adt == l.checked.builtins.result => {
+            let error = emit(mut l.f, OVariantField { base: value, variant: FAILURE, index: 0 }, inner_args[1])
+            [PieceText("`?` found Err("), PieceShow(error, SHOWN_ASSERT_CHARS), PieceText(")")]
+        }
+        _ => [PieceText("`?` found None")],
+    }
+    let at = current_ast(l).exprs[id].span
+    let text = concat_pieces(mut l, pieces)
+    terminate(mut l.f, TAbort { site: site_at(l, at), message: text })
+}
+
+fn return_failure(l: mut Lowerer, value: Int, inner_ty: Ty) -> Unit {
+    let ret = l.f.ret
+    let ret_adt = match ret {
+        TyAdt(found, _) => found,
+        _ => unreachable("the checker verified that `?` returns Option or Result"),
+    }
+    let fields = match inner_ty {
+        TyAdt(inner_adt, inner_args) if inner_adt == l.checked.builtins.result => {
+            [emit(mut l.f, OVariantField { base: value, variant: FAILURE, index: 0 }, inner_args[1])]
+        }
+        TyAdt(_, _) => [],
+        _ => unreachable("the checker verified `?` on Option or Result"),
+    }
+    let failure = emit(mut l.f, OMake { adt: ret_adt, variant: FAILURE, fields: fields }, ret)
+    emit_return(mut l, failure)
+}
+
+fn lower_lambda(l: mut Lowerer, id: Int, lambda: Lambda) -> Int {
+    let fn_ty = expr_ty(l, id)
+    let param_types = match fn_ty {
+        TyFn(found, _) => found,
+        _ => unreachable("the checker typed a lambda as a function"),
+    }
+    let ret = match fn_ty {
+        TyFn(_, found) => found,
+        _ => unreachable("the checker typed a lambda as a function"),
+    }
+    let mut used: List[Str] = []
+    names_in_expr(current_ast(l), lambda.body, mut used)
+    let mut capture_names: List[Str] = []
+    let mut capture_vars: List[Int] = []
+    for name in used {
+        if capture_names.contains(name) {
+            continue
+        }
+        match lookup_var(l.f, name) {
+            Some(var) => {
+                capture_names = capture_names.push(name)
+                capture_vars = capture_vars.push(var)
+            }
+            None => {}
+        }
+    }
+    let mut capture_values: List[Int] = []
+    for var in capture_vars {
+        capture_values = capture_values.push(read_var(mut l.f, var))
+    }
+    let var_types = l.f.var_types
+    let capture_types = capture_vars.map(fn(var) { var_types[var] })
+    let func = l.funcs.len()
+    l.lambda_count += 1
+    let name = "${l.f.func.name}.lambda${l.lambda_count}"
+    l.funcs = l.funcs.push(Func { name: name, module_index: l.f.module_index, results: [ret], value_types: [], blocks: [], transparent: false, borrowed_params: [], effects: 0 })
+    let outer = l.f
+    l.f = new_fn_state(name, outer.module_index, outer.subst, ret, None)
+    let entry = sealed_block(mut l.f)
+    switch_to(mut l.f, entry)
+    let names = capture_names.concat(lambda.params.map(fn(param) { param.name.text }))
+    let types = capture_types.concat(param_types)
+    for i in range(0, min(names.len(), types.len())) {
+        let value = block_param(mut l.f, entry, types[i])
+        let var = declare(mut l.f, names[i], types[i])
+        write_var(mut l.f, var, value)
+    }
+    let value = lower_expr(mut l, lambda.body, false)
+    emit_return(mut l, value)
+    let state = l.f
+    l.f = outer
+    let mut lowered = finish_fn(state)
+    lowered.results = [ret]
+    l.funcs[func] = lowered
+    emit(mut l.f, OClosure { target: TargetFunc(func), captures: capture_values }, TyFn(param_types, ret))
+}
+
+fn reports_at_reference(name: Str, ty: Ty) -> Bool {
+    match ty {
+        TyFn(params, _) => aborts_or_calls_back(name, params),
+        _ => false,
+    }
+}
+
+fn builtin_lambda(l: mut Lowerer, id: Int, builtin: Str, ty: Ty) -> Int {
+    let params = match ty {
+        TyFn(params, _) => params,
+        _ => unreachable("a builtin value has a function type"),
+    }
+    let ret = match ty {
+        TyFn(_, ret) => ret,
+        _ => unreachable("a builtin value has a function type"),
+    }
+    let site = site_at(l, expr_span(l, id))
+    let func = l.funcs.len()
+    l.lambda_count += 1
+    let name = "${l.f.func.name}.lambda${l.lambda_count}"
+    l.funcs = l.funcs.push(Func { name: name, module_index: l.f.module_index, results: [ret], value_types: [], blocks: [], transparent: false, borrowed_params: [], effects: 0 })
+    let outer = l.f
+    l.f = new_fn_state(name, outer.module_index, outer.subst, ret, None)
+    let entry = sealed_block(mut l.f)
+    switch_to(mut l.f, entry)
+    let mut args: List[Int] = []
+    for param in params {
+        args = args.push(block_param(mut l.f, entry, param))
+    }
+    let value = emit(mut l.f, OBuiltin { name: builtin, args: args, site: site }, ret)
+    emit_return(mut l, value)
+    let state = l.f
+    l.f = outer
+    let mut lowered = finish_fn(state)
+    lowered.results = [ret]
+    l.funcs[func] = lowered
+    emit(mut l.f, OClosure { target: TargetFunc(func), captures: [] }, ty)
+}
+
+fn join_block(l: mut Lowerer, ty: Ty) -> Join {
+    let block = new_block(mut l.f)
+    let param = if ty != TyUnit { Some(block_param(mut l.f, block, ty)) } else { None }
+    Join { block: block, param: param }
+}
+
+fn jump_to_join(l: mut Lowerer, join: Join, value: Int) -> Unit {
+    let args = if join.param.is_some() { [value] } else { [] }
+    jump(mut l.f, join.block, args)
+}
+
+fn finish_join(l: mut Lowerer, join: Join) -> Int {
+    seal(mut l.f, join.block)
+    switch_to(mut l.f, join.block)
+    match join.param {
+        Some(param) => param,
+        None => emit(mut l.f, OUnit, TyUnit),
+    }
+}
+
+fn hosted_branch(l: Lowerer, cond: Int) -> Option[Bool] {
+    match current_ast(l).exprs[cond].kind {
+        ECall { .. } => match global_at(l, cond) {
+            Some(global) if global.name == WEB_HOSTED => Some(l.hosted),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn if_expr(l: mut Lowerer, id: Int, cond: Int, then_block: Int, else_branch: Option[Int], tail: Bool) -> Int {
+    match hosted_branch(l, cond) {
+        Some(true) => return lower_expr(mut l, then_block, tail),
+        Some(false) => return match else_branch {
+            Some(other) => lower_expr(mut l, other, tail),
+            None => emit(mut l.f, OUnit, TyUnit),
+        },
+        None => {}
+    }
+    let ty = expr_ty(l, id)
+    let cond_value = lower_expr(mut l, cond, false)
+    let then_start = new_block(mut l.f)
+    let else_start = new_block(mut l.f)
+    let join = join_block(mut l, ty)
+    branch(mut l.f, cond_value, plain_edge(then_start), plain_edge(else_start))
+    seal(mut l.f, then_start)
+    seal(mut l.f, else_start)
+    switch_to(mut l.f, then_start)
+    let then_value = lower_expr(mut l, then_block, tail)
+    jump_to_join(mut l, join, then_value)
+    switch_to(mut l.f, else_start)
+    let else_value = match else_branch {
+        Some(other) => lower_expr(mut l, other, tail),
+        None => emit(mut l.f, OUnit, TyUnit),
+    }
+    jump_to_join(mut l, join, else_value)
+    finish_join(mut l, join)
+}
+
+fn match_expr(l: mut Lowerer, id: Int, scrutinee: Int, arms: List[MatchArm], tail: Bool) -> Int {
+    let ty = expr_ty(l, id)
+    let value = lower_expr(mut l, scrutinee, false)
+    let join = join_block(mut l, ty)
+    for arm in arms {
+        let next = new_block(mut l.f)
+        let base = l.f.scope.len()
+        bind_pattern(mut l, arm.pattern, value, Some(next))
+        match arm.guard {
+            Some(guard) => {
+                let passed = lower_expr(mut l, guard, false)
+                branch_unless(mut l, passed, next)
+            }
+            None => {}
+        }
+        let result = lower_expr(mut l, arm.body, tail)
+        jump_to_join(mut l, join, result)
+        truncate_scope(mut l.f, base)
+        seal(mut l.f, next)
+        switch_to(mut l.f, next)
+    }
+    terminate(mut l.f, TUnreachable)
+    finish_join(mut l, join)
+}
+
+fn branch_unless(l: mut Lowerer, cond: Int, fail: Int) -> Unit {
+    let passed = new_block(mut l.f)
+    branch(mut l.f, cond, plain_edge(passed), plain_edge(fail))
+    seal(mut l.f, passed)
+    switch_to(mut l.f, passed)
+}
+
+fn test_equal(l: mut Lowerer, value: Int, expected: Op, ty: Ty, fail: Option[Int]) -> Unit {
+    let fail_block = match fail {
+        Some(found) => found,
+        None => return,
+    }
+    let expected_value = emit(mut l.f, expected, ty)
+    let equal = emit(mut l.f, OCompare { op: OpEq, lhs: value, rhs: expected_value }, TyBool)
+    branch_unless(mut l, equal, fail_block)
+}
+
+fn test_variant(l: mut Lowerer, value: Int, adt: Int, variant: Int, fail: Option[Int]) -> Unit {
+    if fail.is_none() || variants_of(l.checked.adts[adt]).len() < 2 {
+        return
+    }
+    let tag = emit(mut l.f, OTag(value), TyInt)
+    test_equal(mut l, tag, OInt(variant), TyInt, fail)
+}
+
+fn bind_name(l: mut Lowerer, name: Str, value: Int, ty: Ty) -> Unit {
+    if name == "_" {
+        return
+    }
+    let var = declare(mut l.f, name, ty)
+    write_var(mut l.f, var, value)
+}
+
+fn bind_pattern(l: mut Lowerer, id: Int, value: Int, fail: Option[Int]) -> Unit {
+    let pattern = current_ast(l).patterns[id]
+    let ty = pattern_ty(l, id)
+    match pattern.kind {
+        PWildcard => {}
+        PBinding(name) => bind_name(mut l, name, value, ty),
+        PInt(n) => test_equal(mut l, value, OInt(n), TyInt, fail),
+        PFloat(x) => test_equal(mut l, value, OFloat(x), TyFloat, fail),
+        PStr(text) => test_equal(mut l, value, OStr(text), TyStr, fail),
+        PBytes(bytes) => test_equal(mut l, value, OBytes(bytes), TyBytes, fail),
+        PBool(flag) => test_equal(mut l, value, OBool(flag), TyBool, fail),
+        PVariant { name, args } => {
+            let adt = match ty {
+                TyAdt(found, _) => found,
+                _ => unreachable("the checker typed a variant pattern as a data type"),
+            }
+            let variant = variant_index(l.checked.adts[adt], name.text)
+            test_variant(mut l, value, adt, variant, fail)
+            let types = variant_field_types(l, ty, variant)
+            for index in range(0, min(args.len(), types.len())) {
+                let field = emit(mut l.f, OVariantField { base: value, variant: variant, index: index }, types[index])
+                bind_pattern(mut l, args[index], field, fail)
+            }
+        }
+        PRecord { name, fields, .. } => {
+            let adt = match ty {
+                TyAdt(found, _) => found,
+                _ => unreachable("the checker typed a record pattern as a data type"),
+            }
+            let def = l.checked.adts[adt]
+            let is_struct = struct_fields(def).is_some()
+            let variant = if is_struct { 0 } else { variant_index(def, name.text) }
+            if !is_struct {
+                test_variant(mut l, value, adt, variant, fail)
+            }
+            let names = field_names(def, variant)
+            let types = variant_field_types(l, ty, variant)
+            for field in fields {
+                let index = position_of_name(names, field.name.text)
+                let op = if is_struct { OField { base: value, index: index } } else { OVariantField { base: value, variant: variant, index: index } }
+                let field_value = emit(mut l.f, op, types[index])
+                match field.pattern {
+                    Some(sub) => bind_pattern(mut l, sub, field_value, fail),
+                    None => bind_name(mut l, field.name.text, field_value, types[index]),
+                }
+            }
+        }
+        PList { items, rest } => {
+            let element = match ty {
+                TyList(found) => found,
+                _ => unreachable("the checker typed a list pattern as a list"),
+            }
+            let site = site_at(l, pattern.span)
+            let count = emit(mut l.f, OInt(items.len()), TyInt)
+            match fail {
+                Some(fail_block) => {
+                    let length = emit(mut l.f, OBuiltin { name: "len", args: [value], site: site }, TyInt)
+                    let op = if rest.is_some() { OpGtEq } else { OpEq }
+                    let fits = emit(mut l.f, OCompare { op: op, lhs: length, rhs: count }, TyBool)
+                    branch_unless(mut l, fits, fail_block)
+                }
+                None => {}
+            }
+            for index in range(0, items.len()) {
+                let at = emit(mut l.f, OInt(index), TyInt)
+                let item_value = emit(mut l.f, OIndex { base: value, index: at, site: site }, element)
+                bind_pattern(mut l, items[index], item_value, fail)
+            }
+            let binding = match rest {
+                Some(found) => found.binding,
+                None => None,
+            }
+            match binding {
+                Some(ident) => {
+                    let remaining = emit(mut l.f, OBuiltin { name: "drop", args: [value, count], site: site }, ty)
+                    bind_name(mut l, ident.text, remaining, ty)
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+fn lower_block(l: mut Lowerer, block: Block, tail: Bool) -> Int {
+    let base = l.f.scope.len()
+    for stmt in block.stmts {
+        lower_stmt(mut l, stmt.kind)
+    }
+    let value = match block.tail {
+        Some(expr) => lower_expr(mut l, expr, tail),
+        None => emit(mut l.f, OUnit, TyUnit),
+    }
+    truncate_scope(mut l.f, base)
+    value
+}
+
+fn lower_stmt(l: mut Lowerer, stmt: StmtKind) -> Unit {
+    match stmt {
+        SLet { pattern, value, .. } => {
+            let lowered = lower_expr(mut l, value, false)
+            bind_pattern(mut l, pattern, lowered, None)
+        }
+        SAssign { target, op, value } => lower_assign(mut l, target, op, value),
+        SFor { pattern, iterable, body } => for_loop(mut l, pattern, iterable, body),
+        SWhile { cond, body } => while_loop(mut l, cond, body),
+        SBreak => {
+            jump(mut l.f, l.f.loops[l.f.loops.len() - 1].exit, [])
+            dead_block(mut l.f)
+        }
+        SContinue => {
+            jump(mut l.f, l.f.loops[l.f.loops.len() - 1].next, [])
+            dead_block(mut l.f)
+        }
+        SReturn(value) => {
+            let returned = match value {
+                Some(expr) => lower_expr(mut l, expr, true),
+                None => emit(mut l.f, OUnit, TyUnit),
+            }
+            emit_return(mut l, returned)
+        }
+        SAssert(expr) => lower_assert(mut l, expr),
+        SExpr(expr) => {
+            let _ = lower_expr(mut l, expr, false)
+        }
+    }
+}
+
+fn push_loop(l: mut Lowerer, next: Int, exit: Int) -> Unit {
+    l.f.loops = l.f.loops.push(LoopTargets { next: next, exit: exit })
+}
+
+fn pop_loop(l: mut Lowerer) -> Unit {
+    l.f.loops = l.f.loops.take(l.f.loops.len() - 1)
+}
+
+fn while_loop(l: mut Lowerer, cond: Int, body: Int) -> Unit {
+    let header = new_block(mut l.f)
+    let exit = new_block(mut l.f)
+    jump(mut l.f, header, [])
+    switch_to(mut l.f, header)
+    let body_start = new_block(mut l.f)
+    if is_true_literal(current_ast(l), cond) {
+        jump(mut l.f, body_start, [])
+    } else {
+        let cond_value = lower_expr(mut l, cond, false)
+        branch(mut l.f, cond_value, plain_edge(body_start), plain_edge(exit))
+    }
+    seal(mut l.f, body_start)
+    switch_to(mut l.f, body_start)
+    push_loop(mut l, header, exit)
+    let _ = lower_expr(mut l, body, false)
+    pop_loop(mut l)
+    jump(mut l.f, header, [])
+    seal(mut l.f, header)
+    seal(mut l.f, exit)
+    switch_to(mut l.f, exit)
+}
+
+fn range_bounds(l: Lowerer, iterable: Int) -> Option[RangeBounds] {
+    let args = match current_ast(l).exprs[iterable].kind {
+        ECall { args, .. } => args,
+        _ => return None,
+    }
+    let global = global_at(l, iterable)?
+    if args.len() != 2 {
+        return None
+    }
+    let is_range = match global.origin {
+        OriginBuiltin => global.name == "range",
+        _ => false,
+    }
+    if is_range { Some(RangeBounds { start: args[0], end: args[1] }) } else { None }
+}
+
+fn listed_items(l: mut Lowerer, iterable: Int, element: Ty, site: Site) -> LoopRange {
+    let mut items = lower_expr(mut l, iterable, false)
+    let is_map = match expr_ty(l, iterable) {
+        TyMap(_, _) => true,
+        _ => false,
+    }
+    if is_map {
+        items = emit(mut l.f, OBuiltin { name: "entries", args: [items], site: site }, TyList(element))
+    }
+    let count = if expr_ty(l, iterable) == TyBytes { "byte_len" } else { "len" }
+    let length = emit(mut l.f, OBuiltin { name: count, args: [items], site: site }, TyInt)
+    let zero = emit(mut l.f, OInt(0), TyInt)
+    LoopRange { first: zero, length: length, items: Some(items) }
+}
+
+fn stream_loop(l: mut Lowerer, pattern: Int, iterable: Int, body: Int, site: Site, next_name: Str, item_ty: Ty) -> Unit {
+    let stream = lower_expr(mut l, iterable, false)
+    let header = new_block(mut l.f)
+    let exit = new_block(mut l.f)
+    jump(mut l.f, header, [])
+    switch_to(mut l.f, header)
+    let next = emit(mut l.f, OBuiltin { name: next_name, args: [stream], site: site }, TyAdt(l.checked.builtins.option, [item_ty]))
+    let tag = emit(mut l.f, OTag(next), TyInt)
+    let some = emit(mut l.f, OInt(SUCCESS), TyInt)
+    let more = emit(mut l.f, OCompare { op: OpEq, lhs: tag, rhs: some }, TyBool)
+    let body_start = new_block(mut l.f)
+    branch(mut l.f, more, plain_edge(body_start), plain_edge(exit))
+    seal(mut l.f, body_start)
+    switch_to(mut l.f, body_start)
+    let line = emit(mut l.f, OVariantField { base: next, variant: SUCCESS, index: 0 }, item_ty)
+    let base = l.f.scope.len()
+    bind_pattern(mut l, pattern, line, None)
+    push_loop(mut l, header, exit)
+    let _ = lower_expr(mut l, body, false)
+    pop_loop(mut l)
+    truncate_scope(mut l.f, base)
+    jump(mut l.f, header, [])
+    seal(mut l.f, header)
+    seal(mut l.f, exit)
+    switch_to(mut l.f, exit)
+}
+
+fn for_loop(l: mut Lowerer, pattern: Int, iterable: Int, body: Int) -> Unit {
+    let site = site_at(l, expr_span(l, iterable))
+    if expr_ty(l, iterable) == TyAdt(l.checked.builtins.lines, []) {
+        return stream_loop(mut l, pattern, iterable, body, site, "next_line", TyStr)
+    }
+    if expr_ty(l, iterable) == TyAdt(l.checked.builtins.chunks, []) {
+        return stream_loop(mut l, pattern, iterable, body, site, "next_chunk", TyBytes)
+    }
+    let over_bytes = expr_ty(l, iterable) == TyBytes
+    let element = pattern_ty(l, pattern)
+    let bounds = match range_bounds(l, iterable) {
+        Some(found) => {
+            let first = lower_expr(mut l, found.start, false)
+            let length = lower_expr(mut l, found.end, false)
+            LoopRange { first: first, length: length, items: None }
+        }
+        None => listed_items(mut l, iterable, element, site),
+    }
+    let counter = declare(mut l.f, "_", TyInt)
+    write_var(mut l.f, counter, bounds.first)
+    let header = new_block(mut l.f)
+    let next = new_block(mut l.f)
+    let exit = new_block(mut l.f)
+    jump(mut l.f, header, [])
+    switch_to(mut l.f, header)
+    let at = read_var(mut l.f, counter)
+    let more = emit(mut l.f, OCompare { op: OpLt, lhs: at, rhs: bounds.length }, TyBool)
+    let body_start = new_block(mut l.f)
+    branch(mut l.f, more, plain_edge(body_start), plain_edge(exit))
+    seal(mut l.f, body_start)
+    switch_to(mut l.f, body_start)
+    let item = match bounds.items {
+        Some(items) if over_bytes => emit(mut l.f, OBuiltin { name: "raw_byte_at", args: [items, at], site: site }, TyInt),
+        Some(items) => emit(mut l.f, OIndex { base: items, index: at, site: site }, element),
+        None => at,
+    }
+    let base = l.f.scope.len()
+    bind_pattern(mut l, pattern, item, None)
+    push_loop(mut l, next, exit)
+    let _ = lower_expr(mut l, body, false)
+    pop_loop(mut l)
+    truncate_scope(mut l.f, base)
+    jump(mut l.f, next, [])
+    seal(mut l.f, next)
+    switch_to(mut l.f, next)
+    let current = read_var(mut l.f, counter)
+    let one = emit(mut l.f, OInt(1), TyInt)
+    let following = emit(mut l.f, OArith { op: OpAdd, lhs: current, rhs: one, site: site }, TyInt)
+    write_var(mut l.f, counter, following)
+    jump(mut l.f, header, [])
+    seal(mut l.f, header)
+    seal(mut l.f, exit)
+    switch_to(mut l.f, exit)
+}
+
+fn compound_op(op: AssignOp) -> Option[BinaryOp] {
+    match op {
+        AssignSet => None,
+        AssignAdd => Some(OpAdd),
+        AssignSub => Some(OpSub),
+        AssignMul => Some(OpMul),
+        AssignDiv => Some(OpDiv),
+        AssignRem => Some(OpRem),
+    }
+}
+
+fn lower_assign(l: mut Lowerer, target: Place, op: AssignOp, value: Int) -> Unit {
+    let root = match lookup_var(l.f, target.root.text) {
+        Some(found) => found,
+        None => unreachable("the checker verified a mutable local"),
+    }
+    let arith_op = compound_op(op)
+    let compound_span = new_span(target.span.start, expr_span(l, value).end)
+    let mut types = [l.f.var_types[root]]
+    let mut steps: List[PathStep] = []
+    for step in target.path {
+        let base_ty = types[types.len() - 1]
+        match step {
+            StepField(field) => {
+                let slot = struct_field(l, base_ty, field.text)
+                steps = steps.push(PathField(slot.index))
+                types = types.push(slot.ty)
+            }
+            StepIndex(index) => {
+                let element = match base_ty {
+                    TyList(found) => found,
+                    TyMap(_, found) => found,
+                    TyBytes => TyInt,
+                    _ => unreachable("the checker verified the type of every assigned place"),
+                }
+                steps = steps.push(PathAt(lower_expr(mut l, index, false)))
+                types = types.push(element)
+            }
+        }
+    }
+    let right = lower_expr(mut l, value, false)
+    let reads = match arith_op {
+        None => if steps.len() == 0 { 0 } else { steps.len() - 1 },
+        Some(_) => steps.len(),
+    }
+    let site = site_at(l, target.span)
+    let mut values = [read_var(mut l.f, root)]
+    for index in range(0, reads) {
+        let base = values[index]
+        let read = match steps[index] {
+            PathField(field) => OField { base: base, index: field },
+            PathAt(at) => OIndex { base: base, index: at, site: site },
+        }
+        values = values.push(emit(mut l.f, read, types[index + 1]))
+    }
+    let mut current = match arith_op {
+        None => right,
+        Some(binary_op) => arith(mut l, binary_op, values[values.len() - 1], right, types[types.len() - 1], compound_span),
+    }
+    let mut index = steps.len() - 1
+    while index >= 0 {
+        let base = values[index]
+        let write = match steps[index] {
+            PathField(field) => OSetField { base: base, index: field, value: current },
+            PathAt(at) => OSetIndex { base: base, index: at, value: current, site: site },
+        }
+        current = emit(mut l.f, write, types[index])
+        index -= 1
+    }
+    write_var(mut l.f, root, current)
+}
+
+fn lower_assert(l: mut Lowerer, id: Int) -> Unit {
+    let expr = current_ast(l).exprs[id]
+    let failed = "assertion failed: `${source_text(l, expr.span)}`"
+    match expr.kind {
+        EBinary { op, lhs, rhs } if is_comparison(op) => {
+            let left = lower_expr(mut l, lhs, false)
+            let right = lower_expr(mut l, rhs, false)
+            let holds = compare(mut l, op, left, right, expr.span)
+            let pieces = [PieceText("${failed}\nleft: "), PieceShow(left, SHOWN_ASSERT_CHARS), PieceText("\nright: "), PieceShow(right, SHOWN_ASSERT_CHARS)]
+            abort_unless(mut l, holds, expr.span, pieces)
+            return
+        }
+        _ => {}
+    }
+    let holds = lower_expr(mut l, id, false)
+    abort_unless(mut l, holds, expr.span, [PieceText(failed)])
+}

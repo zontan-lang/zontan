@@ -1,0 +1,116 @@
+module tls_sizes
+
+import std.io (print)
+import std.fs (read_file)
+import std.env (getenv)
+import std.net (connect_tls, set_ca_certs, write_bytes, read_bytes, close, http_post, Conn, NetError)
+
+fn error_text(error: NetError) -> Str {
+    match error {
+        BadCertificate(message) => "BadCertificate(${message})",
+        BadResponse(message) => "BadResponse(${message})",
+        BadRequest(message) => "BadRequest(${message})",
+        Closed(message) => "Closed(${message})",
+        Timeout(message) => "Timeout(${message})",
+        NetOther(message) => "NetOther(${message})",
+        Refused(message) => "Refused(${message})",
+        _ => "another error",
+    }
+}
+
+fn payload(size: Int) -> Bytes {
+    let mut data = b""
+    for i in range(0, size) {
+        data = data.push((i * 7 + size) % 251)
+    }
+    data
+}
+
+fn letters(size: Int) -> Str {
+    let mut text = ""
+    let mut i = 0
+    while i < size {
+        text = text + "abcdefghijklmnopqrstuvwxyz".byte_slice(i % 26, i % 26 + 1)
+        i += 1
+    }
+    text
+}
+
+fn drained(conn: Conn, size: Int) -> Result[Bytes, NetError] uses net {
+    let mut got = to_bytes([])
+    while got.len() < size {
+        let chunk = read_bytes(conn)?
+        if chunk.len() == 0 {
+            return Ok(got)
+        }
+        got = got + chunk
+    }
+    Ok(got)
+}
+
+fn echo_round_trip(port: Int, size: Int) -> Str uses net {
+    match connect_tls("echo.localhost", port) {
+        Err(error) => "connect ${error_text(error)}",
+        Ok(conn) => {
+            let data = payload(size)
+            let sent = write_bytes(conn, data)
+            let outcome = match sent {
+                Err(error) => "write ${error_text(error)}",
+                Ok(_) => match drained(conn, size) {
+                    Err(error) => "read ${error_text(error)}",
+                    Ok(got) => if got == data { "same" } else { "different ${got.len()}" },
+                },
+            }
+            close(conn)
+            outcome
+        }
+    }
+}
+
+fn post_round_trip(site: Str, port: Int, size: Int) -> Str uses net {
+    let text = letters(size)
+    match http_post("https://${site}.localhost:${port}/echo", "text/plain", text) {
+        Err(error) => error_text(error),
+        Ok(response) => if response.body == text { "same" } else { "different ${byte_len(response.body)}" },
+    }
+}
+
+fn sizes() -> List[Int] {
+    let mut all = range(0, 80)
+    for center in [111, 127, 143, 255, 271, 511, 4095, 16383] {
+        for delta in range(0, 4) {
+            all = all.push(center + delta)
+        }
+    }
+    all + [1000, 5000, 16400, 33000]
+}
+
+fn main() -> Result[Unit, Str] uses io, fs, env, net {
+    let port = getenv("FIXTURE_PORT").unwrap_or("").to_int().unwrap_or(0)
+    let ca_path = getenv("FIXTURE_CA").unwrap_or("")
+    if port == 0 || ca_path == "" {
+        return Err("set FIXTURE_PORT and FIXTURE_CA")
+    }
+    set_ca_certs(read_file(ca_path).map_err(fn(e) { "cannot read ${ca_path}" })?).map_err(fn(e) { error_text(e) })?
+    let mut bad = 0
+    for size in sizes() {
+        let outcome = echo_round_trip(port, size)
+        if outcome != "same" {
+            bad += 1
+            print("echo ${size}: ${outcome}")
+        }
+    }
+    print("echo (tls13): ${sizes().len()} sizes, ${bad} not same")
+    for site in ["tls12", "tls12-aes256", "tls12-chacha"] {
+        let mut failed = 0
+        for size in sizes() {
+            let outcome = post_round_trip(site, port, size)
+            if outcome != "same" {
+                failed += 1
+                print("${site} ${size}: ${outcome}")
+            }
+        }
+        print("${site}: ${sizes().len()} sizes, ${failed} not same")
+    }
+    Ok(())
+}

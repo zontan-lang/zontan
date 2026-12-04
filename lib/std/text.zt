@@ -1,0 +1,394 @@
+module text
+
+import std.native (scan_byte, str_word, raw_byte_at, fail)
+
+const WORD_BYTES: Int = 8
+const BYTE_ONES: Int = 0x0101_0101_0101_0101
+const BYTE_HIGH_BITS: Int = 0x8080_8080_8080_8080
+const BYTE_LOW_SEVEN: Int = 0x7f7f_7f7f_7f7f_7f7f
+const MAX_WORD_SET: Int = 4
+
+pub fn byte_index_of(s: Str, part: Str, from: Int) -> Option[Int] {
+    let to = byte_len(s)
+    check_range(s, from, to)
+    if byte_len(part) == 1 {
+        return one_byte_index(s, raw_byte_at(part, 0), from, to)
+    }
+    longer_part_index(s, part, from, to)
+}
+
+pub fn byte_index_of(s: Str, part: Str, from: Int, to: Int) -> Option[Int] {
+    check_range(s, from, to)
+    if byte_len(part) == 1 {
+        return one_byte_index(s, raw_byte_at(part, 0), from, to)
+    }
+    longer_part_index(s, part, from, to)
+}
+
+pub fn byte_index_of(b: Bytes, part: Bytes, from: Int) -> Option[Int] {
+    let to = b.len()
+    check_range(b, from, to)
+    if part.len() == 1 {
+        return one_byte_index(b, raw_byte_at(part, 0), from, to)
+    }
+    longer_part_index(b, part, from, to)
+}
+
+pub fn byte_index_of(b: Bytes, part: Bytes, from: Int, to: Int) -> Option[Int] {
+    check_range(b, from, to)
+    if part.len() == 1 {
+        return one_byte_index(b, raw_byte_at(part, 0), from, to)
+    }
+    longer_part_index(b, part, from, to)
+}
+
+pub fn byte_index_of_any(s: Str, set: Str, from: Int) -> Option[Int] {
+    let to = byte_len(s)
+    check_range(s, from, to)
+    let k = byte_len(set)
+    if k == 0 || k > MAX_WORD_SET {
+        return long_set_index(s, set, from, to)
+    }
+    let a = set_word(set, 0, k)
+    let b = set_word(set, 1, k)
+    let c = set_word(set, 2, k)
+    let d = set_word(set, 3, k)
+    check_ascii_words(a, b, c, d)
+    let mut at = from
+    while at < to {
+        let word = str_word(s, at)
+        if holds_any(word, a, b, c, d) {
+            return first_hit(word, a, b, c, d, at, to)
+        }
+        at += WORD_BYTES
+    }
+    None
+}
+
+pub fn byte_index_of_any(s: Str, set: Str, from: Int, to: Int) -> Option[Int] {
+    check_range(s, from, to)
+    let k = byte_len(set)
+    if k == 0 || k > MAX_WORD_SET {
+        return long_set_index(s, set, from, to)
+    }
+    let a = set_word(set, 0, k)
+    let b = set_word(set, 1, k)
+    let c = set_word(set, 2, k)
+    let d = set_word(set, 3, k)
+    check_ascii_words(a, b, c, d)
+    let mut at = from
+    while at < to {
+        let word = str_word(s, at)
+        if holds_any(word, a, b, c, d) {
+            return first_hit(word, a, b, c, d, at, to)
+        }
+        at += WORD_BYTES
+    }
+    None
+}
+
+fn set_word(set: Str, i: Int, k: Int) -> Int {
+    wrapping_mul(raw_byte_at(set, if i < k { i } else { 0 }), BYTE_ONES)
+}
+
+fn check_ascii_words(a: Int, b: Int, c: Int, d: Int) -> Unit {
+    if band(bor(bor(a, b), bor(c, d)), BYTE_HIGH_BITS) != 0 {
+        fail("byte search: the set must be ASCII")
+    }
+}
+
+fn holds_any(word: Int, a: Int, b: Int, c: Int, d: Int) -> Bool {
+    let found = bor(bor(maybe_zero_bytes(bxor(word, a)), maybe_zero_bytes(bxor(word, b))), bor(maybe_zero_bytes(bxor(word, c)), maybe_zero_bytes(bxor(word, d))))
+    band(found, BYTE_HIGH_BITS) != 0
+}
+
+fn maybe_zero_bytes(word: Int) -> Int {
+    band(wrapping_sub(word, BYTE_ONES), bnot(word))
+}
+
+fn first_hit(word: Int, a: Int, b: Int, c: Int, d: Int, at: Int, to: Int) -> Option[Int] {
+    let exact = bor(bor(zero_bytes(bxor(word, a)), zero_bytes(bxor(word, b))), bor(zero_bytes(bxor(word, c)), zero_bytes(bxor(word, d))))
+    let hit = at + shr(leading_zeros(exact), 3)
+    if hit < to { Some(hit) } else { None }
+}
+
+fn zero_bytes(word: Int) -> Int {
+    bnot(bor(bor(wrapping_add(band(word, BYTE_LOW_SEVEN), BYTE_LOW_SEVEN), word), BYTE_LOW_SEVEN))
+}
+
+fn long_set_index(s: Str, set: Str, from: Int, to: Int) -> Option[Int] {
+    let k = byte_len(set)
+    if k == 0 {
+        fail("byte search: empty set")
+    }
+    for i in range(0, k) {
+        if raw_byte_at(set, i) > 127 {
+            fail("byte search: the set must be ASCII")
+        }
+    }
+    for at in range(from, to) {
+        if scan_byte(set, raw_byte_at(s, at), 0, k) < k {
+            return Some(at)
+        }
+    }
+    None
+}
+
+fn check_range(s: Str, from: Int, to: Int) -> Unit {
+    if from < 0 || to < from || to > byte_len(s) {
+        fail("byte search: range outside the text")
+    }
+}
+
+fn one_byte_index(s: Str, byte: Int, from: Int, to: Int) -> Option[Int] {
+    let at = scan_byte(s, byte, from, to)
+    if at < to { Some(at) } else { None }
+}
+
+fn longer_part_index(s: Str, part: Str, from: Int, to: Int) -> Option[Int] {
+    let m = byte_len(part)
+    if m == 0 {
+        return Some(from)
+    }
+    let past_last = to - m + 1
+    let first = raw_byte_at(part, 0)
+    let mut at = scan_byte(s, first, from, past_last)
+    while at < past_last {
+        if same_after_first(s, at, part, m) {
+            return Some(at)
+        }
+        at = scan_byte(s, first, at + 1, past_last)
+    }
+    None
+}
+
+fn same_after_first(s: Str, at: Int, part: Str, m: Int) -> Bool {
+    let mut k = 1
+    while k < m {
+        if raw_byte_at(s, at + k) != raw_byte_at(part, k) {
+            return false
+        }
+        k += 1
+    }
+    true
+}
+
+fn check_range(b: Bytes, from: Int, to: Int) -> Unit {
+    if from < 0 || to < from || to > b.len() {
+        fail("byte search: range outside the text")
+    }
+}
+
+fn one_byte_index(b: Bytes, byte: Int, from: Int, to: Int) -> Option[Int] {
+    let at = scan_byte(b, byte, from, to)
+    if at < to { Some(at) } else { None }
+}
+
+fn longer_part_index(b: Bytes, part: Bytes, from: Int, to: Int) -> Option[Int] {
+    let m = part.len()
+    if m == 0 {
+        return Some(from)
+    }
+    let past_last = to - m + 1
+    let first = raw_byte_at(part, 0)
+    let mut at = scan_byte(b, first, from, past_last)
+    while at < past_last {
+        if same_after_first(b, at, part, m) {
+            return Some(at)
+        }
+        at = scan_byte(b, first, at + 1, past_last)
+    }
+    None
+}
+
+fn same_after_first(b: Bytes, at: Int, part: Bytes, m: Int) -> Bool {
+    let mut k = 1
+    while k < m {
+        if raw_byte_at(b, at + k) != raw_byte_at(part, k) {
+            return false
+        }
+        k += 1
+    }
+    true
+}
+
+fn first_by_byte_loop(s: Str, part: Str, from: Int, to: Int) -> Option[Int] {
+    let mut at = from
+    while at + byte_len(part) <= to {
+        let mut k = 0
+        while k < byte_len(part) && byte_at(s, at + k) == byte_at(part, k) {
+            k += 1
+        }
+        if k == byte_len(part) {
+            return Some(at)
+        }
+        at += 1
+    }
+    None
+}
+
+fn first_of_set_by_byte_loop(s: Str, set: Str, from: Int, to: Int) -> Option[Int] {
+    for at in range(from, to) {
+        for i in range(0, byte_len(set)) {
+            if byte_at(s, at) == byte_at(set, i) {
+                return Some(at)
+            }
+        }
+    }
+    None
+}
+
+fn dashes(count: Int) -> Str {
+    range(0, count).map(fn(_) { "-" }).join("")
+}
+
+fn next_seed(seed: Int) -> Int {
+    (seed * 1103515245 + 12345) % 2147483648
+}
+
+fn generated_text(seed: Int, size: Int, alphabet: List[Str]) -> Str {
+    let mut text = ""
+    let mut state = seed
+    for _ in range(0, size) {
+        state = next_seed(state)
+        text = text + alphabet[(state / 65536) % alphabet.len()]
+    }
+    text
+}
+
+test "the three-argument form searches to the end" {
+    assert byte_index_of("a,b,c", ",", 0) == Some(1)
+    assert byte_index_of("a,b,c", ",", 2) == Some(3)
+    assert byte_index_of("a,b,c", ",", 4) == None
+    assert byte_index_of("a,b,c", ",", 5) == None
+    assert byte_index_of("key = value", " = ", 0) == Some(3)
+    assert byte_index_of("", "x", 0) == None
+}
+
+test "the four-argument form stops at to" {
+    assert byte_index_of("a,b,c", ",", 0, 1) == None
+    assert byte_index_of("a,b,c", ",", 0, 2) == Some(1)
+    assert byte_index_of("a,b,c", ",", 2, 5) == Some(3)
+    assert byte_index_of("abcabc", "bc", 2, 5) == None
+    assert byte_index_of("abcabc", "bc", 2, 6) == Some(4)
+}
+
+test "an empty part is found where the search starts" {
+    assert byte_index_of("abc", "", 0) == Some(0)
+    assert byte_index_of("abc", "", 2) == Some(2)
+    assert byte_index_of("abc", "", 3) == Some(3)
+    assert byte_index_of("abc", "", 1, 1) == Some(1)
+    assert byte_index_of("", "", 0) == Some(0)
+}
+
+test "a part longer than the range is not found" {
+    assert byte_index_of("abc", "abcd", 0) == None
+    assert byte_index_of("abcd", "abcd", 1) == None
+    assert byte_index_of("abcd", "bcd", 1, 3) == None
+    assert byte_index_of("abcd", "bcd", 1, 4) == Some(1)
+}
+
+test "a match that straddles to is not found" {
+    assert byte_index_of("xxab", "ab", 0, 3) == None
+    assert byte_index_of("xxabab", "ab", 0, 5) == Some(2)
+    assert byte_index_of("xxaxab", "ab", 0, 5) == None
+}
+
+test "every offset modulo 8 is found, for one byte and for a longer part" {
+    for at in range(0, 24) {
+        let text = "${dashes(at)}|=|${dashes(24 - at)}"
+        assert byte_index_of(text, "|", 0) == Some(at)
+        assert byte_index_of(text, "|=|", 0) == Some(at)
+        assert byte_index_of(text, "|", at + 1) == Some(at + 2)
+    }
+}
+
+test "non-ASCII text gives byte offsets at character boundaries" {
+    let text = "héllo → wörld"
+    assert byte_index_of(text, "→", 0) == Some(7)
+    assert byte_index_of(text, "ö", 0) == Some(12)
+    assert byte_index_of(text, "l", 3) == Some(3)
+    assert byte_index_of(text, "l", 4) == Some(4)
+    let at = byte_index_of(text, " ", 0).unwrap_or(-1)
+    assert byte_slice(text, 0, at) == "héllo"
+    assert byte_index_of(text, "é", 2) == None
+}
+
+test "the result is the first offset a loop over byte_at finds" {
+    let alphabets = [["a", "b"], ["a", "b", "c", ","], ["é", "e", "→"]]
+    let parts = ["a", ",", "ab", "ba", "aab", "é", "e→", "abab", ""]
+    for seed in range(0, 40) {
+        let alphabet = alphabets[seed % alphabets.len()]
+        let text = generated_text(seed, seed * 3, alphabet)
+        let size = byte_len(text)
+        for part in parts {
+            for from in [0, size / 3, size / 2, size] {
+                assert byte_index_of(text, part, from) == first_by_byte_loop(text, part, from, size)
+                for to in [from, (from + size) / 2, size] {
+                    assert byte_index_of(text, part, from, to) == first_by_byte_loop(text, part, from, to)
+                }
+            }
+        }
+    }
+}
+
+test "a set search finds the first byte of the set, to the end or to to" {
+    assert byte_index_of_any("name=\"x\"", "=\"", 0) == Some(4)
+    assert byte_index_of_any("name=\"x\"", "\"=", 5) == Some(5)
+    assert byte_index_of_any("name=\"x\"", "=\"", 6) == Some(7)
+    assert byte_index_of_any("plain", ",\"\n\r", 0) == None
+    assert byte_index_of_any("a,b", ",", 0, 1) == None
+    assert byte_index_of_any("a,b", ",", 0, 2) == Some(1)
+    assert byte_index_of_any("a,b", ",", 3) == None
+    assert byte_index_of_any("", ",", 0) == None
+    assert byte_index_of_any("abc", "c", 1, 1) == None
+}
+
+test "sets of one to four characters and longer sets agree" {
+    let text = "the quick brown fox; jumps, over: the lazy dog"
+    assert byte_index_of_any(text, ";", 0) == Some(19)
+    assert byte_index_of_any(text, ",;", 0) == Some(19)
+    assert byte_index_of_any(text, ":,;", 20) == Some(26)
+    assert byte_index_of_any(text, ":,;!", 27) == Some(32)
+    assert byte_index_of_any(text, ":,;!?", 27) == Some(32)
+    assert byte_index_of_any(text, "!?#@$%^&*()", 0) == None
+    assert byte_index_of_any(text, "!?#@$%^&*()g", 0, 45) == None
+    assert byte_index_of_any(text, "!?#@$%^&*()g", 0) == Some(45)
+}
+
+test "every offset modulo 8 is found by a set search" {
+    for at in range(0, 24) {
+        let text = "${dashes(at)}\"${dashes(24 - at)}"
+        assert byte_index_of_any(text, ",\"\n\r", 0) == Some(at)
+        assert byte_index_of_any(text, "\r\n\",", 0, at) == None
+        assert byte_index_of_any(text, ",\"", 0, at + 1) == Some(at)
+        assert byte_index_of_any(text, "\"", at + 1) == None
+    }
+}
+
+test "a set search skips non-ASCII bytes and never looks past the text" {
+    let text = "héllo → wörld, ok"
+    assert byte_index_of_any(text, ",", 0) == Some(17)
+    assert byte_index_of_any(text, " ,", 0) == Some(6)
+    assert byte_index_of_any("ab", ",x", 0) == None
+    assert byte_index_of_any("abx", ",x", 0, 2) == None
+    assert byte_index_of_any("abx", ",x", 0) == Some(2)
+}
+
+test "the set search is the first offset a loop over byte_at finds" {
+    let alphabets = [["a", "b", ",", "\""], ["a", "é", "\n", "\r", "→"], ["x", "y"]]
+    let sets = [",", "\"", ",\"", ",\"\n", ",\"\n\r", "\r\n", "ab", "xyz,\"\n", "y"]
+    for seed in range(0, 40) {
+        let alphabet = alphabets[seed % alphabets.len()]
+        let text = generated_text(seed, seed * 3, alphabet)
+        let size = byte_len(text)
+        for set in sets {
+            for from in [0, size / 3, size / 2, size] {
+                assert byte_index_of_any(text, set, from) == first_of_set_by_byte_loop(text, set, from, size)
+                for to in [from, (from + size) / 2, size] {
+                    assert byte_index_of_any(text, set, from, to) == first_of_set_by_byte_loop(text, set, from, to)
+                }
+            }
+        }
+    }
+}

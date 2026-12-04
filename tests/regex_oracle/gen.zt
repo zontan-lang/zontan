@@ -1,0 +1,202 @@
+module gen
+
+import std.env (args)
+import std.fs (write_file, append_file, FsError)
+import std.unicode (from_code_point)
+
+struct Rng {
+    state: Int,
+    names: Int,
+}
+
+const MAX_PATTERN_CHARS: Int = 30
+const MAX_TEXT_CHARS: Int = 40
+const BATCH: Int = 10000
+const KELVIN_SIGN: Int = 0x212A
+const LONG_S: Int = 0x17F
+
+fn shown(error: FsError) -> Str {
+    "${error}"
+}
+
+fn pick(r: mut Rng, n: Int) -> Int {
+    r.state = (r.state * 1103515245 + 12345) % 2147483648
+    (r.state / 65536) % n
+}
+
+fn one_of(r: mut Rng, items: List[Str]) -> Str {
+    items[pick(mut r, items.len())]
+}
+
+fn literals() -> List[Str] {
+    ["a", "b", "c", "x", "0", "1", "_", "-", " ", "é", "€", "😀", "\\n", "߿", "ࠀ", "k", "s", "A", "B", "K"]
+}
+
+fn escapes() -> List[Str] {
+    ["\\d", "\\D", "\\s", "\\S", "\\w", "\\W", "\\.", "\\-", "\\_", "\\ ", "\\x61", "\\x{20AC}", "\\x{7FF}", "\\x{800}", "\\141", "\\0", "\\t", "\\a", "\\f", "\\v", "\\r", "\\Qa.b\\E", "\\Q*\\E", "\\Q\\E", "\\*", "\\+", "\\?", "\\$", "\\^", "\\[", "\\]", "\\{", "\\}", "\\|", "\\(", "\\)", "\\\\", "\\!", "\\#", "\\:", "\\<", "\\%"]
+}
+
+fn anchors() -> List[Str] {
+    ["^", "$", "\\A", "\\z", "\\b", "\\B"]
+}
+
+fn class_items() -> List[Str] {
+    ["a-c", "x", "\\d", "é-ü", "\\x{7FF}-\\x{800}", "\\x{700}-\\x{900}", "߿-ࠀ", "0-1", "-", "\\w", "\\W", "\\s", "[:alpha:]", "[:^digit:]", "[:word:]", "[:punct:]", "[:space:]", "[:upper:]", "\\d-z", "a-\\x{10FFFF}", "€", "😀-😀", "_", " ", "\\n", "\\]", "\\-", "k", "s-t", "A-Z", "^"]
+}
+
+fn rejected() -> List[Str] {
+    ["\\1", "(?=a)", "(?!a)", "(?<=a)", "a*+", "(?>a)", "\\Z", "\\G", "\\pL", "\\p{Greek}", "\\PL", "(?i)é", "(?i)[é]", "$a", "(", ")", "[a", "a{1001}", "a**", "(?P<n>a)(?P<n>b)", "\\k<n>", "(?#c)", "\\8", "(?x)a", "(?P=n)", "\\", "[z-a]", "x{2}{3}", "(?i)\\x{E9}", "[[:foo:]]", "(?P<>a)", "(?<a-b>c)", "\\x{110000}", "\\xZ"]
+}
+
+fn repeat_suffix(r: mut Rng) -> Str {
+    let base = one_of(mut r, ["*", "+", "?", "{2}", "{1,3}", "{0,2}", "{2,}", "{0}", "{,3}", "{1", "*", "+", "?"])
+    if pick(mut r, 10) < 3 {
+        return base + "?"
+    }
+    base
+}
+
+fn bracket(r: mut Rng) -> Str {
+    let mut out = "["
+    if pick(mut r, 3) == 0 {
+        out = out + "^"
+    }
+    let count = 1 + pick(mut r, 3)
+    for _ in range(0, count) {
+        out = out + one_of(mut r, class_items())
+    }
+    out + "]"
+}
+
+fn atom(r: mut Rng) -> Str {
+    let k = pick(mut r, 20)
+    if k < 9 {
+        return one_of(mut r, literals())
+    }
+    if k < 11 {
+        return "."
+    }
+    if k < 14 {
+        return bracket(mut r)
+    }
+    if k < 17 {
+        return one_of(mut r, escapes())
+    }
+    one_of(mut r, anchors())
+}
+
+fn group_open(r: mut Rng) -> Str {
+    let k = pick(mut r, 12)
+    if k < 5 {
+        return "("
+    }
+    if k < 7 {
+        let name = ["n", "x1", "ab", "y", "z_2"][r.names % 5]
+        r.names += 1
+        return if pick(mut r, 2) == 0 { "(?P<${name}>" } else { "(?<${name}>" }
+    }
+    one_of(mut r, ["(?:", "(?i:", "(?s:", "(?m:", "(?U:", "(?i-s:", "(?im:", "(?-i:"])
+}
+
+fn node(r: mut Rng, depth: Int) -> Str {
+    if depth == 0 || pick(mut r, 10) < 3 {
+        return atom(mut r)
+    }
+    let k = pick(mut r, 12)
+    if k < 4 {
+        let count = 2 + pick(mut r, 2)
+        let mut out = ""
+        for _ in range(0, count) {
+            out = out + node(mut r, depth - 1)
+        }
+        return out
+    }
+    if k < 6 {
+        let left = if pick(mut r, 8) == 0 { "" } else { node(mut r, depth - 1) }
+        let right = if pick(mut r, 8) == 0 { "" } else { node(mut r, depth - 1) }
+        return left + "|" + right
+    }
+    if k < 8 {
+        let inner = if pick(mut r, 2) == 0 { atom(mut r) } else { group_open(mut r) + node(mut r, depth - 1) + ")" }
+        return inner + repeat_suffix(mut r)
+    }
+    if k < 10 {
+        return group_open(mut r) + node(mut r, depth - 1) + ")"
+    }
+    if k < 11 {
+        return one_of(mut r, ["(?i)", "(?m)", "(?s)", "(?U)", "(?-s)", "(?ms)"]) + node(mut r, depth - 1)
+    }
+    one_of(mut r, anchors()) + node(mut r, depth - 1)
+}
+
+fn pattern(r: mut Rng) -> Str {
+    if pick(mut r, 50) == 0 {
+        return node(mut r, 1) + one_of(mut r, rejected()) + node(mut r, 1)
+    }
+    while true {
+        r.names = 0
+        let made = node(mut r, 4)
+        if made.len() <= MAX_PATTERN_CHARS {
+            return made
+        }
+    }
+    ""
+}
+
+fn text_chars() -> List[Str] {
+    ["a", "b", "c", "x", "0", "1", "_", "-", " ", "\n", "é", "€", "😀", "a", "b", "a", "k", "s", "A", "K", "߿", "ࠀ"]
+}
+
+fn text(r: mut Rng) -> Str {
+    let length = pick(mut r, MAX_TEXT_CHARS + 1)
+    let mut out: List[Str] = []
+    for _ in range(0, length) {
+        out = out.push(one_of(mut r, text_chars()))
+    }
+    if pick(mut r, 100) == 0 {
+        let at = pick(mut r, out.len() + 1)
+        let folding = if pick(mut r, 2) == 0 { KELVIN_SIGN } else { LONG_S }
+        out = out.take(at) + [from_code_point(folding).unwrap_or("")] + out.drop(at)
+    }
+    out.join("")
+}
+
+fn template(r: mut Rng) -> Str {
+    let count = pick(mut r, 5)
+    let mut out = ""
+    for _ in range(0, count) {
+        out = out + one_of(mut r, ["$1", "$2", "$0", "$12", "$01", "$<n>", "$<x1>", "$<2>", "$<z_2>", "$$", "$", "$x", "-", "a", "_x", "$<>", "$<zz>", "$1_x", "$<0>", "$<1"])
+    }
+    out
+}
+
+fn hex_of(s: Str) -> Str {
+    let digits = "0123456789abcdef"
+    let mut out: List[Str] = []
+    for i in range(0, byte_len(s)) {
+        let b = byte_at(s, i)
+        out = out.push(byte_slice(digits, b / 16, b / 16 + 1)).push(byte_slice(digits, b % 16, b % 16 + 1))
+    }
+    out.join("")
+}
+
+fn main() -> Result[Unit, Str] uses env, fs {
+    let given = args()
+    if given.len() != 3 {
+        return Err("usage: gen <count> <seed> <out>")
+    }
+    let count = given[0].to_int().unwrap_or(0)
+    let mut r = Rng { state: given[1].to_int().unwrap_or(1), names: 0 }
+    write_file(given[2], "").map_err(shown)?
+    let mut done = 0
+    while done < count {
+        let mut lines: List[Str] = []
+        for _ in range(0, min(BATCH, count - done)) {
+            let p = pattern(mut r)
+            lines = lines.push("${hex_of(p)}\t${hex_of(text(mut r))}\t${hex_of(template(mut r))}")
+        }
+        done += lines.len()
+        append_file(given[2], lines.join("\n") + "\n").map_err(shown)?
+    }
+    Ok(())
+}

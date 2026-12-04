@@ -1,0 +1,60 @@
+module main
+
+import std.io (print)
+import std.fs (read_bytes, write_bytes, FsError)
+import std.net (listen, serve, close_listener, read_request_bytes, write_response_bytes, http_get_bytes, Conn, Listener)
+import std.crypto (sha256, hex)
+import std.task (spawn, stop)
+
+const SERVED: Str = "fixtures/photo.png"
+const SAVED: Str = "photo.png"
+
+fn describe(e: FsError) -> Str {
+    match e {
+        NotFound(path) => "${path}: not found",
+        PermissionDenied(path) => "${path}: permission denied",
+        Other(reason) => reason,
+    }
+}
+
+fn answer(conn: Conn, file: Bytes) -> Unit uses net {
+    match read_request_bytes(conn) {
+        Ok(request) => {
+            let sent = if request.path == "/photo.png" {
+                write_response_bytes(conn, 200, ["Content-Type: image/png"], file)
+            } else {
+                write_response_bytes(conn, 404, [], b"")
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+fn download(url: Str, path: Str) -> Result[Bytes, Str] uses net, fs {
+    let response = http_get_bytes(url).map_err(fn(e) { "GET ${url}: ${e}" })?
+    if response.status != 200 {
+        return Err("GET ${url}: status ${response.status}")
+    }
+    write_bytes(path, response.body).map_err(describe)?
+    Ok(response.body)
+}
+
+fn main() -> Result[Unit, Str] uses io, net, fs, task {
+    let file = read_bytes(SERVED).map_err(describe)?
+    let listener = listen("127.0.0.1", 0).map_err(fn(e) { "listen: ${e}" })?
+    let server = spawn(fn() {
+        serve(listener, 1, fn(conn) { answer(conn, file) })
+    })
+    close_listener(listener)
+    let base = "http://127.0.0.1:${listener.port}"
+    let body = download("${base}/photo.png", SAVED)?
+    let saved = read_bytes(SAVED).map_err(describe)?
+    print("${SAVED}: ${saved.len()} bytes, sha256 ${sha256(saved).hex()}")
+    print("same as served: ${saved == file && body == file}")
+    match download("${base}/missing.png", "missing.png") {
+        Ok(_) => print("missing.png: saved"),
+        Err(error) => print(error.replace(":${listener.port}", ":PORT")),
+    }
+    stop(server)
+    Ok(())
+}

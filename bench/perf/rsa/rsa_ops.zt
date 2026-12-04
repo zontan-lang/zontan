@@ -1,0 +1,114 @@
+module rsaops
+
+import std.io (print)
+import std.env (getenv)
+import std.fs (read_bytes)
+import std.time (monotonic_nanos)
+import std.crypto (from_hex)
+import std.native (new_list)
+import std.tls_rsa (Modulus, modulus_of, words_of, mont_mul, times_r_mod, power_mod)
+
+struct Key {
+    bits: Int,
+    modulus: Bytes,
+    signature: Bytes,
+}
+
+fn keys_of(path: Str) -> List[Key] uses fs {
+    let text = match read_bytes(path) {
+        Ok(data) => to_text(data).unwrap_or(""),
+        Err(_) => "",
+    }
+    let mut keys: List[Key] = []
+    let mut seen: List[Int] = []
+    let mut modulus = b""
+    let mut exponent = 0
+    let mut bits = 0
+    for line in text.trim().split("\n") {
+        let fields = line.split(" ")
+        if fields[0] == "key" {
+            modulus = from_hex(fields[2]).unwrap_or(b"")
+            exponent = fields[3].to_int().unwrap_or(0)
+            let mut first = 0
+            while first < modulus.len() && modulus[first] == 0 {
+                first += 1
+            }
+            bits = 8 * (modulus.len() - first) - (leading_zeros(modulus[first]) - 56)
+        } else if exponent == 65537 && fields[3] == "valid" && !seen.contains(bits) {
+            seen = seen.push(bits)
+            keys = keys.push(Key { bits: bits, modulus: modulus, signature: from_hex(fields[2]).unwrap_or(b"") })
+        }
+    }
+    keys
+}
+
+fn hex_word(w: Int) -> Str {
+    let digits = "0123456789abcdef"
+    let mut text = ""
+    let mut shift = 60
+    while shift >= 0 {
+        let nibble = band(ushr(w, shift), 15)
+        text = text + digits.slice(nibble, nibble + 1)
+        shift -= 4
+    }
+    text
+}
+
+fn ns_per(nanos: Int, count: Int) -> Str {
+    let tenths = nanos * 10 / count
+    "${tenths / 10}.${tenths % 10}"
+}
+
+fn kept_best(best: Int, took: Int) -> Int {
+    if best == 0 || took < best { took } else { best }
+}
+
+fn measure(key: Key, base: Int, rounds: Int) -> Unit uses time, io {
+    let size = (key.bits + 63) / 64
+    let n = words_of(key.modulus, 0, size)
+    let s = words_of(key.signature, 0, size)
+    let m = modulus_of(n, size)
+    let em = power_mod(s, 65537, m)
+    print("bits ${key.bits} words ${size} em top ${hex_word(em[size - 1])} ${hex_word(em[size - 2])}")
+    let mut t = new_list(2 * size + 2)
+    let mut a = new_list(size)
+    let mut b = new_list(size)
+    times_r_mod(mut a, mut t, s, m)
+    let count = base * 32 * 32 / (size * size) + 1
+    let exps = count / 20 + 1
+    let mut best_mul = 0
+    let mut best_div = 0
+    let mut best_core = 0
+    for _ in range(0, rounds) {
+        let mut started = monotonic_nanos()
+        for _ in range(0, count) {
+            mont_mul(mut b, mut t, a, a, n, m.inverse, size)
+            mont_mul(mut a, mut t, b, b, n, m.inverse, size)
+        }
+        best_mul = kept_best(best_mul, monotonic_nanos() - started)
+        started = monotonic_nanos()
+        for _ in range(0, count) {
+            times_r_mod(mut b, mut t, s, m)
+        }
+        best_div = kept_best(best_div, monotonic_nanos() - started)
+        started = monotonic_nanos()
+        for _ in range(0, exps) {
+            let fresh = modulus_of(n, size)
+            b = power_mod(s, 65537, fresh)
+        }
+        best_core = kept_best(best_core, monotonic_nanos() - started)
+    }
+    print("  ns: mont_mul ${ns_per(best_mul, 2 * count)} times_r_mod ${ns_per(best_div, count)} e65537_core ${ns_per(best_core, exps)} (count ${count})")
+}
+
+test "std.tls_rsa operation costs (RSA_OPS_DIR, RSA_OPS_N, RSA_OPS_ROUNDS)" uses fs, env, time, io {
+    let dir = getenv("RSA_OPS_DIR").unwrap_or("")
+    if dir == "" {
+        return
+    }
+    let base = getenv("RSA_OPS_N").unwrap_or("20000").to_int().unwrap_or(20000)
+    let rounds = getenv("RSA_OPS_ROUNDS").unwrap_or("3").to_int().unwrap_or(3)
+    for key in keys_of("${dir}/wycheproof_rsa_pkcs1v15.txt") {
+        measure(key, base, rounds)
+    }
+}

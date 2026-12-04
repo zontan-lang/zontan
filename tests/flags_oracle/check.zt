@@ -1,0 +1,97 @@
+module check
+
+import std.io (print)
+import std.env (args)
+import std.fs (read_file, write_file, FsError)
+import std.flags (Flag, Flags, parse_flags_from, str_flag, int_flag, bool_flag, list_flag, arg, arg_list, short)
+
+fn shown(error: FsError) -> Str {
+    "${error}"
+}
+
+fn spec() -> List[Flag] {
+    [
+        str_flag("ext", ".txt", "suffix").short("e"),
+        int_flag("top", 3, "count").short("n"),
+        bool_flag("verbose", "chatty").short("v"),
+        bool_flag("quiet", "silent").short("q"),
+        list_flag("skip", "leave out").short("s"),
+        arg("dir", "folder"),
+        arg("name", "name"),
+        arg_list("files", "more"),
+    ]
+}
+
+fn alphabet() -> List[Str] {
+    [
+        "--ext", "--top", "--verbose", "--quiet", "--skip", "--help", "--tpo", "--xyz",
+        "-e", "-n", "-v", "-q", "-s", "-h", "-x", "-vq", "-vn5", "-qs", "-ve", "-n5", "-eabc", "-top", "-vh", "-hv", "-qx",
+        "--ext=.md", "--top=7", "--top=x", "--verbose=1", "--skip=a", "--ext=", "--top=-2",
+        "--", "-", "",
+        "1", "5", "-3", "x", "a.md", "+2", "007", "dir", "name", "f1", "f2", "-v", "--",
+    ]
+}
+
+fn next_seed(seed: Int) -> Int {
+    (seed * 1103515245 + 12345) % 2147483648
+}
+
+struct Made {
+    line: Str,
+    seed: Int,
+}
+
+fn generated_line(seed: Int) -> Made {
+    let mut state = next_seed(seed)
+    let length = (state / 65536) % 9
+    let mut fields = ["L"]
+    let words = alphabet()
+    let mut i = 0
+    while i < length {
+        state = next_seed(state)
+        fields = fields.push(words[(state / 65536) % words.len()])
+        i += 1
+    }
+    Made { line: fields.join("\t"), seed: state }
+}
+
+fn joined(label: Str, items: List[Str]) -> Str {
+    "${label}=${items.map(fn(item) { "[${item}]" }).join("")}"
+}
+
+fn line_of(f: Flags) -> Str {
+    "ext=[${f.strs["ext"]}] top=${f.ints["top"]} verbose=${if f.bools["verbose"] { 1 } else { 0 }} quiet=${if f.bools["quiet"] { 1 } else { 0 }} ${joined("skip", f.lists["skip"])} dir=[${f.strs["dir"]}] name=[${f.strs["name"]}] ${joined("files", f.lists["files"])}"
+}
+
+fn answer(line: Str) -> Str {
+    let given = line.split("\t").drop(1)
+    match parse_flags_from("prog", spec(), given) {
+        Err(_) => "usage error",
+        Ok(f) => if f.help != "" { "help" } else { line_of(f) },
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs {
+    let given = args()
+    if given.len() == 4 && given[0] == "gen" {
+        let count = given[1].to_int().unwrap_or(0)
+        let mut seed = given[2].to_int().unwrap_or(1)
+        let mut lines: List[Str] = []
+        let mut i = 0
+        while i < count {
+            let made = generated_line(seed)
+            lines = lines.push(made.line)
+            seed = made.seed
+            i += 1
+        }
+        write_file(given[3], "${lines.join("\n")}\n").map_err(shown)?
+        return Ok(())
+    }
+    if given.len() == 2 && given[0] == "parse" {
+        let text = read_file(given[1]).map_err(shown)?
+        let lines = text.split("\n").filter(fn(line) { line != "" })
+        print(lines.map(answer).join("\n"))
+        return Ok(())
+    }
+    Err("usage: check gen <count> <seed> <out> | check parse <lists>")
+}

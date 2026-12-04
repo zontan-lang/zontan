@@ -1,0 +1,127 @@
+module cj_encoders
+
+import std.io (print)
+import std.crypto (hex, from_hex, base64, base64_url, from_base64, constant_time_equal)
+
+fn data(n: Int) -> Bytes {
+    to_bytes(range(0, n).map(fn(i) { (i * 37 + 11) % 256 }))
+}
+
+fn shown(r: Result[Bytes, Str]) -> Str {
+    match r {
+        Ok(b) => "ok:${hex(b)}",
+        Err(e) => "err:${e}",
+    }
+}
+
+fn counted(r: Result[Bytes, Str]) -> Int {
+    match r {
+        Ok(b) => 1 + b.len(),
+        Err(e) => 0,
+    }
+}
+
+fn junk() -> List[Str] {
+    ["*", "=", " ", "\n", "é", "€", "😀", "-", "_", "+", "/", "g", "G", "0", "z", "Z", "x"]
+}
+
+fn main() -> Result[Unit, Str] uses io {
+    let mut kept_bytes: List[Bytes] = []
+    let mut kept_texts: List[Str] = []
+    let mut expected: List[Int] = []
+    for n in range(0, 140) {
+        let d = data(n)
+        let h = hex(d)
+        let b = base64(d)
+        let u = base64_url(d)
+        if n < 70 {
+            print("${n} ${h} ${b} ${u} ${shown(from_hex(h))} ${shown(from_base64(b))} ${shown(from_base64(u))}")
+        }
+        kept_texts = kept_texts.push(h).push(b).push(u)
+        let mut back: List[Bytes] = []
+        match from_hex(h) {
+            Ok(x) => { kept_bytes = kept_bytes.push(x) }
+            Err(e) => { print("hex round trip failed at ${n}: ${e}") }
+        }
+        match from_base64(b) {
+            Ok(x) => { kept_bytes = kept_bytes.push(x) }
+            Err(e) => { print("base64 round trip failed at ${n}: ${e}") }
+        }
+        match from_base64(u) {
+            Ok(x) => { kept_bytes = kept_bytes.push(x) }
+            Err(e) => { print("base64url round trip failed at ${n}: ${e}") }
+        }
+        expected = expected.push(n)
+    }
+    let mut bad = 0
+    for i in range(0, 140) {
+        let d = data(i)
+        if kept_bytes[3 * i] != d || kept_bytes[3 * i + 1] != d || kept_bytes[3 * i + 2] != d {
+            bad += 1
+            print("neighbour or decode corrupted at ${i}")
+        }
+        if kept_texts[3 * i] != hex(d) || kept_texts[3 * i + 1] != base64(d) || kept_texts[3 * i + 2] != base64_url(d) {
+            bad += 1
+            print("encoded text corrupted at ${i}")
+        }
+    }
+    print("corrupted=${bad}")
+
+    for n in [0, 1, 2, 3, 5, 8, 9, 15, 16, 17, 31, 32, 33, 48, 49, 50, 61, 62, 63, 64, 65, 90] {
+        let d = data(n)
+        for text in [hex(d), base64(d), base64_url(d), base64(d).replace("=", "")] {
+            let chars = text.chars()
+            let mut ok_hex = 0
+            let mut ok_b64 = 0
+            let mut total_hex = 0
+            let mut total_b64 = 0
+            for k in range(0, chars.len() + 1) {
+                let prefix = chars.take(k).join("")
+                let suffix = chars.drop(k).join("")
+                for piece in [prefix, suffix] {
+                    let r1 = from_hex(piece)
+                    let r2 = from_base64(piece)
+                    ok_hex += if counted(r1) > 0 { 1 } else { 0 }
+                    ok_b64 += if counted(r2) > 0 { 1 } else { 0 }
+                    total_hex += counted(r1)
+                    total_b64 += counted(r2)
+                }
+            }
+            for k in range(0, chars.len()) {
+                for j in junk() {
+                    let replaced = chars.take(k).join("") + j + chars.drop(k + 1).join("")
+                    let inserted = chars.take(k).join("") + j + chars.drop(k).join("")
+                    for piece in [replaced, inserted] {
+                        let r1 = from_hex(piece)
+                        let r2 = from_base64(piece)
+                        ok_hex += if counted(r1) > 0 { 1 } else { 0 }
+                        ok_b64 += if counted(r2) > 0 { 1 } else { 0 }
+                        total_hex += counted(r1)
+                        total_b64 += counted(r2)
+                    }
+                }
+            }
+            print("n=${n} len=${chars.len()} ok_hex=${ok_hex} ok_b64=${ok_b64} total_hex=${total_hex} total_b64=${total_b64}")
+        }
+    }
+
+    print("--- exact shapes")
+    for text in ["", "=", "==", "===", "====", "A", "A=", "AA", "AA=", "AA==", "AAA", "AAA=", "AAAA", "AAAA=", "AAAA==", "AAAAA", "AAAAAA", "AAAAAAA", "AAAAAAAA", "AAAAAAAAA", "AAAAAAAAAA", "AAAAAAAAAAA", "AAAAAAAAAAAA", "AAAAAAAAAAAAA", "AAAAAAAAAAAAAA", "AAAAAAAAAAAAAAA", "AAAAAAAAAAAAAAAA", "AAAAAAAAAAAAAAAAA", "AAAAAAAAAAAAAAAAAA", "AAAAAAAAAAAAAAAAAA==", "AAAAAAAAAAAAAAAAAAA", "AAAAAAAAAAAAAAAAAAAA", "AAAAAAAA=AAAAAAAA", "AAAAAAAAAAAAAAA*", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA*"] {
+        print("[${text}] ${shown(from_base64(text))} ${shown(from_hex(text))}")
+    }
+
+    print("--- constant time")
+    let mut same = 0
+    for n in range(0, 40) {
+        let d = data(n)
+        let e = data(n + 1)
+        let m = to_bytes(range(0, n).map(fn(i) { if i == n - 1 { 0 } else { (i * 37 + 11) % 256 } }))
+        if constant_time_equal(d, d) { same += 1 }
+        if constant_time_equal(d, e) { same += 100 }
+        if constant_time_equal(e, d) { same += 100 }
+        if n > 0 && constant_time_equal(d, m) { same += 10000 }
+        if constant_time_equal(hex(d), hex(d)) { same += 1 }
+    }
+    print("same=${same}")
+    Ok(())
+}

@@ -1,0 +1,114 @@
+module fs_link_mode
+
+import std.io (print)
+import std.env (args)
+import std.fs (write_file, exists, list_dir, make_dir, remove_file, remove_dir, stat, lstat, set_mode, set_modified, symlink, read_link, FileInfo, FsError)
+
+const SECOND: Int = 1000000000
+const OWNER_READ_WRITE: Int = 384
+const OWNER_ALL: Int = 448
+const SHARED_READ: Int = 420
+const STICKY_SHARED: Int = 1023
+const MODE_PAST_LIMIT: Int = 4096
+const SOME_NANOS: Int = 1000000000500000007
+const BEFORE_EPOCH: Int = -1500000000
+const LATER_NANOS: Int = 1700000000000000000
+
+fn remove_tree(path: Str) -> Result[Unit, FsError] uses fs {
+    let info = lstat(path)?
+    if !info.is_dir {
+        return remove_file(path)
+    }
+    for name in list_dir(path)? {
+        remove_tree("${path}/${name}")?
+    }
+    remove_dir(path)
+}
+
+fn kind(info: FileInfo) -> Str {
+    if info.is_link {
+        return "link"
+    }
+    if info.is_dir {
+        return "dir"
+    }
+    if info.is_file {
+        return "file ${info.size}"
+    }
+    "other"
+}
+
+fn mode_of(path: Str, base: Str) -> Str uses fs {
+    match stat(path) {
+        Ok(info) => "${info.mode}",
+        Err(error) => "${error}".replace(base, "<B>"),
+    }
+}
+
+fn time_of(path: Str, base: Str) -> Str uses fs {
+    match stat(path) {
+        Ok(info) => "${info.modified_nanos}",
+        Err(error) => "${error}".replace(base, "<B>"),
+    }
+}
+
+fn shown[T](result: Result[T, FsError], base: Str) -> Str {
+    "${result}".replace(base, "<B>")
+}
+
+fn lstat_kind(path: Str, base: Str) -> Str uses fs {
+    match lstat(path) {
+        Ok(info) => kind(info),
+        Err(error) => "${error}".replace(base, "<B>"),
+    }
+}
+
+fn scoped_only(base: Str) -> Unit uses io, fs {
+    print("set_modified above write root: ${shown(set_modified("${base}/../..", LATER_NANOS), base)}")
+    print("set_mode read-only root: ${shown(set_mode("tree/data/a.txt", SHARED_READ), base)}")
+    print("set_modified read-only root: ${shown(set_modified("tree/data/a.txt", SOME_NANOS), base)}")
+    print("symlink read-only root: ${shown(symlink("a.txt", "tree/data/new_link"), base)}")
+    print("read_link readable root: ${shown(read_link("tree/data/inside"), base)}")
+    print("read_link outside: ${shown(read_link("tests_outside_link"), base)}")
+    print("symlink to fixture: ${shown(symlink("../../tree/data/a.txt", "${base}/fixture"), base)}")
+    print("set_mode through link out of write root: ${shown(set_mode("${base}/fixture", SHARED_READ), base)}")
+    print("set_modified through link out of write root: ${shown(set_modified("${base}/fixture", SOME_NANOS), base)}")
+}
+
+fn main() -> Result[Unit, Str] uses io, fs, env {
+    let base = "${args()[0]}/fs_link_mode"
+    if exists(base) {
+        remove_tree(base).map_err(fn(error) { "${error}" })?
+    }
+    make_dir(base).map_err(fn(error) { "${error}" })?
+    print("write a: ${write_file("${base}/a", "hello")}")
+    print("set_mode a 384: ${set_mode("${base}/a", OWNER_READ_WRITE)} mode ${mode_of("${base}/a", base)}")
+    print("set_mode a 1023: ${set_mode("${base}/a", STICKY_SHARED)} mode ${mode_of("${base}/a", base)}")
+    print("set_mode a 420: ${set_mode("${base}/a", SHARED_READ)} mode ${mode_of("${base}/a", base)}")
+    print("set_mode a 4096: ${shown(set_mode("${base}/a", MODE_PAST_LIMIT), base)}")
+    print("set_mode a -1: ${shown(set_mode("${base}/a", -1), base)}")
+    print("set_mode missing: ${shown(set_mode("${base}/missing", SHARED_READ), base)}")
+    print("set_modified a: ${set_modified("${base}/a", SOME_NANOS)} time ${time_of("${base}/a", base)}")
+    print("set_modified before 1970: ${set_modified("${base}/a", BEFORE_EPOCH)} time ${time_of("${base}/a", base)}")
+    print("set_modified missing: ${shown(set_modified("${base}/missing", SOME_NANOS), base)}")
+    print("symlink l -> a: ${symlink("a", "${base}/l")} lstat ${lstat_kind("${base}/l", base)} stat ${mode_of("${base}/l", base)}")
+    print("read_link l: ${read_link("${base}/l")}")
+    print("set_mode through l: ${set_mode("${base}/l", OWNER_ALL)} a ${mode_of("${base}/a", base)}")
+    print("set_modified through l: ${set_modified("${base}/l", LATER_NANOS)} a ${time_of("${base}/a", base)} l kind ${lstat_kind("${base}/l", base)}")
+    print("symlink over l: ${shown(symlink("a", "${base}/l"), base)}")
+    print("symlink up: ${symlink("../../../etc", "${base}/up")} read_link ${read_link("${base}/up")}")
+    print("symlink dangling: ${symlink("nowhere", "${base}/dangling")} read_link ${read_link("${base}/dangling")}")
+    print("set_mode dangling: ${shown(set_mode("${base}/dangling", SHARED_READ), base)}")
+    print("read_link file: ${shown(read_link("${base}/a"), base)}")
+    print("read_link dir: ${shown(read_link(base), base)}")
+    print("read_link missing: ${shown(read_link("${base}/missing"), base)}")
+    print("symlink into missing dir: ${shown(symlink("a", "${base}/nodir/l"), base)}")
+    print("make d: ${make_dir("${base}/d")} set_mode d 448: ${set_mode("${base}/d", OWNER_ALL)} mode ${mode_of("${base}/d", base)}")
+    print("symlink in d: ${symlink("../a", "${base}/d/back")} stat ${mode_of("${base}/d/back", base)}")
+    if args().len() > 1 && args()[1] == "scoped" {
+        scoped_only(base)
+    }
+    remove_tree(base).map_err(fn(error) { "${error}" })?
+    print("removed: ${!exists(base)}")
+    Ok(())
+}

@@ -1,0 +1,986 @@
+module x64_decode
+
+import arm64 (Asm, Fixup, FixupAt, ldr_d_data, new_asm, here, new_label, bind, emit, b, bl, b_cond, cbz, cbnz, tbz, tbnz, adr_code, adr_data, adr_bss, mov_imm, add_imm, sub_imm, adds_imm, subs_imm, cmp_imm_lsl12, add, add_lsl, add_lsr, add_ext, add_uxtw, sub_ext, sub, adds, subs, cmp_asr, mul, smulh, umulh, msub, sdiv, udiv, lslv, lsrv, asrv, and, orr, eor, lsl_imm, lsr_imm, asr_imm, cset, csel, csinc, clz, rev, ldr, str, ldar, stlr, ldr_idx, str_idx, ldrb_idx, strb_idx, ldrb, strb, ldrh_idx, strh, ldr_w, str_w, stp_pre, ldp_post, stp, ldp, stp_d, ldp_d, blr, br, ret, svc, brk, fadd, fsub, fmul, fdiv, fsqrt, fneg, fabs, frintm, frintp, frinta, fcmp, fcsel, fmov_to_d, fmov_to_x, scvtf, fcvtzs, float_imm8, fmov_d_imm, fmov_dd, ldr_d, str_d, ldr_d_idx, str_d_idx, fadd_2d, fsub_2d, fmul_2d, fdiv_2d, fsqrt_2d, fmul_2d_by_lane, faddp_d, zip1_2d, dup_2d, dup_d_lane, mov_16b, ldr_q, str_q, ldur_q, stur_q, test_bit_branch, cmp, mov, cmp_imm, mov_sp, and_imm, orr_imm, eor_imm, tst_imm, logical_immediate, logical_immediate_value, add_w, sub_w, mul_w, ror_w, extr, adcs, sbcs, frintz, mov_w, sxtw, cmp_w, cmp_w_imm, lslv_w, rorv, ldur, stur, lsl_w_imm, ldaxr, stlxr, dmb_ish, read_counter, read_counter_frequency, yield_hint, SP, ZR, FP, LR, EQ, GT, HS)
+
+pub const SP_REG: Int = 31
+pub const ZR_REG: Int = 32
+pub const NO_REG: Int = -1
+pub const NO_WRITEBACK: Int = 0
+pub const PRE_INDEX: Int = 1
+pub const POST_INDEX: Int = 2
+pub const F_ADD: Int = 88
+pub const F_MUL: Int = 89
+pub const F_SUB: Int = 92
+pub const F_DIV: Int = 94
+pub const LOGIC_AND: Int = 4
+pub const LOGIC_OR: Int = 1
+pub const LOGIC_XOR: Int = 6
+pub const ARITH_ADD: Int = 0
+pub const ARITH_SUB: Int = 5
+pub const ARITH_MUL: Int = -1
+pub const SHIFT_LEFT: Int = 4
+pub const SHIFT_RIGHT: Int = 5
+pub const SHIFT_ARITH: Int = 7
+pub const MASK_NEG: Int = 87
+pub const MASK_ABS: Int = 84
+pub const ROUND_DOWN: Int = 9
+pub const ROUND_UP: Int = 10
+pub const ROUND_ZERO: Int = 11
+pub const ROUND_AWAY: Int = -1
+
+const RD: Int = 31
+const RN: Int = 992
+const RM: Int = 2_031_616
+const RA: Int = 31_744
+const IMM12: Int = 4_193_280
+const SHIFT12: Int = 4_194_304
+const IMM6: Int = 64_512
+const IMMR: Int = 4_128_768
+const COND12: Int = 61_440
+const IMM16: Int = 2_097_120
+const HW: Int = 6_291_456
+const IMM7: Int = 4_161_536
+const IMM19: Int = 16_777_184
+const IMM26: Int = 67_108_863
+const IMM14: Int = 524_256
+const BIT_LOW: Int = 16_252_928
+const BIT_HIGH: Int = 2_147_483_648
+const IMM8F: Int = 2_088_960
+const IMM9: Int = 2_093_056
+const LANE11: Int = 2_048
+const LANE20: Int = 1_048_576
+const ADRP_IMM: Int = 1_627_389_920
+const MOVZ: Int = 3_531_603_968
+const MOVK: Int = 4_068_474_880
+const MOVN: Int = 2_457_862_144
+const ADRP: Int = 2_415_919_104
+const B_COND: Int = 1_409_286_144
+const CBZ: Int = 3_019_898_880
+const CBNZ: Int = 3_036_676_096
+const B: Int = 335_544_320
+const BL: Int = 2_483_027_968
+
+pub struct Addr {
+    base: Int,
+    index: Int,
+    scale: Int,
+    disp: Int,
+}
+
+pub enum Inst {
+    MovReg { rd: Int, rm: Int },
+    MovImm { rd: Int, value: Int },
+    AddImm { rd: Int, rn: Int, imm: Int },
+    AddShift { rd: Int, rn: Int, rm: Int, right: Bool, amount: Int },
+    AddWord { rd: Int, rn: Int, rm: Int },
+    Sub { rd: Int, rn: Int, rm: Int },
+    FlagImm { adding: Bool, rd: Int, rn: Int, imm: Int },
+    FlagReg { adding: Bool, rd: Int, rn: Int, rm: Int, asr: Int },
+    Logic { op: Int, rd: Int, rn: Int, rm: Int },
+    LogicImm { op: Int, rd: Int, rn: Int, value: Int },
+    TestImm { rn: Int, value: Int },
+    WordArith { op: Int, rd: Int, rn: Int, rm: Int },
+    RotateWord { rd: Int, rn: Int, amount: Int },
+    RotateReg { rd: Int, rn: Int, rm: Int },
+    Widen { signed: Bool, rd: Int, rn: Int },
+    CompareWord { rn: Int, rm: Int, imm: Int },
+    ShiftWordReg { rd: Int, rn: Int, rm: Int },
+    ShiftWordImm { rd: Int, rn: Int, amount: Int },
+    Extract { rd: Int, high: Int, low: Int, lsb: Int },
+    Carrying { adding: Bool, rd: Int, rn: Int, rm: Int },
+    Mul { rd: Int, rn: Int, rm: Int },
+    MulHigh { signed: Bool, rd: Int, rn: Int, rm: Int },
+    Msub { rd: Int, rn: Int, rm: Int, ra: Int },
+    Div { signed: Bool, rd: Int, rn: Int, rm: Int },
+    ShiftReg { kind: Int, rd: Int, rn: Int, rm: Int },
+    ShiftImm { kind: Int, rd: Int, rn: Int, amount: Int },
+    Cset { rd: Int, cond: Int },
+    Csel { rd: Int, rn: Int, rm: Int, cond: Int },
+    Csinc { rd: Int, rn: Int, rm: Int, cond: Int },
+    Clz { rd: Int, rn: Int },
+    Rev { rd: Int, rn: Int },
+    Load { rt: Int, addr: Addr, size: Int },
+    Store { rt: Int, addr: Addr, size: Int },
+    StoreRelease { rt: Int, addr: Addr },
+    LoadExclusive { rt: Int, base: Int },
+    StoreExclusive { status: Int, rt: Int, base: Int },
+    Fence,
+    ReadCounter { rd: Int, frequency: Bool },
+    Pause,
+    Pair { load: Bool, rt: Int, rt2: Int, base: Int, disp: Int, writeback: Int },
+    FLoad { rt: Int, addr: Addr, size: Int },
+    FStore { rt: Int, addr: Addr, size: Int },
+    FPair { load: Bool, rt: Int, rt2: Int, base: Int, disp: Int },
+    Jump { target: Int },
+    Call { target: Int },
+    JumpIf { cond: Int, target: Int },
+    JumpZero { rt: Int, nonzero: Bool, target: Int },
+    JumpBit { rt: Int, bit: Int, nonzero: Bool, target: Int },
+    JumpReg { rn: Int },
+    CallReg { rn: Int },
+    Return,
+    Syscall,
+    Trap,
+    AdrCode { rd: Int, target: Int },
+    AdrData { rd: Int, offset: Int },
+    FLoadData { rt: Int, offset: Int },
+    FArith { op: Int, rd: Int, rn: Int, rm: Int, packed: Bool },
+    FSqrt { rd: Int, rn: Int, packed: Bool },
+    FMask { op: Int, rd: Int, rn: Int },
+    FRound { rd: Int, rn: Int, mode: Int },
+    FMov { rd: Int, rn: Int },
+    FCsel { rd: Int, rn: Int, rm: Int, cond: Int },
+    Fcmp { rn: Int, rm: Int },
+    FromGpr { rd: Int, rn: Int },
+    ToGpr { rd: Int, rn: Int },
+    IntToFloat { rd: Int, rn: Int },
+    FloatToInt { rd: Int, rn: Int },
+    FImm { rd: Int, bits: Int },
+    FMulLane { rd: Int, rn: Int, rm: Int, lane: Int },
+    FAddPair { rd: Int, rn: Int },
+    Zip { rd: Int, rn: Int, rm: Int },
+    Dup { rd: Int, rn: Int, lane: Int, packed: Bool },
+}
+
+pub struct Decoded {
+    at: Int,
+    words: Int,
+    inst: Inst,
+}
+
+pub fn decode_all(asm: Asm) -> Result[List[Decoded], Str] {
+    let mut fixups: List[Int] = []
+    for _ in asm.code {
+        fixups = fixups.push(-1)
+    }
+    for index in range(0, asm.fixups.len()) {
+        fixups[asm.fixups[index].at] = index
+    }
+    let mut bound: List[Bool] = []
+    for _ in range(0, asm.code.len() + 1) {
+        bound = bound.push(false)
+    }
+    for at in asm.labels {
+        if at >= 0 {
+            bound[at] = true
+        }
+    }
+    let mut out: List[Decoded] = []
+    let mut at = 0
+    while at < asm.code.len() {
+        let decoded = decode_at(asm, fixups, bound, at)?
+        at += decoded.words
+        out = out.push(decoded)
+    }
+    Ok(out)
+}
+
+fn matches(word: Int, base: Int, free: Int) -> Bool {
+    let fixed = bxor(free, -1)
+    band(word, fixed) == band(base, fixed)
+}
+
+fn field_rd(word: Int) -> Int {
+    band(word, 31)
+}
+
+fn field_rn(word: Int) -> Int {
+    band(shr(word, 5), 31)
+}
+
+fn field_rm(word: Int) -> Int {
+    band(shr(word, 16), 31)
+}
+
+fn field_ra(word: Int) -> Int {
+    band(shr(word, 10), 31)
+}
+
+fn field_imm12(word: Int) -> Int {
+    band(shr(word, 10), 4095)
+}
+
+fn zr(reg: Int) -> Int {
+    if reg == 31 { ZR_REG } else { reg }
+}
+
+fn signed_field(value: Int, bits: Int) -> Int {
+    if value >= shl(1, bits - 1) { value - shl(1, bits) } else { value }
+}
+
+fn addr(base: Int, index: Int, scale: Int, disp: Int) -> Addr {
+    Addr { base: base, index: index, scale: scale, disp: disp }
+}
+
+fn one(at: Int, inst: Inst) -> Result[Decoded, Str] {
+    Ok(Decoded { at: at, words: 1, inst: inst })
+}
+
+fn fixup_label(fixup: Fixup) -> Int {
+    match fixup {
+        Branch26(label) => label,
+        Branch19(label) => label,
+        Branch14(label) => label,
+        AdrpCode(label) => label,
+        AddLoCode(label) => label,
+        AdrpData(offset) => offset,
+        AddLoData(offset) => offset,
+        LoadLoData(offset) => offset,
+    }
+}
+
+fn word_text(word: Int, at: Int) -> Str {
+    "arm64 word ${word} at ${at}"
+}
+
+fn decode_at(asm: Asm, fixups: List[Int], bound: List[Bool], at: Int) -> Result[Decoded, Str] {
+    let word = asm.code[at]
+    if fixups[at] >= 0 {
+        return decode_fixed(asm, fixups, at)
+    }
+    if matches(word, MOVZ, RD + IMM16 + HW) || matches(word, MOVN, RD + IMM16) {
+        return Ok(decode_mov_imm(asm, bound, at))
+    }
+    match decode_plain(word) {
+        Some(inst) => one(at, inst),
+        None => Err("unsupported ${word_text(word, at)}"),
+    }
+}
+
+fn decode_mov_imm(asm: Asm, bound: List[Bool], at: Int) -> Decoded {
+    let word = asm.code[at]
+    let rd = field_rd(word)
+    let chunk = band(shr(word, 5), 65_535)
+    let mut value = if matches(word, MOVN, RD + IMM16) { bxor(chunk, -1) } else { chunk_at(chunk, 16 * band(shr(word, 21), 3)) }
+    let mut next = at + 1
+    while next < asm.code.len() && !bound[next] && matches(asm.code[next], MOVK, RD + IMM16 + HW) && field_rd(asm.code[next]) == rd {
+        let part = asm.code[next]
+        let shift = 16 * band(shr(part, 21), 3)
+        value = bor(band(value, bxor(chunk_at(65_535, shift), -1)), chunk_at(band(shr(part, 5), 65_535), shift))
+        next += 1
+    }
+    Decoded { at: at, words: next - at, inst: MovImm { rd: rd, value: value } }
+}
+
+fn chunk_at(chunk: Int, shift: Int) -> Int {
+    shl(if shift == 48 && chunk >= 32_768 { chunk - 65_536 } else { chunk }, shift)
+}
+
+fn decode_fixed(asm: Asm, fixups: List[Int], at: Int) -> Result[Decoded, Str] {
+    let word = asm.code[at]
+    let fixup = asm.fixups[fixups[at]].fixup
+    let label = fixup_label(fixup)
+    let target = match fixup {
+        AdrpData(_) => 0,
+        AddLoData(_) => 0,
+        LoadLoData(_) => 0,
+        _ => asm.labels[label],
+    }
+    match fixup {
+        Branch26(_) => {
+            if matches(word, B, IMM26) {
+                one(at, Jump { target: target })
+            } else if matches(word, BL, IMM26) {
+                one(at, Call { target: target })
+            } else {
+                Err("unsupported branch ${word_text(word, at)}")
+            }
+        }
+        Branch19(_) => {
+            if matches(word, B_COND, IMM19 + 15) {
+                one(at, JumpIf { cond: band(word, 15), target: target })
+            } else if matches(word, CBZ, IMM19 + RD) {
+                one(at, JumpZero { rt: zr(field_rd(word)), nonzero: false, target: target })
+            } else if matches(word, CBNZ, IMM19 + RD) {
+                one(at, JumpZero { rt: zr(field_rd(word)), nonzero: true, target: target })
+            } else {
+                Err("unsupported branch ${word_text(word, at)}")
+            }
+        }
+        Branch14(_) => {
+            let bit = 32 * shr(word, 31) + band(shr(word, 19), 31)
+            let nonzero = band(shr(word, 24), 1) == 1
+            one(at, JumpBit { rt: zr(field_rd(word)), bit: bit, nonzero: nonzero, target: target })
+        }
+        AdrpCode(_) => Ok(Decoded { at: at, words: 2, inst: AdrCode { rd: field_rd(word), target: target } }),
+        AdrpData(offset) => match asm.fixups[fixups[at + 1]].fixup {
+            LoadLoData(_) => Ok(Decoded { at: at, words: 2, inst: FLoadData { rt: field_rd(asm.code[at + 1]), offset: offset } }),
+            _ => Ok(Decoded { at: at, words: 2, inst: AdrData { rd: field_rd(word), offset: offset } }),
+        },
+        _ => Err("unpaired page offset ${word_text(word, at)}"),
+    }
+}
+
+fn decode_plain(word: Int) -> Option[Inst] {
+    match decode_memory(word) {
+        Some(inst) => return Some(inst),
+        None => {}
+    }
+    match decode_integer(word) {
+        Some(inst) => return Some(inst),
+        None => {}
+    }
+    match decode_control(word) {
+        Some(inst) => return Some(inst),
+        None => {}
+    }
+    decode_float(word)
+}
+
+fn decode_memory(word: Int) -> Option[Inst] {
+    let rt = field_rd(word)
+    let rn = field_rn(word)
+    let rm = field_rm(word)
+    let imm12 = field_imm12(word)
+    if matches(word, ldr(0, 0, 0), RD + RN + IMM12) {
+        return Some(Load { rt: zr(rt), addr: addr(rn, NO_REG, 1, 8 * imm12), size: 8 })
+    }
+    if matches(word, str(0, 0, 0), RD + RN + IMM12) {
+        return Some(Store { rt: zr(rt), addr: addr(rn, NO_REG, 1, 8 * imm12), size: 8 })
+    }
+    if matches(word, ldar(0, 0), RD + RN) {
+        return Some(Load { rt: zr(rt), addr: addr(rn, NO_REG, 1, 0), size: 8 })
+    }
+    if matches(word, stlr(0, 0), RD + RN) {
+        return Some(StoreRelease { rt: zr(rt), addr: addr(rn, NO_REG, 1, 0) })
+    }
+    if matches(word, ldaxr(0, 0), RD + RN) {
+        return Some(LoadExclusive { rt: zr(rt), base: rn })
+    }
+    if matches(word, stlxr(0, 0, 0), RD + RN + RM) {
+        return Some(StoreExclusive { status: zr(rm), rt: zr(rt), base: rn })
+    }
+    if matches(word, ldr_idx(0, 0, 0), RD + RN + RM) {
+        return Some(Load { rt: zr(rt), addr: addr(rn, zr(rm), 8, 0), size: 8 })
+    }
+    if matches(word, str_idx(0, 0, 0), RD + RN + RM) {
+        return Some(Store { rt: zr(rt), addr: addr(rn, zr(rm), 8, 0), size: 8 })
+    }
+    if matches(word, ldrb(0, 0, 0), RD + RN + IMM12) {
+        return Some(Load { rt: zr(rt), addr: addr(rn, NO_REG, 1, imm12), size: 1 })
+    }
+    if matches(word, strb(0, 0, 0), RD + RN + IMM12) {
+        return Some(Store { rt: zr(rt), addr: addr(rn, NO_REG, 1, imm12), size: 1 })
+    }
+    if matches(word, ldrb_idx(0, 0, 0), RD + RN + RM) {
+        return Some(Load { rt: zr(rt), addr: addr(rn, zr(rm), 1, 0), size: 1 })
+    }
+    if matches(word, strb_idx(0, 0, 0), RD + RN + RM) {
+        return Some(Store { rt: zr(rt), addr: addr(rn, zr(rm), 1, 0), size: 1 })
+    }
+    if matches(word, ldrh_idx(0, 0, 0), RD + RN + RM) {
+        return Some(Load { rt: zr(rt), addr: addr(rn, zr(rm), 1, 0), size: 2 })
+    }
+    if matches(word, ldr_w(0, 0, 0), RD + RN + IMM12) {
+        return Some(Load { rt: zr(rt), addr: addr(rn, NO_REG, 1, 4 * imm12), size: 4 })
+    }
+    if matches(word, str_w(0, 0, 0), RD + RN + IMM12) {
+        return Some(Store { rt: zr(rt), addr: addr(rn, NO_REG, 1, 4 * imm12), size: 4 })
+    }
+    if matches(word, strh(0, 0, 0), RD + RN + IMM12) {
+        return Some(Store { rt: zr(rt), addr: addr(rn, NO_REG, 1, 2 * imm12), size: 2 })
+    }
+    let rt2 = field_ra(word)
+    let pair_disp = 8 * signed_field(band(shr(word, 15), 127), 7)
+    let pairs = [
+        PairForm { base: stp(0, 0, 0, 0), load: false, writeback: NO_WRITEBACK },
+        PairForm { base: ldp(0, 0, 0, 0), load: true, writeback: NO_WRITEBACK },
+        PairForm { base: stp_pre(0, 0, 0, 0), load: false, writeback: PRE_INDEX },
+        PairForm { base: ldp_post(0, 0, 0, 0), load: true, writeback: POST_INDEX },
+    ]
+    for form in pairs {
+        if matches(word, form.base, RD + RN + RA + IMM7) {
+            return Some(Pair { load: form.load, rt: zr(rt), rt2: zr(rt2), base: rn, disp: pair_disp, writeback: form.writeback })
+        }
+    }
+    if matches(word, stp_d(0, 0, 0, 0), RD + RN + RA + IMM7) {
+        return Some(FPair { load: false, rt: rt, rt2: rt2, base: rn, disp: pair_disp })
+    }
+    if matches(word, ldp_d(0, 0, 0, 0), RD + RN + RA + IMM7) {
+        return Some(FPair { load: true, rt: rt, rt2: rt2, base: rn, disp: pair_disp })
+    }
+    if matches(word, ldr_d(0, 0, 0), RD + RN + IMM12) {
+        return Some(FLoad { rt: rt, addr: addr(rn, NO_REG, 1, 8 * imm12), size: 8 })
+    }
+    if matches(word, str_d(0, 0, 0), RD + RN + IMM12) {
+        return Some(FStore { rt: rt, addr: addr(rn, NO_REG, 1, 8 * imm12), size: 8 })
+    }
+    if matches(word, ldr_d_idx(0, 0, 0), RD + RN + RM) {
+        return Some(FLoad { rt: rt, addr: addr(rn, zr(rm), 8, 0), size: 8 })
+    }
+    if matches(word, str_d_idx(0, 0, 0), RD + RN + RM) {
+        return Some(FStore { rt: rt, addr: addr(rn, zr(rm), 8, 0), size: 8 })
+    }
+    if matches(word, ldur(0, 0, 0), RD + RN + IMM9) {
+        return Some(Load { rt: zr(rt), addr: addr(rn, NO_REG, 1, signed_field(band(shr(word, 12), 511), 9)), size: 8 })
+    }
+    if matches(word, stur(0, 0, 0), RD + RN + IMM9) {
+        return Some(Store { rt: zr(rt), addr: addr(rn, NO_REG, 1, signed_field(band(shr(word, 12), 511), 9)), size: 8 })
+    }
+    if matches(word, ldr_q(0, 0, 0), RD + RN + IMM12) {
+        return Some(FLoad { rt: rt, addr: addr(rn, NO_REG, 1, 16 * imm12), size: 16 })
+    }
+    if matches(word, str_q(0, 0, 0), RD + RN + IMM12) {
+        return Some(FStore { rt: rt, addr: addr(rn, NO_REG, 1, 16 * imm12), size: 16 })
+    }
+    let unscaled = signed_field(band(shr(word, 12), 511), 9)
+    if matches(word, ldur_q(0, 0, 0), RD + RN + IMM9) {
+        return Some(FLoad { rt: rt, addr: addr(rn, NO_REG, 1, unscaled), size: 16 })
+    }
+    if matches(word, stur_q(0, 0, 0), RD + RN + IMM9) {
+        return Some(FStore { rt: rt, addr: addr(rn, NO_REG, 1, unscaled), size: 16 })
+    }
+    None
+}
+
+struct PairForm {
+    base: Int,
+    load: Bool,
+    writeback: Int,
+}
+
+struct ThreeReg {
+    base: Int,
+    build: fn(Int, Int, Int) -> Inst,
+}
+
+fn decode_integer(word: Int) -> Option[Inst] {
+    let rd = field_rd(word)
+    let rn = field_rn(word)
+    let rm = field_rm(word)
+    let imm12 = if band(word, SHIFT12) != 0 { 4096 * field_imm12(word) } else { field_imm12(word) }
+    let amount = band(shr(word, 10), 63)
+    if matches(word, add_imm(0, 0, 0), RD + RN + IMM12 + SHIFT12) {
+        return Some(AddImm { rd: rd, rn: rn, imm: imm12 })
+    }
+    if matches(word, sub_imm(0, 0, 0), RD + RN + IMM12 + SHIFT12) {
+        return Some(AddImm { rd: rd, rn: rn, imm: 0 - imm12 })
+    }
+    if matches(word, adds_imm(0, 0, 0), RD + RN + IMM12 + SHIFT12) {
+        return Some(FlagImm { adding: true, rd: zr(rd), rn: rn, imm: imm12 })
+    }
+    if matches(word, subs_imm(0, 0, 0), RD + RN + IMM12 + SHIFT12) {
+        return Some(FlagImm { adding: false, rd: zr(rd), rn: rn, imm: imm12 })
+    }
+    if matches(word, orr(0, 0, 0), RD + RN + RM) && rn == 31 {
+        return Some(MovReg { rd: zr(rd), rm: zr(rm) })
+    }
+    if matches(word, add(0, 0, 0), RD + RN + RM + IMM6) {
+        return Some(AddShift { rd: zr(rd), rn: zr(rn), rm: zr(rm), right: false, amount: amount })
+    }
+    if matches(word, add_lsr(0, 0, 0, 0), RD + RN + RM + IMM6) {
+        return Some(AddShift { rd: zr(rd), rn: zr(rn), rm: zr(rm), right: true, amount: amount })
+    }
+    if matches(word, add_ext(0, 0, 0), RD + RN + RM) {
+        return Some(AddShift { rd: rd, rn: rn, rm: zr(rm), right: false, amount: 0 })
+    }
+    if matches(word, add_uxtw(0, 0, 0), RD + RN + RM) {
+        return Some(AddWord { rd: rd, rn: rn, rm: zr(rm) })
+    }
+    if matches(word, sub_ext(0, 0, 0), RD + RN + RM) {
+        return Some(Sub { rd: rd, rn: rn, rm: zr(rm) })
+    }
+    if matches(word, cmp_asr(0, 0, 0), RN + RM + IMM6) {
+        return Some(FlagReg { adding: false, rd: ZR_REG, rn: zr(rn), rm: zr(rm), asr: amount })
+    }
+    if matches(word, msub(0, 0, 0, 0), RD + RN + RM + RA) {
+        return Some(Msub { rd: zr(rd), rn: zr(rn), rm: zr(rm), ra: zr(field_ra(word)) })
+    }
+    if matches(word, lsl_imm(0, 0, 0), RD + RN + IMMR + IMM6) {
+        let immr = band(shr(word, 16), 63)
+        if amount == 63 {
+            return Some(ShiftImm { kind: SHIFT_RIGHT, rd: zr(rd), rn: zr(rn), amount: immr })
+        }
+        if amount + 1 == immr {
+            return Some(ShiftImm { kind: SHIFT_LEFT, rd: zr(rd), rn: zr(rn), amount: 63 - amount })
+        }
+        return None
+    }
+    if matches(word, asr_imm(0, 0, 0), RD + RN + IMMR) {
+        return Some(ShiftImm { kind: SHIFT_ARITH, rd: zr(rd), rn: zr(rn), amount: band(shr(word, 16), 63) })
+    }
+    if matches(word, cset(0, 1), RD + COND12) {
+        return Some(Cset { rd: zr(rd), cond: bxor(band(shr(word, 12), 15), 1) })
+    }
+    if matches(word, csel(0, 0, 0, 0), RD + RN + RM + COND12) {
+        return Some(Csel { rd: zr(rd), rn: zr(rn), rm: zr(rm), cond: band(shr(word, 12), 15) })
+    }
+    if matches(word, csinc(0, 0, 0, 0), RD + RN + RM + COND12) {
+        return Some(Csinc { rd: zr(rd), rn: zr(rn), rm: zr(rm), cond: band(shr(word, 12), 15) })
+    }
+    if matches(word, clz(0, 0), RD + RN) {
+        return Some(Clz { rd: zr(rd), rn: zr(rn) })
+    }
+    if matches(word, rev(0, 0), RD + RN) {
+        return Some(Rev { rd: zr(rd), rn: zr(rn) })
+    }
+    if matches(word, tst_imm(0, 0), RN + IMM6 + IMMR + SHIFT12) {
+        return Some(TestImm { rn: zr(rn), value: logical_immediate_value(band(shr(word, 10), 8191)) })
+    }
+    let logic_imms = [ThreeReg { base: and_imm(0, 0, 0), build: fn(d, n, value) { LogicImm { op: LOGIC_AND, rd: d, rn: n, value: value } } },
+        ThreeReg { base: orr_imm(0, 0, 0), build: fn(d, n, value) { LogicImm { op: LOGIC_OR, rd: d, rn: n, value: value } } },
+        ThreeReg { base: eor_imm(0, 0, 0), build: fn(d, n, value) { LogicImm { op: LOGIC_XOR, rd: d, rn: n, value: value } } },
+    ]
+    for form in logic_imms {
+        if matches(word, form.base, RD + RN + IMM6 + IMMR + SHIFT12) {
+            let build = form.build
+            return Some(build(zr(rd), zr(rn), logical_immediate_value(band(shr(word, 10), 8191))))
+        }
+    }
+    if matches(word, extr(0, 0, 0, 0), RD + RN + RM + IMM6) {
+        return Some(Extract { rd: zr(rd), high: zr(rn), low: zr(rm), lsb: amount })
+    }
+    if matches(word, ror_w(0, 0, 0), RD + RN + RM + IMM6) && rn == rm {
+        return Some(RotateWord { rd: zr(rd), rn: zr(rn), amount: amount })
+    }
+    match decode_word(word) {
+        Some(inst) => return Some(inst),
+        None => {}
+    }
+    let forms = [
+        ThreeReg { base: add_w(0, 0, 0), build: fn(d, n, m) { WordArith { op: ARITH_ADD, rd: d, rn: n, rm: m } } },
+        ThreeReg { base: sub_w(0, 0, 0), build: fn(d, n, m) { WordArith { op: ARITH_SUB, rd: d, rn: n, rm: m } } },
+        ThreeReg { base: mul_w(0, 0, 0), build: fn(d, n, m) { WordArith { op: ARITH_MUL, rd: d, rn: n, rm: m } } },
+        ThreeReg { base: adcs(0, 0, 0), build: fn(d, n, m) { Carrying { adding: true, rd: d, rn: n, rm: m } } },
+        ThreeReg { base: sbcs(0, 0, 0), build: fn(d, n, m) { Carrying { adding: false, rd: d, rn: n, rm: m } } },
+        ThreeReg { base: sub(0, 0, 0), build: fn(d, n, m) { Sub { rd: d, rn: n, rm: m } } },
+        ThreeReg { base: adds(0, 0, 0), build: fn(d, n, m) { FlagReg { adding: true, rd: d, rn: n, rm: m, asr: 0 } } },
+        ThreeReg { base: subs(0, 0, 0), build: fn(d, n, m) { FlagReg { adding: false, rd: d, rn: n, rm: m, asr: 0 } } },
+        ThreeReg { base: and(0, 0, 0), build: fn(d, n, m) { Logic { op: LOGIC_AND, rd: d, rn: n, rm: m } } },
+        ThreeReg { base: orr(0, 0, 0), build: fn(d, n, m) { Logic { op: LOGIC_OR, rd: d, rn: n, rm: m } } },
+        ThreeReg { base: eor(0, 0, 0), build: fn(d, n, m) { Logic { op: LOGIC_XOR, rd: d, rn: n, rm: m } } },
+        ThreeReg { base: mul(0, 0, 0), build: fn(d, n, m) { Mul { rd: d, rn: n, rm: m } } },
+        ThreeReg { base: smulh(0, 0, 0), build: fn(d, n, m) { MulHigh { signed: true, rd: d, rn: n, rm: m } } },
+        ThreeReg { base: umulh(0, 0, 0), build: fn(d, n, m) { MulHigh { signed: false, rd: d, rn: n, rm: m } } },
+        ThreeReg { base: sdiv(0, 0, 0), build: fn(d, n, m) { Div { signed: true, rd: d, rn: n, rm: m } } },
+        ThreeReg { base: udiv(0, 0, 0), build: fn(d, n, m) { Div { signed: false, rd: d, rn: n, rm: m } } },
+        ThreeReg { base: lslv(0, 0, 0), build: fn(d, n, m) { ShiftReg { kind: SHIFT_LEFT, rd: d, rn: n, rm: m } } },
+        ThreeReg { base: lsrv(0, 0, 0), build: fn(d, n, m) { ShiftReg { kind: SHIFT_RIGHT, rd: d, rn: n, rm: m } } },
+        ThreeReg { base: asrv(0, 0, 0), build: fn(d, n, m) { ShiftReg { kind: SHIFT_ARITH, rd: d, rn: n, rm: m } } },
+    ]
+    for form in forms {
+        if matches(word, form.base, RD + RN + RM) {
+            let build = form.build
+            return Some(build(zr(rd), zr(rn), zr(rm)))
+        }
+    }
+    None
+}
+
+fn decode_word(word: Int) -> Option[Inst] {
+    let rd = field_rd(word)
+    let rn = field_rn(word)
+    let rm = field_rm(word)
+    if matches(word, mov_w(0, 0), RD + RM) {
+        return Some(Widen { signed: false, rd: zr(rd), rn: zr(rm) })
+    }
+    if matches(word, sxtw(0, 0), RD + RN) {
+        return Some(Widen { signed: true, rd: zr(rd), rn: zr(rn) })
+    }
+    if matches(word, cmp_w(0, 0), RN + RM) {
+        return Some(CompareWord { rn: zr(rn), rm: zr(rm), imm: 0 })
+    }
+    if matches(word, cmp_w_imm(0, 0), RN + IMM12) {
+        return Some(CompareWord { rn: rn, rm: NO_REG, imm: field_imm12(word) })
+    }
+    if matches(word, lslv_w(0, 0, 0), RD + RN + RM) {
+        return Some(ShiftWordReg { rd: zr(rd), rn: zr(rn), rm: zr(rm) })
+    }
+    if matches(word, rorv(0, 0, 0), RD + RN + RM) {
+        return Some(RotateReg { rd: zr(rd), rn: zr(rn), rm: zr(rm) })
+    }
+    if matches(word, lsl_w_imm(0, 0, 0), RD + RN + IMMR + IMM6) {
+        let immr = band(shr(word, 16), 63)
+        let imms = band(shr(word, 10), 63)
+        if imms == 31 && immr == 0 {
+            return Some(Widen { signed: false, rd: zr(rd), rn: zr(rn) })
+        }
+        if imms < 31 && imms + 1 == immr {
+            return Some(ShiftWordImm { rd: zr(rd), rn: zr(rn), amount: 31 - imms })
+        }
+    }
+    None
+}
+
+fn decode_control(word: Int) -> Option[Inst] {
+    if word == ret() {
+        return Some(Return)
+    }
+    if word == svc() {
+        return Some(Syscall)
+    }
+    if word == brk() {
+        return Some(Trap)
+    }
+    if word == dmb_ish() {
+        return Some(Fence)
+    }
+    if word == yield_hint() {
+        return Some(Pause)
+    }
+    if matches(word, read_counter(0), RD) {
+        return Some(ReadCounter { rd: zr(field_rd(word)), frequency: false })
+    }
+    if matches(word, read_counter_frequency(0), RD) {
+        return Some(ReadCounter { rd: zr(field_rd(word)), frequency: true })
+    }
+    if matches(word, blr(0), RN) {
+        return Some(CallReg { rn: field_rn(word) })
+    }
+    if matches(word, br(0), RN) {
+        return Some(JumpReg { rn: field_rn(word) })
+    }
+    None
+}
+
+fn expand_float_imm8(imm8: Int) -> Int {
+    let sign = shr(imm8, 7)
+    let b6 = band(shr(imm8, 6), 1)
+    let exponent = bor(shl(bxor(b6, 1), 10), bor(if b6 == 1 { 1020 } else { 0 }, band(shr(imm8, 4), 3)))
+    let sign_bit = if sign == 1 { -9_223_372_036_854_775_807 - 1 } else { 0 }
+    bor(sign_bit, bor(shl(exponent, 52), shl(band(imm8, 15), 48)))
+}
+
+fn decode_float(word: Int) -> Option[Inst] {
+    let rd = field_rd(word)
+    let rn = field_rn(word)
+    let rm = field_rm(word)
+    let arith = [
+        FloatForm { base: fadd(0, 0, 0), op: F_ADD, packed: false },
+        FloatForm { base: fsub(0, 0, 0), op: F_SUB, packed: false },
+        FloatForm { base: fmul(0, 0, 0), op: F_MUL, packed: false },
+        FloatForm { base: fdiv(0, 0, 0), op: F_DIV, packed: false },
+        FloatForm { base: fadd_2d(0, 0, 0), op: F_ADD, packed: true },
+        FloatForm { base: fsub_2d(0, 0, 0), op: F_SUB, packed: true },
+        FloatForm { base: fmul_2d(0, 0, 0), op: F_MUL, packed: true },
+        FloatForm { base: fdiv_2d(0, 0, 0), op: F_DIV, packed: true },
+    ]
+    for form in arith {
+        if matches(word, form.base, RD + RN + RM) {
+            return Some(FArith { op: form.op, rd: rd, rn: rn, rm: rm, packed: form.packed })
+        }
+    }
+    if matches(word, fcmp(0, 0), RN + RM) {
+        return Some(Fcmp { rn: rn, rm: rm })
+    }
+    if matches(word, fcsel(0, 0, 0, 0), RD + RN + RM + COND12) {
+        return Some(FCsel { rd: rd, rn: rn, rm: rm, cond: band(shr(word, 12), 15) })
+    }
+    if matches(word, fmov_d_imm(0, 0), RD + IMM8F) {
+        return Some(FImm { rd: rd, bits: expand_float_imm8(band(shr(word, 13), 255)) })
+    }
+    if matches(word, fmul_2d_by_lane(0, 0, 0, 0), RD + RN + RM + LANE11) {
+        return Some(FMulLane { rd: rd, rn: rn, rm: rm, lane: band(shr(word, 11), 1) })
+    }
+    if matches(word, zip1_2d(0, 0, 0), RD + RN + RM) {
+        return Some(Zip { rd: rd, rn: rn, rm: rm })
+    }
+    if matches(word, mov_16b(0, 0), RD + RN + RM) && rn == rm {
+        return Some(FMov { rd: rd, rn: rn })
+    }
+    if matches(word, dup_d_lane(0, 0, 0), RD + RN + LANE20) {
+        let lane = band(shr(word, 20), 1)
+        return Some(if lane == 0 { FMov { rd: rd, rn: rn } } else { Dup { rd: rd, rn: rn, lane: 1, packed: false } })
+    }
+    let unary = [
+        UnaryForm { base: fsqrt(0, 0), build: fn(d, n) { FSqrt { rd: d, rn: n, packed: false } } },
+        UnaryForm { base: fsqrt_2d(0, 0), build: fn(d, n) { FSqrt { rd: d, rn: n, packed: true } } },
+        UnaryForm { base: fneg(0, 0), build: fn(d, n) { FMask { op: MASK_NEG, rd: d, rn: n } } },
+        UnaryForm { base: fabs(0, 0), build: fn(d, n) { FMask { op: MASK_ABS, rd: d, rn: n } } },
+        UnaryForm { base: frintm(0, 0), build: fn(d, n) { FRound { rd: d, rn: n, mode: ROUND_DOWN } } },
+        UnaryForm { base: frintp(0, 0), build: fn(d, n) { FRound { rd: d, rn: n, mode: ROUND_UP } } },
+        UnaryForm { base: frinta(0, 0), build: fn(d, n) { FRound { rd: d, rn: n, mode: ROUND_AWAY } } },
+        UnaryForm { base: frintz(0, 0), build: fn(d, n) { FRound { rd: d, rn: n, mode: ROUND_ZERO } } },
+        UnaryForm { base: fmov_dd(0, 0), build: fn(d, n) { FMov { rd: d, rn: n } } },
+        UnaryForm { base: fmov_to_d(0, 0), build: fn(d, n) { FromGpr { rd: d, rn: zr(n) } } },
+        UnaryForm { base: fmov_to_x(0, 0), build: fn(d, n) { ToGpr { rd: zr(d), rn: n } } },
+        UnaryForm { base: scvtf(0, 0), build: fn(d, n) { IntToFloat { rd: d, rn: zr(n) } } },
+        UnaryForm { base: fcvtzs(0, 0), build: fn(d, n) { FloatToInt { rd: zr(d), rn: n } } },
+        UnaryForm { base: faddp_d(0, 0), build: fn(d, n) { FAddPair { rd: d, rn: n } } },
+        UnaryForm { base: dup_2d(0, 0), build: fn(d, n) { Dup { rd: d, rn: n, lane: 0, packed: true } } },
+    ]
+    for form in unary {
+        if matches(word, form.base, RD + RN) {
+            let build = form.build
+            return Some(build(rd, rn))
+        }
+    }
+    None
+}
+
+struct FloatForm {
+    base: Int,
+    op: Int,
+    packed: Bool,
+}
+
+struct UnaryForm {
+    base: Int,
+    build: fn(Int, Int) -> Inst,
+}
+
+fn decoded_of(asm: Asm) -> List[Inst] {
+    match decode_all(asm) {
+        Ok(list) => list.map(fn(d) { d.inst }),
+        Err(message) => unreachable(message),
+    }
+}
+
+test "integer forms decode to their operands" {
+    let mut asm = new_asm()
+    emit(mut asm, add_imm(SP, SP, 16))
+    emit(mut asm, sub_imm(3, 4, 17))
+    emit(mut asm, cmp_imm(5, 7))
+    emit(mut asm, mov(1, 2))
+    emit(mut asm, mov_sp(FP, SP))
+    emit(mut asm, add_lsl(1, 2, 3, 3))
+    emit(mut asm, add_lsr(1, 2, 3, 5))
+    emit(mut asm, add_ext(16, SP, 16))
+    emit(mut asm, add_uxtw(16, 27, 22))
+    emit(mut asm, sub_ext(SP, SP, 17))
+    emit(mut asm, cmp(9, 10))
+    emit(mut asm, cmp_asr(9, 10, 63))
+    emit(mut asm, subs(9, ZR, 10))
+    emit(mut asm, msub(1, 2, 3, 4))
+    emit(mut asm, lsl_imm(1, 2, 3))
+    emit(mut asm, lsr_imm(1, 2, 32))
+    emit(mut asm, asr_imm(1, 2, 63))
+    emit(mut asm, cset(1, EQ))
+    emit(mut asm, csel(1, 2, 3, GT))
+    emit(mut asm, csinc(4, 5, 6, EQ))
+    emit(mut asm, eor(1, 2, 3))
+    emit(mut asm, sdiv(1, 2, 3))
+    emit(mut asm, smulh(1, 2, 3))
+    emit(mut asm, umulh(4, 5, 6))
+    emit(mut asm, lsrv(1, 2, 3))
+    emit(mut asm, cmp_imm_lsl12(28, 3))
+    mov_imm(mut asm, 8, 4_295_032_831)
+    mov_imm(mut asm, 2, -1)
+    mov_imm(mut asm, 3, 0)
+    mov_imm(mut asm, 4, -9_223_372_036_854_775_807 - 1)
+    assert decoded_of(asm) == [
+        AddImm { rd: SP_REG, rn: SP_REG, imm: 16 },
+        AddImm { rd: 3, rn: 4, imm: -17 },
+        FlagImm { adding: false, rd: ZR_REG, rn: 5, imm: 7 },
+        MovReg { rd: 1, rm: 2 },
+        AddImm { rd: FP, rn: SP_REG, imm: 0 },
+        AddShift { rd: 1, rn: 2, rm: 3, right: false, amount: 3 },
+        AddShift { rd: 1, rn: 2, rm: 3, right: true, amount: 5 },
+        AddShift { rd: 16, rn: SP_REG, rm: 16, right: false, amount: 0 },
+        AddWord { rd: 16, rn: 27, rm: 22 },
+        Sub { rd: SP_REG, rn: SP_REG, rm: 17 },
+        FlagReg { adding: false, rd: ZR_REG, rn: 9, rm: 10, asr: 0 },
+        FlagReg { adding: false, rd: ZR_REG, rn: 9, rm: 10, asr: 63 },
+        FlagReg { adding: false, rd: 9, rn: ZR_REG, rm: 10, asr: 0 },
+        Msub { rd: 1, rn: 2, rm: 3, ra: 4 },
+        ShiftImm { kind: SHIFT_LEFT, rd: 1, rn: 2, amount: 3 },
+        ShiftImm { kind: SHIFT_RIGHT, rd: 1, rn: 2, amount: 32 },
+        ShiftImm { kind: SHIFT_ARITH, rd: 1, rn: 2, amount: 63 },
+        Cset { rd: 1, cond: EQ },
+        Csel { rd: 1, rn: 2, rm: 3, cond: GT },
+        Csinc { rd: 4, rn: 5, rm: 6, cond: EQ },
+        Logic { op: LOGIC_XOR, rd: 1, rn: 2, rm: 3 },
+        Div { signed: true, rd: 1, rn: 2, rm: 3 },
+        MulHigh { signed: true, rd: 1, rn: 2, rm: 3 },
+        MulHigh { signed: false, rd: 4, rn: 5, rm: 6 },
+        ShiftReg { kind: SHIFT_RIGHT, rd: 1, rn: 2, rm: 3 },
+        FlagImm { adding: false, rd: ZR_REG, rn: 28, imm: 12_288 },
+        MovImm { rd: 8, value: 4_295_032_831 },
+        MovImm { rd: 2, value: -1 },
+        MovReg { rd: 3, rm: ZR_REG },
+        MovImm { rd: 4, value: -9_223_372_036_854_775_807 - 1 },
+    ]
+}
+
+test "word, carry and logical immediate forms decode to their operands" {
+    let mut asm = new_asm()
+    emit(mut asm, and_imm(1, 2, logical_immediate(4_294_967_295).unwrap_or(0)))
+    emit(mut asm, orr_imm(3, ZR, logical_immediate(-8).unwrap_or(0)))
+    emit(mut asm, eor_imm(5, 6, logical_immediate(6_148_914_691_236_517_205).unwrap_or(0)))
+    emit(mut asm, add_w(1, 2, 3))
+    emit(mut asm, sub_w(4, 5, 6))
+    emit(mut asm, mul_w(7, 8, 9))
+    emit(mut asm, ror_w(10, 11, 7))
+    emit(mut asm, extr(12, 13, 14, 51))
+    emit(mut asm, adcs(15, 16, ZR))
+    emit(mut asm, sbcs(ZR, 17, 18))
+    emit(mut asm, cset(1, HS))
+    emit(mut asm, tst_imm(7, logical_immediate(1).unwrap_or(0)))
+    assert decoded_of(asm) == [
+        LogicImm { op: LOGIC_AND, rd: 1, rn: 2, value: 4_294_967_295 },
+        LogicImm { op: LOGIC_OR, rd: 3, rn: ZR_REG, value: -8 },
+        LogicImm { op: LOGIC_XOR, rd: 5, rn: 6, value: 6_148_914_691_236_517_205 },
+        WordArith { op: ARITH_ADD, rd: 1, rn: 2, rm: 3 },
+        WordArith { op: ARITH_SUB, rd: 4, rn: 5, rm: 6 },
+        WordArith { op: ARITH_MUL, rd: 7, rn: 8, rm: 9 },
+        RotateWord { rd: 10, rn: 11, amount: 7 },
+        Extract { rd: 12, high: 13, low: 14, lsb: 51 },
+        Carrying { adding: true, rd: 15, rn: 16, rm: ZR_REG },
+        Carrying { adding: false, rd: ZR_REG, rn: 17, rm: 18 },
+        Cset { rd: 1, cond: HS },
+        TestImm { rn: 7, value: 1 },
+    ]
+}
+
+test "memory, control and float forms decode to their operands" {
+    let mut asm = new_asm()
+    let top = here(mut asm)
+    emit(mut asm, ldr(1, SP, 32760))
+    emit(mut asm, str(ZR, FP, 24))
+    emit(mut asm, ldr_idx(1, 2, 3))
+    emit(mut asm, strb(1, 2, 17))
+    emit(mut asm, ldrb_idx(1, 2, 3))
+    emit(mut asm, stp_pre(FP, LR, SP, -16))
+    emit(mut asm, ldp_post(FP, LR, SP, 16))
+    emit(mut asm, ldp(19, 20, SP, -32))
+    emit(mut asm, stp_d(8, 9, SP, 504))
+    emit(mut asm, ldr_q(1, 2, 16))
+    emit(mut asm, stur_q(1, 2, -8))
+    b_cond(mut asm, GT, top)
+    cbnz(mut asm, 9, top)
+    tbz(mut asm, 3, 63, top)
+    bl(mut asm, top)
+    adr_code(mut asm, 4, top)
+    adr_bss(mut asm, 5, 64)
+    ldr_d_data(mut asm, 6, 9, 72)
+    emit(mut asm, blr(10))
+    emit(mut asm, ret())
+    emit(mut asm, fadd_2d(0, 1, 2))
+    emit(mut asm, fdiv(0, 1, 2))
+    emit(mut asm, frinta(0, 1))
+    emit(mut asm, fmov_to_d(5, ZR))
+    emit(mut asm, fmov_d_imm(17, match float_imm8(float_bits(-0.5)) { Some(imm) => imm, None => 0 }))
+    emit(mut asm, fmul_2d_by_lane(0, 1, 17, 1))
+    emit(mut asm, dup_d_lane(0, 1, 1))
+    emit(mut asm, mov_16b(0, 1))
+    emit(mut asm, fcsel(0, 1, 2, GT))
+    let decoded = decoded_of(asm)
+    assert decoded.take(11) == [
+        Load { rt: 1, addr: Addr { base: SP_REG, index: NO_REG, scale: 1, disp: 32760 }, size: 8 },
+        Store { rt: ZR_REG, addr: Addr { base: FP, index: NO_REG, scale: 1, disp: 24 }, size: 8 },
+        Load { rt: 1, addr: Addr { base: 2, index: 3, scale: 8, disp: 0 }, size: 8 },
+        Store { rt: 1, addr: Addr { base: 2, index: NO_REG, scale: 1, disp: 17 }, size: 1 },
+        Load { rt: 1, addr: Addr { base: 2, index: 3, scale: 1, disp: 0 }, size: 1 },
+        Pair { load: false, rt: FP, rt2: LR, base: SP_REG, disp: -16, writeback: PRE_INDEX },
+        Pair { load: true, rt: FP, rt2: LR, base: SP_REG, disp: 16, writeback: POST_INDEX },
+        Pair { load: true, rt: 19, rt2: 20, base: SP_REG, disp: -32, writeback: NO_WRITEBACK },
+        FPair { load: false, rt: 8, rt2: 9, base: SP_REG, disp: 504 },
+        FLoad { rt: 1, addr: Addr { base: 2, index: NO_REG, scale: 1, disp: 16 }, size: 16 },
+        FStore { rt: 1, addr: Addr { base: 2, index: NO_REG, scale: 1, disp: -8 }, size: 16 },
+    ]
+    assert decoded.drop(11) == [
+        JumpIf { cond: GT, target: 0 },
+        JumpZero { rt: 9, nonzero: true, target: 0 },
+        JumpBit { rt: 3, bit: 63, nonzero: false, target: 0 },
+        Call { target: 0 },
+        AdrCode { rd: 4, target: 0 },
+        AdrData { rd: 5, offset: 4_611_686_018_427_387_968 },
+        FLoadData { rt: 6, offset: 72 },
+        CallReg { rn: 10 },
+        Return,
+        FArith { op: F_ADD, rd: 0, rn: 1, rm: 2, packed: true },
+        FArith { op: F_DIV, rd: 0, rn: 1, rm: 2, packed: false },
+        FRound { rd: 0, rn: 1, mode: ROUND_AWAY },
+        FromGpr { rd: 5, rn: ZR_REG },
+        FImm { rd: 17, bits: float_bits(-0.5) },
+        FMulLane { rd: 0, rn: 1, rm: 17, lane: 1 },
+        Dup { rd: 0, rn: 1, lane: 1, packed: false },
+        FMov { rd: 0, rn: 1 },
+        FCsel { rd: 0, rn: 1, rm: 2, cond: GT },
+    ]
+}
+
+test "wasm engine forms decode to their operands" {
+    let mut asm = new_asm()
+    emit(mut asm, mov_w(9, 19))
+    emit(mut asm, sxtw(1, 2))
+    emit(mut asm, cmp_w(3, 4))
+    emit(mut asm, cmp_w_imm(5, 4095))
+    emit(mut asm, lslv_w(6, 7, 8))
+    emit(mut asm, rorv(9, 10, 11))
+    emit(mut asm, lsl_w_imm(12, 13, 5))
+    emit(mut asm, lsl_w_imm(14, 15, 31))
+    emit(mut asm, lsl_w_imm(16, 17, 0))
+    emit(mut asm, ldur(18, 27, -16))
+    emit(mut asm, stur(ZR, 9, -256))
+    emit(mut asm, ldur(1, FP, 255))
+    emit(mut asm, frintz(3, 17))
+    assert decoded_of(asm) == [
+        Widen { signed: false, rd: 9, rn: 19 },
+        Widen { signed: true, rd: 1, rn: 2 },
+        CompareWord { rn: 3, rm: 4, imm: 0 },
+        CompareWord { rn: 5, rm: NO_REG, imm: 4095 },
+        ShiftWordReg { rd: 6, rn: 7, rm: 8 },
+        RotateReg { rd: 9, rn: 10, rm: 11 },
+        ShiftWordImm { rd: 12, rn: 13, amount: 5 },
+        ShiftWordImm { rd: 14, rn: 15, amount: 31 },
+        Widen { signed: false, rd: 16, rn: 17 },
+        Load { rt: 18, addr: Addr { base: 27, index: NO_REG, scale: 1, disp: -16 }, size: 8 },
+        Store { rt: ZR_REG, addr: Addr { base: 9, index: NO_REG, scale: 1, disp: -256 }, size: 8 },
+        Load { rt: 1, addr: Addr { base: FP, index: NO_REG, scale: 1, disp: 255 }, size: 8 },
+        FRound { rd: 3, rn: 17, mode: ROUND_ZERO },
+    ]
+}
+
+test "halfword loads and stores decode to 2-byte memory forms" {
+    let mut asm = new_asm()
+    emit(mut asm, ldrh_idx(11, 13, 10))
+    emit(mut asm, strh(11, 9, 16))
+    emit(mut asm, strh(ZR, 4, 8190))
+    assert decoded_of(asm) == [
+        Load { rt: 11, addr: Addr { base: 13, index: 10, scale: 1, disp: 0 }, size: 2 },
+        Store { rt: 11, addr: Addr { base: 9, index: NO_REG, scale: 1, disp: 16 }, size: 2 },
+        Store { rt: ZR_REG, addr: Addr { base: 4, index: NO_REG, scale: 1, disp: 8190 }, size: 2 },
+    ]
+}
+
+test "word loads and stores decode to a 4-byte memory form" {
+    let mut asm = new_asm()
+    emit(mut asm, ldr_w(11, 13, 16))
+    emit(mut asm, ldr_w(ZR, SP, 16380))
+    emit(mut asm, str_w(0, 4, 4096))
+    emit(mut asm, str_w(ZR, 9, 4))
+    assert decoded_of(asm) == [
+        Load { rt: 11, addr: Addr { base: 13, index: NO_REG, scale: 1, disp: 16 }, size: 4 },
+        Load { rt: ZR_REG, addr: Addr { base: SP_REG, index: NO_REG, scale: 1, disp: 16380 }, size: 4 },
+        Store { rt: 0, addr: Addr { base: 4, index: NO_REG, scale: 1, disp: 4096 }, size: 4 },
+        Store { rt: ZR_REG, addr: Addr { base: 9, index: NO_REG, scale: 1, disp: 4 }, size: 4 },
+    ]
+}
+
+test "load-acquire and store-release decode to 8-byte memory forms" {
+    let mut asm = new_asm()
+    emit(mut asm, ldar(1, SP))
+    emit(mut asm, stlr(ZR, 2))
+    assert decoded_of(asm) == [
+        Load { rt: 1, addr: Addr { base: SP_REG, index: NO_REG, scale: 1, disp: 0 }, size: 8 },
+        StoreRelease { rt: ZR_REG, addr: Addr { base: 2, index: NO_REG, scale: 1, disp: 0 } },
+    ]
+}
+
+test "exclusive pairs, fences, counters and yields decode to their operands" {
+    let mut asm = new_asm()
+    emit(mut asm, ldaxr(10, 9))
+    emit(mut asm, stlxr(12, 11, 9))
+    emit(mut asm, ldaxr(3, SP))
+    emit(mut asm, dmb_ish())
+    emit(mut asm, read_counter(7))
+    emit(mut asm, read_counter_frequency(1))
+    emit(mut asm, yield_hint())
+    assert decoded_of(asm) == [
+        LoadExclusive { rt: 10, base: 9 },
+        StoreExclusive { status: 12, rt: 11, base: 9 },
+        LoadExclusive { rt: 3, base: SP_REG },
+        Fence,
+        ReadCounter { rd: 7, frequency: false },
+        ReadCounter { rd: 1, frequency: true },
+        Pause,
+    ]
+}
+
+test "float immediates expand back to their bits" {
+    for value in [1.0, -0.5, 31.0, 0.125, 2.5, -17.0] {
+        let imm = match float_imm8(float_bits(value)) { Some(imm) => imm, None => -1 }
+        assert expand_float_imm8(imm) == float_bits(value)
+    }
+}

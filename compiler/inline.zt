@@ -1,0 +1,313 @@
+module inline
+
+import diag (Span)
+import types (Ty)
+import program (Builtins)
+import ir (Site, InlineSite, Op, Edge, Term, Inst, IrBlock, Func, IrProgram, term_edges, with_edges, map_term_uses, map_operands)
+import tasks (SHARED_ENTER, SHARED_PASS, SHARED_SLEEP)
+import rc (SHARED_DISCARD)
+
+pub const MAX_INLINED_INSTS: Int = 32
+
+struct CallAt {
+    block: Int,
+    at: Int,
+}
+
+struct Renumber {
+    value_base: Int,
+    block_base: Int,
+    continuation: Int,
+    callers: List[InlineSite],
+}
+
+pub fn inline_small_leaves(program: mut IrProgram) -> Unit {
+    let mut inlined_any = true
+    while inlined_any {
+        inlined_any = false
+        let inlinable = program.funcs.map(is_small_leaf)
+        for caller in range(0, program.funcs.len()) {
+            let mut inlining = true
+            while inlining {
+                match next_inlinable_call(program.funcs[caller], inlinable) {
+                    Some(found) => {
+                        inline_call(mut program, caller, found)
+                        inlined_any = true
+                    }
+                    None => inlining = false,
+                }
+            }
+        }
+    }
+}
+
+pub fn inline_small_wrappers(program: mut IrProgram) -> Unit {
+    let shaped = program.funcs.map(is_wrapper_shaped)
+    let wrappers = range(0, program.funcs.len()).map(fn(f) { shaped[f] && tail_callees(program.funcs[f]).all(fn(g) { !shaped[g] }) })
+    for caller in range(0, program.funcs.len()) {
+        let mut inlining = true
+        while inlining {
+            match next_inlinable_call(program.funcs[caller], wrappers) {
+                Some(found) => inline_call(mut program, caller, found),
+                None => inlining = false,
+            }
+        }
+    }
+}
+
+fn is_small_leaf(func: Func) -> Bool {
+    !func.transparent && inlined_size(func) <= MAX_INLINED_INSTS && !always_fails(func) && !func.blocks.any(fn(block) { block.insts.any(fn(inst) { enters_code(func, inst.op) }) }) && (!holds_inlined_code(func) || runs_straight(func))
+}
+
+fn inlined_size(func: Func) -> Int {
+    func.blocks.map(fn(block) { block.insts.len() }).sum()
+}
+
+fn is_wrapper_shaped(func: Func) -> Bool {
+    let calls_only_at_tails = func.blocks.all(fn(block) { enters_only_at_tail(func, block) })
+    let returns_without_call = func.blocks.any(fn(block) { returns(block.term) && tail_callee(block).is_none() })
+    !func.transparent && inlined_size(func) <= MAX_INLINED_INSTS && !always_fails(func) && runs_straight(func) && calls_only_at_tails && tail_callees(func).len() > 0 && returns_without_call
+}
+
+fn enters_only_at_tail(func: Func, block: IrBlock) -> Bool {
+    let last = block.insts.len() - 1
+    range(0, block.insts.len()).all(fn(at) { !enters_code(func, block.insts[at].op) || (at == last && tail_callee(block).is_some()) })
+}
+
+fn tail_callees(func: Func) -> List[Int] {
+    func.blocks.fold([], fn(found: List[Int], block: IrBlock) -> List[Int] {
+        match tail_callee(block) {
+            Some(callee) => found.push(callee),
+            None => found,
+        }
+    })
+}
+
+fn tail_callee(block: IrBlock) -> Option[Int] {
+    let returned = match block.term {
+        TReturn(values) => values,
+        _ => return None,
+    }
+    if block.insts.len() == 0 {
+        return None
+    }
+    let last = block.insts[block.insts.len() - 1]
+    match last.op {
+        OCall { func, .. } if last.results == returned => Some(func),
+        _ => None,
+    }
+}
+
+fn always_fails(func: Func) -> Bool {
+    let returning = func.blocks.filter(fn(block) { returns(block.term) })
+    returning.len() > 0 && returning.all(fn(block) { block.insts.any(fn(inst) { is_fail(inst.op) }) })
+}
+
+fn returns(term: Term) -> Bool {
+    match term {
+        TReturn(_) => true,
+        _ => false,
+    }
+}
+
+fn is_fail(op: Op) -> Bool {
+    match op {
+        OBuiltin { name, .. } => name == "fail",
+        _ => false,
+    }
+}
+
+fn holds_inlined_code(func: Func) -> Bool {
+    func.blocks.any(fn(block) { block.insts.any(fn(inst) { is_inlined_marker(inst.op) }) })
+}
+
+fn is_inlined_marker(op: Op) -> Bool {
+    match op {
+        OInlined(_) => true,
+        _ => false,
+    }
+}
+
+fn runs_straight(func: Func) -> Bool {
+    let mut incoming = func.blocks.map(fn(_) { 0 })
+    for block in func.blocks {
+        for edge in term_edges(block.term) {
+            incoming[edge.target] = incoming[edge.target] + 1
+        }
+    }
+    let mut ready = range(0, func.blocks.len()).filter(fn(b) { incoming[b] == 0 })
+    let mut ordered = 0
+    while ready.len() > 0 {
+        let b = ready[ready.len() - 1]
+        ready = ready.take(ready.len() - 1)
+        ordered += 1
+        for edge in term_edges(func.blocks[b].term) {
+            incoming[edge.target] = incoming[edge.target] - 1
+            if incoming[edge.target] == 0 {
+                ready = ready.push(edge.target)
+            }
+        }
+    }
+    ordered == func.blocks.len()
+}
+
+fn enters_code(func: Func, op: Op) -> Bool {
+    match op {
+        OCall { .. } => true,
+        OCallClosure { .. } => true,
+        OBuiltin { name, args, .. } => name == SHARED_ENTER || name == SHARED_DISCARD || name == SHARED_PASS || name == SHARED_SLEEP || args.any(fn(arg) { is_closure(func.value_types[arg]) }),
+        _ => false,
+    }
+}
+
+fn is_closure(ty: Ty) -> Bool {
+    match ty {
+        TyFn(_, _) => true,
+        _ => false,
+    }
+}
+
+fn is_inlinable_call(op: Op, inlinable: List[Bool]) -> Bool {
+    match op {
+        OCall { func, .. } => inlinable[func],
+        _ => false,
+    }
+}
+
+fn next_inlinable_call(func: Func, inlinable: List[Bool]) -> Option[CallAt] {
+    for b in range(0, func.blocks.len()) {
+        let insts = func.blocks[b].insts
+        for at in range(0, insts.len()) {
+            if is_inlinable_call(insts[at].op, inlinable) {
+                return Some(CallAt { block: b, at: at })
+            }
+        }
+    }
+    None
+}
+
+fn inline_call(program: mut IrProgram, caller: Int, found: CallAt) -> Unit {
+    let call = program.funcs[caller].blocks[found.block].insts[found.at]
+    let callee = match call.op {
+        OCall { func, .. } => func,
+        _ => unreachable("an inlinable call"),
+    }
+    let args = match call.op {
+        OCall { args, .. } => args,
+        _ => [],
+    }
+    let site = match call.op {
+        OCall { site, .. } => site,
+        _ => unreachable("an inlinable call"),
+    }
+    let host = program.funcs[caller]
+    let callee_func = program.funcs[callee]
+    let renumber = Renumber {
+        value_base: host.value_types.len(),
+        block_base: host.blocks.len(),
+        continuation: host.blocks.len() + callee_func.blocks.len(),
+        callers: [InlineSite { module_index: site.module_index, at: site.at }] + site.inlined_at,
+    }
+    let body = callee_func.blocks.map(fn(block) { renumbered_block(renumber, block) })
+    let mut func = host
+    func.value_types = func.value_types + callee_func.value_types
+    let original = func.blocks[found.block]
+    let rest = original.insts.drop(found.at + 1)
+    func.blocks[found.block].insts = original.insts.take(found.at).push(Inst { results: [], op: OInlined(site) })
+    func.blocks[found.block].term = TJump(Edge { target: renumber.block_base, args: args })
+    func.blocks = func.blocks + body
+    func.blocks = func.blocks.push(IrBlock { params: call.results, insts: rest, term: original.term })
+    program.funcs[caller] = func
+}
+
+fn inlined_site(renumber: Renumber, site: Site) -> Site {
+    Site { module_index: site.module_index, at: site.at, inlined_at: site.inlined_at + renumber.callers }
+}
+
+fn with_inlined_site(renumber: Renumber, op: Op) -> Op {
+    match op {
+        OArith { op, lhs, rhs, site } => OArith { op: op, lhs: lhs, rhs: rhs, site: inlined_site(renumber, site) },
+        ONeg { value, site } => ONeg { value: value, site: inlined_site(renumber, site) },
+        OIndex { base, index, site } => OIndex { base: base, index: index, site: inlined_site(renumber, site) },
+        OSetIndex { base, index, value, site } => OSetIndex { base: base, index: index, value: value, site: inlined_site(renumber, site) },
+        OCall { func, args, site } => OCall { func: func, args: args, site: inlined_site(renumber, site) },
+        OCallClosure { callee, args, site } => OCallClosure { callee: callee, args: args, site: inlined_site(renumber, site) },
+        OBuiltin { name, args, site } => OBuiltin { name: name, args: args, site: inlined_site(renumber, site) },
+        OInlined(site) => OInlined(inlined_site(renumber, site)),
+        _ => op,
+    }
+}
+
+fn renumbered_block(renumber: Renumber, block: IrBlock) -> IrBlock {
+    let shift = fn(value: Int) -> Int { value + renumber.value_base }
+    let insts = block.insts.map(fn(inst) {
+        Inst { results: inst.results.map(shift), op: with_inlined_site(renumber, map_operands(inst.op, shift)) }
+    })
+    let returned = match block.term {
+        TReturn(results) => TJump(Edge { target: renumber.continuation, args: results }),
+        other => other,
+    }
+    let shifted = map_term_uses(returned, shift)
+    let retargeted = with_edges(shifted, term_edges(shifted).map(fn(edge) {
+        if edge.target == renumber.continuation { edge } else { Edge { target: edge.target + renumber.block_base, args: edge.args } }
+    }))
+    let term = match retargeted {
+        TAbort { site, message } => TAbort { site: inlined_site(renumber, site), message: message },
+        other => other,
+    }
+    IrBlock { params: block.params.map(shift), insts: insts, term: term }
+}
+
+fn test_site() -> Site {
+    Site { module_index: 0, at: Span { start: 0, end: 0 }, inlined_at: [] }
+}
+
+fn int_func(name: Str, value_count: Int, blocks: List[IrBlock]) -> Func {
+    Func { name: name, module_index: 0, results: [TyInt], value_types: range(0, value_count).map(fn(v) { if v == 1 { TyBool } else { TyInt } }), blocks: blocks, transparent: false, borrowed_params: [], effects: 0 }
+}
+
+fn call_of(callee: Int, arg: Int, result: Int) -> Inst {
+    Inst { results: [result], op: OCall { func: callee, args: [arg], site: test_site() } }
+}
+
+fn quick_return_or_tail_call(name: Str, callee: Int) -> Func {
+    let entry = IrBlock { params: [0], insts: [Inst { results: [1], op: OBool(true) }], term: TBranch { cond: 1, then_edge: Edge { target: 1, args: [] }, else_edge: Edge { target: 2, args: [] } } }
+    let calling = IrBlock { params: [], insts: [call_of(callee, 0, 2)], term: TReturn([2]) }
+    let quick = IrBlock { params: [], insts: [], term: TReturn([0]) }
+    int_func(name, 3, [entry, calling, quick])
+}
+
+fn wrapper_test_program() -> IrProgram {
+    let caller = int_func("caller", 4, [IrBlock { params: [0], insts: [call_of(2, 0, 1), call_of(3, 1, 2), call_of(4, 2, 3)], term: TReturn([3]) }])
+    let looping = int_func("looping", 2, [
+        IrBlock { params: [0], insts: [Inst { results: [1], op: OBool(true) }], term: TJump(Edge { target: 1, args: [] }) },
+        IrBlock { params: [], insts: [], term: TBranch { cond: 1, then_edge: Edge { target: 1, args: [] }, else_edge: Edge { target: 2, args: [] } } },
+        IrBlock { params: [], insts: [], term: TReturn([0]) },
+    ])
+    let forwarder = int_func("forwarder", 2, [IrBlock { params: [0], insts: [call_of(1, 0, 1)], term: TReturn([1]) }])
+    let builtins = Builtins { option: 0, result: 0, entry: 0, lines: 0, chunks: 0, file: 0, conn: 0, listener: 0, task: 0, shared: 0, web: [], std_opaque: [] }
+    let funcs = [caller, looping, quick_return_or_tail_call("wrapper", 1), forwarder, quick_return_or_tail_call("chained", 2)]
+    IrProgram { funcs: funcs, adts: [], builtins: builtins, files: [], main: None, tests: [], test_names: [], hooks: [], called_from_outside: [], threads: false, shares: false, waits: false, parallel: 0, web_entries: [], guard_heap: false, trim_always: false, level_b_units: [], all_shared: false, check_text: false, report_charged: false }
+}
+
+fn callees_of(func: Func) -> List[Int] {
+    func.blocks.fold([], fn(found: List[Int], block: IrBlock) -> List[Int] {
+        block.insts.fold(found, fn(more: List[Int], inst: Inst) -> List[Int] {
+            match inst.op {
+                OCall { func, .. } => more.push(func),
+                _ => more,
+            }
+        })
+    })
+}
+
+test "a small wrapper is inlined, a pure forwarder and a wrapper of a wrapper stay calls" {
+    let mut program = wrapper_test_program()
+    let before = program.funcs
+    inline_small_wrappers(mut program)
+    assert callees_of(program.funcs[0]) == [1, 3, 4]
+    assert callees_of(program.funcs[4]) == [1]
+    assert program.funcs[1] == before[1]
+    assert program.funcs[2] == before[2]
+    assert program.funcs[3] == before[3]
+}

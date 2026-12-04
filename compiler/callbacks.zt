@@ -1,0 +1,169 @@
+module callbacks
+
+import ir (Target, Op, Inst, Func, IrProgram, op_operands, term_uses, new_value, func_params, value_use_counts, is_entry_point)
+
+struct CallSite {
+    caller: Int,
+    block: Int,
+    at: Int,
+}
+
+struct Callers {
+    calls: List[Int],
+    taken: List[Bool],
+    sites: List[CallSite],
+}
+
+struct KnownClosure {
+    param: Int,
+    target: Int,
+    captures: List[Int],
+}
+
+pub fn call_known_callbacks(program: mut IrProgram) -> Unit {
+    let callers = find_callers(program)
+    let mut touched: List[Int] = []
+    for callee in range(0, program.funcs.len()) {
+        if has_sole_caller(program, callers, callee) && specialize(mut program, callee, callers.sites[callee]) {
+            touched = touched.push(callers.sites[callee].caller)
+        }
+    }
+    for caller in touched {
+        program.funcs[caller] = without_unused_closures(program.funcs[caller])
+    }
+}
+
+fn find_callers(program: IrProgram) -> Callers {
+    let count = program.funcs.len()
+    let mut callers = Callers { calls: range(0, count).map(fn(_) { 0 }), taken: range(0, count).map(fn(_) { false }),
+                                sites: range(0, count).map(fn(_) { CallSite { caller: -1, block: -1, at: -1 } }) }
+    for f in range(0, count) {
+        let blocks = program.funcs[f].blocks
+        for b in range(0, blocks.len()) {
+            let insts = blocks[b].insts
+            for at in range(0, insts.len()) {
+                match insts[at].op {
+                    OCall { func, .. } => {
+                        callers.calls[func] = callers.calls[func] + 1
+                        callers.sites[func] = CallSite { caller: f, block: b, at: at }
+                    }
+                    OClosure { target: TargetFunc(id), .. } => callers.taken[id] = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    callers
+}
+
+fn has_sole_caller(program: IrProgram, callers: Callers, callee: Int) -> Bool {
+    callers.calls[callee] == 1 && !callers.taken[callee] && callers.sites[callee].caller != callee &&
+        !is_entry_point(program, callee) && !program.tests.contains(callee)
+}
+
+fn specialize(program: mut IrProgram, callee: Int, site: CallSite) -> Bool {
+    let caller = program.funcs[site.caller]
+    let call = caller.blocks[site.block].insts[site.at].op
+    let args = match call {
+        OCall { args, .. } => args,
+        _ => unreachable("a call site holds a call"),
+    }
+    let mut specialized = program.funcs[callee]
+    let params = func_params(specialized)
+    let use_counts = value_use_counts(caller)
+    let mut new_params: List[Int] = []
+    let mut new_args: List[Int] = []
+    let mut direct: List[KnownClosure] = []
+    for index in range(0, params.len()) {
+        let known = if use_counts[args[index]] == 1 && only_called(specialized, params[index]) { closure_of(caller, args[index]) } else { None }
+        match known {
+            Some(found) => {
+                let mut capture_params: List[Int] = []
+                for capture in found.captures {
+                    capture_params = capture_params.push(new_value(mut specialized, caller.value_types[capture]))
+                }
+                new_params = new_params + capture_params
+                new_args = new_args + found.captures
+                direct = direct.push(KnownClosure { param: params[index], target: found.target, captures: capture_params })
+            }
+            None => {
+                new_params = new_params.push(params[index])
+                new_args = new_args.push(args[index])
+            }
+        }
+    }
+    if direct.len() == 0 {
+        return false
+    }
+    specialized.blocks[0].params = new_params
+    program.funcs[callee] = with_direct_calls(specialized, direct)
+    program.funcs[site.caller].blocks[site.block].insts[site.at].op = match call {
+        OCall { site, .. } => OCall { func: callee, args: new_args, site: site },
+        _ => call,
+    }
+    true
+}
+
+fn only_called(func: Func, param: Int) -> Bool {
+    let mut called = false
+    for block in func.blocks {
+        if term_uses(block.term).contains(param) {
+            return false
+        }
+        for inst in block.insts {
+            match inst.op {
+                OCallClosure { callee, args, .. } if callee == param && !args.contains(param) => called = true,
+                _ => if op_operands(inst.op).contains(param) {
+                    return false
+                },
+            }
+        }
+    }
+    called
+}
+
+fn closure_of(func: Func, value: Int) -> Option[KnownClosure] {
+    for block in func.blocks {
+        for inst in block.insts {
+            if inst.results.contains(value) {
+                return match inst.op {
+                    OClosure { target: TargetFunc(id), captures } => Some(KnownClosure { param: value, target: id, captures: captures }),
+                    _ => None,
+                }
+            }
+        }
+    }
+    None
+}
+
+fn with_direct_calls(func: Func, direct: List[KnownClosure]) -> Func {
+    let mut rewritten = func
+    for b in range(0, rewritten.blocks.len()) {
+        for at in range(0, rewritten.blocks[b].insts.len()) {
+            match rewritten.blocks[b].insts[at].op {
+                OCallClosure { callee, args, site } => match direct.find(fn(known) { known.param == callee }) {
+                    Some(known) => rewritten.blocks[b].insts[at].op = OCall { func: known.target, args: known.captures + args, site: site },
+                    None => {}
+                },
+                _ => {}
+            }
+        }
+    }
+    rewritten
+}
+
+fn without_unused_closures(func: Func) -> Func {
+    let use_counts = value_use_counts(func)
+    let mut cleaned = func
+    for b in range(0, cleaned.blocks.len()) {
+        cleaned.blocks[b].insts = cleaned.blocks[b].insts.filter(fn(inst) { !is_unused_closure(inst, use_counts) })
+    }
+    cleaned
+}
+
+fn is_unused_closure(inst: Inst, use_counts: List[Int]) -> Bool {
+    match inst.op {
+        OClosure { .. } => use_counts[inst.results[0]] == 0,
+        _ => false,
+    }
+}

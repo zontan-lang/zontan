@@ -1,0 +1,97 @@
+module hub
+
+import std.io (read_line)
+import std.net (listen, serve, read, write, Conn)
+import std.task (Shared, Change, share, change, wait_until, spawn, stop)
+
+const LOG_LIMIT: Int = 256
+const MAX_WORKERS: Int = 1024
+
+struct Line {
+    from: Int,
+    text: Str,
+}
+
+struct Hub {
+    next_id: Int,
+    first: Int,
+    lines: List[Line],
+    cursors: Map[Int, Int],
+}
+
+fn read_number() -> Int uses io {
+    read_line().unwrap_or("0").trim().to_int().unwrap_or(0)
+}
+
+fn enter(hub: Hub) -> Change[Hub, Int] {
+    let mut next = hub
+    let id = next.next_id
+    next.next_id += 1
+    next.cursors[id] = next.first + next.lines.len()
+    Change { state: next, reply: id }
+}
+
+fn leave(hub: Hub, id: Int) -> Change[Hub, Unit] {
+    let mut next = hub
+    next.cursors = next.cursors.remove(id)
+    Change { state: next, reply: () }
+}
+
+fn say(hub: Hub, from: Int, text: Str) -> Change[Hub, Unit] {
+    let mut next = hub
+    next.lines = next.lines.push(Line { from: from, text: text })
+    if next.lines.len() > 2 * LOG_LIMIT {
+        next.lines = next.lines.drop(LOG_LIMIT)
+        next.first += LOG_LIMIT
+    }
+    Change { state: next, reply: () }
+}
+
+fn take_outbox(hub: Hub, id: Int) -> Option[Change[Hub, List[Str]]] {
+    let end = hub.first + hub.lines.len()
+    let cursor = max(hub.cursors.get(id).unwrap_or(end), hub.first)
+    if cursor >= end {
+        return None
+    }
+    let mut waiting: List[Str] = []
+    for line in hub.lines.slice(cursor - hub.first, hub.lines.len()) {
+        if line.from != id {
+            waiting = waiting.push(line.text)
+        }
+    }
+    let mut next = hub
+    next.cursors[id] = end
+    Some(Change { state: next, reply: waiting })
+}
+
+fn deliver(conn: Conn, hub: Shared[Hub], id: Int) -> Unit uses net, task {
+    while true {
+        for text in hub.wait_until(fn(h) { take_outbox(h, id) }) {
+            if write(conn, text).is_err() {
+                return
+            }
+        }
+    }
+}
+
+fn handle(conn: Conn, hub: Shared[Hub]) -> Unit uses net, task {
+    let id = hub.change(enter)
+    let writer = spawn(fn() { deliver(conn, hub, id) })
+    while true {
+        match read(conn) {
+            Ok(text) if text != "" => hub.change(fn(h) { say(h, id, text) }),
+            _ => break,
+        }
+    }
+    hub.change(fn(h) { leave(h, id) })
+    stop(writer)
+}
+
+fn main() -> Result[Unit, Str] uses io, net, task {
+    let port = read_number()
+    let connections = read_number()
+    let listener = listen("127.0.0.1", port).map_err(fn(error) { "${error}" })?
+    let hub = share(Hub { next_id: 1, first: 0, lines: [], cursors: empty_map() })
+    serve(listener, min(connections, MAX_WORKERS), fn(conn) { handle(conn, hub) })
+    Ok(())
+}

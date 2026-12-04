@@ -1,0 +1,206 @@
+module archive_paths
+
+import std.io (print)
+import std.env (args)
+import std.fs (write_file, write_bytes, read_file, exists, list_dir, make_dir, remove_file, remove_dir, stat, lstat, symlink, read_link, FileInfo, FsError)
+import std.archive (ArchiveEntry, EntryInfo, file_entry, dir_entry, link_entry, tar, zip, list_archive, extract_archive, create_archive)
+
+const TIME: Int = 1_700_000_000_000_000_000
+const PRIVATE: Int = 384
+const SHARED: Int = 420
+const RUN: Int = 493
+
+fn remove_tree(path: Str) -> Result[Unit, FsError] uses fs {
+    let info = lstat(path)?
+    if !info.is_dir {
+        return remove_file(path)
+    }
+    for name in list_dir(path)? {
+        remove_tree("${path}/${name}")?
+    }
+    remove_dir(path)
+}
+
+fn described(path: Str, name: Str) -> Str uses fs {
+    let full = "${path}/${name}"
+    let info = match lstat(full) {
+        Ok(found) => found,
+        Err(e) => return "${name}: ${e}",
+    }
+    if info.is_link {
+        return "${name} -> ${read_link(full).unwrap_or("?")}"
+    }
+    if info.is_dir {
+        return "${name}/ ${info.mode}"
+    }
+    "${name} ${info.size} ${info.mode} ${info.modified_nanos / 1_000_000_000} ${read_file(full).unwrap_or("?")}"
+}
+
+fn tree(path: Str, prefix: Str) -> List[Str] uses fs {
+    let mut out: List[Str] = []
+    for name in list_dir(path).unwrap_or([]) {
+        let rel = if prefix == "" { name } else { "${prefix}/${name}" }
+        out = out.push(described(path, name).replace(name, rel))
+        let info = lstat("${path}/${name}")
+        match info {
+            Ok(found) if found.is_dir && !found.is_link => out = out + tree("${path}/${name}", rel),
+            _ => {},
+        }
+    }
+    out
+}
+
+fn shown[T](result: Result[T, Str], base: Str) -> Str {
+    match result {
+        Ok(_) => "ok",
+        Err(e) => e.replace(base, "<B>"),
+    }
+}
+
+fn listed(result: Result[List[EntryInfo], Str], base: Str) -> Str {
+    match result {
+        Ok(infos) => infos.map(fn(i) { if i.is_link { "${i.name}->${i.link_target}" } else { "${i.name}:${i.size}:${i.mode}:${if i.is_file { "f" } else if i.is_dir { "d" } else { "o" }}" } }).join(" "),
+        Err(e) => e.replace(base, "<B>"),
+    }
+}
+
+fn timed(entry: ArchiveEntry, mode: Int) -> ArchiveEntry {
+    ArchiveEntry { name: entry.name, data: entry.data, mode: mode, modified_nanos: TIME, is_dir: entry.is_dir, link_target: entry.link_target }
+}
+
+fn sample() -> List[ArchiveEntry] {
+    [
+        timed(file_entry("a.txt", b"hello"), SHARED),
+        dir_entry("d"),
+        timed(file_entry("d/run.sh", b"echo"), RUN),
+        dir_entry("deep"),
+        dir_entry("deep/er"),
+        timed(file_entry("deep/er/x.txt", b"x"), PRIVATE),
+        link_entry("d/up", "../a.txt"),
+        link_entry("self", "d"),
+    ]
+}
+
+fn print_tree(title: Str, path: Str) -> Unit uses io, fs {
+    print("${title}:")
+    for line in tree(path, "") {
+        print("  ${line}")
+    }
+}
+
+fn round_trip(base: Str, name: Str) -> Unit uses io, fs {
+    let archive = "${base}/${name}"
+    print("create ${name}: ${shown(create_archive(archive, "${base}/one"), base)}")
+    print("list ${name}: ${listed(list_archive(archive), base)}")
+    print("extract ${name}: ${shown(extract_archive(archive, "${base}/${name}.out"), base)}")
+    print("same tree ${name}: ${tree("${base}/one", "") == tree("${base}/${name}.out", "")}")
+}
+
+fn safety(base: Str) -> Unit uses io, fs {
+    let out = "${base}/safe"
+    print("dotdot name: ${shown(extract_archive([file_entry("../x", b"x")], out), base)}")
+    print("absolute name: ${shown(extract_archive([file_entry("/x", b"x")], out), base)}")
+    print("link up: ${shown(extract_archive([link_entry("l", "../x")], out), base)}")
+    print("link absolute: ${shown(extract_archive([link_entry("l", "/etc")], out), base)}")
+    print("link chain: ${shown(extract_archive([link_entry("sub/b", ".."), link_entry("a", "sub/b/.."), file_entry("a/evil", b"x")], out), base)}")
+    print("evil written: ${exists("${base}/evil")}")
+    print("dangling link: ${shown(extract_archive([link_entry("dl", "gone"), file_entry("dl/f", b"x")], out), base)} gone made: ${exists("${out}/gone")}")
+    print("through link: ${shown(extract_archive([dir_entry("real"), link_entry("via", "real"), file_entry("via/new/deep/f", b"x")], out), base)} ${described(out, "real/new/deep/f")}")
+    let w = write_file("${base}/outside.txt", "keep")
+    let s = symlink("../outside.txt", "${out}/f")
+    print("file over link: ${shown(extract_archive([file_entry("f", b"new")], out), base)} outside ${read_file("${base}/outside.txt").unwrap_or("?")} f ${described(out, "f")}")
+    print("file over dir: ${shown(extract_archive([file_entry("sub", b"x")], out), base)}")
+    print("dir over file: ${shown(extract_archive([dir_entry("f")], out), base)}")
+    print("link over dir: ${shown(extract_archive([link_entry("sub", "f")], out), base)}")
+    print("dir and link: ${shown(extract_archive([ArchiveEntry { name: "z", data: b"", mode: RUN, modified_nanos: 0, is_dir: true, link_target: "f" }], out), base)}")
+    print("bad mode: ${shown(extract_archive([ArchiveEntry { name: "z", data: b"", mode: 4096, modified_nanos: 0, is_dir: false, link_target: "" }], out), base)}")
+}
+
+fn formats(base: Str) -> Unit uses io, fs {
+    let t = tar([file_entry("in.txt", b"tar inside")]).unwrap_or(b"")
+    let w1 = write_bytes("${base}/tar-named.zip", t)
+    print("tar named .zip: ${listed(list_archive("${base}/tar-named.zip"), base)}")
+    let w2 = write_bytes("${base}/x.bz2", b"BZh91AY&SY")
+    print("bzip2: ${listed(list_archive("${base}/x.bz2"), base)}")
+    let w3 = write_file("${base}/plain.txt", "just some text")
+    print("not an archive: ${listed(list_archive("${base}/plain.txt"), base)}")
+    print("missing: ${listed(list_archive("${base}/missing.zip"), base)}")
+    print("bad ending: ${shown(create_archive("${base}/x.rar", "${base}/one"), base)}")
+    print("limit tgz: ${listed(list_archive("${base}/x.tgz", 3), base)}")
+    let lines = range(0, 2000).map(fn(i) { "line ${i} of a compressible file\n" }).join("")
+    let w4 = make_dir("${base}/big")
+    let w5 = write_file("${base}/big/b.txt", lines)
+    print("create big.zip: ${shown(create_archive("${base}/big.zip", "${base}/big"), base)}")
+    print("limit zip: ${shown(extract_archive("${base}/big.zip", "${base}/limited", 3), base)}")
+    print("big zip: ${shown(extract_archive("${base}/big.zip", "${base}/unlimited"), base)} same ${read_file("${base}/unlimited/b.txt").unwrap_or("") == lines}")
+    print("duplicates: ${shown(extract_archive([file_entry("dup", b"1"), file_entry("dup", b"2")], "${base}/dups"), base)} ${read_file("${base}/dups/dup").unwrap_or("?")}")
+    print("names form: ${shown(create_archive("${base}/names.tar", "${base}/one", ["d", "./a.txt"]), base)} ${listed(list_archive("${base}/names.tar"), base)}")
+    print("names unsafe: ${shown(create_archive("${base}/names.tar", "${base}/one", ["../one"]), base)}")
+    print("inside itself: ${shown(create_archive("${base}/one/deep/self.tar", "${base}/one"), base)} ${listed(list_archive("${base}/one/deep/self.tar"), base)}")
+}
+
+fn central_directory_only(base: Str) -> Unit uses io, fs {
+    let z = zip([timed(file_entry("ab", b"hello"), SHARED)]).unwrap_or(b"")
+    let end_at = z.len() - 22
+    let directory_at = le32(z, end_at + 16)
+    let w1 = write_bytes("${base}/renamed.zip", z.slice(0, 31) + b"c" + z.slice(32, z.len()))
+    print("list renamed local: ${listed(list_archive("${base}/renamed.zip"), base)}")
+    print("extract renamed local: ${shown(extract_archive("${base}/renamed.zip", "${base}/renamed"), base)}")
+    let record = z.slice(directory_at, end_at)
+    let end = le32(0x0605_4b50) + le16(0) + le16(0) + le16(2) + le16(2) + le32(2 * record.len()) + le32(directory_at) + le16(0)
+    let w2 = write_bytes("${base}/doubled.zip", z.slice(0, directory_at) + record + record + end)
+    print("list overlapping: ${listed(list_archive("${base}/doubled.zip"), base)}")
+    print("extract overlapping: ${shown(extract_archive("${base}/doubled.zip", "${base}/doubled"), base)}")
+}
+
+fn scoped_only(base: Str) -> Unit uses io, fs {
+    print("extract above write root: ${shown(extract_archive([file_entry("x", b"x")], "${base}/../../escape"), base)}")
+    print("list outside read root: ${listed(list_archive("tests_outside_link"), base)}")
+    print("create outside write root: ${shown(create_archive("${base}/../../x.tar", "${base}/one"), base)}")
+    let moving = "${base}/moving"
+    let setup = extract_archive([dir_entry("sub/deep/er"), link_entry("sub/l2", "deep")], moving)
+    print("moved root: ${shown(extract_archive([link_entry("l2", "deep/er"), file_entry("f", b"f")], "${moving}/sub/l2/.."), base)} f written: ${exists("${moving}/sub/f")}")
+}
+
+fn levels(count: Int) -> Str {
+    range(0, count).map(fn(i) { "c${i}/" }).join("")
+}
+
+fn times(text: Str, count: Int) -> Str {
+    range(0, count).map(fn(i) { text }).join("")
+}
+
+fn deep(base: Str) -> Unit uses io, fs {
+    let climb = "${base}/climb"
+    let made = extract_archive([dir_entry(levels(40))], climb)
+    print("climb 40 up: ${shown(make_dir("${climb}/${levels(40)}${times("../", 40)}x").map_err(fn(e) { "${e}" }), base)} x made: ${exists("${climb}/x")}")
+    let through = [dir_entry("top"), link_entry("${levels(40)}l", "${times("../", 40)}top"), file_entry("${levels(40)}l/f", b"x")]
+    print("link 40 up: ${shown(extract_archive(through, "${base}/linked"), base)} ${described("${base}/linked", "top/f")}")
+    let high = [dir_entry("top"), link_entry("${times("d/", 300)}l", "${times("../", 300)}top"), file_entry("${times("d/", 300)}l/f", b"x")]
+    print("link 300 up: ${shown(extract_archive(high, "${base}/high"), base)} ${described("${base}/high", "top/f")}")
+    let tower = [file_entry("${times("d/", 300)}f", b"x")]
+    print("300 levels: ${shown(extract_archive(tower, "${base}/tower"), base)} again: ${shown(extract_archive(tower, "${base}/tower"), base)}")
+}
+
+fn main() -> Result[Unit, Str] uses io, fs, env {
+    let base = "${args()[0]}/archive_paths"
+    if exists(base) {
+        remove_tree(base).map_err(fn(error) { "${error}" })?
+    }
+    make_dir(base).map_err(fn(error) { "${error}" })?
+    print("extract entries: ${shown(extract_archive(sample(), "${base}/one"), base)}")
+    print_tree("one", "${base}/one")
+    round_trip(base, "x.zip")
+    round_trip(base, "x.tar")
+    round_trip(base, "x.tgz")
+    safety(base)
+    formats(base)
+    central_directory_only(base)
+    deep(base)
+    if args().len() > 1 && args()[1] == "scoped" {
+        scoped_only(base)
+    }
+    remove_tree(base).map_err(fn(error) { "${error}" })?
+    print("removed: ${!exists(base)}")
+    Ok(())
+}

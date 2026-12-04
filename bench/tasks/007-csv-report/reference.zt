@@ -1,0 +1,126 @@
+module csv_report
+
+pub enum CsvError {
+    UnterminatedQuote { line: Int },
+    BadQuote { line: Int, col: Int },
+}
+
+pub enum ReportError {
+    Csv(CsvError),
+    MissingColumn(Str),
+    RaggedRow(Int),
+    BadAmount { row: Int, text: Str },
+}
+
+pub struct RegionTotal {
+    region: Str,
+    rows: Int,
+    sum: Int,
+}
+
+pub fn parse_csv(text: Str) -> Result[List[List[Str]], CsvError] {
+    let chars = text.chars()
+    let mut records: List[List[Str]] = []
+    let mut record: List[Str] = []
+    let mut field = ""
+    let mut at_field_start = true
+    let mut line = 1
+    let mut col = 1
+    let mut i = 0
+    while i < chars.len() {
+        let ch = chars[i]
+        if at_field_start && ch == "\"" {
+            let open_line = line
+            let mut closed = false
+            i += 1
+            col += 1
+            while !closed {
+                if i >= chars.len() {
+                    return Err(UnterminatedQuote { line: open_line })
+                }
+                let inner = chars[i]
+                if inner == "\"" && chars.get(i + 1) == Some("\"") {
+                    field = field + "\""
+                    i += 2
+                    col += 2
+                } else if inner == "\"" {
+                    closed = true
+                    i += 1
+                    col += 1
+                } else if inner == "\n" {
+                    field = field + inner
+                    i += 1
+                    line += 1
+                    col = 1
+                } else {
+                    field = field + inner
+                    i += 1
+                    col += 1
+                }
+            }
+            let next = chars.get(i).unwrap_or(",")
+            if next != "," && next != "\n" {
+                return Err(BadQuote { line: line, col: col })
+            }
+            at_field_start = false
+        } else if ch == "\"" {
+            return Err(BadQuote { line: line, col: col })
+        } else if ch == "," {
+            record = record.push(field)
+            field = ""
+            at_field_start = true
+            i += 1
+            col += 1
+        } else if ch == "\n" {
+            records = records.push(record.push(field))
+            record = []
+            field = ""
+            at_field_start = true
+            i += 1
+            line += 1
+            col = 1
+        } else {
+            field = field + ch
+            at_field_start = false
+            i += 1
+            col += 1
+        }
+    }
+    if text != "" && !text.ends_with("\n") {
+        records = records.push(record.push(field))
+    }
+    Ok(records)
+}
+
+pub fn summarize(text: Str) -> Result[List[RegionTotal], ReportError] {
+    let records = parse_csv(text).map_err(fn(e) { Csv(e) })?
+    let header = records.get(0).unwrap_or([])
+    let region_at = column(header, "region").ok_or(MissingColumn("region"))?
+    let amount_at = column(header, "amount").ok_or(MissingColumn("amount"))?
+    let mut totals: Map[Str, RegionTotal] = empty_map()
+    for numbered in records.drop(1).enumerate() {
+        let row = numbered.index + 2
+        let fields = numbered.item
+        if fields.len() != header.len() {
+            return Err(RaggedRow(row))
+        }
+        let amount_text = fields[amount_at]
+        let amount = parse_amount(amount_text).ok_or(BadAmount { row: row, text: amount_text })?
+        let region = fields[region_at]
+        let before = totals.get(region).unwrap_or(RegionTotal { region: region, rows: 0, sum: 0 })
+        totals = totals.insert(region, RegionTotal { region: region, rows: before.rows + 1, sum: before.sum + amount })
+    }
+    Ok(totals.values().sort_by(fn(a, b) { a.sum > b.sum || (a.sum == b.sum && a.region < b.region) }))
+}
+
+fn column(header: List[Str], name: Str) -> Option[Int] {
+    header.enumerate().find(fn(c) { c.item == name }).map(fn(c) { c.index })
+}
+
+fn parse_amount(text: Str) -> Option[Int] {
+    let digits = if text.starts_with("-") { text.slice(1, text.len()) } else { text }
+    if digits == "" || !digits.chars().all(fn(c) { c.is_digit() }) {
+        return None
+    }
+    text.to_int()
+}

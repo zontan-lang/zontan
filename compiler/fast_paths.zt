@@ -1,0 +1,246 @@
+module fast_paths
+
+import ir (Site, Op, Edge, Term, Inst, IrBlock, Func, IrProgram, op_operands, term_uses, map_operands, new_value, func_params)
+
+const MAX_FAST_PATH_INSTS: Int = 8
+const MAX_GUARDS: Int = 4
+
+struct Guard {
+    blocks: List[Int],
+    cond: Int,
+    stays_on_then: Bool,
+}
+
+struct FastPath {
+    guards: List[Guard],
+    arm: Int,
+}
+
+struct FastCall {
+    callee: Int,
+    args: List[Int],
+    site: Site,
+}
+
+pub fn inline_fast_paths(program: mut IrProgram) -> Unit {
+    let originals = program.funcs
+    let paths = originals.map(fast_path)
+    for caller in range(0, originals.len()) {
+        program.funcs[caller] = with_fast_paths(originals, caller, paths)
+    }
+}
+
+fn fast_path(func: Func) -> Option[FastPath] {
+    path_from(func, 0, [], 0)
+}
+
+fn path_from(func: Func, start: Int, guards: List[Guard], spent: Int) -> Option[FastPath] {
+    let run = straight_run(func, start, guarded_blocks(guards))
+    let used = spent + run.map(fn(b) { path_cost(func.blocks[b]) }).sum()
+    if used > MAX_FAST_PATH_INSTS || guards.len() == MAX_GUARDS {
+        return None
+    }
+    match func.blocks[run[run.len() - 1]].term {
+        TBranch { cond, then_edge, else_edge } => {
+            let taking_then = guards.push(Guard { blocks: run, cond: cond, stays_on_then: true })
+            let taking_else = guards.push(Guard { blocks: run, cond: cond, stays_on_then: false })
+            if returns_quickly(func, taking_then, then_edge, used) {
+                Some(FastPath { guards: taking_then, arm: then_edge.target })
+            } else if returns_quickly(func, taking_else, else_edge, used) {
+                Some(FastPath { guards: taking_else, arm: else_edge.target })
+            } else {
+                match deeper(func, taking_then, then_edge, used) {
+                    Some(path) => Some(path),
+                    None => deeper(func, taking_else, else_edge, used),
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+fn deeper(func: Func, guards: List[Guard], edge: Edge, spent: Int) -> Option[FastPath] {
+    if edge.args.len() > 0 || guarded_blocks(guards).contains(edge.target) {
+        return None
+    }
+    path_from(func, edge.target, guards, spent)
+}
+
+fn guarded_blocks(guards: List[Guard]) -> List[Int] {
+    guards.fold([], fn(found: List[Int], guard: Guard) -> List[Int] { found + guard.blocks })
+}
+
+fn straight_run(func: Func, start: Int, taken: List[Int]) -> List[Int] {
+    let mut run = [start]
+    let mut b = start
+    let mut following = true
+    while following {
+        following = false
+        match func.blocks[b].term {
+            TJump(edge) if edge.args.len() == 0 && !run.contains(edge.target) && !taken.contains(edge.target) => {
+                b = edge.target
+                run = run.push(b)
+                following = true
+            }
+            _ => {}
+        }
+    }
+    run
+}
+
+fn path_cost(block: IrBlock) -> Int {
+    block.insts.filter(fn(inst) { !is_unit(inst.op) }).len()
+}
+
+fn is_unit(op: Op) -> Bool {
+    match op {
+        OUnit => true,
+        _ => false,
+    }
+}
+
+fn returns_quickly(func: Func, guards: List[Guard], edge: Edge, spent: Int) -> Bool {
+    let arm = func.blocks[edge.target]
+    let returns = match arm.term {
+        TReturn(_) => true,
+        _ => false,
+    }
+    let taken = guarded_blocks(guards)
+    let path = taken.map(fn(b) { func.blocks[b] }).push(arm)
+    !taken.contains(edge.target) && edge.args.len() == 0 && returns && spent + path_cost(arm) <= MAX_FAST_PATH_INSTS && closed_path(func, path)
+}
+
+fn closed_path(func: Func, path: List[IrBlock]) -> Bool {
+    let mut defined = func_params(func)
+    for block in path {
+        for inst in block.insts {
+            let known = defined
+            if !is_plain(inst.op) || !op_operands(inst.op).all(fn(value) { known.contains(value) }) {
+                return false
+            }
+            defined = defined + inst.results
+        }
+        let known = defined
+        if !term_uses(block.term).all(fn(value) { known.contains(value) }) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_plain(op: Op) -> Bool {
+    match op {
+        OInt(_) => true,
+        OBool(_) => true,
+        OUnit => true,
+        OCompare { .. } => true,
+        ONot(_) => true,
+        OTag(_) => true,
+        OVariantField { .. } => true,
+        OMake { .. } => true,
+        OField { .. } => true,
+        OBuiltin { name, .. } => name == "byte_len" || name == "raw_byte_at",
+        _ => false,
+    }
+}
+
+fn with_fast_paths(originals: List[Func], caller: Int, paths: List[Option[FastPath]]) -> Func {
+    let mut func = originals[caller]
+    let mut slow_blocks: List[Int] = []
+    let mut b = 0
+    while b < func.blocks.len() {
+        if !slow_blocks.contains(b) {
+            match next_fast_call(func.blocks[b], caller, paths) {
+                Some(at) => slow_blocks = slow_blocks.push(splice(mut func, b, at, originals, paths)),
+                None => {}
+            }
+        }
+        b += 1
+    }
+    func
+}
+
+fn next_fast_call(block: IrBlock, caller: Int, paths: List[Option[FastPath]]) -> Option[Int] {
+    for at in range(0, block.insts.len()) {
+        match block.insts[at].op {
+            OCall { func, .. } if func != caller && paths[func].is_some() => return Some(at),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn called(op: Op) -> FastCall {
+    match op {
+        OCall { func, args, site } => FastCall { callee: func, args: args, site: site },
+        _ => unreachable("a fast call is a call"),
+    }
+}
+
+fn path_of(paths: List[Option[FastPath]], callee: Int) -> FastPath {
+    match paths[callee] {
+        Some(path) => path,
+        None => unreachable("a fast call has a fast path"),
+    }
+}
+
+fn returned_values(term: Term) -> List[Int] {
+    match term {
+        TReturn(values) => values,
+        _ => unreachable("a fast path ends in a return"),
+    }
+}
+
+fn guard_insts(callee: Func, guard: Guard) -> List[Inst] {
+    guard.blocks.fold([], fn(found: List[Inst], index: Int) -> List[Inst] { found + callee.blocks[index].insts })
+}
+
+fn guard_term(guard: Guard, cond: Int, onward: Int, slow: Int) -> Term {
+    let ahead = Edge { target: onward, args: [] }
+    let aside = Edge { target: slow, args: [] }
+    TBranch { cond: cond, then_edge: if guard.stays_on_then { ahead } else { aside }, else_edge: if guard.stays_on_then { aside } else { ahead } }
+}
+
+fn splice(func: mut Func, b: Int, at: Int, originals: List[Func], paths: List[Option[FastPath]]) -> Int {
+    let block = func.blocks[b]
+    let call = block.insts[at]
+    let found = called(call.op)
+    let callee = originals[found.callee]
+    let path = path_of(paths, found.callee)
+    let guarded = path.guards.map(fn(guard) { guard_insts(callee, guard) })
+    let arm = callee.blocks[path.arm]
+    let mut renamed = callee.value_types.map(fn(_) { -1 })
+    let params = func_params(callee)
+    for i in range(0, params.len()) {
+        renamed[params[i]] = found.args[i]
+    }
+    for inst in guarded.fold([], fn(all: List[Inst], insts: List[Inst]) -> List[Inst] { all + insts }) + arm.insts {
+        for result in inst.results {
+            renamed[result] = new_value(mut func, callee.value_types[result])
+        }
+    }
+    let rename = fn(value: Int) -> Int { renamed[value] }
+    let moved = fn(inst: Inst) -> Inst { Inst { results: inst.results.map(rename), op: map_operands(inst.op, rename) } }
+    let next_guard = func.blocks.len() - 1
+    let fast = next_guard + path.guards.len()
+    let slow = fast + 1
+    let rest = fast + 2
+    let marker = if callee.transparent { [] } else { [Inst { results: [], op: OInlined(found.site) }] }
+    let mut slow_results: List[Int] = []
+    for result in call.results {
+        slow_results = slow_results.push(new_value(mut func, func.value_types[result]))
+    }
+    let last = path.guards.len() - 1
+    func.blocks[b].insts = block.insts.take(at) + guarded[0].map(moved)
+    func.blocks[b].term = guard_term(path.guards[0], rename(path.guards[0].cond), if last == 0 { fast } else { next_guard + 1 }, slow)
+    for i in range(1, path.guards.len()) {
+        let onward = if i == last { fast } else { next_guard + i + 1 }
+        func.blocks = func.blocks.push(IrBlock { params: [], insts: guarded[i].map(moved), term: guard_term(path.guards[i], rename(path.guards[i].cond), onward, slow) })
+    }
+    func.blocks = func.blocks.push(IrBlock { params: [], insts: marker + arm.insts.map(moved),
+                                             term: TJump(Edge { target: rest, args: returned_values(arm.term).map(rename) }) })
+    func.blocks = func.blocks.push(IrBlock { params: [], insts: [Inst { results: slow_results, op: call.op }],
+                                             term: TJump(Edge { target: rest, args: slow_results }) })
+    func.blocks = func.blocks.push(IrBlock { params: call.results, insts: block.insts.drop(at + 1), term: block.term })
+    slow
+}

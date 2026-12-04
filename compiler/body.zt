@@ -1,0 +1,2973 @@
+module body
+
+import diag (Span, Diagnostic, new_span, make_error, with_fix)
+import text (contains_text, bytes_literal)
+import ast (Ast, Ident, FnDecl, TestDecl, ConstDecl, ContractKind, ExprKind, StrSegment, FieldInit, UnaryOp, BinaryOp, Lambda, MatchArm, Block, Stmt, StmtKind, Place, PlaceStep, AssignOp, PatternKind, FieldPattern, ListRest, is_comparison, binary_symbol, assign_symbol, loops_forever)
+import types (Ty, Constraint, sendable, step_functions, holds_adt, FieldDef, Payload, AdtDef, TypeParam, FnSig, Origin, GlobalRef, Binding, Unifier, NO_EFFECTS, is_unknown, allows, describe, effect_list, effect_from_name, effects_without, payload_types, substitution, struct_fields, variants_of, substitute, new_unifier, fresh, shallow, resolve, unify)
+import program (Symbol, Ctx, NO_ADT, is_internal, is_stream_adt, is_opaque_adt, is_handle_adt, holds_stream, is_function, overload_sigs, std_import_for, std_sigs, std_body_fits, result_of, option_of, lookup, text_at, show_in, visible_names, symbol_names)
+import suggest (Edit, alias, closest, import_fix, identity_methods)
+import declare (reserved_type_names, resolve_type, effects_of, unknown_type, opener, source_of, item_word)
+import exhaustive (Ctor, Pat, already_matched, missing_patterns, show_pattern, wildcards)
+
+enum LocalKind {
+    LkVariable,
+    LkImmutable(Int),
+    LkParam,
+    LkLambdaParam,
+    LkPattern,
+    LkLoop,
+    LkResult,
+}
+
+struct Local {
+    name: Str,
+    ty: Ty,
+    kind: LocalKind,
+    frame: Int,
+}
+
+struct InferredLet {
+    name: Str,
+    ty: Ty,
+    at: Span,
+}
+
+struct Frame {
+    ret: Ty,
+    loop_depth: Int,
+    is_test: Bool,
+}
+
+struct Pending {
+    ty: Ty,
+    constraint: Constraint,
+    at: Span,
+    what: Str,
+}
+
+struct StreamUse {
+    ty: Ty,
+    at: Span,
+    message: Str,
+    adt: Int,
+}
+
+enum EffectFixSite {
+    AfterReturnType(Int),
+    AfterLastEffect(Int),
+    BeforeTestBody(Int),
+}
+
+struct MissingEffect {
+    effect: Int,
+    at: Span,
+    callee: Str,
+}
+
+enum ArmMode {
+    ArmValue(Option[Ty]),
+    ArmDiscard,
+}
+
+enum Arg {
+    ArgTyped(Int, Ty),
+    ArgUntyped(Int),
+}
+
+struct Instance {
+    params: List[Ty],
+    ret: Ty,
+    type_args: List[Ty],
+}
+
+pub struct ExprType {
+    id: Int,
+    ty: Ty,
+}
+
+pub struct GlobalEntry {
+    id: Int,
+    global: GlobalRef,
+}
+
+struct SumElement {
+    at: Span,
+    element: Ty,
+}
+
+struct RecordShape {
+    adt: Int,
+    fields: List[FieldDef],
+}
+
+struct RecordTarget {
+    adt: Int,
+    ctor: Ctor,
+    fields: List[FieldDef],
+}
+
+struct BodyChecker {
+    ctx: Ctx,
+    diagnostics: List[Diagnostic],
+    unifier: Unifier,
+    locals: List[Local],
+    frames: List[Frame],
+    type_params: List[Str],
+    pattern_failed: Bool,
+    allowed: Int,
+    effect_site: EffectFixSite,
+    missing_effects: List[MissingEffect],
+    pending: List[Pending],
+    stream_uses: List[StreamUse],
+    sum_elements: List[SumElement],
+    expr_types: List[ExprType],
+    pattern_types: List[ExprType],
+    global_refs: List[GlobalEntry],
+    step_frame: Int,
+    step_captures: List[Str],
+    block_start: Int,
+    inferred_lets: List[InferredLet],
+}
+
+pub struct BodyFacts {
+    diagnostics: List[Diagnostic],
+    unsolved_lets: List[Diagnostic],
+    missing_effects: Int,
+    float_sums: List[Span],
+    exprs: List[ExprType],
+    patterns: List[ExprType],
+    globals: List[GlobalEntry],
+}
+
+fn new_checker(ctx: Ctx) -> BodyChecker {
+    BodyChecker {
+        ctx: ctx,
+        diagnostics: [],
+        unifier: new_unifier(),
+        locals: [],
+        frames: [],
+        type_params: [],
+        pattern_failed: false,
+        allowed: NO_EFFECTS,
+        effect_site: AfterReturnType(0),
+        missing_effects: [],
+        pending: [],
+        stream_uses: [],
+        sum_elements: [],
+        expr_types: [],
+        pattern_types: [],
+        global_refs: [],
+        step_frame: NO_STEP,
+        step_captures: [],
+        block_start: 0,
+        inferred_lets: [],
+    }
+}
+
+pub fn check_fn(ctx: Ctx, decl: FnDecl, sig: FnSig) -> BodyFacts {
+    let mut b = new_checker(ctx)
+    b.type_params = decl.type_params.map(fn(param) { param.text })
+    b.allowed = sig.effects
+    b.effect_site = if decl.effects.len() > 0 {
+        AfterLastEffect(decl.effects[decl.effects.len() - 1].span.end)
+    } else {
+        AfterReturnType(b.ctx.ast.types[decl.ret].span.end)
+    }
+    push_frame(mut b, sig.ret, false)
+    for i in range(0, min(decl.params.len(), sig.params.len())) {
+        let param = decl.params[i]
+        let kind = if param.mutable { LkVariable } else { LkParam }
+        bind_local(mut b, param.name.text, sig.params[i], kind)
+    }
+    for contract in decl.contracts {
+        match contract.kind {
+            CRequires => check_discard(mut b, contract.expr, TyBool),
+            CEnsures => check_ensures(mut b, contract.expr, sig.ret),
+        }
+    }
+    if sig.ret == TyUnit {
+        unit_block(mut b, decl.body)
+    } else {
+        check_discard(mut b, decl.body, sig.ret)
+    }
+    if decl.name.text == "main" {
+        check_main_signature(mut b, decl, sig)
+    }
+    finish(mut b)
+}
+
+pub fn check_test(ctx: Ctx, decl: TestDecl) -> BodyFacts {
+    let mut b = new_checker(ctx)
+    b.allowed = effects_of(decl.effects, mut b.diagnostics)
+    b.effect_site = if decl.effects.len() > 0 {
+        AfterLastEffect(decl.effects[decl.effects.len() - 1].span.end)
+    } else {
+        BeforeTestBody(b.ctx.ast.exprs[decl.body].span.start)
+    }
+    push_frame(mut b, TyUnit, true)
+    unit_block(mut b, decl.body)
+    finish(mut b)
+}
+
+pub fn check_const(ctx: Ctx, decl: ConstDecl, ty: Ty) -> BodyFacts {
+    let mut b = new_checker(ctx)
+    push_frame(mut b, TyUnit, false)
+    if is_compile_time(mut b, decl.value) {
+        check_discard(mut b, decl.value, ty)
+    }
+    finish(mut b)
+}
+
+fn push_frame(b: mut BodyChecker, ret: Ty, is_test: Bool) -> Unit {
+    b.frames = b.frames.push(Frame { ret: ret, loop_depth: 0, is_test: is_test })
+}
+
+fn check_ensures(b: mut BodyChecker, expr: Int, ret: Ty) -> Unit {
+    let base = b.locals.len()
+    b.locals = b.locals.push(Local { name: "result", ty: ret, kind: LkResult, frame: 0 })
+    check_discard(mut b, expr, TyBool)
+    truncate_locals(mut b, base)
+}
+
+fn check_main_signature(b: mut BodyChecker, decl: FnDecl, sig: FnSig) -> Unit {
+    let wanted = result_of(b.ctx.program, TyUnit, TyStr)
+    if sig.params.len() == 0 && sig.ret == wanted {
+        return
+    }
+    let diagnostic = make_error("E0241", decl.name.span, "`main` must be declared `fn main() -> Result[Unit, Str]` (§7)")
+    let reported = if sig.params.len() == 0 {
+        with_fix(diagnostic, b.ctx.ast.types[decl.ret].span, "Result[Unit, Str]")
+    } else {
+        diagnostic
+    }
+    b.diagnostics = b.diagnostics.push(reported)
+}
+
+fn is_compile_time(b: mut BodyChecker, id: Int) -> Bool {
+    let constant = match b.ctx.ast.exprs[id].kind {
+        EInt(_) => true,
+        EFloat(_) => true,
+        EBool(_) => true,
+        EUnit => true,
+        EBytes(_) => true,
+        EStr(segments) => segments.all(fn(segment) {
+            match segment {
+                SegText(_) => true,
+                SegExpr(_) => false,
+            }
+        }),
+        EName(name) => match lookup(b.ctx, name) {
+            Some(SymConst(_, _)) => true,
+            Some(SymUnknown) => true,
+            _ => false,
+        },
+        EParen(inner) => return is_compile_time(mut b, inner),
+        EUnary { operand, .. } => return is_compile_time(mut b, operand),
+        EBinary { lhs, rhs, .. } => return is_compile_time(mut b, lhs) && is_compile_time(mut b, rhs),
+        _ => false,
+    }
+    if !constant {
+        let message = "a constant must be computable at compile time: use literals, other constants and operators (§4)"
+        report(mut b, "E0235", b.ctx.ast.exprs[id].span, message)
+    }
+    constant
+}
+
+fn finish(b: mut BodyChecker) -> BodyFacts {
+    let pending = b.pending
+    b.pending = []
+    let builtins = b.ctx.program.builtins
+    let unsendable = [builtins.file, builtins.conn, builtins.listener, builtins.shared]
+    let not_plain = unsendable + [builtins.task, builtins.lines, builtins.chunks]
+    for item in pending {
+        let ty = resolve(b.unifier, item.ty)
+        if is_unknown(ty) || (allows(item.constraint, ty) && (item.constraint != SendableType || sendable(b.ctx.program.adts, unsendable, ty)) && (item.constraint != PlainType || sendable(b.ctx.program.adts, not_plain, ty)) && (item.constraint != ComparableType || sendable(b.ctx.program.adts, [], ty))) {
+            continue
+        }
+        let holding = if item.constraint == ComparableType && allows(item.constraint, ty) { ", which holds a function" } else { "" }
+        let message = "${item.what} works on ${describe(item.constraint)}, found `${show_in(b.ctx, ty)}`${holding} (§3)"
+        report(mut b, "E0224", item.at, message)
+    }
+    report_stream_uses(mut b)
+    let missing = report_missing_effects(mut b)
+    let u = b.unifier
+    BodyFacts {
+        diagnostics: b.diagnostics,
+        unsolved_lets: unsolved_lets(b),
+        missing_effects: missing,
+        float_sums: b.sum_elements.filter(fn(sum) { resolve(u, sum.element) == TyFloat }).map(fn(sum) { sum.at }),
+        exprs: b.expr_types.map(fn(entry) { ExprType { id: entry.id, ty: resolve(u, entry.ty) } }),
+        patterns: b.pattern_types.map(fn(entry) { ExprType { id: entry.id, ty: resolve(u, entry.ty) } }),
+        globals: b.global_refs.map(fn(entry) { GlobalEntry { id: entry.id, global: resolved_global(u, entry.global) } }),
+    }
+}
+
+fn report_stream_uses(b: mut BodyChecker) -> Unit {
+    let builtins = b.ctx.program.builtins
+    for use in b.stream_uses {
+        let ty = resolve(b.unifier, use.ty)
+        if (use.adt == NO_ADT && holds_stream(builtins, ty)) || (use.adt != NO_ADT && holds_adt(ty, use.adt)) {
+            report(mut b, "E0247", use.at, use.message)
+        }
+    }
+}
+
+fn watch_stream(b: mut BodyChecker, ty: Ty, at: Span, message: Str) -> Unit {
+    if !is_internal(b.ctx) {
+        b.stream_uses = b.stream_uses.push(StreamUse { ty: ty, at: at, message: message, adt: NO_ADT })
+    }
+}
+
+fn watch_handle(b: mut BodyChecker, ty: Ty, at: Span, adt: Int, message: Str) -> Unit {
+    if adt != NO_ADT && !is_internal(b.ctx) {
+        b.stream_uses = b.stream_uses.push(StreamUse { ty: ty, at: at, message: message, adt: adt })
+    }
+}
+
+fn watch_handle_text(b: mut BodyChecker, ty: Ty, at: Span) -> Unit {
+    watch_handle(mut b, ty, at, b.ctx.program.builtins.file, FILE_TEXT)
+    watch_handle(mut b, ty, at, b.ctx.program.builtins.conn, CONN_TEXT)
+    watch_handle(mut b, ty, at, regex_adt(b), REGEX_TEXT)
+}
+
+fn regex_adt(b: BodyChecker) -> Int {
+    for adt in b.ctx.program.builtins.web {
+        if b.ctx.program.adts[adt].name == "Regex" {
+            return adt
+        }
+    }
+    NO_ADT
+}
+
+fn resolved_global(u: Unifier, global: GlobalRef) -> GlobalRef {
+    GlobalRef { name: global.name, origin: global.origin, type_args: global.type_args.map(fn(arg) { resolve(u, arg) }) }
+}
+
+fn record_type(b: mut BodyChecker, id: Int, ty: Ty) -> Unit {
+    b.expr_types = b.expr_types.push(ExprType { id: id, ty: ty })
+}
+
+fn record_pattern_type(b: mut BodyChecker, id: Int, ty: Ty) -> Unit {
+    b.pattern_types = b.pattern_types.push(ExprType { id: id, ty: ty })
+}
+
+fn record_global(b: mut BodyChecker, id: Option[Int], global: GlobalRef) -> Unit {
+    match id {
+        Some(expr_id) => b.global_refs = b.global_refs.push(GlobalEntry { id: expr_id, global: global }),
+        None => {}
+    }
+}
+
+fn report_missing_effects(b: mut BodyChecker) -> Int {
+    let combined = b.missing_effects.fold(NO_EFFECTS, fn(acc, missing) { bor(acc, missing.effect) })
+    let names = effect_list(combined).join(", ")
+    let fix = match b.effect_site {
+        AfterReturnType(at) => Edit { at: new_span(at, at), replacement: " uses ${names}" },
+        AfterLastEffect(at) => Edit { at: new_span(at, at), replacement: ", ${names}" },
+        BeforeTestBody(at) => Edit { at: new_span(at, at), replacement: "uses ${names} " },
+    }
+    for i in range(0, b.missing_effects.len()) {
+        let missing = b.missing_effects[i]
+        let effect = effect_list(missing.effect).join(", ")
+        let message = "`${missing.callee}` needs the `${effect}` effect; declare it with `uses ${effect}` (§7)"
+        let diagnostic = make_error("E0300", missing.at, message)
+        b.diagnostics = b.diagnostics.push(if i == 0 { with_fix(diagnostic, fix.at, fix.replacement) } else { diagnostic })
+    }
+    combined
+}
+
+fn require_effects(b: mut BodyChecker, effects: Int, at: Span, callee: Str) -> Unit {
+    if b.step_frame != NO_STEP && effects != NO_EFFECTS {
+        let effect = effect_list(effects).join(", ")
+        let message = "a step cannot use effects: `${callee}` needs `${effect}`; make the call before or after the step and pass its result in (§9)"
+        report(mut b, "E0250", at, message)
+        return
+    }
+    for name in effect_list(effects_without(effects, b.allowed)) {
+        let effect = match effect_from_name(name) {
+            Some(found) => found,
+            None => continue,
+        }
+        if b.missing_effects.any(fn(missing) { missing.effect == effect }) {
+            continue
+        }
+        b.missing_effects = b.missing_effects.push(MissingEffect { effect: effect, at: at, callee: callee })
+    }
+}
+
+fn require_constraint(b: mut BodyChecker, ty: Ty, constraint: Constraint, at: Span, what: Str) -> Unit {
+    b.pending = b.pending.push(Pending { ty: ty, constraint: constraint, at: at, what: what })
+}
+
+fn instantiate(b: mut BodyChecker, sig: FnSig, at: Span) -> Instance {
+    let mut bindings: List[Binding] = []
+    let mut type_args: List[Ty] = []
+    for param in sig.type_params {
+        let var = fresh(mut b.unifier)
+        if param.constraint != AnyType {
+            require_constraint(mut b, var, param.constraint, at, "`${sig.name}`")
+        }
+        if sig.name == "sum" {
+            b.sum_elements = b.sum_elements.push(SumElement { at: at, element: var })
+        }
+        type_args = type_args.push(var)
+        bindings = bindings.push(Binding { name: param.name, ty: var })
+    }
+    let params = sig.params.map(fn(param) { substitute(param, bindings) })
+    Instance { params: params, ret: substitute(sig.ret, bindings), type_args: type_args }
+}
+
+fn fresh_args(b: mut BodyChecker, count: Int) -> List[Ty] {
+    let mut args: List[Ty] = []
+    for _ in range(0, count) {
+        args = args.push(fresh(mut b.unifier))
+    }
+    args
+}
+
+fn top_frame(b: BodyChecker) -> Frame {
+    b.frames[b.frames.len() - 1]
+}
+
+fn show_ty(b: BodyChecker, ty: Ty) -> Str {
+    show_in(b.ctx, resolve(b.unifier, ty))
+}
+
+fn span_of(b: BodyChecker, id: Int) -> Span {
+    b.ctx.ast.exprs[id].span
+}
+
+fn report(b: mut BodyChecker, code: Str, at: Span, message: Str) -> Unit {
+    b.diagnostics = b.diagnostics.push(make_error(code, at, message))
+}
+
+fn report_fixed(b: mut BodyChecker, code: Str, at: Span, message: Str, fix: Edit) -> Unit {
+    b.diagnostics = b.diagnostics.push(with_fix(make_error(code, at, message), fix.at, fix.replacement))
+}
+
+fn resolve_annotation(b: mut BodyChecker, id: Int) -> Ty {
+    resolve_type(b.ctx, id, b.type_params, mut b.diagnostics)
+}
+
+fn lookup_local(b: BodyChecker, name: Str) -> Option[Int] {
+    let mut i = b.locals.len() - 1
+    while i >= 0 {
+        if b.locals[i].name == name {
+            return Some(i)
+        }
+        i -= 1
+    }
+    None
+}
+
+fn bind_local(b: mut BodyChecker, name: Str, ty: Ty, kind: LocalKind) -> Unit {
+    if name == "_" {
+        return
+    }
+    b.locals = b.locals.push(Local { name: name, ty: ty, kind: kind, frame: b.frames.len() - 1 })
+}
+
+fn truncate_locals(b: mut BodyChecker, base: Int) -> Unit {
+    b.locals = b.locals.take(base)
+}
+
+fn check_discard(b: mut BodyChecker, id: Int, expected: Ty) -> Unit {
+    let _ = check_expr(mut b, id, expected)
+}
+
+fn infer_discard(b: mut BodyChecker, id: Int) -> Unit {
+    let _ = infer_expr(mut b, id, None)
+}
+
+fn check_block(b: mut BodyChecker, id: Int, block: Block, expected: Option[Ty]) -> Ty {
+    let base = b.locals.len()
+    let enclosing_block_start = b.block_start
+    b.block_start = base
+    for stmt in block.stmts {
+        check_stmt(mut b, stmt)
+    }
+    let ty = match block.tail {
+        Some(tail) => match expected {
+            Some(wanted) => check_expr(mut b, tail, wanted),
+            None => infer_expr(mut b, tail, None),
+        },
+        None => {
+            if diverges(b.ctx.ast, block) {
+                TyNever
+            } else {
+                missing_block_value(mut b, id, expected)
+                TyUnit
+            }
+        }
+    }
+    truncate_locals(mut b, base)
+    b.block_start = enclosing_block_start
+    ty
+}
+
+fn missing_block_value(b: mut BodyChecker, id: Int, expected: Option[Ty]) -> Unit {
+    let wanted = match expected {
+        Some(ty) => ty,
+        None => return,
+    }
+    if unify(mut b.unifier, TyUnit, wanted) {
+        return
+    }
+    let end = span_of(b, id).end
+    report(mut b, "E0220", new_span(end - 1, end), "expected `${show_ty(b, wanted)}`, but this block has no value (§5)")
+}
+
+fn unit_block(b: mut BodyChecker, id: Int) -> Unit {
+    record_type(mut b, id, TyUnit)
+    let block = match b.ctx.ast.exprs[id].kind {
+        EBlock(found) => found,
+        _ => {
+            discard(mut b, id)
+            return
+        }
+    }
+    let base = b.locals.len()
+    let enclosing_block_start = b.block_start
+    b.block_start = base
+    for stmt in block.stmts {
+        check_stmt(mut b, stmt)
+    }
+    match block.tail {
+        Some(tail) => discard(mut b, tail),
+        None => {}
+    }
+    truncate_locals(mut b, base)
+    b.block_start = enclosing_block_start
+}
+
+fn discard(b: mut BodyChecker, id: Int) -> Unit {
+    match b.ctx.ast.exprs[id].kind {
+        EIf { cond, then_block, else_branch } => {
+            record_type(mut b, id, TyUnit)
+            check_discard(mut b, cond, TyBool)
+            unit_block(mut b, then_block)
+            match else_branch {
+                Some(other) => discard(mut b, other),
+                None => {}
+            }
+        }
+        EMatch { scrutinee, arms } => {
+            record_type(mut b, id, TyUnit)
+            let _ = match_expr(mut b, id, scrutinee, arms, ArmDiscard)
+        }
+        EBlock(_) => unit_block(mut b, id),
+        _ => {
+            let ty = infer_expr(mut b, id, None)
+            if !unify(mut b.unifier, ty, TyUnit) {
+                discarded(mut b, id, ty)
+            }
+        }
+    }
+}
+
+fn discarded(b: mut BodyChecker, id: Int, ty: Ty) -> Unit {
+    let at = span_of(b, id)
+    let mut message = "this `${show_ty(b, ty)}` value is unused; values cannot be discarded: assign it or bind it with `let` (§5)"
+    let negated = match b.ctx.ast.exprs[id].kind {
+        EUnary { op, .. } => op == OpNeg,
+        _ => false,
+    }
+    if negated {
+        message = message + ". A line that starts with `-` is a new statement; to continue the previous line, end it with the operator (§2)"
+    }
+    match assign_back_target(b, id, ty) {
+        Some(name) => report_fixed(mut b, "E0227", at, message, Edit { at: new_span(at.start, at.start), replacement: "${name} = " }),
+        None => report(mut b, "E0227", at, message),
+    }
+}
+
+fn assign_back_target(b: BodyChecker, id: Int, ty: Ty) -> Option[Str] {
+    let receiver = match b.ctx.ast.exprs[id].kind {
+        EMethodCall { receiver, .. } => receiver,
+        ECall { args, .. } => if args.len() == 0 { return None } else { args[0] },
+        _ => return None,
+    }
+    let name = match b.ctx.ast.exprs[receiver].kind {
+        EName(found) => found,
+        _ => return None,
+    }
+    let local_index = lookup_local(b, name)?
+    let mut probe = b.unifier
+    if unify(mut probe, b.locals[local_index].ty, ty) { Some(name) } else { None }
+}
+
+fn check_stmt(b: mut BodyChecker, stmt: Stmt) -> Unit {
+    match stmt.kind {
+        SLet { mutable, pattern, ty, value } => let_stmt(mut b, stmt.span.start, mutable, pattern, ty, value),
+        SAssign { target, op, value } => check_assign(mut b, target, op, value),
+        SFor { pattern, iterable, body } => for_loop(mut b, pattern, iterable, body),
+        SWhile { cond, body } => {
+            check_discard(mut b, cond, TyBool)
+            loop_body(mut b, body)
+        }
+        SBreak => loop_control(mut b, stmt.span, "break"),
+        SContinue => loop_control(mut b, stmt.span, "continue"),
+        SReturn(value) => return_stmt(mut b, value, stmt.span),
+        SAssert(cond) => check_discard(mut b, cond, TyBool),
+        SExpr(expr) => discard(mut b, expr),
+    }
+}
+
+fn let_stmt(b: mut BodyChecker, let_start: Int, mutable: Bool, pattern: Int, annotation: Option[Int], value: Int) -> Unit {
+    let ty = match annotation {
+        Some(type_id) => {
+            let declared = resolve_annotation(mut b, type_id)
+            check_discard(mut b, value, declared)
+            declared
+        }
+        None => infer_expr(mut b, value, None),
+    }
+    reject_let_over_assignable(mut b, let_start, pattern, ty, !mutable && annotation.is_none())
+    let kind = if mutable { LkVariable } else { LkImmutable(b.ctx.ast.patterns[pattern].span.start) }
+    bind_target(mut b, pattern, ty, kind)
+    match b.ctx.ast.patterns[pattern].kind {
+        PBinding(name) if annotation.is_none() => b.inferred_lets = b.inferred_lets.push(InferredLet { name: name, ty: ty, at: b.ctx.ast.patterns[pattern].span }),
+        _ => {}
+    }
+}
+
+fn unsolved_lets(b: BodyChecker) -> List[Diagnostic] {
+    if b.diagnostics.len() > 0 {
+        return []
+    }
+    let mut found: List[Diagnostic] = []
+    for binding in b.inferred_lets {
+        let ty = resolve(b.unifier, binding.ty)
+        if holds_unsolved(ty) {
+            found = found.push(make_error("E0225", binding.at, "cannot infer the type of `${binding.name}`, known only as `${show_ty(b, ty)}`; annotate it: `let ${binding.name}: ${annotation_hint(b, ty)} = ...` (§4)"))
+        }
+    }
+    found
+}
+
+fn holds_unsolved(ty: Ty) -> Bool {
+    match ty {
+        TyVar(_) => true,
+        TyList(element) => holds_unsolved(element),
+        TyMap(key, value) => holds_unsolved(key) || holds_unsolved(value),
+        TyFn(params, ret) => params.any(holds_unsolved) || holds_unsolved(ret),
+        TyAdt(_, args) => args.any(holds_unsolved),
+        TyTuple(items) => items.any(holds_unsolved),
+        _ => false,
+    }
+}
+
+fn annotation_hint(b: BodyChecker, ty: Ty) -> Str {
+    show_ty(b, ty).replace("_", "...")
+}
+
+fn reject_let_over_assignable(b: mut BodyChecker, let_start: Int, pattern: Int, ty: Ty, assignment_is_the_fix: Bool) -> Unit {
+    let name = match b.ctx.ast.patterns[pattern].kind {
+        PBinding(found) => found,
+        _ => return,
+    }
+    let outer = match lookup_local(b, name) {
+        Some(index) => if index < b.block_start { b.locals[index] } else { return },
+        None => return,
+    }
+    if outer.kind != LkVariable || outer.frame != b.frames.len() - 1 {
+        return
+    }
+    let mut probe = b.unifier
+    if !unify(mut probe, outer.ty, ty) {
+        return
+    }
+    let at = b.ctx.ast.patterns[pattern].span
+    let message = "`${name}` can already be assigned here; this `let` makes a new variable that ends with its block and leaves the outer `${name}` unchanged: write `${name} = ...`, or choose another name (§4)"
+    if assignment_is_the_fix {
+        report_fixed(mut b, "E0251", at, message, Edit { at: new_span(let_start, at.start), replacement: "" })
+    } else {
+        report(mut b, "E0251", at, message)
+    }
+}
+
+fn bind_target(b: mut BodyChecker, id: Int, ty: Ty, kind: LocalKind) -> Unit {
+    record_pattern_type(mut b, id, ty)
+    match b.ctx.ast.patterns[id].kind {
+        PBinding(name) => bind_local(mut b, name, ty, kind),
+        PWildcard => {}
+        _ => unreachable("the parser binds only a name or `_` in `let` and `for`"),
+    }
+}
+
+fn check_assign(b: mut BodyChecker, target: Place, op: AssignOp, value: Int) -> Unit {
+    let root = assignment_root(mut b, target.root)
+    let ty = place_type(mut b, root, target)
+    check_discard(mut b, value, ty)
+    let constraint = match op {
+        AssignSet => return,
+        AssignRem => return require_int_remainder(mut b, ty, target.span),
+        AssignAdd => AddableType,
+        _ => NumericType,
+    }
+    require_constraint(mut b, ty, constraint, target.span, "`${assign_symbol(op)}`")
+}
+
+fn require_int_remainder(b: mut BodyChecker, ty: Ty, at: Span) -> Unit {
+    if !unify(mut b.unifier, ty, TyInt) {
+        report(mut b, "E0224", at, "`%=` works on Int only, found `${show_in(b.ctx, resolve(b.unifier, ty))}` (§5)")
+    }
+}
+
+fn place_type(b: mut BodyChecker, root: Ty, place: Place) -> Ty {
+    let mut ty = root
+    for step in place.path {
+        ty = match step {
+            StepField(field) => {
+                reject_handle_field(mut b, ty, new_span(place.span.start, field.span.end))
+                field_of(mut b, ty, field)
+            }
+            StepIndex(index) => indexed(mut b, ty, place.span, index),
+        }
+    }
+    ty
+}
+
+fn reject_handle_field(b: mut BodyChecker, base: Ty, changed: Span) -> Unit {
+    if is_internal(b.ctx) {
+        return
+    }
+    match shallow(b.unifier, base) {
+        TyAdt(adt, _) if is_handle_adt(b.ctx.program.builtins, adt) => {
+            let name = b.ctx.program.adts[adt].name
+            let message = "`${text_at(b.ctx, changed)}` cannot be changed: a `${name}` comes from ${source_of(name)}, and its fields are read-only (§9)"
+            report(mut b, "E0234", changed, message)
+        }
+        _ => {}
+    }
+}
+
+fn reject_handle_fields_in(b: mut BodyChecker, id: Int) -> Unit {
+    match b.ctx.ast.exprs[id].kind {
+        EField { base, .. } => {
+            reject_handle_fields_in(mut b, base)
+            reject_handle_field(mut b, recorded_type(b, base), span_of(b, id))
+        }
+        _ => {}
+    }
+}
+
+fn recorded_type(b: BodyChecker, id: Int) -> Ty {
+    match b.expr_types.find(fn(entry) { entry.id == id }) {
+        Some(entry) => entry.ty,
+        None => TyError,
+    }
+}
+
+fn assignment_root(b: mut BodyChecker, root: Ident) -> Ty {
+    let name = root.text
+    let local_index = match lookup_local(b, name) {
+        Some(found) => found,
+        None => {
+            match lookup(b.ctx, name) {
+                Some(_) => report(mut b, "E0234", root.span, "`${name}` is not a variable and cannot be assigned (§4)"),
+                None => unknown_name(mut b, name, root.span, None),
+            }
+            return TyError
+        }
+    }
+    let local = b.locals[local_index]
+    let ty = local.ty
+    let captured = local.frame + 1 < b.frames.len()
+    let message = if captured {
+        "a lambda cannot change `${name}`, which belongs to the enclosing function (§5)"
+    } else {
+        match local.kind {
+            LkVariable => return ty,
+            LkImmutable(at) => {
+                let message = "`${name}` is immutable; declare it with `let mut` to change it (§4)"
+                report_fixed(mut b, "E0234", root.span, message, Edit { at: new_span(at, at), replacement: "mut " })
+                return ty
+            }
+            LkParam => "`${name}` is not a `mut` parameter; declare it `${name}: mut T` to change the caller's variable, or copy it into a `let mut` variable (§4)",
+            LkLambdaParam => "`${name}` is a lambda parameter; copy it into a `let` variable to change it (§4)",
+            LkPattern => "`${name}` is bound by a pattern; copy it into a `let` variable to change it (§4)",
+            LkLoop => "`${name}` is a loop variable; copy it into a `let` variable to change it (§4)",
+            LkResult => "`result` cannot be assigned (§8)",
+        }
+    }
+    report(mut b, "E0234", root.span, message)
+    ty
+}
+
+fn for_loop(b: mut BodyChecker, pattern: Int, iterable: Int, body: Int) -> Unit {
+    let iterable_ty = infer_expr(mut b, iterable, None)
+    let at = span_of(b, iterable)
+    let builtins = b.ctx.program.builtins
+    let element = match shallow(b.unifier, iterable_ty) {
+        TyList(found) => found,
+        TyMap(key, value) => TyAdt(builtins.entry, [key, value]),
+        TyBytes => TyInt,
+        TyAdt(adt, _) if adt == builtins.lines => TyStr,
+        TyAdt(adt, _) if adt == builtins.chunks => TyBytes,
+        TyAdt(adt, args) if adt == builtins.result && args.len() == 2 && stream_item(b, args[0]) != None => {
+            let message = "`${show_ty(b, iterable_ty)}` is not iterable; add `?` to loop over the ${item_word(show_ty(b, args[0]))}s (§5)"
+            report_fixed(mut b, "E0232", at, message, Edit { at: new_span(at.end, at.end), replacement: "?" })
+            stream_item(b, args[0]).unwrap_or(TyError)
+        }
+        TyStr => {
+            let message = "a `Str` is not iterable; loop over its characters with `s.chars()` (§5)"
+            report_fixed(mut b, "E0232", at, message, Edit { at: new_span(at.end, at.end), replacement: ".chars()" })
+            TyStr
+        }
+        TyVar(_) => {
+            report(mut b, "E0225", at, "cannot infer the type of this iterable; annotate the variable (§5)")
+            TyError
+        }
+        TyError => TyError,
+        TyNever => TyError,
+        other => {
+            report(mut b, "E0232", at, "`${show_ty(b, other)}` is not iterable; `for` works on `List`, `Map`, `Bytes`, `Lines` and `Chunks` (§5)")
+            TyError
+        }
+    }
+    let base = b.locals.len()
+    bind_target(mut b, pattern, element, LkLoop)
+    loop_body(mut b, body)
+    truncate_locals(mut b, base)
+}
+
+fn stream_item(b: BodyChecker, ty: Ty) -> Option[Ty] {
+    let builtins = b.ctx.program.builtins
+    match shallow(b.unifier, ty) {
+        TyAdt(adt, _) if adt == builtins.lines => Some(TyStr),
+        TyAdt(adt, _) if adt == builtins.chunks => Some(TyBytes),
+        _ => None,
+    }
+}
+
+fn loop_body(b: mut BodyChecker, body: Int) -> Unit {
+    let last = b.frames.len() - 1
+    b.frames[last].loop_depth += 1
+    unit_block(mut b, body)
+    b.frames[last].loop_depth -= 1
+}
+
+fn loop_control(b: mut BodyChecker, at: Span, keyword: Str) -> Unit {
+    if top_frame(b).loop_depth == 0 {
+        report(mut b, "E0237", at, "`${keyword}` can only appear inside a loop (§5)")
+    }
+}
+
+fn return_stmt(b: mut BodyChecker, value: Option[Int], at: Span) -> Unit {
+    let ret = top_frame(b).ret
+    match value {
+        Some(expr) => check_discard(mut b, expr, ret),
+        None => {
+            if !unify(mut b.unifier, TyUnit, ret) {
+                report(mut b, "E0220", at, "`return` needs a value of type `${show_ty(b, ret)}` (§4)")
+            }
+        }
+    }
+}
+
+fn diverges(ast: Ast, block: Block) -> Bool {
+    if block.tail.is_some() || block.stmts.len() == 0 {
+        return false
+    }
+    match block.stmts[block.stmts.len() - 1].kind {
+        SReturn(_) => true,
+        SBreak => true,
+        SContinue => true,
+        SWhile { cond, body } => loops_forever(ast, cond, body),
+        _ => false,
+    }
+}
+
+fn check_expr(b: mut BodyChecker, id: Int, expected: Ty) -> Ty {
+    let ty = check_kind(mut b, id, expected)
+    record_type(mut b, id, ty)
+    ty
+}
+
+fn check_kind(b: mut BodyChecker, id: Int, expected: Ty) -> Ty {
+    match b.ctx.ast.exprs[id].kind {
+        EParen(inner) => return check_expr(mut b, inner, expected),
+        EBlock(_) => return infer_expr(mut b, id, Some(expected)),
+        EIf { .. } => return infer_expr(mut b, id, Some(expected)),
+        EMatch { .. } => return infer_expr(mut b, id, Some(expected)),
+        _ => {}
+    }
+    let found = infer_expr(mut b, id, Some(expected))
+    if unify(mut b.unifier, found, expected) {
+        return found
+    }
+    mismatch(mut b, id, found, expected)
+    expected
+}
+
+fn shown_type(ctx: Ctx, ty: Ty, other: Ty) -> Str {
+    let shown = show_in(ctx, ty)
+    if shown != show_in(ctx, other) {
+        return "`${shown}`"
+    }
+    match ty {
+        TyAdt(adt, _) => match ctx.program.adt_files.get(adt) {
+            Some(file) => "`${shown}` of `${file}`",
+            None => "`${shown}`",
+        },
+        _ => "`${shown}`",
+    }
+}
+
+fn mismatch(b: mut BodyChecker, id: Int, found: Ty, expected: Ty) -> Unit {
+    let found_ty = resolve(b.unifier, found)
+    let expected_ty = resolve(b.unifier, expected)
+    let at = span_of(b, id)
+    let mut message = "expected ${shown_type(b.ctx, expected_ty, found_ty)}, found ${shown_type(b.ctx, found_ty, expected_ty)} (§3)"
+    match unwrap_hint(b, found_ty, expected_ty) {
+        Some(hint) => message = message + hint,
+        None => {}
+    }
+    if found_ty == TyBytes && expected_ty == TyStr {
+        message = message + "; decode the bytes with `to_text(...)`, which returns `None` unless they are valid UTF-8 (§9)"
+    } else if found_ty == TyStr && expected_ty == TyBytes {
+        message = message + "; convert the text with `to_bytes(...)` (§9)"
+    } else if is_regex(b, found_ty) {
+        report(mut b, "E0220", at, message + REGEX_ARGUMENT_HINT)
+        return
+    }
+    match conversion_fix(b, id, found_ty, expected_ty) {
+        Some(replacement) => report_fixed(mut b, "E0220", at, message, Edit { at: at, replacement: replacement }),
+        None => report(mut b, "E0220", at, message),
+    }
+}
+
+const REGEX_ARGUMENT_HINT: Str = "; a `Regex` goes to the std.regex functions: `re.is_match(text)` for `contains`, `re.find_first(text)` for `find`, `re.replace_first(text, template)` or `re.replace_all(text, template)` for `replace`, `re.split_text(text)` for `split` (zontan doc std.regex)"
+
+fn is_regex(b: BodyChecker, ty: Ty) -> Bool {
+    match ty {
+        TyAdt(adt, _) => b.ctx.program.builtins.web.contains(adt) && b.ctx.program.adts[adt].name == "Regex",
+        _ => false,
+    }
+}
+
+fn conversion_fix(b: BodyChecker, id: Int, found: Ty, expected: Ty) -> Option[Str] {
+    let source_text = text_at(b.ctx, span_of(b, id))
+    let kind = b.ctx.ast.exprs[id].kind
+    if found == TyInt && expected == TyFloat {
+        return match kind {
+            EInt(_) => Some("${source_text}.0"),
+            _ => Some("to_float(${source_text})"),
+        }
+    }
+    if found == TyFloat && expected == TyInt {
+        return match kind {
+            EFloat(value) => exact_int_text(value),
+            _ => None,
+        }
+    }
+    if expected == TyStr && converts_to_str(found) {
+        return Some("to_str(${source_text})")
+    }
+    if expected == TyBytes && found == TyStr {
+        return Some("to_bytes(${source_text})")
+    }
+    let builtins = b.ctx.program.builtins
+    match expected {
+        TyAdt(adt, args) => {
+            if adt == builtins.result && fits(b, found, args[0]) {
+                Some("Ok(${source_text})")
+            } else if adt == builtins.option && fits(b, found, args[0]) {
+                Some("Some(${source_text})")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn exact_int_text(value: Float) -> Option[Str] {
+    let limit = 9_007_199_254_740_992.0
+    if value != floor(value) || abs(value) > limit {
+        return None
+    }
+    Some(to_str(to_int(value)))
+}
+
+fn converts_to_str(ty: Ty) -> Bool {
+    match ty {
+        TyInt => true,
+        TyFloat => true,
+        TyBool => true,
+        TyList(_) => true,
+        TyMap(_, _) => true,
+        TyAdt(_, _) => true,
+        _ => false,
+    }
+}
+
+fn unwrap_hint(b: BodyChecker, found: Ty, expected: Ty) -> Option[Str] {
+    let builtins = b.ctx.program.builtins
+    match found {
+        TyAdt(adt, args) => {
+            let hint = if adt == builtins.option {
+                "; unwrap the `Option` with `?`, `unwrap_or(default)` or `match` (§6)"
+            } else if adt == builtins.result {
+                "; unwrap the `Result` with `?`, `unwrap_or(default)` or `match` (§6)"
+            } else {
+                return None
+            }
+            if fits(b, args[0], expected) { Some(hint) } else { None }
+        }
+        _ => None,
+    }
+}
+
+fn fits(b: BodyChecker, found: Ty, wanted: Ty) -> Bool {
+    let is_var = match found {
+        TyVar(_) => true,
+        _ => false,
+    }
+    let mut probe = b.unifier
+    !is_var && unify(mut probe, found, wanted)
+}
+
+fn probe_unify(b: mut BodyChecker, a: Ty, c: Ty) -> Unit {
+    let mut probe = b.unifier
+    if unify(mut probe, a, c) {
+        b.unifier = probe
+    }
+}
+
+fn infer_expr(b: mut BodyChecker, id: Int, expected: Option[Ty]) -> Ty {
+    let ty = expr_kind(mut b, id, expected)
+    record_type(mut b, id, ty)
+    ty
+}
+
+fn expr_kind(b: mut BodyChecker, id: Int, expected: Option[Ty]) -> Ty {
+    let at = span_of(b, id)
+    match b.ctx.ast.exprs[id].kind {
+        EInt(_) => TyInt,
+        EFloat(_) => TyFloat,
+        EBool(_) => TyBool,
+        EUnit => TyUnit,
+        EStr(segments) => check_string(mut b, segments, at),
+        EBytes(_) => TyBytes,
+        EName(name) => name_expr(mut b, Some(id), name, at, expected),
+        EList(items) => list_expr(mut b, items, expected),
+        EStructLit { name, fields } => struct_literal(mut b, name, fields, expected),
+        EParen(inner) => infer_expr(mut b, inner, expected),
+        EUnary { op, operand } => unary_expr(mut b, op, operand, at, expected),
+        EBinary { op, lhs, rhs } => binary_expr(mut b, op, lhs, rhs, at, expected),
+        ECall { callee, args } => call_expr(mut b, id, callee, args, expected),
+        EMethodCall { receiver, method, args } => method_call(mut b, id, receiver, method, args, expected),
+        EField { base, field } => {
+            let base_ty = infer_expr(mut b, base, None)
+            field_of(mut b, base_ty, field)
+        }
+        EIndex { base, index } => index_expr(mut b, base, index),
+        ETry(inner) => try_expr(mut b, inner, at),
+        EMutArg(place) => {
+            let root = name_expr(mut b, None, place.root.text, place.root.span, None)
+            place_type(mut b, root, place)
+        }
+        ELambda(lambda) => lambda_expr(mut b, lambda, expected),
+        EIf { cond, then_block, else_branch } => if_expr(mut b, at, cond, then_block, else_branch, expected),
+        EMatch { scrutinee, arms } => match_expr(mut b, id, scrutinee, arms, ArmValue(expected)),
+        EBlock(block) => check_block(mut b, id, block, expected),
+        EError => TyError,
+    }
+}
+
+fn check_string(b: mut BodyChecker, segments: List[StrSegment], at: Span) -> Ty {
+    for segment in segments {
+        match segment {
+            SegExpr(inner) => {
+                let ty = infer_expr(mut b, inner, None)
+                require_constraint(mut b, ty, ComparableType, span_of(b, inner), "string interpolation")
+                watch_stream(mut b, ty, span_of(b, inner), "a stream has no text form; interpolate each line inside `for line in ...` (§9)")
+                watch_handle_text(mut b, ty, span_of(b, inner))
+            }
+            SegText(_) => {}
+        }
+    }
+    report_braced_locals(mut b, at)
+    TyStr
+}
+
+const BACKSLASH: Int = 92
+const NO_STEP: Int = -1
+const STEP_FORM_TEXT: Str = "a step must be a lambda or a named function, so that what it captures and does can be checked: write `fn(state) { .. }` (§9)"
+const FILE_TEXT: Str = "a `File` has no text form; print the path you opened it with (§9)"
+const CONN_TEXT: Str = "a `Conn` has no text form; print `conn.peer` (§9)"
+const REGEX_TEXT: Str = "a `Regex` has no text form; print the pattern you compiled it from (§9)"
+const HIDDEN_CONN_FIELD: Str = "tls"
+
+const PAGE_MODEL_FIELD: Str = "model"
+const DOLLAR: Int = 36
+const OPEN_BRACE: Int = 123
+const CLOSE_BRACE: Int = 125
+
+fn report_braced_locals(b: mut BodyChecker, literal: Span) -> Unit {
+    let src = b.ctx.source
+    let content_end = literal.end - 1
+    let mut i = literal.start + 1
+    while i < content_end {
+        let byte = byte_at(src, i)
+        if byte == BACKSLASH {
+            let escapes_interpolation = i + 2 < content_end && byte_at(src, i + 1) == DOLLAR && byte_at(src, i + 2) == OPEN_BRACE
+            i += if escapes_interpolation { 3 } else { 2 }
+        } else if byte == DOLLAR && i + 1 < content_end && byte_at(src, i + 1) == OPEN_BRACE {
+            i = interpolation_end(src, i + 2, content_end)
+        } else {
+            if byte == OPEN_BRACE {
+                report_braced_local(mut b, i, content_end)
+            }
+            i += 1
+        }
+    }
+}
+
+fn interpolation_end(src: Str, from: Int, limit: Int) -> Int {
+    let mut depth = 1
+    let mut i = from
+    while i < limit && depth > 0 {
+        let byte = byte_at(src, i)
+        if byte == OPEN_BRACE {
+            depth += 1
+        } else if byte == CLOSE_BRACE {
+            depth -= 1
+        }
+        i += 1
+    }
+    i
+}
+
+fn is_value_name_byte(byte: Int, first: Bool) -> Bool {
+    let lower = byte >= 97 && byte <= 122
+    let digit = byte >= 48 && byte <= 57
+    lower || byte == 95 || (digit && !first)
+}
+
+fn report_braced_local(b: mut BodyChecker, open: Int, limit: Int) -> Unit {
+    let src = b.ctx.source
+    let mut end = open + 1
+    while end < limit && is_value_name_byte(byte_at(src, end), end == open + 1) {
+        end += 1
+    }
+    if end == open + 1 || end >= limit || byte_at(src, end) != CLOSE_BRACE {
+        return
+    }
+    let name = byte_slice(src, open + 1, end)
+    if lookup_local(b, name).is_none() {
+        return
+    }
+    let message = "`{${name}}` is plain text; to insert the value of `${name}`, write `\${${name}}` (§2)"
+    report_fixed(mut b, "E0246", new_span(open, end + 1), message, Edit { at: new_span(open, open), replacement: "$" })
+}
+
+fn name_expr(b: mut BodyChecker, id: Option[Int], name: Str, at: Span, expected: Option[Ty]) -> Ty {
+    match lookup_local(b, name) {
+        Some(found) => {
+            let local = b.locals[found]
+            note_step_capture(mut b, local, at)
+            if local.frame + 1 < b.frames.len() {
+                let opening = if holds_adt(resolve(b.unifier, local.ty), b.ctx.program.builtins.chunks) { "read_chunks" } else { "read_lines" }
+                let message = "a lambda cannot capture the stream `${name}`: a stream stays in the function that opened it; open it inside the lambda with `${opening}(path)` (§9)"
+                watch_stream(mut b, local.ty, at, message)
+            }
+            return local.ty
+        }
+        None => {}
+    }
+    if name == "result" {
+        report(mut b, "E0236", at, "`result` is only available inside `ensures` (§8)")
+        return TyError
+    }
+    match lookup(b.ctx, name) {
+        Some(SymFn(sig)) => function_value(mut b, id, b.ctx.program.fns[sig], at),
+        Some(SymOverloads(sigs)) => overload_value(mut b, id, name, sigs, at, expected),
+        Some(SymConst(ty, origin)) => {
+            record_global(mut b, id, GlobalRef { name: name, origin: origin, type_args: [] })
+            ty
+        }
+        Some(SymVariant(adt, index)) => variant_value(mut b, id, adt, index, at),
+        Some(SymType(_)) => {
+            report(mut b, "E0223", at, "`${name}` is a type, not a value; build one with `${name} { .. }` (§3)")
+            TyError
+        }
+        Some(SymUnknown) => TyError,
+        None => {
+            unknown_name(mut b, name, at, None)
+            TyError
+        }
+    }
+}
+
+fn note_step_capture(b: mut BodyChecker, local: Local, at: Span) -> Unit {
+    if b.step_frame == NO_STEP || local.frame >= b.step_frame || b.step_captures.contains(local.name) {
+        return
+    }
+    b.step_captures = b.step_captures.push(local.name)
+    require_constraint(mut b, local.ty, PlainType, at, "a step that captures `${local.name}`")
+}
+
+fn function_value(b: mut BodyChecker, id: Option[Int], sig: FnSig, at: Span) -> Ty {
+    if is_step_call(b, sig) {
+        report(mut b, "E0249", at, "`${sig.name}` cannot be used as a value; call it directly with its step (§9)")
+        return TyError
+    }
+    if sig.mut_params.contains(true) {
+        let message = "`${sig.name}` changes its arguments, so it cannot be used as a value; call it directly (§4)"
+        report(mut b, "E0244", at, message)
+        return TyError
+    }
+    require_effects(mut b, sig.effects, at, sig.name)
+    let instance = instantiate(mut b, sig, at)
+    record_global(mut b, id, GlobalRef { name: sig.name, origin: sig.origin, type_args: instance.type_args })
+    TyFn(instance.params, instance.ret)
+}
+
+fn overload_value(b: mut BodyChecker, id: Option[Int], name: Str, sigs: List[Int], at: Span, expected: Option[Ty]) -> Ty {
+    let wanted_params = match expected {
+        Some(wanted) => match resolve(b.unifier, wanted) {
+            TyFn(params, _) => params,
+            _ => [],
+        },
+        None => [],
+    }
+    let fns = b.ctx.program.fns
+    let chosen = if wanted_params.len() > 0 {
+        sigs.map(fn(i) { fns[i] }).find(fn(sig) { sig.params.len() == wanted_params.len() && same_head(sig.params[0], wanted_params[0]) })
+    } else {
+        None
+    }
+    match chosen {
+        Some(sig) => function_value(mut b, id, sig, at),
+        None => {
+            report(mut b, "E0225", at, "`${name}` has several versions; call it directly so its first argument picks one (§9)")
+            TyError
+        }
+    }
+}
+
+fn variant_value(b: mut BodyChecker, id: Option[Int], adt: Int, index: Int, at: Span) -> Ty {
+    let def = b.ctx.program.adts[adt]
+    let variant = variants_of(def)[index]
+    let args = fresh_args(mut b, def.params.len())
+    record_global(mut b, id, GlobalRef { name: variant.name, origin: OriginVariant(adt, index), type_args: args })
+    let bindings = substitution(def, args)
+    let ty = TyAdt(adt, args)
+    match variant.payload {
+        DefUnit => ty,
+        DefTuple(types) => TyFn(types.map(fn(field_ty) { substitute(field_ty, bindings) }), ty),
+        DefRecord(fields) => {
+            report(mut b, "E0223", at, "`${variant.name}` has fields; write `${record_template(variant.name, fields)}` (§3)")
+            TyError
+        }
+    }
+}
+
+struct CallShape {
+    arity: Int,
+    first: Option[Ty],
+}
+
+const SLEEP_MESSAGE: Str = "`sleep` does not exist; use `sleep_millis(ms)` from `std.time` (milliseconds) (§9)"
+
+fn unknown_name(b: mut BodyChecker, name: Str, at: Span, call: Option[CallShape]) -> Unit {
+    if name == "sleep" {
+        report(mut b, "E0200", at, SLEEP_MESSAGE)
+        return
+    }
+    match std_import_for(b.ctx.program, name) {
+        Some(found) => {
+            let message = "unknown name `${name}`; it is in `${found.path}`: import it (§9)"
+            report_fixed(mut b, "E0200", at, message, import_fix(b.ctx.tree, found.path, found.name))
+            return
+        }
+        None => {}
+    }
+    match fitting_alias(b, name, call) {
+        Some(target) => {
+            match alias_message(b, "unknown name `${name}`", target) {
+                Some(message) => {
+                    report_fixed(mut b, "E0200", at, message, Edit { at: at, replacement: target })
+                    return
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    let candidates = b.locals.map(fn(local) { local.name }).concat(visible_names(b.ctx))
+    report_closest(mut b, at, "unknown name `${name}`", "§4", closest_fitting(b, name, candidates, call))
+}
+
+fn report_closest(b: mut BodyChecker, at: Span, problem: Str, section: Str, guess: Option[Str]) -> Unit {
+    match guess {
+        Some(close) => report_fixed(mut b, "E0200", at, "${problem}; did you mean `${close}`? (${section})", Edit { at: at, replacement: close }),
+        None => report(mut b, "E0200", at, "${problem} (${section})"),
+    }
+}
+
+fn closest_fitting(b: BodyChecker, name: Str, candidates: List[Str], call: Option[CallShape]) -> Option[Str] {
+    closest(name, candidates.filter(fn(candidate) { fits_call(b, candidate, call) }))
+}
+
+fn fitting_alias(b: BodyChecker, name: Str, call: Option[CallShape]) -> Option[Str] {
+    let target = alias(name)?
+    if fits_call(b, target, call) { Some(target) } else { None }
+}
+
+fn fits_call(b: BodyChecker, name: Str, call: Option[CallShape]) -> Bool {
+    let shape = match call {
+        Some(found) => found,
+        None => return true,
+    }
+    match lookup_local(b, name) {
+        Some(index) => {
+            return match shallow(b.unifier, b.locals[index].ty) {
+                TyFn(params, _) => params.len() == shape.arity,
+                other => is_unknown(other),
+            }
+        }
+        None => {}
+    }
+    let sigs = match lookup(b.ctx, name) {
+        Some(SymVariant(adt, index)) => return variant_arity(b, adt, index) == shape.arity,
+        Some(symbol) => overload_sigs(symbol),
+        None => return std_takes(b, name, shape),
+    }
+    let fns = b.ctx.program.fns
+    sigs.any(fn(sig) { sig_fits(b, fns[sig], shape) })
+}
+
+fn variant_arity(b: BodyChecker, adt: Int, index: Int) -> Int {
+    match variants_of(b.ctx.program.adts[adt])[index].payload {
+        DefTuple(types) => types.len(),
+        _ => -1,
+    }
+}
+
+fn sig_fits(b: BodyChecker, sig: FnSig, shape: CallShape) -> Bool {
+    if sig.params.len() != shape.arity {
+        return false
+    }
+    let first = match shape.first {
+        Some(ty) => shallow(b.unifier, ty),
+        None => return true,
+    }
+    if is_unknown(first) {
+        return true
+    }
+    match sig.params[0] {
+        TyParam(_) => true,
+        param => same_head(param, first),
+    }
+}
+
+fn std_takes(b: BodyChecker, name: Str, shape: CallShape) -> Bool {
+    let fns = b.ctx.program.fns
+    if std_sigs(b.ctx.program, name).any(fn(sig) { sig_fits(b, fns[sig], shape) }) {
+        return true
+    }
+    let first = match shape.first {
+        Some(ty) => resolve(b.unifier, ty),
+        None => return std_body_fits(name, shape.arity, ""),
+    }
+    let head_name = match first {
+        TyAdt(adt, _) => b.ctx.program.adts[adt].name,
+        other => show_ty(b, other).split("[")[0],
+    }
+    std_body_fits(name, shape.arity, head_name)
+}
+
+fn call_shape(b: mut BodyChecker, args: List[Arg]) -> CallShape {
+    if args.len() == 0 {
+        return CallShape { arity: 0, first: None }
+    }
+    let first = arg_type(mut b, args[0])
+    let mut typed_args = [ArgTyped(arg_expr(args[0]), first)]
+    for i in range(1, args.len()) {
+        typed_args = typed_args.push(args[i])
+    }
+    type_args(mut b, typed_args)
+    CallShape { arity: args.len(), first: Some(first) }
+}
+
+fn alias_message(b: BodyChecker, problem: Str, target: Str) -> Option[Str] {
+    if lookup(b.ctx, target).is_some() {
+        return Some("${problem}; use `${target}` (§9)")
+    }
+    let found = std_import_for(b.ctx.program, target)?
+    let what = if found.name == target { "it" } else { "`${found.name}`" }
+    Some("${problem}; use `${target}` from `${found.path}` and import ${what} (§9)")
+}
+
+fn list_expr(b: mut BodyChecker, items: List[Int], expected: Option[Ty]) -> Ty {
+    let known = match expected {
+        Some(wanted) => match shallow(b.unifier, wanted) {
+            TyList(found) => Some(found),
+            _ => None,
+        },
+        None => None,
+    }
+    let element = match known {
+        Some(found) => found,
+        None => fresh(mut b.unifier),
+    }
+    for item in items {
+        check_discard(mut b, item, element)
+    }
+    TyList(element)
+}
+
+fn struct_literal(b: mut BodyChecker, name: Ident, fields: List[FieldInit], expected: Option[Ty]) -> Ty {
+    let shape = match record_shape(mut b, name) {
+        Some(found) => found,
+        None => {
+            for field in fields {
+                infer_discard(mut b, field.value)
+            }
+            return TyError
+        }
+    }
+    if is_opaque_adt(b.ctx.program.builtins, shape.adt) && !is_internal(b.ctx) {
+        report(mut b, "E0247", name.span, "`${name.text}` cannot be built; get one from ${source_of(name.text)} (§9)")
+        for field in fields {
+            infer_discard(mut b, field.value)
+        }
+        return TyAdt(shape.adt, fresh_args(mut b, b.ctx.program.adts[shape.adt].params.len()))
+    }
+    let def = b.ctx.program.adts[shape.adt]
+    let args = fresh_args(mut b, def.params.len())
+    let bindings = substitution(def, args)
+    let ty = TyAdt(shape.adt, args)
+    match expected {
+        Some(wanted) => probe_unify(mut b, ty, wanted),
+        None => {}
+    }
+    let mut seen: List[Str] = []
+    for field in fields {
+        match shape.fields.find(fn(candidate) { candidate.name == field.name.text }) {
+            Some(found) => {
+                if seen.contains(found.name) {
+                    report(mut b, "E0208", field.name.span, "field `${field.name.text}` is given twice (§5)")
+                    infer_discard(mut b, field.value)
+                } else {
+                    seen = seen.push(field.name.text)
+                    check_discard(mut b, field.value, substitute(found.ty, bindings))
+                }
+            }
+            None => {
+                unknown_field(mut b, name.text, shape.fields, field.name)
+                infer_discard(mut b, field.value)
+            }
+        }
+    }
+    let missing = shape.fields.map(fn(field) { field.name }).filter(fn(field_name) { !seen.contains(field_name) })
+    if missing.len() > 0 {
+        report(mut b, "E0209", name.span, "`${name.text}` is missing fields: ${missing.join(", ")} (§5)")
+    }
+    ty
+}
+
+fn record_shape(b: mut BodyChecker, name: Ident) -> Option[RecordShape] {
+    let shown = name.text
+    let adts = b.ctx.program.adts
+    let message = match lookup(b.ctx, shown) {
+        Some(SymType(adt)) => match struct_fields(adts[adt]) {
+            Some(fields) => return Some(RecordShape { adt: adt, fields: visible_fields(b, adt, fields) }),
+            None => "`${shown}` is an enum; build one of its variants (§3)",
+        },
+        Some(SymVariant(adt, index)) => match variants_of(adts[adt])[index].payload {
+            DefRecord(fields) => return Some(RecordShape { adt: adt, fields: fields }),
+            DefTuple(_) => "`${shown}` takes values in parentheses: `${shown}(..)` (§3)",
+            DefUnit => "`${shown}` has no fields; write `${shown}` (§3)",
+        },
+        Some(SymUnknown) => return None,
+        Some(_) => "`${shown}` is not a struct or a variant with fields (§3)",
+        None => {
+            b.diagnostics = b.diagnostics.push(unknown_type(b.ctx, name, b.type_params))
+            return None
+        }
+    }
+    report(mut b, "E0223", name.span, message)
+    None
+}
+
+fn unknown_field(b: mut BodyChecker, owner: Str, defs: List[FieldDef], field: Ident) -> Unit {
+    let names = defs.map(fn(def) { def.name })
+    let message = if names.len() == 0 {
+        "`${owner}` has no field `${field.text}`; it has no fields you can read (§9)"
+    } else {
+        "`${owner}` has no field `${field.text}`; its fields are ${names.join(", ")} (§3)"
+    }
+    match closest(field.text, names) {
+        Some(close) => report_fixed(mut b, "E0208", field.span, message, Edit { at: field.span, replacement: close }),
+        None => report(mut b, "E0208", field.span, message),
+    }
+}
+
+fn unary_expr(b: mut BodyChecker, op: UnaryOp, operand: Int, at: Span, expected: Option[Ty]) -> Ty {
+    if op == OpNot {
+        check_discard(mut b, operand, TyBool)
+        return TyBool
+    }
+    match concrete(b, expected) {
+        Some(numeric) => {
+            if numeric == TyInt || numeric == TyFloat {
+                return check_expr(mut b, operand, numeric)
+            }
+        }
+        None => {}
+    }
+    let ty = infer_expr(mut b, operand, None)
+    require_constraint(mut b, ty, NumericType, at, "unary `-`")
+    ty
+}
+
+fn concrete(b: BodyChecker, expected: Option[Ty]) -> Option[Ty] {
+    let ty = shallow(b.unifier, expected?)
+    if is_unknown(ty) { None } else { Some(ty) }
+}
+
+fn operator_constraint(op: BinaryOp) -> Constraint {
+    match op {
+        OpEq => ComparableType,
+        OpNotEq => ComparableType,
+        OpLt => OrderedType,
+        OpLtEq => OrderedType,
+        OpGt => OrderedType,
+        OpGtEq => OrderedType,
+        OpAdd => AddableType,
+        _ => NumericType,
+    }
+}
+
+fn binary_expr(b: mut BodyChecker, op: BinaryOp, lhs: Int, rhs: Int, at: Span, expected: Option[Ty]) -> Ty {
+    if op == OpAnd || op == OpOr {
+        check_discard(mut b, lhs, TyBool)
+        check_discard(mut b, rhs, TyBool)
+        return TyBool
+    }
+    if op == OpRem {
+        let lhs_is_float = int_operand_is_float(mut b, lhs)
+        let rhs_is_float = int_operand_is_float(mut b, rhs)
+        if lhs_is_float || rhs_is_float {
+            report(mut b, "E0224", at, "`%` works on Int only, found `Float` (§5)")
+            return TyError
+        }
+        return TyInt
+    }
+    let wanted = if is_comparison(op) { None } else { concrete(b, expected) }
+    let operand = operands(mut b, lhs, rhs, wanted)
+    require_constraint(mut b, operand, operator_constraint(op), at, "`${binary_symbol(op)}`")
+    if op == OpEq || op == OpNotEq {
+        watch_stream(mut b, operand, at, "streams cannot be compared with `${binary_symbol(op)}` (§9)")
+        watch_handle(mut b, operand, at, b.ctx.program.builtins.file, "a `File` cannot be compared with `${binary_symbol(op)}`; compare the paths you opened (§9)")
+        watch_handle(mut b, operand, at, b.ctx.program.builtins.conn, "a `Conn` cannot be compared with `${binary_symbol(op)}`; compare `conn.peer` (§9)")
+        watch_handle(mut b, operand, at, regex_adt(b), "a `Regex` cannot be compared with `${binary_symbol(op)}`; compare the patterns you compiled (§9)")
+    }
+    if is_comparison(op) { TyBool } else { operand }
+}
+
+fn int_operand_is_float(b: mut BodyChecker, id: Int) -> Bool {
+    let checks_its_branches = match b.ctx.ast.exprs[id].kind {
+        EBlock(_) => true,
+        EIf { .. } => true,
+        EMatch { .. } => true,
+        _ => false,
+    }
+    if checks_its_branches {
+        check_discard(mut b, id, TyInt)
+        return false
+    }
+    let found = infer_expr(mut b, id, Some(TyInt))
+    if resolve(b.unifier, found) == TyFloat {
+        return true
+    }
+    if !unify(mut b.unifier, found, TyInt) {
+        mismatch(mut b, id, found, TyInt)
+    }
+    false
+}
+
+fn is_int_literal(b: BodyChecker, id: Int) -> Bool {
+    match b.ctx.ast.exprs[id].kind {
+        EInt(_) => true,
+        _ => false,
+    }
+}
+
+fn operands(b: mut BodyChecker, lhs: Int, rhs: Int, expected: Option[Ty]) -> Ty {
+    if is_int_literal(b, lhs) && !is_int_literal(b, rhs) && expected.is_none() {
+        let rhs_ty = infer_expr(mut b, rhs, None)
+        check_discard(mut b, lhs, rhs_ty)
+        return rhs_ty
+    }
+    let lhs_ty = match expected {
+        Some(wanted) => check_expr(mut b, lhs, wanted),
+        None => infer_expr(mut b, lhs, None),
+    }
+    check_discard(mut b, rhs, lhs_ty)
+    lhs_ty
+}
+
+fn visible_fields(b: BodyChecker, adt: Int, fields: List[FieldDef]) -> List[FieldDef] {
+    if is_internal(b.ctx) {
+        return fields
+    }
+    if adt == b.ctx.program.builtins.conn {
+        return fields.filter(fn(field) { field.name != HIDDEN_CONN_FIELD })
+    }
+    if b.ctx.program.builtins.web.contains(adt) {
+        return fields.filter(fn(field) { field.name == PAGE_MODEL_FIELD })
+    }
+    if b.ctx.program.builtins.std_opaque.contains(adt) {
+        return []
+    }
+    fields
+}
+
+fn field_of(b: mut BodyChecker, base: Ty, field: Ident) -> Ty {
+    match shallow(b.unifier, base) {
+        TyAdt(adt, _) if is_stream_adt(b.ctx.program.builtins, adt) && !is_internal(b.ctx) => {
+            report(mut b, "E0230", field.span, "a stream has no fields; read it with a `for` loop (§9)")
+            TyError
+        }
+        TyAdt(adt, _) if adt == b.ctx.program.builtins.file && !is_internal(b.ctx) => {
+            report(mut b, "E0230", field.span, "a `File` has no fields; use `write`, `write_bytes` and `close` (§9)")
+            TyError
+        }
+        TyAdt(adt, args) => {
+            let def = b.ctx.program.adts[adt]
+            let fields = match struct_fields(def) {
+                Some(found) => visible_fields(b, adt, found),
+                None => {
+                    report(mut b, "E0230", field.span, "`${def.name}` is an enum; read the fields of its variants with `match` (§5)")
+                    return TyError
+                }
+            }
+            match fields.find(fn(candidate) { candidate.name == field.text }) {
+                Some(found) => substitute(found.ty, substitution(def, args)),
+                None => {
+                    let owner = show_ty(b, TyAdt(adt, args))
+                    unknown_field(mut b, owner, fields, field)
+                    TyError
+                }
+            }
+        }
+        TyVar(_) => {
+            report(mut b, "E0225", field.span, "cannot infer the type before `.${field.text}`; annotate the variable or parameter (§5)")
+            TyError
+        }
+        TyError => TyError,
+        TyNever => TyError,
+        other => {
+            let names_function = match lookup(b.ctx, field.text) {
+                Some(symbol) => is_function(symbol),
+                None => false,
+            }
+            if names_function {
+                let message = "`${field.text}` is a function; call it with `.${field.text}()` (§5)"
+                report_fixed(mut b, "E0230", field.span, message, Edit { at: new_span(field.span.end, field.span.end), replacement: "()" })
+            } else {
+                report(mut b, "E0230", field.span, "`${show_ty(b, other)}` has no fields (§3)")
+            }
+            TyError
+        }
+    }
+}
+
+fn index_expr(b: mut BodyChecker, base: Int, index: Int) -> Ty {
+    let base_ty = infer_expr(mut b, base, None)
+    indexed(mut b, base_ty, span_of(b, base), index)
+}
+
+fn indexed(b: mut BodyChecker, base_ty: Ty, at: Span, index: Int) -> Ty {
+    let message = match shallow(b.unifier, base_ty) {
+        TyList(element) => {
+            check_discard(mut b, index, TyInt)
+            return element
+        }
+        TyMap(key, value) => {
+            check_discard(mut b, index, key)
+            return value
+        }
+        TyError => {
+            infer_discard(mut b, index)
+            return TyError
+        }
+        TyNever => {
+            infer_discard(mut b, index)
+            return TyError
+        }
+        TyVar(_) => {
+            report(mut b, "E0225", at, "cannot infer the type of the indexed value; annotate it (§5)")
+            return TyError
+        }
+        TyBytes => {
+            check_discard(mut b, index, TyInt)
+            return TyInt
+        }
+        TyStr => "a `Str` cannot be indexed; use `s.chars()` or `s.slice(start, end)` (§5)",
+        other => "`${show_ty(b, other)}` cannot be indexed; only `List`, `Map` and `Bytes` can (§5)",
+    }
+    infer_discard(mut b, index)
+    report(mut b, "E0231", at, message)
+    TyError
+}
+
+fn try_expr(b: mut BodyChecker, inner: Int, at: Span) -> Ty {
+    let operand = infer_expr(mut b, inner, None)
+    let in_test = top_frame(b).is_test
+    let builtins = b.ctx.program.builtins
+    match shallow(b.unifier, operand) {
+        TyAdt(adt, args) if adt == builtins.result => {
+            if !in_test {
+                propagate_error(mut b, args[1], at)
+            }
+            args[0]
+        }
+        TyAdt(adt, args) if adt == builtins.option => {
+            if !in_test {
+                propagate_none(mut b, at)
+            }
+            args[0]
+        }
+        TyVar(_) => {
+            report(mut b, "E0225", at, "cannot infer the type of the `?` operand; annotate it (§6)")
+            TyError
+        }
+        TyError => TyError,
+        TyNever => TyError,
+        other => {
+            report(mut b, "E0229", at, "`?` works on `Result` and `Option`, found `${show_ty(b, other)}` (§6)")
+            TyError
+        }
+    }
+}
+
+fn propagate_error(b: mut BodyChecker, error_ty: Ty, at: Span) -> Unit {
+    let ret = top_frame(b).ret
+    let result_adt = b.ctx.program.builtins.result
+    let message = match shallow(b.unifier, ret) {
+        TyVar(_) => {
+            let ok = fresh(mut b.unifier)
+            let wanted = result_of(b.ctx.program, ok, error_ty)
+            let _ = unify(mut b.unifier, ret, wanted)
+            return
+        }
+        TyAdt(adt, args) if adt == result_adt => {
+            if unify(mut b.unifier, error_ty, args[1]) {
+                return
+            }
+            "`?` would return errors of type `${show_ty(b, error_ty)}`, but this function returns `${show_ty(b, args[1])}` errors; convert them with `.map_err(fn(e) { ... })` (§6)"
+        }
+        TyError => return,
+        TyNever => return,
+        other => "`?` on a `Result` needs the function to return a `Result`, but it returns `${show_ty(b, other)}` (§6)",
+    }
+    report(mut b, "E0229", at, message)
+}
+
+fn propagate_none(b: mut BodyChecker, at: Span) -> Unit {
+    let ret = top_frame(b).ret
+    let option_adt = b.ctx.program.builtins.option
+    match shallow(b.unifier, ret) {
+        TyVar(_) => {
+            let value = fresh(mut b.unifier)
+            let wanted = option_of(b.ctx.program, value)
+            let _ = unify(mut b.unifier, ret, wanted)
+        }
+        TyAdt(adt, _) if adt == option_adt => {}
+        TyError => {}
+        TyNever => {}
+        other => {
+            let message = "`?` on an `Option` needs the function to return an `Option`, but it returns `${show_ty(b, other)}` (§6)"
+            report(mut b, "E0229", at, message)
+        }
+    }
+}
+
+fn lambda_expr(b: mut BodyChecker, lambda: Lambda, expected: Option[Ty]) -> Ty {
+    let mut hint_params: Option[List[Ty]] = None
+    let mut hint_ret: Option[Ty] = None
+    let body_span = span_of(b, lambda.body)
+    match expected {
+        Some(wanted) => match shallow(b.unifier, wanted) {
+            TyFn(params, ret) => {
+                if params.len() == lambda.params.len() {
+                    hint_params = Some(params)
+                    hint_ret = Some(ret)
+                } else {
+                    let message = "this lambda takes ${lambda.params.len()} parameters, but a function with ${params.len()} is expected (§5)"
+                    report(mut b, "E0221", new_span(body_span.start, body_span.start + 1), message)
+                }
+            }
+            _ => {}
+        },
+        None => {}
+    }
+    let mut params: List[Ty] = []
+    for i in range(0, lambda.params.len()) {
+        let param = lambda.params[i]
+        let hint = match hint_params {
+            Some(types) => Some(types[i]),
+            None => None,
+        }
+        params = params.push(annotated_or(mut b, param.ty, hint, param.name.span))
+    }
+    let ret = annotated_or(mut b, lambda.ret, hint_ret, body_span)
+    push_frame(mut b, ret, false)
+    let base = b.locals.len()
+    for i in range(0, lambda.params.len()) {
+        bind_local(mut b, lambda.params[i].name.text, params[i], LkLambdaParam)
+    }
+    check_discard(mut b, lambda.body, ret)
+    truncate_locals(mut b, base)
+    b.frames = b.frames.take(b.frames.len() - 1)
+    TyFn(params, ret)
+}
+
+fn annotated_or(b: mut BodyChecker, annotation: Option[Int], hint: Option[Ty], at: Span) -> Ty {
+    match annotation {
+        Some(type_id) => {
+            let annotated = resolve_annotation(mut b, type_id)
+            match hint {
+                Some(wanted) => {
+                    if !unify(mut b.unifier, annotated, wanted) {
+                        let message = "this annotation says `${show_ty(b, annotated)}`, but `${show_ty(b, wanted)}` is expected here (§5)"
+                        report(mut b, "E0220", at, message)
+                    }
+                }
+                None => {}
+            }
+            annotated
+        }
+        None => match hint {
+            Some(wanted) => wanted,
+            None => fresh(mut b.unifier),
+        },
+    }
+}
+
+fn if_expr(b: mut BodyChecker, at: Span, cond: Int, then_block: Int, else_branch: Option[Int], expected: Option[Ty]) -> Ty {
+    check_discard(mut b, cond, TyBool)
+    let other = match else_branch {
+        Some(found) => found,
+        None => return if_without_else(mut b, at, cond, then_block, expected),
+    }
+    let result_ty = match expected {
+        Some(wanted) => wanted,
+        None => fresh(mut b.unifier),
+    }
+    check_discard(mut b, then_block, result_ty)
+    check_discard(mut b, other, result_ty)
+    result_ty
+}
+
+fn if_without_else(b: mut BodyChecker, at: Span, cond: Int, then_block: Int, expected: Option[Ty]) -> Ty {
+    let valued = match expected {
+        Some(wanted) => if unify(mut b.unifier, TyUnit, wanted) { None } else { Some(wanted) },
+        None => None,
+    }
+    let wanted = match valued {
+        Some(found) => found,
+        None => {
+            unit_block(mut b, then_block)
+            return TyUnit
+        }
+    }
+    check_discard(mut b, then_block, wanted)
+    let message = "`if` without `else` has no value, but `${show_ty(b, wanted)}` is expected here; add an `else` branch (§5)"
+    report(mut b, "E0226", new_span(at.start, span_of(b, cond).end), message)
+    TyError
+}
+
+fn match_expr(b: mut BodyChecker, id: Int, scrutinee: Int, arms: List[MatchArm], mode: ArmMode) -> Ty {
+    let scrutinee_ty = infer_expr(mut b, scrutinee, None)
+    let result_ty = match mode {
+        ArmValue(value) => match value {
+            Some(wanted) => wanted,
+            None => fresh(mut b.unifier),
+        },
+        ArmDiscard => TyUnit,
+    }
+    let outer_failed = b.pattern_failed
+    b.pattern_failed = false
+    let mut rows: List[Pat] = []
+    for index in range(0, arms.len()) {
+        let arm = arms[index]
+        let base = b.locals.len()
+        let row = check_pattern(mut b, arm.pattern, scrutinee_ty)
+        if !b.pattern_failed && already_matched(rows, row, b.ctx.program.adts) {
+            report_dead_arm(mut b, arms, index)
+        }
+        match arm.guard {
+            Some(guard) => check_discard(mut b, guard, TyBool),
+            None => rows = rows.push(row),
+        }
+        match mode {
+            ArmDiscard => discard(mut b, arm.body),
+            ArmValue(_) => check_discard(mut b, arm.body, result_ty),
+        }
+        truncate_locals(mut b, base)
+    }
+    let failed = b.pattern_failed
+    b.pattern_failed = outer_failed
+    if !failed {
+        check_exhaustive(mut b, id, scrutinee, arms, rows)
+    }
+    result_ty
+}
+
+fn head_tag(ty: Ty) -> Int {
+    match ty {
+        TyInt => 0,
+        TyFloat => 1,
+        TyBool => 2,
+        TyStr => 3,
+        TyUnit => 4,
+        TyNever => 5,
+        TyError => 6,
+        TyList(_) => 7,
+        TyMap(_, _) => 8,
+        TyFn(_, _) => 9,
+        TyAdt(_, _) => 10,
+        TyParam(_) => 11,
+        TyVar(_) => 12,
+        TyTuple(_) => 13,
+        TyFloat2 => 14,
+        TyBytes => 15,
+    }
+}
+
+fn same_head(a: Ty, c: Ty) -> Bool {
+    match a {
+        TyAdt(x, _) => match c {
+            TyAdt(y, _) => x == y,
+            _ => false,
+        },
+        _ => head_tag(a) == head_tag(c),
+    }
+}
+
+fn record_template(name: Str, fields: List[FieldDef]) -> Str {
+    "${name} { ${fields.map(fn(field) { "${field.name}: .." }).join(", ")} }"
+}
+
+fn call_expr(b: mut BodyChecker, id: Int, callee: Int, args: List[Int], expected: Option[Ty]) -> Ty {
+    let untyped = args.map(fn(arg) { ArgUntyped(arg) })
+    match b.ctx.ast.exprs[callee].kind {
+        EName(name) => {
+            if !calls_local(b, name) {
+                return call_named(mut b, id, name, span_of(b, callee), untyped, expected)
+            }
+        }
+        EIndex { base, index } if is_type_like(b, index) => return explicit_type_args(mut b, id, callee, base, args, expected),
+        _ => {}
+    }
+    let callee_ty = infer_expr(mut b, callee, None)
+    call_value(mut b, id, callee_ty, untyped)
+}
+
+fn is_type_like(b: BodyChecker, id: Int) -> Bool {
+    match b.ctx.ast.exprs[id].kind {
+        EName(name) => {
+            if reserved_type_names().contains(name) {
+                return true
+            }
+            let first = byte_at(name, 0)
+            let uppercase = first >= 65 && first <= 90
+            uppercase && match lookup(b.ctx, name) {
+                Some(SymType(_)) => true,
+                None => b.type_params.contains(name),
+                _ => false,
+            }
+        }
+        EIndex { base, .. } => is_type_like(b, base),
+        _ => false,
+    }
+}
+
+fn explicit_type_args(b: mut BodyChecker, id: Int, callee: Int, base: Int, args: List[Int], expected: Option[Ty]) -> Ty {
+    let base_span = span_of(b, base)
+    let type_args_at = new_span(base_span.end, span_of(b, callee).end)
+    let message = "type arguments are inferred; call `${text_at(b.ctx, base_span)}(...)` without `${text_at(b.ctx, type_args_at)}` (§4)"
+    match b.ctx.ast.exprs[base].kind {
+        EName(name) if names_generic_fn(b, name) => {
+            report_fixed(mut b, "E0248", type_args_at, message, Edit { at: type_args_at, replacement: "" })
+            return call_expr(mut b, id, base, args, expected)
+        }
+        EField { base: receiver, field } => {
+            report(mut b, "E0248", type_args_at, message)
+            return method_call(mut b, id, receiver, field, args, expected)
+        }
+        _ => {}
+    }
+    report(mut b, "E0248", type_args_at, message)
+    type_args(mut b, args.map(fn(arg) { ArgUntyped(arg) }))
+    TyError
+}
+
+fn names_generic_fn(b: BodyChecker, name: Str) -> Bool {
+    if lookup_local(b, name).is_some() {
+        return false
+    }
+    match lookup(b.ctx, name) {
+        Some(SymFn(sig)) => b.ctx.program.fns[sig].type_params.len() > 0,
+        _ => false,
+    }
+}
+
+fn calls_local(b: BodyChecker, name: Str) -> Bool {
+    let local_index = match lookup_local(b, name) {
+        Some(found) => found,
+        None => return false,
+    }
+    let holds_function = match shallow(b.unifier, b.locals[local_index].ty) {
+        TyFn(_, _) => true,
+        TyVar(_) => true,
+        TyError => true,
+        TyNever => true,
+        _ => false,
+    }
+    holds_function || lookup(b.ctx, name).is_none()
+}
+
+fn call_value(b: mut BodyChecker, id: Int, callee: Ty, args: List[Arg]) -> Ty {
+    let at = span_of(b, id)
+    check_mut_args(mut b, args, [], "this function")
+    match shallow(b.unifier, callee) {
+        TyFn(params, ret) => {
+            if params.len() != args.len() {
+                report(mut b, "E0221", at, "this function takes ${params.len()} arguments, found ${args.len()} (§5)")
+                type_args(mut b, args)
+                return ret
+            }
+            check_args(mut b, args, params)
+            for i in range(0, args.len()) {
+                watch_stream(mut b, params[i], span_of(b, arg_expr(args[i])), "a stream cannot be passed to a function value: a stream stays in the function that opened it; pass each line (§9)")
+            }
+            ret
+        }
+        TyVar(_) => {
+            let params = fresh_args(mut b, args.len())
+            let ret = fresh(mut b.unifier)
+            let _ = unify(mut b.unifier, callee, TyFn(params, ret))
+            check_args(mut b, args, params)
+            ret
+        }
+        TyError => {
+            type_args(mut b, args)
+            TyError
+        }
+        TyNever => {
+            type_args(mut b, args)
+            TyError
+        }
+        other => {
+            report(mut b, "E0223", at, "a value of type `${show_ty(b, other)}` cannot be called (§5)")
+            type_args(mut b, args)
+            TyError
+        }
+    }
+}
+
+fn call_named(b: mut BodyChecker, id: Int, name: Str, name_span: Span, args: List[Arg], expected: Option[Ty]) -> Ty {
+    let message = match lookup(b.ctx, name) {
+        Some(SymFn(sig)) => {
+            if b.ctx.program.fns[sig].params.len() != args.len() && version_elsewhere(mut b, name, [sig], args.len(), name_span) {
+                type_args(mut b, args)
+                return TyError
+            }
+            return call_sig(mut b, id, b.ctx.program.fns[sig], name_span, args, expected)
+        }
+        Some(SymOverloads(sigs)) => {
+            if args.len() == 0 {
+                let fns = b.ctx.program.fns
+                match sigs.find(fn(sig) { fns[sig].params.len() == 0 }) {
+                    Some(sig) => return call_sig(mut b, id, fns[sig], name_span, args, expected),
+                    None => {}
+                }
+                if !version_elsewhere(mut b, name, sigs, 0, name_span) {
+                    report(mut b, "E0221", span_of(b, id), "`${name}` needs at least one argument (§9)")
+                }
+                return TyError
+            }
+            let fns = b.ctx.program.fns
+            let counted = sigs.filter(fn(sig) { fns[sig].params.len() == args.len() })
+            if counted.len() == 0 {
+                if !version_elsewhere(mut b, name, sigs, args.len(), name_span) {
+                    report(mut b, "E0221", span_of(b, id), "`${name}` takes ${argument_counts(fns, sigs)}, found ${args.len()} (§4)")
+                }
+                type_args(mut b, args)
+                return TyError
+            }
+            let first_ty = arg_type(mut b, args[0])
+            let mut typed_args = [ArgTyped(arg_expr(args[0]), first_ty)]
+            for i in range(1, args.len()) {
+                typed_args = typed_args.push(args[i])
+            }
+            return match pick_overload(mut b, name, counted, first_ty, name_span) {
+                Some(sig) => call_sig(mut b, id, sig, name_span, typed_args, expected),
+                None => {
+                    type_args(mut b, typed_args)
+                    TyError
+                }
+            }
+        }
+        Some(SymVariant(adt, index)) => return call_variant(mut b, id, adt, index, name_span, args, expected),
+        Some(SymType(_)) => "`${name}` is a type; build one with `${name} { .. }` (§3)",
+        Some(SymConst(_, _)) => "`${name}` is a constant, not a function (§5)",
+        Some(SymUnknown) => {
+            type_args(mut b, args)
+            return TyError
+        }
+        None => {
+            let shape = call_shape(mut b, args)
+            unknown_name(mut b, name, name_span, Some(shape))
+            return TyError
+        }
+    }
+    report(mut b, "E0223", name_span, message)
+    type_args(mut b, args)
+    TyError
+}
+
+fn argument_counts(fns: List[FnSig], sigs: List[Int]) -> Str {
+    let mut counts: List[Int] = []
+    for sig in sigs {
+        let count = fns[sig].params.len()
+        if !counts.contains(count) {
+            counts = counts.push(count)
+        }
+    }
+    let sorted = counts.sort()
+    let plural = if sorted.len() == 1 && sorted[0] == 1 { "" } else { "s" }
+    "${english_or(sorted.map(fn(count) { "${count}" }))} argument${plural}"
+}
+
+fn english_or(items: List[Str]) -> Str {
+    if items.len() == 1 {
+        return items[0]
+    }
+    let init = range(0, items.len() - 1).map(fn(i) { items[i] })
+    "${init.join(", ")} or ${items[items.len() - 1]}"
+}
+
+fn version_elsewhere(b: mut BodyChecker, name: Str, visible: List[Int], arity: Int, at: Span) -> Bool {
+    let fns = b.ctx.program.fns
+    if visible.any(fn(sig) { fns[sig].origin != OriginBuiltin }) {
+        return false
+    }
+    for module_entry in b.ctx.program.std_modules {
+        let export = match module_entry.info.exports.get(name) {
+            Some(found) => found,
+            None => continue,
+        }
+        let sigs = overload_sigs(export.symbol)
+        if sigs.any(fn(sig) { !visible.contains(sig) && fns[sig].params.len() == arity }) {
+            let plural = if arity == 1 { "" } else { "s" }
+            let shape = if arity == 0 { "`${name}()` without arguments" } else { "`${name}` with ${arity} argument${plural}" }
+            let message = "${shape} is in `${module_entry.path}`: import `${name}` from there too (§9)"
+            report_fixed(mut b, "E0221", at, message, import_fix(b.ctx.tree, module_entry.path, name))
+            return true
+        }
+    }
+    false
+}
+
+fn arg_expr(arg: Arg) -> Int {
+    match arg {
+        ArgTyped(id, _) => id,
+        ArgUntyped(id) => id,
+    }
+}
+
+fn arg_type(b: mut BodyChecker, arg: Arg) -> Ty {
+    match arg {
+        ArgTyped(_, ty) => ty,
+        ArgUntyped(id) => infer_expr(mut b, id, None),
+    }
+}
+
+fn type_args(b: mut BodyChecker, args: List[Arg]) -> Unit {
+    for arg in args {
+        match arg {
+            ArgUntyped(id) => infer_discard(mut b, id),
+            ArgTyped(_, _) => {}
+        }
+    }
+}
+
+fn pick_overload(b: mut BodyChecker, name: Str, sigs: List[Int], first: Ty, at: Span) -> Option[FnSig] {
+    let head = shallow(b.unifier, first)
+    match head {
+        TyError => return None,
+        TyNever => return None,
+        TyVar(_) => {
+            let message = "cannot infer which `${name}` to call: the type of its first argument is unknown; annotate it (§9)"
+            report(mut b, "E0225", at, message)
+            return None
+        }
+        _ => {}
+    }
+    let fns = b.ctx.program.fns
+    let candidates = sigs.map(fn(i) { fns[i] })
+    let chosen = candidates.find(fn(sig) { sig.params.len() > 0 && same_head(sig.params[0], head) })
+    if chosen.is_none() {
+        let ctx = b.ctx
+        let heads = candidates.filter(fn(sig) { sig.params.len() > 0 }).map(fn(sig) { show_in(ctx, sig.params[0]).split("[")[0] })
+        let hint = if is_regex(b, head) { REGEX_ARGUMENT_HINT } else { "" }
+        report(mut b, "E0240", at, "`${name}` works on ${english_list(heads)}, found `${show_ty(b, head)}`${hint} (§9)")
+    }
+    chosen
+}
+
+fn english_list(items: List[Str]) -> Str {
+    if items.len() == 0 {
+        return ""
+    }
+    if items.len() == 1 {
+        return items[0]
+    }
+    let init = range(0, items.len() - 1).map(fn(i) { items[i] })
+    "${init.join(", ")} and ${items[items.len() - 1]}"
+}
+
+fn call_variant(b: mut BodyChecker, id: Int, adt: Int, index: Int, name_span: Span, args: List[Arg], expected: Option[Ty]) -> Ty {
+    let def = b.ctx.program.adts[adt]
+    let variant = variants_of(def)[index]
+    let call_span = span_of(b, id)
+    match variant.payload {
+        DefTuple(types) => {
+            let sig = FnSig {
+                name: variant.name,
+                origin: OriginVariant(adt, index),
+                type_params: def.params.map(fn(param) { TypeParam { name: param, constraint: AnyType } }),
+                params: types,
+                mut_params: types.map(fn(_) { false }),
+                ret: TyAdt(adt, def.params.map(fn(param) { TyParam(param) })),
+                effects: NO_EFFECTS,
+            }
+            call_sig(mut b, id, sig, name_span, args, expected)
+        }
+        DefUnit => {
+            let message = "`${variant.name}` takes no values; write `${variant.name}` (§3)"
+            report_fixed(mut b, "E0221", call_span, message, Edit { at: new_span(name_span.end, call_span.end), replacement: "" })
+            type_args(mut b, args)
+            variant_value(mut b, None, adt, index, name_span)
+        }
+        DefRecord(fields) => {
+            report(mut b, "E0223", name_span, "`${variant.name}` has fields; write `${record_template(variant.name, fields)}` (§3)")
+            type_args(mut b, args)
+            TyError
+        }
+    }
+}
+
+fn call_sig(b: mut BodyChecker, id: Int, sig: FnSig, callee_span: Span, args: List[Arg], expected: Option[Ty]) -> Ty {
+    require_effects(mut b, sig.effects, callee_span, sig.name)
+    let at = span_of(b, id)
+    let instance = instantiate(mut b, sig, at)
+    record_global(mut b, Some(id), GlobalRef { name: sig.name, origin: sig.origin, type_args: instance.type_args })
+    match expected {
+        Some(wanted) => probe_unify(mut b, instance.ret, wanted),
+        None => {}
+    }
+    if args.len() != instance.params.len() {
+        let plural = if instance.params.len() == 1 { "" } else { "s" }
+        let message = "`${sig.name}` takes ${instance.params.len()} argument${plural}, found ${args.len()} (§4)"
+        report(mut b, "E0221", at, message)
+        type_args(mut b, args)
+        return instance.ret
+    }
+    if is_step_call(b, sig) {
+        let last = args.len() - 1
+        check_args(mut b, args.take(last), instance.params.take(last))
+        check_step(mut b, args[last], instance.params[last])
+    } else {
+        check_args(mut b, args, instance.params)
+    }
+    check_mut_args(mut b, args, sig.mut_params, "`${sig.name}`")
+    watch_stream_args(mut b, sig, args, instance.params)
+    instance.ret
+}
+
+fn is_step_call(b: BodyChecker, sig: FnSig) -> Bool {
+    if sig.origin != OriginBuiltin || sig.params.len() < 2 || !step_functions().contains(sig.name) {
+        return false
+    }
+    match sig.params[0] {
+        TyAdt(adt, _) => adt == b.ctx.program.builtins.shared,
+        _ => false,
+    }
+}
+
+fn is_step_form(b: BodyChecker, id: Int) -> Bool {
+    match b.ctx.ast.exprs[id].kind {
+        ELambda(_) => true,
+        EName(name) => lookup_local(b, name).is_none() && match lookup(b.ctx, name) {
+            Some(found) => is_function(found),
+            None => true,
+        },
+        _ => false,
+    }
+}
+
+fn check_step(b: mut BodyChecker, arg: Arg, param: Ty) -> Unit {
+    let id = arg_expr(arg)
+    if !is_step_form(b, id) {
+        report(mut b, "E0249", span_of(b, id), STEP_FORM_TEXT)
+        check_args(mut b, [arg], [param])
+        return
+    }
+    let outer_frame = b.step_frame
+    let outer_captures = b.step_captures
+    b.step_frame = b.frames.len()
+    b.step_captures = []
+    check_args(mut b, [arg], [param])
+    b.step_frame = outer_frame
+    b.step_captures = outer_captures
+}
+
+fn watch_stream_args(b: mut BodyChecker, sig: FnSig, args: List[Arg], params: List[Ty]) -> Unit {
+    for i in range(0, args.len()) {
+        let stream = if holds_adt(resolve(b.unifier, params[i]), b.ctx.program.builtins.chunks) { "Chunks" } else { "Lines" }
+        let message = match sig.origin {
+            OriginItem(_, _) if declared_for_streams(b, sig, i) => return,
+            OriginItem(_, _) => "a stream cannot be passed to `${sig.name}`: a stream stays in the function that opened it; pass the path and call `${opener(stream)}` in `${sig.name}`, or pass each ${item_word(stream)} (§9)",
+            OriginBuiltin => if sig.name == "to_str" {
+                watch_handle_text(mut b, params[i], span_of(b, arg_expr(args[i])))
+                "a stream has no text form; convert each ${item_word(stream)} inside a `for` loop (§9)"
+            } else {
+                return
+            },
+            OriginVariant(_, _) => return,
+        }
+        watch_stream(mut b, params[i], span_of(b, arg_expr(args[i])), message)
+    }
+}
+
+fn declared_for_streams(b: BodyChecker, sig: FnSig, index: Int) -> Bool {
+    index < sig.params.len() && holds_stream(b.ctx.program.builtins, sig.params[index])
+}
+
+fn check_mut_args(b: mut BodyChecker, args: List[Arg], mut_params: List[Bool], callee: Str) -> Unit {
+    let mut roots: List[Str] = []
+    for i in range(0, args.len()) {
+        let arg = args[i]
+        let is_mut = i < mut_params.len() && mut_params[i]
+        let root = match arg {
+            ArgTyped(id, _) => {
+                if !is_mut {
+                    None
+                } else if place_root(b.ctx.ast, id).is_none() {
+                    missing_mut_arg(mut b, id, callee)
+                    None
+                } else {
+                    reject_handle_fields_in(mut b, id)
+                    mut_receiver_root(mut b, id)
+                }
+            }
+            ArgUntyped(id) => mut_arg_root(mut b, id, is_mut, callee),
+        }
+        let root_name = match root {
+            Some(found) => found,
+            None => continue,
+        }
+        if roots.contains(root_name) {
+            let message = "`${root_name}` is passed twice to parameters this call changes; pass it once (§4)"
+            report(mut b, "E0243", span_of(b, arg_expr(arg)), message)
+        } else {
+            roots = roots.push(root_name)
+        }
+    }
+}
+
+fn mut_arg_root(b: mut BodyChecker, id: Int, is_mut: Bool, callee: Str) -> Option[Str] {
+    let at = span_of(b, id)
+    match b.ctx.ast.exprs[id].kind {
+        EMutArg(place) => {
+            if is_mut {
+                return mutable_root(mut b, place.root)
+            }
+            let message = "${callee} does not change this argument (its parameter is not `mut`); remove `mut` (§4)"
+            report_fixed(mut b, "E0242", at, message, Edit { at: new_span(at.start, place.span.start), replacement: "" })
+            None
+        }
+        _ => {
+            if !is_mut {
+                return None
+            }
+            missing_mut_arg(mut b, id, callee)
+            mut_receiver_root(mut b, id)
+        }
+    }
+}
+
+fn missing_mut_arg(b: mut BodyChecker, id: Int, callee: Str) -> Unit {
+    let at = span_of(b, id)
+    if place_root(b.ctx.ast, id).is_none() {
+        let message = "${callee} changes this argument, so it must be a `let mut` variable, a `mut` parameter or a field of one (§4)"
+        report(mut b, "E0245", at, message)
+        return
+    }
+    let message = "${callee} changes this argument; mark it: `mut ${text_at(b.ctx, at)}` (§4)"
+    report_fixed(mut b, "E0245", at, message, Edit { at: new_span(at.start, at.start), replacement: "mut " })
+}
+
+fn mut_receiver_root(b: mut BodyChecker, id: Int) -> Option[Str] {
+    let root = place_root(b.ctx.ast, id)?
+    if lookup_local(b, root.text).is_none() {
+        return None
+    }
+    mutable_root(mut b, root)
+}
+
+fn mutable_root(b: mut BodyChecker, root: Ident) -> Option[Str] {
+    let errors = b.diagnostics.len()
+    let _ = assignment_root(mut b, root)
+    if b.diagnostics.len() == errors { Some(root.text) } else { None }
+}
+
+fn is_lambda_arg(b: BodyChecker, arg: Arg) -> Bool {
+    match arg {
+        ArgUntyped(id) => match b.ctx.ast.exprs[id].kind {
+            ELambda(_) => true,
+            _ => false,
+        },
+        ArgTyped(_, _) => false,
+    }
+}
+
+fn check_args(b: mut BodyChecker, args: List[Arg], params: List[Ty]) -> Unit {
+    for lambdas in [false, true] {
+        for i in range(0, min(args.len(), params.len())) {
+            let arg = args[i]
+            if is_lambda_arg(b, arg) != lambdas {
+                continue
+            }
+            match arg {
+                ArgTyped(id, ty) => {
+                    if !unify(mut b.unifier, ty, params[i]) {
+                        mismatch(mut b, id, ty, params[i])
+                    }
+                }
+                ArgUntyped(id) => check_discard(mut b, id, params[i]),
+            }
+        }
+    }
+}
+
+fn method_call(b: mut BodyChecker, id: Int, receiver: Int, method: Ident, args: List[Int], expected: Option[Ty]) -> Ty {
+    let symbol = lookup(b.ctx, method.text)
+    let receiver_ty = infer_expr(mut b, receiver, None)
+    let mut every = [ArgTyped(receiver, receiver_ty)]
+    for arg in args {
+        every = every.push(ArgUntyped(arg))
+    }
+    match symbol {
+        Some(found) => {
+            if is_function(found) {
+                return call_named(mut b, id, method.text, method.span, every, expected)
+            }
+            match found {
+                SymUnknown => {}
+                _ => report(mut b, "E0223", method.span, "`${method.text}` is not a function (§5)"),
+            }
+            type_args(mut b, every)
+            TyError
+        }
+        None => {
+            type_args(mut b, every)
+            unknown_method(mut b, id, receiver, method, CallShape { arity: every.len(), first: Some(receiver_ty) })
+        }
+    }
+}
+
+fn unknown_method(b: mut BodyChecker, id: Int, receiver: Int, method: Ident, shape: CallShape) -> Ty {
+    let name = method.text
+    let at = method.span
+    let call_span = span_of(b, id)
+    let receiver_span = span_of(b, receiver)
+    let receiver_ty = shape.first.unwrap_or(TyError)
+    if identity_methods().contains(name) && !std_takes(b, name, shape) {
+        let message = "`.${name}()` does not exist and is not needed: use the value directly (§9)"
+        report_fixed(mut b, "E0200", at, message, Edit { at: new_span(receiver_span.end, call_span.end), replacement: "" })
+        return receiver_ty
+    }
+    if name == "is_empty" {
+        let message = "`is_empty` does not exist; compare the length: `x.len() == 0` (§9)"
+        report_fixed(mut b, "E0200", at, message, Edit { at: call_span, replacement: "(${text_at(b.ctx, receiver_span)}.len() == 0)" })
+        return TyBool
+    }
+    if name == "for_each" {
+        report(mut b, "E0200", at, "`.for_each()` does not exist; loop with `for item in ${text_at(b.ctx, receiver_span)} { .. }` (§5)")
+        return TyError
+    }
+    if name == "unwrap" || name == "expect" {
+        report(mut b, "E0200", at, "`.${name}()` does not exist; use `match`, `?` or `unwrap_or` (§6)")
+        return TyError
+    }
+    if name == "sleep" {
+        report(mut b, "E0200", at, SLEEP_MESSAGE)
+        return TyError
+    }
+    match std_import_for(b.ctx.program, name) {
+        Some(found) => {
+            let message = "unknown function `${name}`; it is in `${found.path}`: import it (§9)"
+            report_fixed(mut b, "E0200", at, message, import_fix(b.ctx.tree, found.path, found.name))
+            return TyError
+        }
+        None => {}
+    }
+    match fitting_alias(b, name, Some(shape)) {
+        Some(target) => {
+            match alias_message(b, "`${name}` does not exist", target) {
+                Some(message) => {
+                    report_fixed(mut b, "E0200", at, message, Edit { at: at, replacement: target })
+                    return TyError
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    report_closest(mut b, at, "unknown function `${name}`", "§5", closest_fitting(b, name, symbol_names(b.ctx, is_function), Some(shape)))
+    TyError
+}
+
+fn place_root(ast: Ast, id: Int) -> Option[Ident] {
+    match ast.exprs[id].kind {
+        EField { base, .. } => place_root(ast, base),
+        EName(name) => Some(Ident { text: name, span: ast.exprs[id].span }),
+        _ => None,
+    }
+}
+
+fn check_pattern(b: mut BodyChecker, id: Int, expected: Ty) -> Pat {
+    record_pattern_type(mut b, id, expected)
+    let at = b.ctx.ast.patterns[id].span
+    match b.ctx.ast.patterns[id].kind {
+        PWildcard => PatWild,
+        PBinding(name) => {
+            bind_local(mut b, name, expected, LkPattern)
+            PatWild
+        }
+        PInt(value) => literal_pattern(mut b, at, TyInt, expected, CtorLit(to_str(value))),
+        PFloat(value) => literal_pattern(mut b, at, TyFloat, expected, CtorLit(to_str(value))),
+        PStr(value) => literal_pattern(mut b, at, TyStr, expected, CtorLit("\"${value}\"")),
+        PBytes(value) => literal_pattern(mut b, at, TyBytes, expected, CtorLit(bytes_literal(value))),
+        PBool(value) => literal_pattern(mut b, at, TyBool, expected, CtorBool(value)),
+        PVariant { name, args } => variant_pattern(mut b, at, name, args, expected),
+        PRecord { name, fields, has_rest } => record_pattern(mut b, at, name, fields, has_rest, expected),
+        PList { items, rest } => list_pattern(mut b, at, items, rest, expected),
+    }
+}
+
+fn literal_pattern(b: mut BodyChecker, at: Span, ty: Ty, expected: Ty, ctor: Ctor) -> Pat {
+    if unify(mut b.unifier, ty, expected) {
+        return PatCtor(ctor, [])
+    }
+    pattern_mismatch(mut b, at, "`${show_ty(b, ty)}`", expected)
+    PatWild
+}
+
+fn pattern_mismatch(b: mut BodyChecker, at: Span, what: Str, expected: Ty) -> Unit {
+    pattern_error(mut b, at, "this pattern matches ${what}, but the value is `${show_ty(b, expected)}` (§5)")
+}
+
+fn pattern_error(b: mut BodyChecker, at: Span, message: Str) -> Unit {
+    report(mut b, "E0238", at, message)
+    b.pattern_failed = true
+}
+
+fn untyped_patterns(b: mut BodyChecker, ids: List[Int]) -> Unit {
+    for id in ids {
+        let _ = check_pattern(mut b, id, TyError)
+    }
+}
+
+fn adt_args_for(b: mut BodyChecker, adt: Int, expected: Ty) -> Option[List[Ty]] {
+    let count = b.ctx.program.adts[adt].params.len()
+    match shallow(b.unifier, expected) {
+        TyAdt(id, args) if id == adt => Some(args),
+        TyVar(_) => {
+            let args = fresh_args(mut b, count)
+            let _ = unify(mut b.unifier, expected, TyAdt(adt, args))
+            Some(args)
+        }
+        TyError => Some(fresh_args(mut b, count)),
+        TyNever => Some(fresh_args(mut b, count)),
+        _ => None,
+    }
+}
+
+fn variant_pattern(b: mut BodyChecker, at: Span, name: Ident, args: List[Int], expected: Ty) -> Pat {
+    let shown = name.text
+    let symbol = lookup(b.ctx, shown)
+    let target = match symbol {
+        Some(SymVariant(adt, index)) => VariantRef { adt: adt, index: index },
+        Some(SymUnknown) => {
+            b.pattern_failed = true
+            untyped_patterns(mut b, args)
+            return PatWild
+        }
+        _ => {
+            not_a_variant(mut b, at, name, symbol)
+            untyped_patterns(mut b, args)
+            return PatWild
+        }
+    }
+    let def = b.ctx.program.adts[target.adt]
+    let adt_args = match adt_args_for(mut b, target.adt, expected) {
+        Some(found) => found,
+        None => {
+            pattern_mismatch(mut b, at, "`${def.name}`", expected)
+            untyped_patterns(mut b, args)
+            return PatWild
+        }
+    }
+    let bindings = substitution(def, adt_args)
+    let ctor = CtorVariant(target.adt, target.index)
+    let payload = variants_of(def)[target.index].payload
+    match payload {
+        DefUnit => {
+            if args.len() == 0 {
+                return PatCtor(ctor, [])
+            }
+        }
+        DefTuple(types) => {
+            if types.len() == args.len() {
+                let mut subpatterns: List[Pat] = []
+                for i in range(0, args.len()) {
+                    subpatterns = subpatterns.push(check_pattern(mut b, args[i], substitute(types[i], bindings)))
+                }
+                return PatCtor(ctor, subpatterns)
+            }
+        }
+        DefRecord(_) => {
+            if args.len() == 0 {
+                let message = "`${shown}` has fields; match it with `${shown} { .. }` (§5)"
+                report_fixed(mut b, "E0238", at, message, Edit { at: at, replacement: "${shown} { .. }" })
+                b.pattern_failed = true
+                return PatWild
+            }
+        }
+    }
+    let count = payload_types(payload).len()
+    pattern_error(mut b, at, "`${shown}` has ${count} values, but the pattern lists ${args.len()} (§5)")
+    untyped_patterns(mut b, args)
+    PatWild
+}
+
+struct VariantRef {
+    adt: Int,
+    index: Int,
+}
+
+fn not_a_variant(b: mut BodyChecker, at: Span, name: Ident, symbol: Option[Symbol]) -> Unit {
+    let shown = name.text
+    let message = match symbol {
+        Some(SymConst(_, _)) => "a constant cannot be a pattern; bind a name and add a guard: `x if x == ${shown}` (§5)",
+        Some(SymType(adt)) => {
+            if struct_fields(b.ctx.program.adts[adt]).is_some() {
+                let message = "`${shown}` is a struct; match it with `${shown} { .. }` (§5)"
+                report_fixed(mut b, "E0238", at, message, Edit { at: at, replacement: "${shown} { .. }" })
+                b.pattern_failed = true
+                return
+            }
+            "`${shown}` is not a variant (§5)"
+        }
+        Some(_) => "`${shown}` is not a variant (§5)",
+        None => {
+            unknown_variant(mut b, name)
+            return
+        }
+    }
+    pattern_error(mut b, at, message)
+}
+
+fn is_variant_symbol(symbol: Option[Symbol]) -> Bool {
+    match symbol {
+        Some(SymVariant(_, _)) => true,
+        _ => false,
+    }
+}
+
+fn unknown_variant(b: mut BodyChecker, name: Ident) -> Unit {
+    b.pattern_failed = true
+    match std_import_for(b.ctx.program, name.text) {
+        Some(found) => {
+            let message = "unknown variant `${name.text}`; it is in `${found.path}`: import its enum (§9)"
+            report_fixed(mut b, "E0200", name.span, message, import_fix(b.ctx.tree, found.path, found.name))
+            return
+        }
+        None => {}
+    }
+    match alias(name.text) {
+        Some(target) => match alias_message(b, "unknown variant `${name.text}`", target) {
+            Some(message) => {
+                report_fixed(mut b, "E0200", name.span, message, Edit { at: name.span, replacement: target })
+                return
+            }
+            None => {}
+        },
+        None => {}
+    }
+    let ctx = b.ctx
+    let variant_names = visible_names(ctx).filter(fn(candidate) { is_variant_symbol(lookup(ctx, candidate)) })
+    match closest(name.text, variant_names) {
+        Some(close) => {
+            let message = "unknown variant `${name.text}`; did you mean `${close}`? (§5)"
+            report_fixed(mut b, "E0200", name.span, message, Edit { at: name.span, replacement: close })
+        }
+        None => report(mut b, "E0200", name.span, "unknown variant `${name.text}` (§5)"),
+    }
+}
+
+fn record_target(b: mut BodyChecker, at: Span, name: Ident) -> Option[RecordTarget] {
+    let shown = name.text
+    let adts = b.ctx.program.adts
+    let symbol = lookup(b.ctx, shown)
+    match symbol {
+        Some(SymType(adt)) => match struct_fields(adts[adt]) {
+            Some(fields) => return Some(RecordTarget { adt: adt, ctor: CtorStruct(adt), fields: fields }),
+            None => not_a_variant(mut b, at, name, symbol),
+        },
+        Some(SymVariant(adt, index)) => match variants_of(adts[adt])[index].payload {
+            DefRecord(fields) => return Some(RecordTarget { adt: adt, ctor: CtorVariant(adt, index), fields: fields }),
+            DefTuple(_) => pattern_error(mut b, at, "`${shown}` has no named fields; match it with `${shown}(..)` (§5)"),
+            DefUnit => {
+                report_fixed(mut b, "E0238", at, "`${shown}` has no fields; write `${shown}` (§5)", Edit { at: at, replacement: shown })
+                b.pattern_failed = true
+            }
+        },
+        Some(SymUnknown) => b.pattern_failed = true,
+        _ => not_a_variant(mut b, at, name, symbol),
+    }
+    None
+}
+
+fn position_of(defs: List[FieldDef], name: Str) -> Option[Int] {
+    for i in range(0, defs.len()) {
+        if defs[i].name == name {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn record_pattern(b: mut BodyChecker, at: Span, name: Ident, fields: List[FieldPattern], has_rest: Bool, expected: Ty) -> Pat {
+    let target = match record_target(mut b, at, name) {
+        Some(found) => found,
+        None => {
+            untyped_field_patterns(mut b, fields)
+            return PatWild
+        }
+    }
+    let args = match adt_args_for(mut b, target.adt, expected) {
+        Some(found) => found,
+        None => {
+            pattern_mismatch(mut b, at, "`${name.text}`", expected)
+            untyped_field_patterns(mut b, fields)
+            return PatWild
+        }
+    }
+    let bindings = substitution(b.ctx.program.adts[target.adt], args)
+    let defs = target.fields
+    let shown = visible_fields(b, target.adt, defs)
+    let mut subpatterns = wildcards(defs.len())
+    let mut seen: List[Int] = []
+    for field in fields {
+        let position = match position_of(shown, field.name.text) {
+            Some(found) => found,
+            None => {
+                unknown_field(mut b, name.text, shown, field.name)
+                b.pattern_failed = true
+                untyped_field_patterns(mut b, [field])
+                continue
+            }
+        }
+        if seen.contains(position) {
+            pattern_error(mut b, field.name.span, "field `${field.name.text}` appears twice in this pattern (§5)")
+            continue
+        }
+        seen = seen.push(position)
+        let ty = substitute(defs[position].ty, bindings)
+        subpatterns[position] = match field.pattern {
+            Some(sub) => check_pattern(mut b, sub, ty),
+            None => {
+                bind_local(mut b, field.name.text, ty, LkPattern)
+                PatWild
+            }
+        }
+    }
+    if !has_rest && seen.len() < shown.len() {
+        missing_pattern_fields(mut b, at, name, fields, shown, seen)
+    }
+    PatCtor(target.ctor, subpatterns)
+}
+
+fn untyped_field_patterns(b: mut BodyChecker, fields: List[FieldPattern]) -> Unit {
+    for field in fields {
+        match field.pattern {
+            Some(sub) => {
+                let _ = check_pattern(mut b, sub, TyError)
+            }
+            None => bind_local(mut b, field.name.text, TyError, LkPattern),
+        }
+    }
+}
+
+fn missing_pattern_fields(b: mut BodyChecker, at: Span, name: Ident, fields: List[FieldPattern], defs: List[FieldDef], seen: List[Int]) -> Unit {
+    let mut missing: List[Str] = []
+    for i in range(0, defs.len()) {
+        if !seen.contains(i) {
+            missing = missing.push(defs[i].name)
+        }
+    }
+    let message = "the pattern `${name.text}` is missing fields: ${missing.join(", ")}; list them or add `..` to ignore them (§5)"
+    let fix = if fields.len() > 0 {
+        let last = fields[fields.len() - 1]
+        let end = match last.pattern {
+            Some(sub) => b.ctx.ast.patterns[sub].span.end,
+            None => last.name.span.end,
+        }
+        Edit { at: new_span(end, end), replacement: ", .." }
+    } else {
+        Edit { at: at, replacement: "${name.text} { .. }" }
+    }
+    report_fixed(mut b, "E0209", at, message, fix)
+}
+
+fn list_pattern(b: mut BodyChecker, at: Span, items: List[Int], rest: Option[ListRest], expected: Ty) -> Pat {
+    let element = match shallow(b.unifier, expected) {
+        TyList(found) => found,
+        TyVar(_) => {
+            let found = fresh(mut b.unifier)
+            let _ = unify(mut b.unifier, expected, TyList(found))
+            found
+        }
+        TyError => TyError,
+        TyNever => TyError,
+        _ => {
+            pattern_mismatch(mut b, at, "a list", expected)
+            untyped_patterns(mut b, items)
+            return PatWild
+        }
+    }
+    let mut subpatterns: List[Pat] = []
+    for item in items {
+        subpatterns = subpatterns.push(check_pattern(mut b, item, element))
+    }
+    let mut tail = PatCtor(CtorNil, [])
+    match rest {
+        Some(found) => {
+            match found.binding {
+                Some(binding) => bind_local(mut b, binding.text, TyList(element), LkPattern),
+                None => {}
+            }
+            tail = PatWild
+        }
+        None => {}
+    }
+    let mut i = subpatterns.len() - 1
+    while i >= 0 {
+        tail = PatCtor(CtorCons, [subpatterns[i], tail])
+        i -= 1
+    }
+    tail
+}
+
+fn report_dead_arm(b: mut BodyChecker, arms: List[MatchArm], index: Int) -> Unit {
+    let arm = arms[index]
+    let removed = if index + 1 < arms.len() {
+        new_span(arm.span.start, arms[index + 1].span.start)
+    } else {
+        new_span(arms[index - 1].span.end, arm.span.end)
+    }
+    let message = "this arm never runs: the arms above it already match every value it matches; delete it (§5)"
+    report_fixed(mut b, "E0252", b.ctx.ast.patterns[arm.pattern].span, message, Edit { at: removed, replacement: "" })
+}
+
+fn check_exhaustive(b: mut BodyChecker, id: Int, scrutinee: Int, arms: List[MatchArm], rows: List[Pat]) -> Unit {
+    let adts = b.ctx.program.adts
+    let missing = missing_patterns(rows, adts).map(fn(found) { show_pattern(found, adts) })
+    if missing.len() == 0 {
+        return
+    }
+    let match_span = span_of(b, id)
+    let head = new_span(match_span.start, span_of(b, scrutinee).end)
+    let listed = missing.map(fn(shown) { "`${shown}`" }).join(", ")
+    let message = "this `match` does not cover ${listed}; add arms for them (§5)"
+    report_fixed(mut b, "E0239", head, message, missing_arms_fix(b, match_span, scrutinee, arms, missing))
+}
+
+fn missing_arms_fix(b: BodyChecker, match_span: Span, scrutinee: Int, arms: List[MatchArm], missing: List[Str]) -> Edit {
+    let source = b.ctx.source
+    let close = match_span.end - 1
+    let start = if arms.len() > 0 {
+        arms[arms.len() - 1].span.end
+    } else {
+        let after = span_of(b, scrutinee).end
+        match find_byte(source, after, close, 123) {
+            Some(offset) => offset + 1,
+            None => after,
+        }
+    }
+    let arm_texts = missing.map(fn(shown) { "${shown} => unreachable(\"TODO: handle ${escape_braces(shown)}\")" })
+    let leading = if arms.len() == 0 { "" } else { "," }
+    let replacement = if contains_text(byte_slice(source, start, close), "\n") {
+        let close_indent = line_indent(source, close)
+        let arm_indent = if arms.len() > 0 {
+            line_indent(source, b.ctx.ast.patterns[arms[arms.len() - 1].pattern].span.start)
+        } else {
+            "${close_indent}    "
+        }
+        let lines = arm_texts.map(fn(arm_text) { "\n${arm_indent}${arm_text}" })
+        "${leading}${lines.join(",")},\n${close_indent}"
+    } else {
+        "${leading} ${arm_texts.join(", ")} "
+    }
+    Edit { at: new_span(start, close), replacement: replacement }
+}
+
+fn find_byte(source: Str, start: Int, end: Int, wanted: Int) -> Option[Int] {
+    for i in range(start, end) {
+        if byte_at(source, i) == wanted {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn line_indent(source: Str, offset: Int) -> Str {
+    let mut line_start = offset
+    while line_start > 0 && byte_at(source, line_start - 1) != 10 {
+        line_start -= 1
+    }
+    let mut end = line_start
+    while end < byte_len(source) && (byte_at(source, end) == 32 || byte_at(source, end) == 9) {
+        end += 1
+    }
+    byte_slice(source, line_start, end)
+}
+
+fn escape_braces(shown: Str) -> Str {
+    let mut pieces: List[Str] = []
+    let mut run_start = 0
+    for i in range(0, byte_len(shown)) {
+        let byte = byte_at(shown, i)
+        if byte == 92 || byte == 34 || byte == 123 || byte == 125 {
+            pieces = pieces.push(byte_slice(shown, run_start, i))
+            pieces = pieces.push("\\")
+            run_start = i
+        }
+    }
+    pieces = pieces.push(byte_slice(shown, run_start, byte_len(shown)))
+    pieces.join("")
+}

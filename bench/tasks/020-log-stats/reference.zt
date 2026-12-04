@@ -1,0 +1,147 @@
+module main
+
+import std.env (args, exit)
+import std.io (eprint, print, read_line)
+
+const USAGE: Str = "usage: logstats [--since TIMESTAMP]"
+const MAX_INT_DIGITS: Int = 18
+
+struct Group {
+    millis: List[Int],
+    errors: Int,
+}
+
+struct Request {
+    timestamp: Str,
+    path: Str,
+    status: Int,
+    millis: Int,
+}
+
+struct Stats {
+    slots: Map[Str, Int],
+    paths: List[Str],
+    millis: List[List[Int]],
+    errors: List[Int],
+    counted: Int,
+    malformed: Int,
+}
+
+fn is_number(text: Str) -> Bool {
+    if text == "" {
+        return false
+    }
+    if text.len() > MAX_INT_DIGITS {
+        return text.chars().all(fn(c) { c.is_digit() })
+    }
+    to_int(text).is_some() && !text.starts_with("-") && !text.starts_with("+")
+}
+
+fn normalize(raw: Str) -> Str {
+    let path = raw.split("?")[0]
+    path.split("/").map(fn(segment) { if is_number(segment) { ":id" } else { segment } }).join("/")
+}
+
+fn parse_request(line: Str) -> Option[Request] {
+    let fields = line.split(" ")
+    if fields.len() != 5 || !is_number(fields[3]) || !is_number(fields[4]) {
+        return None
+    }
+    let status = to_int(fields[3]).unwrap_or(0)
+    if status < 100 || status > 599 {
+        return None
+    }
+    Some(Request { timestamp: fields[0], path: normalize(fields[2]), status: status, millis: to_int(fields[4]).unwrap_or(0) })
+}
+
+fn slot_of(stats: mut Stats, path: Str) -> Int {
+    match stats.slots.get(path) {
+        Some(slot) => slot,
+        None => {
+            let slot = stats.paths.len()
+            stats.slots[path] = slot
+            stats.paths = stats.paths.push(path)
+            stats.millis = stats.millis.push([])
+            stats.errors = stats.errors.push(0)
+            slot
+        },
+    }
+}
+
+fn count(stats: mut Stats, request: Request) -> Unit {
+    stats.counted += 1
+    let slot = slot_of(mut stats, request.path)
+    let mut bucket = stats.millis[slot]
+    stats.millis[slot] = []
+    bucket = bucket.push(request.millis)
+    stats.millis[slot] = bucket
+    if request.status >= 500 {
+        stats.errors[slot] += 1
+    }
+}
+
+fn consume(stats: mut Stats, line: Str, since: Str) -> Unit {
+    if line == "" {
+        return
+    }
+    match parse_request(line) {
+        None => stats.malformed += 1,
+        Some(request) => {
+            if request.timestamp >= since {
+                count(mut stats, request)
+            }
+        },
+    }
+}
+
+fn nearest_rank(sorted: List[Int], percent: Int) -> Int {
+    sorted[(percent * sorted.len() + 99) / 100 - 1]
+}
+
+fn describe(path: Str, millis: List[Int], errors: Int) -> Str {
+    let sorted = millis.sort()
+    "${path} count=${sorted.len()} errors=${errors} p50=${nearest_rank(sorted, 50)} p95=${nearest_rank(sorted, 95)} max=${sorted[sorted.len() - 1]}"
+}
+
+fn parse_since(arguments: List[Str]) -> Option[Str] {
+    if arguments.len() == 0 {
+        return Some("")
+    }
+    if arguments.len() == 2 && arguments[0] == "--since" {
+        return Some(arguments[1])
+    }
+    None
+}
+
+fn read_stats(since: Str) -> Stats uses io {
+    let mut stats = Stats { slots: empty_map(), paths: [], millis: [], errors: [], counted: 0, malformed: 0 }
+    let mut reading = true
+    while reading {
+        match read_line() {
+            None => reading = false,
+            Some(line) => consume(mut stats, line, since),
+        }
+    }
+    stats
+}
+
+fn main() -> Result[Unit, Str] uses io, env {
+    let since = match parse_since(args()) {
+        Some(value) => value,
+        None => {
+            eprint(USAGE)
+            exit(2)
+        },
+    }
+    let stats = read_stats(since)
+    let ranked = range(0, stats.paths.len()).sort_by(fn(a, b) {
+        let size_a = stats.millis[a].len()
+        let size_b = stats.millis[b].len()
+        size_a > size_b || (size_a == size_b && stats.paths[a] < stats.paths[b])
+    })
+    for slot in ranked {
+        print(describe(stats.paths[slot], stats.millis[slot], stats.errors[slot]))
+    }
+    print("total=${stats.counted} malformed=${stats.malformed}")
+    Ok(())
+}

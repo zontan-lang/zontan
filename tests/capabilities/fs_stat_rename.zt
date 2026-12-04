@@ -1,0 +1,83 @@
+module fs_stat_rename
+
+import std.io (print)
+import std.env (args)
+import std.time (now_nanos)
+import std.fs (read_file, write_file, exists, list_dir, make_dir, remove_file, remove_dir, stat, lstat, rename, FileInfo, FsError)
+
+const SECOND: Int = 1000000000
+const OWNER_WRITE: Int = 128
+
+fn remove_tree(path: Str) -> Result[Unit, FsError] uses fs {
+    let info = lstat(path)?
+    if !info.is_dir {
+        return remove_file(path)
+    }
+    for name in list_dir(path)? {
+        remove_tree("${path}/${name}")?
+    }
+    remove_dir(path)
+}
+
+fn kind(info: FileInfo) -> Str {
+    if info.is_link {
+        return "link"
+    }
+    if info.is_dir {
+        return "dir"
+    }
+    if info.is_file {
+        return "file ${info.size}"
+    }
+    "other"
+}
+
+fn described(result: Result[FileInfo, FsError], base: Str) -> Str {
+    match result {
+        Ok(info) => kind(info),
+        Err(error) => "${error}".replace(base, "<B>"),
+    }
+}
+
+fn moved(result: Result[Unit, FsError], base: Str) -> Str {
+    "${result}".replace(base, "<B>")
+}
+
+fn main() -> Result[Unit, Str] uses io, fs, env, time {
+    let base = "${args()[0]}/fs_stat_rename"
+    if exists(base) {
+        remove_tree(base).map_err(fn(error) { "${error}" })?
+    }
+    make_dir(base).map_err(fn(error) { "${error}" })?
+    print("write a: ${write_file("${base}/a", "hello")}")
+    match stat("${base}/a") {
+        Ok(info) => {
+            let age = now_nanos() - info.modified_nanos
+            print("a: ${kind(info)} fresh ${age > 0 - 5 * SECOND && age < 60 * SECOND} owner write ${info.mode / OWNER_WRITE % 2 == 1} permission bits only ${info.mode < 4096}")
+        },
+        Err(error) => print("stat a: ${error}"),
+    }
+    print("stat base: ${described(stat(base), base)}")
+    print("stat missing: ${described(stat("${base}/missing"), base)}")
+    print("rename a -> b: ${moved(rename("${base}/a", "${base}/b"), base)} a ${exists("${base}/a")} b ${read_file("${base}/b")}")
+    print("make d: ${make_dir("${base}/d")}")
+    print("rename b -> d/c: ${moved(rename("${base}/b", "${base}/d/c"), base)} c ${read_file("${base}/d/c")}")
+    print("write e: ${write_file("${base}/e", "newer")}")
+    print("rename e -> d/c: ${moved(rename("${base}/e", "${base}/d/c"), base)} c ${read_file("${base}/d/c")}")
+    print("make f/g: ${make_dir("${base}/f/g")}")
+    print("rename d -> f: ${moved(rename("${base}/d", "${base}/f"), base)}")
+    print("rename d -> d/x: ${moved(rename("${base}/d", "${base}/d/x"), base)}")
+    print("make h: ${make_dir("${base}/h")}")
+    print("rename d -> h: ${moved(rename("${base}/d", "${base}/h"), base)} h/c ${read_file("${base}/h/c")}")
+    print("rename h -> d/: ${moved(rename("${base}/h", "${base}/d/"), base)} d ${described(stat("${base}/d"), base)}")
+    print("rename d/c/ -> e: ${moved(rename("${base}/d/c/", "${base}/e"), base)}")
+    print("rename d/c -> e/: ${moved(rename("${base}/d/c", "${base}/e/"), base)}")
+    print("rename missing: ${moved(rename("${base}/missing", "${base}/x"), base)}")
+    print("rename into missing dir: ${moved(rename("${base}/d/c", "${base}/nodir/x"), base)}")
+    print("stat link: ${described(stat("tree/data/inside"), base)} lstat link: ${described(lstat("tree/data/inside"), base)}")
+    print("lstat file: ${described(lstat("tree/data/a.txt"), base)}")
+    print("stat loop: ${described(stat("tree/data/loop"), base)} lstat loop: ${described(lstat("tree/data/loop"), base)}")
+    remove_tree(base).map_err(fn(error) { "${error}" })?
+    print("removed: ${!exists(base)}")
+    Ok(())
+}

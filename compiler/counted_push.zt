@@ -1,0 +1,184 @@
+module counted_push
+
+import ast (BinaryOp)
+import types (Ty, AdtDef)
+import ir (Site, Op, Edge, Term, Inst, IrBlock, Func, term_edges, term_uses, op_operands, new_value, inline_item_words, value_use_counts)
+import unroll (predecessors)
+import version (SimpleLoop, Scope, EdgeAt, simple_loops, single_exit, scope_of, int_value, edge_args, edge_arg, replace_edge, loop_contains)
+
+struct Counter {
+    position: Int,
+    param: Int,
+    bound: Int,
+}
+
+struct Plan {
+    lp: SimpleLoop,
+    counter: Counter,
+    position: Int,
+    push_block: Int,
+    push: Int,
+    item: Int,
+    site: Site,
+}
+
+pub fn reserve_counted_pushes(start: Func, adts: List[AdtDef]) -> Func {
+    let mut func = start
+    let mut planning = true
+    while planning {
+        match next_plan(func, adts) {
+            Some(plan) => func = reserve(func, plan),
+            None => planning = false,
+        }
+    }
+    func
+}
+
+fn next_plan(func: Func, adts: List[AdtDef]) -> Option[Plan] {
+    let preds = predecessors(func)
+    let scope = scope_of(func)
+    let counts = value_use_counts(func)
+    for lp in simple_loops(func, preds) {
+        if single_exit(func, preds, lp) == None {
+            continue
+        }
+        let counter = match counter_of(scope, lp) {
+            Some(found) => found,
+            None => continue,
+        }
+        let params = func.blocks[lp.header].params
+        for at in range(0, params.len()) {
+            if inline_item_words(adts, func.value_types[params[at]]) != 0 {
+                continue
+            }
+            match plan_for(scope, counts, lp, counter, at) {
+                Some(plan) => return Some(plan),
+                None => {}
+            }
+        }
+    }
+    None
+}
+
+fn defined_in_loop(scope: Scope, lp: SimpleLoop, value: Int) -> Bool {
+    match scope.home.get(value) {
+        Some(block) => loop_contains(lp, block),
+        None => true,
+    }
+}
+
+fn counter_of(scope: Scope, lp: SimpleLoop) -> Option[Counter] {
+    let func = scope.func
+    let cond = match func.blocks[lp.header].term {
+        TBranch { cond, then_edge, .. } if loop_contains(lp, then_edge.target) => cond,
+        _ => return None,
+    }
+    let compare = match scope.defs.get(cond) {
+        Some(OCompare { op: OpLt, lhs, rhs }) => Counter { position: 0, param: lhs, bound: rhs },
+        _ => return None,
+    }
+    let param = compare.param
+    let bound = compare.bound
+    if func.value_types[param] != TyInt || defined_in_loop(scope, lp, bound) {
+        return None
+    }
+    let params = func.blocks[lp.header].params
+    for at in range(0, params.len()) {
+        if params[at] == param && steps_by_one(scope, edge_arg(func, lp.latch, at), param) {
+            return Some(Counter { position: at, param: param, bound: bound })
+        }
+    }
+    None
+}
+
+fn steps_by_one(scope: Scope, value: Int, param: Int) -> Bool {
+    match scope.defs.get(value) {
+        Some(OArith { op: OpAdd, lhs, rhs, .. }) => (lhs == param && int_value(scope, rhs) == Some(1)) || (rhs == param && int_value(scope, lhs) == Some(1)),
+        _ => false,
+    }
+}
+
+fn plan_for(scope: Scope, counts: List[Int], lp: SimpleLoop, counter: Counter, position: Int) -> Option[Plan] {
+    let func = scope.func
+    let list = func.blocks[lp.header].params[position]
+    let pushed = edge_arg(func, lp.latch, position)
+    if counts[pushed] != 1 {
+        return None
+    }
+    let push_block = scope.home.get(pushed)?
+    if !only_read_before_push(func, lp, list, push_block, pushed) {
+        return None
+    }
+    match scope.defs.get(pushed) {
+        Some(OBuiltin { name, args, site }) if name == "push" && args.len() == 2 && args[0] == list && args[1] != list => Some(Plan { lp: lp, counter: counter, position: position, push_block: push_block, push: pushed, item: args[1], site: site }),
+        _ => None,
+    }
+}
+
+fn reads_list(op: Op, list: Int) -> Bool {
+    match op {
+        OIndex { base, index, .. } => base == list && index != list,
+        OBuiltin { name, args, .. } => name == "len" && args == [list],
+        _ => false,
+    }
+}
+
+fn only_read_before_push(func: Func, lp: SimpleLoop, list: Int, push_block: Int, pushed: Int) -> Bool {
+    for block in lp.blocks {
+        if term_uses(func.blocks[block].term).contains(list) || term_edges(func.blocks[block].term).any(fn(edge) { edge.args.contains(list) }) {
+            return false
+        }
+        let mut before_push = block == push_block
+        for inst in func.blocks[block].insts {
+            if inst.results == [pushed] {
+                before_push = false
+                continue
+            }
+            if op_operands(inst.op).contains(list) && !(before_push && reads_list(inst.op, list)) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn add_inst(func: mut Func, insts: mut List[Inst], ty: Ty, op: Op) -> Int {
+    let result = new_value(mut func, ty)
+    insts = insts.push(Inst { results: [result], op: op })
+    result
+}
+
+fn reserve(start: Func, plan: Plan) -> Func {
+    let mut func = start
+    let lp = plan.lp
+    let list_ty = func.value_types[func.blocks[lp.header].params[plan.position]]
+    let entry_args = edge_args(func, lp.entry)
+    let first = entry_args[plan.counter.position]
+    let bound = plan.counter.bound
+    let site = plan.site
+    let mut pre: List[Inst] = []
+    let ahead = add_inst(mut func, mut pre, TyBool, OCompare { op: OpGt, lhs: bound, rhs: first })
+    let span = add_inst(mut func, mut pre, TyInt, OBuiltin { name: "wrapping_sub", args: [bound, first], site: site })
+    let none = add_inst(mut func, mut pre, TyInt, OInt(0))
+    let trips = add_inst(mut func, mut pre, TyInt, OSelect { cond: ahead, then_value: span, else_value: none })
+    let reserved = add_inst(mut func, mut pre, list_ty, OBuiltin { name: "reserve", args: [entry_args[plan.position], trips], site: site })
+    let limit = add_inst(mut func, mut pre, TyInt, OBuiltin { name: "list_capacity", args: [reserved], site: site })
+    let length = add_inst(mut func, mut pre, TyInt, OBuiltin { name: "len", args: [reserved], site: site })
+    let shift = add_inst(mut func, mut pre, TyInt, OBuiltin { name: "wrapping_sub", args: [length, first], site: site })
+    let header_args = range(0, entry_args.len()).map(fn(at) { if at == plan.position { reserved } else { entry_args[at] } })
+    let preheader = func.blocks.len()
+    func.blocks = func.blocks.push(IrBlock { params: [], insts: pre, term: TJump(Edge { target: lp.header, args: header_args }) })
+    func.blocks[lp.entry.block].term = replace_edge(func.blocks[lp.entry.block].term, lp.entry.at, Edge { target: preheader, args: [] })
+    let list = func.blocks[lp.header].params[plan.position]
+    let mut rebuilt: List[Inst] = []
+    for inst in func.blocks[plan.push_block].insts {
+        if inst.results != [plan.push] {
+            rebuilt = rebuilt.push(inst)
+            continue
+        }
+        let at = add_inst(mut func, mut rebuilt, TyInt, OBuiltin { name: "wrapping_add", args: [plan.counter.param, shift], site: site })
+        rebuilt = rebuilt.push(Inst { results: [plan.push], op: OBuiltin { name: "push_at", args: [list, at, plan.item, limit], site: site } })
+    }
+    func.blocks[plan.push_block].insts = rebuilt
+    func
+}

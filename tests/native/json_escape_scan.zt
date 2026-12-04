@@ -1,0 +1,122 @@
+module json_escape_scan
+
+import std.io (print)
+import std.json (Json, parse_json, json_text)
+
+fn decoded(escaped: Str) -> Str {
+    match parse_json("\"" + escaped + "\"") {
+        Ok(JsonStr(text)) => text,
+        _ => "?",
+    }
+}
+
+fn expected_escape(b: Int) -> Str {
+    match b {
+        34 => "\\\"",
+        92 => "\\\\",
+        10 => "\\n",
+        13 => "\\r",
+        9 => "\\t",
+        8 => "\\b",
+        12 => "\\f",
+        _ => if b < 16 { "\\u000${"0123456789abcdef".chars()[b]}" } else { "\\u001${"0123456789abcdef".chars()[b - 16]}" },
+    }
+}
+
+fn expected_quoted(text: Str) -> Str {
+    let mut out = "\""
+    let mut segment = 0
+    for i in range(0, byte_len(text)) {
+        let b = byte_at(text, i)
+        if b < 32 || b == 34 || b == 92 {
+            out = out + byte_slice(text, segment, i) + expected_escape(b)
+            segment = i + 1
+        }
+    }
+    out + byte_slice(text, segment, byte_len(text)) + "\""
+}
+
+fn filler(length: Int, shift: Int, plain: List[Str]) -> List[Str] {
+    range(0, length).map(fn(i) { plain[(i + shift) % plain.len()] })
+}
+
+fn joined(pieces: List[Str]) -> Str {
+    pieces.join("")
+}
+
+struct Tally {
+    cases: Int,
+    wrong: Int,
+    texts: List[Json],
+    wanted: List[Str],
+}
+
+fn check(t: mut Tally, text: Str) -> Unit {
+    t.cases += 1
+    let written = json_text(JsonStr(text))
+    if written != expected_quoted(text) {
+        t.wrong += 1
+        print("write ${expected_quoted(text)} got ${written}")
+    }
+    match parse_json(written) {
+        Ok(JsonStr(back)) => if back != text {
+            t.wrong += 1
+            print("read ${written}")
+        },
+        _ => {
+            t.wrong += 1
+            print("read failed ${written}")
+        }
+    }
+    t.texts = t.texts.push(JsonStr(text))
+    t.wanted = t.wanted.push(text)
+}
+
+fn main() -> Result[Unit, Str] uses io {
+    let plain = [" ", "!", "#", "[", "]", "~", decoded("\\u007f"), "é", "—"]
+    let specials = ["\\u0000", "\\u0001", "\\u001f", "\\\"", "\\\\", "\\n", "\\t"].map(decoded)
+    let mut t = Tally { cases: 0, wrong: 0, texts: [], wanted: [] }
+    for length in range(0, 21) {
+        check(mut t, joined(filler(length, length, plain)))
+        for at in range(0, length + 1) {
+            for special in specials {
+                let pieces = filler(length, at, plain)
+                let before = joined(pieces.slice(0, at))
+                let after = joined(pieces.slice(at, length))
+                check(mut t, before + special + after)
+                check(mut t, before + special + after + special)
+            }
+        }
+    }
+    let document = json_text(JsonList(t.texts))
+    match parse_json(document) {
+        Ok(JsonList(items)) => {
+            for i in range(0, items.len()) {
+                match items[i] {
+                    JsonStr(text) => if text != t.wanted[i] {
+                        t.wrong += 1
+                    },
+                    _ => t.wrong += 1,
+                }
+            }
+        }
+        _ => t.wrong += 1,
+    }
+    for bad in ["\\u0001", "\\u001f", "\\n"].map(decoded) {
+        for length in [0, 3, 7, 8, 9, 15, 16, 17] {
+            let text = "[\"" + joined(filler(length, 0, plain)) + bad + "\"]"
+            match parse_json(text) {
+                Ok(_) => print("accepted a raw control byte"),
+                Err(reason) => if length == 9 {
+                    print(reason)
+                },
+            }
+        }
+    }
+    match parse_json("[\"abcdefghijklmnop") {
+        Ok(_) => print("accepted an open string"),
+        Err(reason) => print(reason),
+    }
+    print("${t.cases} cases, ${t.wrong} wrong, document ${byte_len(document)} bytes")
+    Ok(())
+}

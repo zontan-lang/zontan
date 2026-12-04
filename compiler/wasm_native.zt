@@ -1,0 +1,2178 @@
+module wasm_native
+
+import arm64 (Asm, CONTEXT_SPAN, CONTEXT_LIMIT, DataReloc, SP, ZR, FP, LR, EQ, NE, HS, LO, MI, VS, HI, LS, GE, LT, GT, LE, new_label, bind, here, name_label, emit, data_words, data_bytes, reserve_bss, adr_data, adr_bss, mov_imm, ldr_off, str_off, ldr_d_off, str_d_off, add_imm_any, sub_imm_any, b, bl, b_cond, cbz, cbnz, tbnz, add_imm, sub_imm, cmp_imm, cmn_imm, add, add_lsl, sub, cmp, mul, msub, sdiv, lslv, lsrv, asrv, and, orr, eor, mov, mov_sp, logical_immediate, and_imm, orr_imm, eor_imm, lsr_imm, lsl_imm, asr_imm, cset, csel, fcsel, ldr, str, ldr_idx, str_idx, ldrb, strb, strb_idx, stp_pre, ldp_post, ldp, blr, clz, ret, brk, fadd, fsub, fmul, fdiv, fsqrt, fneg, fabs, frintm, frintp, frintz, fcmp, fmov_to_d, fmov_to_x, scvtf, fcvtzs, float_imm8, fmov_d_imm, fmov_dd, ldr_d, str_d, add_w, lsl_w_imm, mov_w, sxtw, cmp_w, cmp_w_imm, lslv_w, rorv, extr, ldur, stur, ldr_q, str_q, stp, add_uxtw, stp_d, ldp_d)
+import rt (syscall, GUARD_BYTES, UNCHECKED_FRAME_BYTES, STACK_RESERVE_BYTES, rt_emit_wait_test, SYS_WRITE, SYS_GETPID, SYS_KILL, SYS_EXIT_GROUP, SYS_MMAP, SYS_MUNMAP, SYS_MPROTECT, SYS_PIPE2, SYS_CLONE, SYS_CLOSE, SYS_DUP3, SIGCHLD, FAILURE_FD, PROT_NONE, PROT_READ_WRITE, MAP_PRIVATE_ANONYMOUS, MAP_NORESERVE)
+import wasm_encode (I32, I64, F64, UNREACHABLE, ELSE, END, RETURN, DROP, SELECT, I32_EQZ, I32_EQ, I32_LE_S, I32_GE_U, I32_ADD, I32_AND, I32_OR, I32_SHL, I64_EQZ, I64_EQ, I64_NE, I64_LT_S, I64_LT_U, I64_GT_S, I64_GT_U, I64_LE_S, I64_LE_U, I64_GE_S, I64_GE_U, F64_EQ, F64_NE, F64_LT, F64_GT, F64_LE, F64_GE, I64_CLZ, I64_CTZ, I64_POPCNT, I64_ADD, I64_SUB, I64_MUL, I64_DIV_S, I64_REM_S, I64_AND, I64_OR, I64_XOR, I64_SHL, I64_SHR_S, I64_SHR_U, I64_ROTL, F64_ABS, F64_NEG, F64_CEIL, F64_FLOOR, F64_TRUNC, F64_SQRT, F64_ADD, F64_SUB, F64_MUL, F64_DIV, F64_COPYSIGN, I32_WRAP_I64, I64_EXTEND_I32_S, I64_EXTEND_I32_U, I64_TRUNC_F64_S, F64_CONVERT_I64_S, I64_REINTERPRET_F64, F64_REINTERPRET_I64, FuncType, text_bytes)
+import ir (web_export_names)
+import wasm_load (Loaded, WasmFunc, Instr, OP_BLOCK, OP_LOOP, OP_IF, OP_BR, OP_BR_IF, OP_CALL, OP_CALL_INDIRECT, OP_LOCAL_GET, OP_LOCAL_SET, OP_LOCAL_TEE, OP_GLOBAL_GET, OP_GLOBAL_SET, OP_I64_LOAD, OP_F64_LOAD, OP_I64_LOAD8_U, OP_I64_STORE, OP_F64_STORE, OP_I64_STORE8, OP_MEMORY_GROW, OP_I32_CONST, OP_I64_CONST, OP_F64_CONST, OP_MEMORY_COPY, OP_MEMORY_FILL, VOID, i64_compare_ops, f64_compare_ops)
+import wasm_homes (Home, Homes, choose_homes, scratch_x_pool, scratch_d_pool, is_scratch_x, is_scratch_d, is_caller_saved_home)
+
+pub struct EngineLabels {
+    instantiate: Int,
+    invoke: Int,
+    copy_out: Int,
+    copy_in: Int,
+    put_byte: Int,
+    trace: Int,
+    spawn_test: Int,
+    wait_test: Int,
+    call: Int,
+}
+
+pub struct Translated {
+    largest_frame: Int,
+    largest_func: Str,
+}
+
+enum Val {
+    VInt(Int),
+    VFlt(Int),
+    VLoc(Int),
+    VX(Int),
+    VD(Int),
+    VFlags(Int),
+    VSpillX,
+    VSpillD,
+}
+
+struct Slot {
+    v: Val,
+    p: Int,
+}
+
+struct Ctl {
+    kind: Int,
+    result: Int,
+    height: Int,
+    label: Int,
+    else_label: Int,
+    targeted: Bool,
+}
+
+struct ReturnSite {
+    label: Int,
+    site: Int,
+}
+
+struct TrapStub {
+    kind: Str,
+    label: Int,
+}
+
+struct Em {
+    types: List[FuncType],
+    func_types: List[Int],
+    func_labels: List[Int],
+    import_count: Int,
+    globals: Int,
+    sites: Map[Int, Int],
+    return_sites: List[ReturnSite],
+    trap: Int,
+    grow: Int,
+    move_bytes: Int,
+    fill_bytes: Int,
+    table: Int,
+    table_size: Int,
+    name: Str,
+    ty: Int,
+    locals: List[Int],
+    homes: Homes,
+    stack: List[Val],
+    free_x: List[Int],
+    free_d: List[Int],
+    ctl: List[Ctl],
+    live: Bool,
+    dead_depth: Int,
+    spill_base: Int,
+    locals_base: Int,
+    epilogue: Int,
+    traps: List[TrapStub],
+    far: Bool,
+    dest_x: Int,
+    dest_d: Int,
+    dest_local: Int,
+    feeds_load: Bool,
+    feeds_store: Bool,
+    wide_addr: Bool,
+    wide_store: Int,
+}
+
+const KIND_FUNC: Int = 0
+const KIND_BLOCK: Int = 1
+const KIND_LOOP: Int = 2
+const KIND_IF: Int = 3
+const KIND_ELSE: Int = 4
+const REGISTER_ARGS: Int = 8
+const RESULT_X: Int = 9
+const RESULT_D: Int = 16
+const TEMP_X: Int = 17
+const ADDRESS_X: Int = 16
+const TEMP_D: Int = 31
+const BASE_X: Int = 27
+const LOW_32: Int = 4_294_967_295
+const SIGN_32: Int = 2_147_483_648
+const INT_MIN: Int = -9_223_372_036_854_775_807 - 1
+const TWO_POW_63_BITS: Int = 4_890_909_195_324_358_656
+const MINUS_TWO_POW_63_BITS: Int = -4_332_462_841_530_417_152
+const FAR_BODY_BYTES: Int = 32_768
+const PAGE_BYTES: Int = 65_536
+const MAX_PAGES: Int = 65_536
+const GUARD_PREFIX: Int = 65_536
+const GLOBALS_PAGE: Int = 16_384
+const RESERVATION: Int = 8_589_934_592
+const MAX_GLOBALS: Int = 31
+const SIGABRT: Int = 6
+const TRAP_EXIT: Int = 134
+const RESERVE_EXIT: Int = 70
+const STDOUT_FD: Int = 1
+const STDERR_FD: Int = 2
+const SWAR_PAIRS: Int = 6_148_914_691_236_517_205
+const SWAR_QUADS: Int = 3_689_348_814_741_910_323
+const SWAR_NIBBLES: Int = 1_085_102_592_571_150_095
+const SWAR_BYTE_SUM: Int = 72_340_172_838_076_673
+const BYTE_SPREAD: Int = 72_340_172_838_076_673
+const ABS_MASK: Int = 9_223_372_036_854_775_807
+
+
+fn empty_homes() -> Homes {
+    Homes { homes: [], through: [], zeroed: [], slots: 0, saved_x: [], saved_d: [] }
+}
+
+fn release_x(e: mut Em, r: Int) -> Unit {
+    if is_scratch_x(r) {
+        e.free_x = e.free_x.push(r)
+    }
+}
+
+fn release_d(e: mut Em, r: Int) -> Unit {
+    if is_scratch_d(r) {
+        e.free_d = e.free_d.push(r)
+    }
+}
+
+fn release_val(e: mut Em, v: Val) -> Unit {
+    match v {
+        VX(r) => release_x(mut e, r),
+        VD(r) => release_d(mut e, r),
+        _ => {}
+    }
+}
+
+fn slot(e: Em, p: Int) -> Int {
+    e.spill_base + 8 * p
+}
+
+fn spill_deepest(asm: mut Asm, e: mut Em, float: Bool) -> Unit {
+    for p in range(0, e.stack.len()) {
+        match e.stack[p] {
+            VX(r) if !float => {
+                str_off(mut asm, r, SP, slot(e, p))
+                e.stack[p] = VSpillX
+                release_x(mut e, r)
+                return
+            }
+            VD(r) if float => {
+                str_d_off(mut asm, r, SP, slot(e, p))
+                e.stack[p] = VSpillD
+                release_d(mut e, r)
+                return
+            }
+            _ => {}
+        }
+    }
+    unreachable("wasm engine: no register entry to spill")
+}
+
+fn alloc_x(asm: mut Asm, e: mut Em) -> Int {
+    if e.free_x.len() == 0 {
+        spill_deepest(mut asm, mut e, false)
+    }
+    let r = e.free_x[e.free_x.len() - 1]
+    e.free_x = e.free_x.take(e.free_x.len() - 1)
+    r
+}
+
+fn alloc_d(asm: mut Asm, e: mut Em) -> Int {
+    if e.free_d.len() == 0 {
+        spill_deepest(mut asm, mut e, true)
+    }
+    let r = e.free_d[e.free_d.len() - 1]
+    e.free_d = e.free_d.take(e.free_d.len() - 1)
+    r
+}
+
+fn result_x(asm: mut Asm, e: mut Em) -> Int {
+    if e.dest_x < 0 {
+        return alloc_x(mut asm, mut e)
+    }
+    let h = e.dest_x
+    e.dest_x = -1
+    materialize_reads_of(mut asm, mut e, e.dest_local)
+    h
+}
+
+fn result_d(asm: mut Asm, e: mut Em) -> Int {
+    if e.dest_d < 0 {
+        return alloc_d(mut asm, mut e)
+    }
+    let h = e.dest_d
+    e.dest_d = -1
+    materialize_reads_of(mut asm, mut e, e.dest_local)
+    h
+}
+
+fn aim_result(e: mut Em, body: List[Instr], index: Int) -> Unit {
+    e.dest_x = -1
+    e.dest_d = -1
+    e.feeds_load = false
+    e.feeds_store = false
+    if index + 1 >= body.len() {
+        return
+    }
+    let next = body[index + 1]
+    e.feeds_load = is_load(next.op)
+    if body[index].op == I32_WRAP_I64 && !e.feeds_load {
+        e.feeds_store = addresses_next_store(body, index + 1)
+    }
+    if next.op != OP_LOCAL_SET && next.op != OP_LOCAL_TEE {
+        return
+    }
+    e.dest_local = next.a
+    match e.homes.homes[next.a] {
+        HomeX(h) => e.dest_x = h,
+        HomeD(h) => e.dest_d = h,
+        _ => {}
+    }
+}
+
+const STRAIGHT_LINE_STOP: Int = 2
+const STORE_SCAN_LIMIT: Int = 12
+
+fn addresses_next_store(body: List[Instr], from: Int) -> Bool {
+    let mut height = 1
+    let end = min(body.len(), from + STORE_SCAN_LIMIT)
+    for i in range(from, end) {
+        let op = body[i].op
+        if op == OP_I64_STORE || op == OP_F64_STORE || op == OP_I64_STORE8 {
+            return height == 2
+        }
+        let effect = straight_line_effect(op)
+        if effect == STRAIGHT_LINE_STOP {
+            return false
+        }
+        height += effect
+        if height < 1 {
+            return false
+        }
+    }
+    false
+}
+
+fn straight_line_effect(op: Int) -> Int {
+    if op == OP_LOCAL_GET || op == OP_I32_CONST || op == OP_I64_CONST || op == OP_F64_CONST || op == OP_GLOBAL_GET {
+        return 1
+    }
+    if is_load(op) || op == OP_LOCAL_TEE || op == I32_WRAP_I64 || op == I64_EXTEND_I32_U || op == I64_EXTEND_I32_S || op == I64_EQZ {
+        return 0
+    }
+    if op == OP_LOCAL_SET || op == I64_ADD || op == I64_SUB || op == I64_MUL || op == I64_AND || op == I64_OR || op == I64_XOR || op == I64_SHL || op == I64_SHR_S || op == I64_SHR_U {
+        return -1
+    }
+    STRAIGHT_LINE_STOP
+}
+
+fn local_offset(e: Em, k: Int) -> Int {
+    e.locals_base + 8 * k
+}
+
+fn param_offset(i: Int) -> Int {
+    16 + 8 * i
+}
+
+fn load_float_const(asm: mut Asm, d: Int, bits: Int) -> Unit {
+    if bits == 0 {
+        emit(mut asm, fmov_to_d(d, ZR))
+        return
+    }
+    match float_imm8(bits) {
+        Some(imm) => emit(mut asm, fmov_d_imm(d, imm)),
+        None => {
+            mov_imm(mut asm, TEMP_X, bits)
+            emit(mut asm, fmov_to_d(d, TEMP_X))
+        }
+    }
+}
+
+fn is_float_val(e: Em, v: Val) -> Bool {
+    match v {
+        VFlt(_) => true,
+        VD(_) => true,
+        VSpillD => true,
+        VLoc(l) => e.locals[l] == F64,
+        _ => false,
+    }
+}
+
+fn move_x_into(asm: mut Asm, e: mut Em, v: Val, p: Int, target: Int, consume: Bool) -> Unit {
+    match v {
+        VInt(c) => mov_imm(mut asm, target, c),
+        VX(r) => {
+            if r != target {
+                emit(mut asm, mov(target, r))
+            }
+            if consume {
+                release_x(mut e, r)
+            }
+        }
+        VLoc(l) => match e.homes.homes[l] {
+            HomeX(h) => if h != target {
+                emit(mut asm, mov(target, h))
+            },
+            HomeSlot(k) => ldr_off(mut asm, target, SP, local_offset(e, k)),
+            HomeParam(i) => ldr_off(mut asm, target, FP, param_offset(i)),
+            HomeConst(c) => mov_imm(mut asm, target, c),
+            HomeD(_) => unreachable("wasm engine: float local read as an integer"),
+        },
+        VFlags(c) => emit(mut asm, cset(target, c)),
+        VSpillX => ldr_off(mut asm, target, SP, slot(e, p)),
+        _ => unreachable("wasm engine: float value read as an integer"),
+    }
+}
+
+fn move_d_into(asm: mut Asm, e: mut Em, v: Val, p: Int, target: Int, consume: Bool) -> Unit {
+    match v {
+        VFlt(bits) => load_float_const(mut asm, target, bits),
+        VD(r) => {
+            if r != target {
+                emit(mut asm, fmov_dd(target, r))
+            }
+            if consume {
+                release_d(mut e, r)
+            }
+        }
+        VLoc(l) => match e.homes.homes[l] {
+            HomeD(h) => if h != target {
+                emit(mut asm, fmov_dd(target, h))
+            },
+            HomeSlot(k) => ldr_d_off(mut asm, target, SP, local_offset(e, k)),
+            HomeParam(i) => ldr_d_off(mut asm, target, FP, param_offset(i)),
+            HomeConst(bits) => load_float_const(mut asm, target, bits),
+            HomeX(_) => unreachable("wasm engine: integer local read as a float"),
+        },
+        VSpillD => ldr_d_off(mut asm, target, SP, slot(e, p)),
+        _ => unreachable("wasm engine: integer value read as a float"),
+    }
+}
+
+fn x_of(asm: mut Asm, e: mut Em, v: Val, p: Int) -> Int {
+    match v {
+        VX(r) => return r,
+        VLoc(l) => match e.homes.homes[l] {
+            HomeX(h) => return h,
+            _ => {}
+        },
+        _ => {}
+    }
+    let r = alloc_x(mut asm, mut e)
+    move_x_into(mut asm, mut e, v, p, r, true)
+    r
+}
+
+fn d_of(asm: mut Asm, e: mut Em, v: Val, p: Int) -> Int {
+    match v {
+        VD(r) => return r,
+        VLoc(l) => match e.homes.homes[l] {
+            HomeD(h) => return h,
+            _ => {}
+        },
+        _ => {}
+    }
+    let r = alloc_d(mut asm, mut e)
+    move_d_into(mut asm, mut e, v, p, r, true)
+    r
+}
+
+fn pop(e: mut Em) -> Slot {
+    let p = e.stack.len() - 1
+    let v = e.stack[p]
+    e.stack = e.stack.take(p)
+    Slot { v: v, p: p }
+}
+
+fn push_val(e: mut Em, v: Val) -> Unit {
+    e.stack = e.stack.push(v)
+}
+
+fn spill_entry(asm: mut Asm, e: mut Em, p: Int) -> Unit {
+    let v = e.stack[p]
+    match v {
+        VX(r) => {
+            str_off(mut asm, r, SP, slot(e, p))
+            release_x(mut e, r)
+            e.stack[p] = VSpillX
+        }
+        VD(r) => {
+            str_d_off(mut asm, r, SP, slot(e, p))
+            release_d(mut e, r)
+            e.stack[p] = VSpillD
+        }
+        VLoc(_) => if is_float_val(e, v) {
+            move_d_into(mut asm, mut e, v, p, TEMP_D, true)
+            str_d_off(mut asm, TEMP_D, SP, slot(e, p))
+            e.stack[p] = VSpillD
+        } else {
+            move_x_into(mut asm, mut e, v, p, TEMP_X, true)
+            str_off(mut asm, TEMP_X, SP, slot(e, p))
+            e.stack[p] = VSpillX
+        },
+        VFlags(c) => {
+            emit(mut asm, cset(TEMP_X, c))
+            str_off(mut asm, TEMP_X, SP, slot(e, p))
+            e.stack[p] = VSpillX
+        }
+        _ => {}
+    }
+}
+
+fn spill_registers(asm: mut Asm, e: mut Em, with_locals: Bool) -> Unit {
+    for p in range(0, e.stack.len()) {
+        let spill = match e.stack[p] {
+            VX(_) => true,
+            VD(_) => true,
+            VFlags(_) => true,
+            VLoc(l) => with_locals || is_caller_saved_home(e.homes.homes[l]),
+            _ => false,
+        }
+        if spill {
+            spill_entry(mut asm, mut e, p)
+        }
+    }
+}
+
+fn reset_pools(e: mut Em, result: Int) -> Unit {
+    e.free_x = scratch_x_pool().filter(fn(r) { r != RESULT_X || result == VOID || result == F64 })
+    e.free_d = scratch_d_pool().filter(fn(r) { r != RESULT_D || result != F64 })
+}
+
+fn truncate_stack(e: mut Em, height: Int) -> Unit {
+    while e.stack.len() > height {
+        let entry = pop(mut e)
+        release_val(mut e, entry.v)
+    }
+}
+
+fn materialize_flags(asm: mut Asm, e: mut Em) -> Unit {
+    let top = e.stack.len() - 1
+    if top < 0 {
+        return
+    }
+    match e.stack[top] {
+        VFlags(c) => {
+            let r = alloc_x(mut asm, mut e)
+            emit(mut asm, cset(r, c))
+            e.stack[top] = VX(r)
+        }
+        _ => {}
+    }
+}
+
+fn invert(cond: Int) -> Int {
+    bxor(cond, 1)
+}
+
+fn cond_branch(asm: mut Asm, e: Em, cond: Int, label: Int) -> Unit {
+    if e.far {
+        let skip = new_label(mut asm)
+        b_cond(mut asm, invert(cond), skip)
+        b(mut asm, label)
+        bind(mut asm, skip)
+    } else {
+        b_cond(mut asm, cond, label)
+    }
+}
+
+fn zero_branch(asm: mut Asm, e: Em, zero: Bool, r: Int, label: Int) -> Unit {
+    if e.far {
+        let skip = new_label(mut asm)
+        if zero {
+            cbnz(mut asm, r, skip)
+        } else {
+            cbz(mut asm, r, skip)
+        }
+        b(mut asm, label)
+        bind(mut asm, skip)
+    } else if zero {
+        cbz(mut asm, r, label)
+    } else {
+        cbnz(mut asm, r, label)
+    }
+}
+
+fn branch_on(asm: mut Asm, e: mut Em, c: Slot, when: Bool, label: Int) -> Unit {
+    match c.v {
+        VFlags(cond) => cond_branch(mut asm, e, if when { cond } else { invert(cond) }, label),
+        VInt(k) => if (k != 0) == when {
+            b(mut asm, label)
+        },
+        _ => {
+            let r = x_of(mut asm, mut e, c.v, c.p)
+            release_x(mut e, r)
+            zero_branch(mut asm, e, !when, r, label)
+        }
+    }
+}
+
+fn trap_label(asm: mut Asm, e: mut Em, kind: Str) -> Int {
+    for stub in e.traps {
+        if stub.kind == kind {
+            return stub.label
+        }
+    }
+    let label = new_label(mut asm)
+    e.traps = e.traps.push(TrapStub { kind: kind, label: label })
+    label
+}
+
+fn ctl_at(e: Em, depth: Int) -> Int {
+    e.ctl.len() - 1 - depth
+}
+
+fn move_result(asm: mut Asm, e: mut Em, result: Int, consume: Bool) -> Unit {
+    let top = e.stack.len() - 1
+    let v = e.stack[top]
+    if result == F64 {
+        move_d_into(mut asm, mut e, v, top, RESULT_D, consume)
+    } else {
+        move_x_into(mut asm, mut e, v, top, RESULT_X, consume)
+    }
+    if consume {
+        e.stack = e.stack.take(top)
+    }
+}
+
+fn overwritten_param(e: Em, v: Val, index: Int, count: Int) -> Int {
+    match v {
+        VLoc(l) => match e.homes.homes[l] {
+            HomeParam(i) if i < count && i != index => i,
+            _ => -1,
+        },
+        _ => -1,
+    }
+}
+
+fn result_values(asm: mut Asm, e: Em, base: Int, results: List[Int]) -> List[Val] {
+    let mut values: List[Val] = []
+    for i in range(0, results.len()) {
+        let p = base + i
+        let param = overwritten_param(e, e.stack[p], i, results.len())
+        if param < 0 {
+            values = values.push(e.stack[p])
+        } else if results[i] == F64 {
+            ldr_d_off(mut asm, TEMP_D, FP, param_offset(param))
+            str_d_off(mut asm, TEMP_D, SP, slot(e, p))
+            values = values.push(VSpillD)
+        } else {
+            ldr_off(mut asm, TEMP_X, FP, param_offset(param))
+            str_off(mut asm, TEMP_X, SP, slot(e, p))
+            values = values.push(VSpillX)
+        }
+    }
+    values
+}
+
+fn emit_return(asm: mut Asm, e: mut Em, consume: Bool, jump: Bool) -> Unit {
+    let results = e.types[e.ty].results
+    let base = e.stack.len() - results.len()
+    let values = result_values(mut asm, e, base, results)
+    for i in range(REGISTER_ARGS, results.len()) {
+        let v = values[i]
+        if results[i] == F64 {
+            move_d_into(mut asm, mut e, v, base + i, TEMP_D, consume)
+            str_d_off(mut asm, TEMP_D, FP, param_offset(i))
+        } else {
+            move_x_into(mut asm, mut e, v, base + i, TEMP_X, consume)
+            str_off(mut asm, TEMP_X, FP, param_offset(i))
+        }
+    }
+    for i in range(0, min(results.len(), REGISTER_ARGS)) {
+        let v = values[i]
+        if results[i] == F64 {
+            move_d_into(mut asm, mut e, v, base + i, i, consume)
+        } else {
+            move_x_into(mut asm, mut e, v, base + i, i, consume)
+        }
+    }
+    if consume {
+        e.stack = e.stack.take(base)
+    }
+    if jump {
+        b(mut asm, e.epilogue)
+    }
+}
+
+fn block_op(asm: mut Asm, e: mut Em, instr: Instr) -> Unit {
+    if instr.op == OP_IF {
+        let c = pop(mut e)
+        spill_registers(mut asm, mut e, true)
+        let else_label = new_label(mut asm)
+        branch_on(mut asm, mut e, c, false, else_label)
+        reset_pools(mut e, VOID)
+        e.ctl = e.ctl.push(Ctl { kind: KIND_IF, result: instr.a, height: e.stack.len(), label: new_label(mut asm), else_label: else_label, targeted: false })
+        return
+    }
+    spill_registers(mut asm, mut e, true)
+    reset_pools(mut e, VOID)
+    if instr.op == OP_LOOP {
+        let start = here(mut asm)
+        e.ctl = e.ctl.push(Ctl { kind: KIND_LOOP, result: VOID, height: e.stack.len(), label: start, else_label: -1, targeted: false })
+    } else {
+        e.ctl = e.ctl.push(Ctl { kind: KIND_BLOCK, result: instr.a, height: e.stack.len(), label: new_label(mut asm), else_label: -1, targeted: false })
+    }
+}
+
+fn else_op(asm: mut Asm, e: mut Em) -> Unit {
+    let at = e.ctl.len() - 1
+    let frame = e.ctl[at]
+    if e.live {
+        if frame.result != VOID {
+            move_result(mut asm, mut e, frame.result, true)
+        }
+        b(mut asm, frame.label)
+        e.ctl[at].targeted = true
+    }
+    truncate_stack(mut e, frame.height)
+    reset_pools(mut e, VOID)
+    bind(mut asm, frame.else_label)
+    e.ctl[at].else_label = -1
+    e.ctl[at].kind = KIND_ELSE
+    e.live = true
+}
+
+fn end_op(asm: mut Asm, e: mut Em) -> Unit {
+    let at = e.ctl.len() - 1
+    let frame = e.ctl[at]
+    e.ctl = e.ctl.take(at)
+    if frame.kind == KIND_FUNC {
+        if e.live {
+            emit_return(mut asm, mut e, true, false)
+        }
+        e.live = false
+        return
+    }
+    if frame.kind == KIND_LOOP {
+        if !e.live {
+            truncate_stack(mut e, frame.height)
+        }
+        return
+    }
+    if e.live && frame.result != VOID {
+        move_result(mut asm, mut e, frame.result, true)
+    }
+    truncate_stack(mut e, frame.height)
+    if frame.else_label >= 0 {
+        bind(mut asm, frame.else_label)
+    }
+    bind(mut asm, frame.label)
+    let live_after = e.live || frame.targeted || frame.kind == KIND_IF
+    reset_pools(mut e, if live_after { frame.result } else { VOID })
+    if live_after && frame.result != VOID {
+        push_val(mut e, if frame.result == F64 { VD(RESULT_D) } else { VX(RESULT_X) })
+    }
+    e.live = live_after
+}
+
+fn br_op(asm: mut Asm, e: mut Em, depth: Int) -> Unit {
+    let at = ctl_at(e, depth)
+    let target = e.ctl[at]
+    if target.kind == KIND_FUNC {
+        emit_return(mut asm, mut e, true, true)
+    } else if target.kind == KIND_LOOP {
+        b(mut asm, target.label)
+    } else {
+        if target.result != VOID {
+            move_result(mut asm, mut e, target.result, true)
+        }
+        b(mut asm, target.label)
+        e.ctl[at].targeted = true
+    }
+    e.live = false
+}
+
+fn br_if_op(asm: mut Asm, e: mut Em, depth: Int) -> Unit {
+    let c = pop(mut e)
+    let at = ctl_at(e, depth)
+    let target = e.ctl[at]
+    if target.kind == KIND_LOOP || (target.kind != KIND_FUNC && target.result == VOID) {
+        branch_on(mut asm, mut e, c, true, target.label)
+        if target.kind != KIND_LOOP {
+            e.ctl[at].targeted = true
+        }
+        return
+    }
+    let skip = new_label(mut asm)
+    branch_on(mut asm, mut e, c, false, skip)
+    if target.kind == KIND_FUNC {
+        emit_return(mut asm, mut e, false, true)
+    } else {
+        move_result(mut asm, mut e, target.result, false)
+        b(mut asm, target.label)
+        e.ctl[at].targeted = true
+    }
+    bind(mut asm, skip)
+}
+
+fn pop_args(e: mut Em, count: Int) -> List[Slot] {
+    let mut args: List[Slot] = []
+    for _ in range(0, count) {
+        args = args.push(pop(mut e))
+    }
+    args.reverse()
+}
+
+fn pass_args(asm: mut Asm, e: mut Em, args: List[Slot], params: List[Int]) -> Unit {
+    for i in range(REGISTER_ARGS, args.len()) {
+        if params[i] == F64 {
+            move_d_into(mut asm, mut e, args[i].v, args[i].p, TEMP_D, true)
+            str_d_off(mut asm, TEMP_D, SP, 8 * i)
+        } else {
+            move_x_into(mut asm, mut e, args[i].v, args[i].p, TEMP_X, true)
+            str_off(mut asm, TEMP_X, SP, 8 * i)
+        }
+    }
+    for i in range(0, min(args.len(), REGISTER_ARGS)) {
+        if params[i] == F64 {
+            move_d_into(mut asm, mut e, args[i].v, args[i].p, i, true)
+        } else {
+            move_x_into(mut asm, mut e, args[i].v, args[i].p, i, true)
+        }
+    }
+}
+
+fn mark_site(asm: mut Asm, e: mut Em, at: Int) -> Unit {
+    match e.sites.get(at) {
+        Some(site) => {
+            let label = here(mut asm)
+            e.return_sites = e.return_sites.push(ReturnSite { label: label, site: site })
+        }
+        None => {}
+    }
+}
+
+fn push_results(asm: mut Asm, e: mut Em, results: List[Int]) -> Unit {
+    for i in range(0, results.len()) {
+        let float = results[i] == F64
+        let source = if i < REGISTER_ARGS { i } else if float { TEMP_D } else { TEMP_X }
+        if i >= REGISTER_ARGS {
+            if float {
+                ldr_d_off(mut asm, TEMP_D, SP, 8 * i)
+            } else {
+                ldr_off(mut asm, TEMP_X, SP, 8 * i)
+            }
+        }
+        let p = e.stack.len()
+        let aimed = results.len() == 1 && (e.dest_x >= 0 || e.dest_d >= 0)
+        if float {
+            if aimed || e.free_d.len() > 0 {
+                let r = if aimed { result_d(mut asm, mut e) } else { alloc_d(mut asm, mut e) }
+                emit(mut asm, fmov_dd(r, source))
+                push_val(mut e, VD(r))
+            } else {
+                str_d_off(mut asm, source, SP, slot(e, p))
+                push_val(mut e, VSpillD)
+            }
+        } else if aimed || e.free_x.len() > 0 {
+            let r = if aimed { result_x(mut asm, mut e) } else { alloc_x(mut asm, mut e) }
+            emit(mut asm, mov(r, source))
+            push_val(mut e, VX(r))
+        } else {
+            str_off(mut asm, source, SP, slot(e, p))
+            push_val(mut e, VSpillX)
+        }
+    }
+}
+
+fn call_op(asm: mut Asm, e: mut Em, instr: Instr) -> Unit {
+    let signature = e.types[e.func_types[instr.a]]
+    let args = pop_args(mut e, signature.params.len())
+    spill_registers(mut asm, mut e, false)
+    pass_args(mut asm, mut e, args, signature.params)
+    bl(mut asm, e.func_labels[instr.a])
+    mark_site(mut asm, mut e, instr.at)
+    if instr.a < e.import_count && signature.results == [I32] {
+        emit(mut asm, mov_w(0, 0))
+    }
+    push_results(mut asm, mut e, signature.results)
+}
+
+fn call_indirect_op(asm: mut Asm, e: mut Em, instr: Instr) -> Unit {
+    let signature = e.types[instr.a]
+    let index = pop(mut e)
+    let args = pop_args(mut e, signature.params.len())
+    spill_registers(mut asm, mut e, false)
+    pass_args(mut asm, mut e, args, signature.params)
+    let r = x_of(mut asm, mut e, index.v, index.p)
+    if e.table_size < 4096 {
+        emit(mut asm, cmp_imm(r, e.table_size))
+    } else {
+        mov_imm(mut asm, TEMP_X, e.table_size)
+        emit(mut asm, cmp(r, TEMP_X))
+    }
+    let missing = trap_label(mut asm, mut e, "undefined table element")
+    cond_branch(mut asm, e, HS, missing)
+    adr_data(mut asm, ADDRESS_X, e.table)
+    emit(mut asm, add_lsl(ADDRESS_X, ADDRESS_X, r, 4))
+    emit(mut asm, ldp(ADDRESS_X, TEMP_X, ADDRESS_X, 0))
+    emit(mut asm, cmp_imm(TEMP_X, instr.a))
+    let mismatch = trap_label(mut asm, mut e, "indirect call type mismatch")
+    cond_branch(mut asm, e, NE, mismatch)
+    emit(mut asm, blr(ADDRESS_X))
+    release_x(mut e, r)
+    mark_site(mut asm, mut e, instr.at)
+    push_results(mut asm, mut e, signature.results)
+}
+
+fn materialize_reads_of(asm: mut Asm, e: mut Em, local: Int) -> Unit {
+    let home = e.homes.homes[local]
+    for p in range(0, e.stack.len()) {
+        match e.stack[p] {
+            VLoc(l) if e.homes.homes[l] == home => spill_entry(mut asm, mut e, p),
+            _ => {}
+        }
+    }
+}
+
+fn set_local(asm: mut Asm, e: mut Em, local: Int, value: Slot) -> Unit {
+    materialize_reads_of(mut asm, mut e, local)
+    let float = e.locals[local] == F64
+    match e.homes.homes[local] {
+        HomeConst(_) => release_val(mut e, value.v),
+        HomeX(h) => move_x_into(mut asm, mut e, value.v, value.p, h, true),
+        HomeD(h) => move_d_into(mut asm, mut e, value.v, value.p, h, true),
+        HomeSlot(k) => store_local(mut asm, mut e, value, float, SP, local_offset(e, k)),
+        HomeParam(i) => store_local(mut asm, mut e, value, float, FP, param_offset(i)),
+    }
+}
+
+fn store_local(asm: mut Asm, e: mut Em, value: Slot, float: Bool, base: Int, offset: Int) -> Unit {
+    if float {
+        let d = d_of(mut asm, mut e, value.v, value.p)
+        str_d_off(mut asm, d, base, offset)
+        release_d(mut e, d)
+    } else if value.v == VInt(0) {
+        str_off(mut asm, ZR, base, offset)
+    } else {
+        let r = x_of(mut asm, mut e, value.v, value.p)
+        str_off(mut asm, r, base, offset)
+        release_x(mut e, r)
+    }
+}
+
+fn get_local(e: mut Em, local: Int) -> Unit {
+    match e.homes.homes[local] {
+        HomeConst(c) => push_val(mut e, if e.locals[local] == F64 { VFlt(c) } else { VInt(c) }),
+        _ => push_val(mut e, VLoc(local)),
+    }
+}
+
+fn is_load(op: Int) -> Bool {
+    op == OP_I64_LOAD || op == OP_F64_LOAD || op == OP_I64_LOAD8_U
+}
+
+fn in_register_or_home(v: Val) -> Bool {
+    match v {
+        VLoc(_) => true,
+        VX(_) => true,
+        _ => false,
+    }
+}
+
+fn address(asm: mut Asm, e: mut Em, addr: Slot, offset: Int, scale: Int, limit: Int) -> Int {
+    let wide = e.wide_addr
+    e.wide_addr = false
+    match addr.v {
+        VInt(c) => {
+            mov_imm(mut asm, ADDRESS_X, c + offset)
+            emit(mut asm, add(ADDRESS_X, BASE_X, ADDRESS_X))
+            return 0
+        }
+        _ => {}
+    }
+    let r = x_of(mut asm, mut e, addr.v, addr.p)
+    emit(mut asm, if wide { add_uxtw(ADDRESS_X, BASE_X, r) } else { add(ADDRESS_X, BASE_X, r) })
+    release_x(mut e, r)
+    if offset % scale == 0 && offset < limit {
+        return offset
+    }
+    add_imm_any(mut asm, ADDRESS_X, ADDRESS_X, offset)
+    0
+}
+
+fn load_op(asm: mut Asm, e: mut Em, instr: Instr) -> Unit {
+    let addr = pop(mut e)
+    if instr.op == OP_F64_LOAD {
+        let d = result_d(mut asm, mut e)
+        let offset = address(mut asm, mut e, addr, instr.a, 8, 32768)
+        emit(mut asm, ldr_d(d, ADDRESS_X, offset))
+        push_val(mut e, VD(d))
+        return
+    }
+    let narrow = instr.op == OP_I64_LOAD8_U
+    let rd = result_x(mut asm, mut e)
+    let offset = address(mut asm, mut e, addr, instr.a, if narrow { 1 } else { 8 }, if narrow { 4096 } else { 32768 })
+    emit(mut asm, if narrow { ldrb(rd, ADDRESS_X, offset) } else { ldr(rd, ADDRESS_X, offset) })
+    push_val(mut e, VX(rd))
+}
+
+fn store_op(asm: mut Asm, e: mut Em, instr: Instr) -> Unit {
+    let value = pop(mut e)
+    let addr = pop(mut e)
+    e.wide_addr = e.stack.len() == e.wide_store
+    e.wide_store = -1
+    if instr.op == OP_F64_STORE {
+        let d = d_of(mut asm, mut e, value.v, value.p)
+        let offset = address(mut asm, mut e, addr, instr.a, 8, 32768)
+        emit(mut asm, str_d(d, ADDRESS_X, offset))
+        release_d(mut e, d)
+        return
+    }
+    let narrow = instr.op == OP_I64_STORE8
+    let r = if value.v == VInt(0) { ZR } else { x_of(mut asm, mut e, value.v, value.p) }
+    let offset = address(mut asm, mut e, addr, instr.a, if narrow { 1 } else { 8 }, if narrow { 4096 } else { 32768 })
+    emit(mut asm, if narrow { strb(r, ADDRESS_X, offset) } else { str(r, ADDRESS_X, offset) })
+    release_x(mut e, r)
+}
+
+fn routine_op(asm: mut Asm, e: mut Em, count: Int, routine: Int, absolute: Int, result: Bool) -> Unit {
+    let args = pop_args(mut e, count)
+    spill_registers(mut asm, mut e, false)
+    for i in range(0, count) {
+        move_x_into(mut asm, mut e, args[i].v, args[i].p, i, true)
+    }
+    for i in range(0, absolute) {
+        emit(mut asm, add(i, BASE_X, i))
+    }
+    bl(mut asm, routine)
+    if result {
+        push_results(mut asm, mut e, [I32])
+    }
+}
+
+fn global_op(asm: mut Asm, e: mut Em, instr: Instr) -> Unit {
+    let offset = 0 - 8 * (instr.a + 1)
+    if instr.op == OP_GLOBAL_GET {
+        let r = result_x(mut asm, mut e)
+        emit(mut asm, ldur(r, BASE_X, offset))
+        push_val(mut e, VX(r))
+    } else {
+        let value = pop(mut e)
+        let r = if value.v == VInt(0) { ZR } else { x_of(mut asm, mut e, value.v, value.p) }
+        emit(mut asm, stur(r, BASE_X, offset))
+        release_x(mut e, r)
+    }
+}
+
+fn select_op(asm: mut Asm, e: mut Em) -> Unit {
+    let c = pop(mut e)
+    let second = pop(mut e)
+    let first = pop(mut e)
+    let float = is_float_val(e, first.v) || is_float_val(e, second.v)
+    let mut a = 0
+    let mut bv = 0
+    if float {
+        a = d_of(mut asm, mut e, first.v, first.p)
+        bv = d_of(mut asm, mut e, second.v, second.p)
+    } else {
+        a = x_of(mut asm, mut e, first.v, first.p)
+        bv = x_of(mut asm, mut e, second.v, second.p)
+    }
+    let cond = match c.v {
+        VFlags(found) => found,
+        _ => {
+            let r = x_of(mut asm, mut e, c.v, c.p)
+            emit(mut asm, cmp_imm(r, 0))
+            release_x(mut e, r)
+            NE
+        }
+    }
+    if float {
+        release_d(mut e, a)
+        release_d(mut e, bv)
+        let d = result_d(mut asm, mut e)
+        emit(mut asm, fcsel(d, a, bv, cond))
+        push_val(mut e, VD(d))
+    } else {
+        release_x(mut e, a)
+        release_x(mut e, bv)
+        let r = result_x(mut asm, mut e)
+        emit(mut asm, csel(r, a, bv, cond))
+        push_val(mut e, VX(r))
+    }
+}
+
+fn compare_cond(op: Int) -> Int {
+    if op == I32_EQ || op == I64_EQ || op == F64_EQ {
+        EQ
+    } else if op == I64_NE || op == F64_NE {
+        NE
+    } else if op == I64_LT_S {
+        LT
+    } else if op == I64_LT_U {
+        LO
+    } else if op == I64_GT_S || op == F64_GT {
+        GT
+    } else if op == I64_GT_U {
+        HI
+    } else if op == I64_LE_S || op == I32_LE_S {
+        LE
+    } else if op == I64_LE_U || op == F64_LE {
+        LS
+    } else if op == I64_GE_S || op == F64_GE {
+        GE
+    } else if op == F64_LT {
+        MI
+    } else {
+        HS
+    }
+}
+
+fn small_immediate(v: Val) -> Option[Int] {
+    match v {
+        VInt(c) if c >= 0 && c < 4096 => Some(c),
+        _ => None,
+    }
+}
+
+fn compare_op(asm: mut Asm, e: mut Em, op: Int) -> Unit {
+    let second = pop(mut e)
+    let first = pop(mut e)
+    if f64_compare_ops().contains(op) {
+        let a = d_of(mut asm, mut e, first.v, first.p)
+        let bv = d_of(mut asm, mut e, second.v, second.p)
+        emit(mut asm, fcmp(a, bv))
+        release_d(mut e, a)
+        release_d(mut e, bv)
+        push_val(mut e, VFlags(compare_cond(op)))
+        return
+    }
+    let word = op == I32_LE_S
+    let a = x_of(mut asm, mut e, first.v, first.p)
+    match small_immediate(second.v) {
+        Some(c) => emit(mut asm, if word { cmp_w_imm(a, c) } else { cmp_imm(a, c) }),
+        None => {
+            let bv = x_of(mut asm, mut e, second.v, second.p)
+            emit(mut asm, if word { cmp_w(a, bv) } else { cmp(a, bv) })
+            release_x(mut e, bv)
+        }
+    }
+    release_x(mut e, a)
+    push_val(mut e, VFlags(compare_cond(op)))
+}
+
+fn eqz_op(asm: mut Asm, e: mut Em, op: Int) -> Unit {
+    let value = pop(mut e)
+    match value.v {
+        VFlags(c) if op == I32_EQZ => {
+            push_val(mut e, VFlags(invert(c)))
+            return
+        }
+        _ => {}
+    }
+    let r = x_of(mut asm, mut e, value.v, value.p)
+    emit(mut asm, cmp_imm(r, 0))
+    release_x(mut e, r)
+    push_val(mut e, VFlags(EQ))
+}
+
+fn shift_word(op: Int, rd: Int, rn: Int, count: Int) -> Int {
+    if op == I32_SHL {
+        lsl_w_imm(rd, rn, count % 32)
+    } else if op == I64_SHL {
+        lsl_imm(rd, rn, count % 64)
+    } else if op == I64_SHR_S {
+        asr_imm(rd, rn, count % 64)
+    } else if op == I64_SHR_U {
+        lsr_imm(rd, rn, count % 64)
+    } else {
+        extr(rd, rn, rn, (64 - count % 64) % 64)
+    }
+}
+
+fn logical_word(op: Int, rd: Int, rn: Int, fields: Int) -> Int {
+    if op == I64_AND || op == I32_AND {
+        and_imm(rd, rn, fields)
+    } else if op == I64_OR || op == I32_OR {
+        orr_imm(rd, rn, fields)
+    } else {
+        eor_imm(rd, rn, fields)
+    }
+}
+
+fn immediate_binary(asm: mut Asm, e: mut Em, op: Int, first: Slot, c: Int) -> Bool {
+    let is_shift = op == I32_SHL || op == I64_SHL || op == I64_SHR_S || op == I64_SHR_U || op == I64_ROTL
+    let is_logical = op == I64_AND || op == I64_OR || op == I64_XOR || op == I32_AND || op == I32_OR
+    let is_add = (op == I64_ADD || op == I64_SUB) && c > -4096 && c < 4096
+    let fields = if is_logical { logical_immediate(c) } else { None }
+    if !is_shift && !is_add && fields.is_none() {
+        return false
+    }
+    let a = x_of(mut asm, mut e, first.v, first.p)
+    release_x(mut e, a)
+    let rd = result_x(mut asm, mut e)
+    if is_shift {
+        emit(mut asm, shift_word(op, rd, a, band(c, 63)))
+    } else if is_add {
+        let negate = (op == I64_SUB) != (c < 0)
+        emit(mut asm, if negate { sub_imm(rd, a, abs(c)) } else { add_imm(rd, a, abs(c)) })
+    } else {
+        emit(mut asm, logical_word(op, rd, a, fields.unwrap_or(0)))
+    }
+    push_val(mut e, VX(rd))
+    true
+}
+
+fn int_binary_op(asm: mut Asm, e: mut Em, op: Int) -> Unit {
+    let second = pop(mut e)
+    let first = pop(mut e)
+    match second.v {
+        VInt(c) if op != I64_DIV_S && op != I64_REM_S && op != I64_MUL && op != I32_ADD => if immediate_binary(mut asm, mut e, op, first, c) {
+            return
+        },
+        _ => {}
+    }
+    let a = x_of(mut asm, mut e, first.v, first.p)
+    let bv = x_of(mut asm, mut e, second.v, second.p)
+    release_x(mut e, a)
+    release_x(mut e, bv)
+    let rd = result_x(mut asm, mut e)
+    if op == I64_DIV_S {
+        zero_branch(mut asm, e, true, bv, trap_label(mut asm, mut e, "integer divide by zero"))
+        let fine = new_label(mut asm)
+        emit(mut asm, cmn_imm(bv, 1))
+        b_cond(mut asm, NE, fine)
+        mov_imm(mut asm, TEMP_X, INT_MIN)
+        emit(mut asm, cmp(a, TEMP_X))
+        cond_branch(mut asm, e, EQ, trap_label(mut asm, mut e, "integer overflow"))
+        bind(mut asm, fine)
+        emit(mut asm, sdiv(rd, a, bv))
+    } else if op == I64_REM_S {
+        zero_branch(mut asm, e, true, bv, trap_label(mut asm, mut e, "integer divide by zero"))
+        emit(mut asm, sdiv(TEMP_X, a, bv))
+        emit(mut asm, msub(rd, TEMP_X, bv, a))
+    } else if op == I64_ROTL {
+        emit(mut asm, sub(TEMP_X, ZR, bv))
+        emit(mut asm, rorv(rd, a, TEMP_X))
+    } else {
+        emit(mut asm, binary_word(op, rd, a, bv))
+    }
+    push_val(mut e, VX(rd))
+}
+
+fn binary_word(op: Int, rd: Int, rn: Int, rm: Int) -> Int {
+    if op == I64_ADD {
+        add(rd, rn, rm)
+    } else if op == I64_SUB {
+        sub(rd, rn, rm)
+    } else if op == I64_MUL {
+        mul(rd, rn, rm)
+    } else if op == I64_AND || op == I32_AND {
+        and(rd, rn, rm)
+    } else if op == I64_OR || op == I32_OR {
+        orr(rd, rn, rm)
+    } else if op == I64_XOR {
+        eor(rd, rn, rm)
+    } else if op == I64_SHL {
+        lslv(rd, rn, rm)
+    } else if op == I64_SHR_S {
+        asrv(rd, rn, rm)
+    } else if op == I64_SHR_U {
+        lsrv(rd, rn, rm)
+    } else if op == I32_ADD {
+        add_w(rd, rn, rm)
+    } else {
+        lslv_w(rd, rn, rm)
+    }
+}
+
+fn int_unary_op(asm: mut Asm, e: mut Em, op: Int) -> Unit {
+    let value = pop(mut e)
+    match value.v {
+        VInt(c) => {
+            if op == I32_WRAP_I64 {
+                push_val(mut e, VInt(band(c, LOW_32)))
+                return
+            }
+            if op == I64_EXTEND_I32_S {
+                push_val(mut e, VInt(if band(c, SIGN_32) != 0 { c - LOW_32 - 1 } else { c }))
+                return
+            }
+        }
+        _ => {}
+    }
+    if op == I32_WRAP_I64 && e.feeds_load && in_register_or_home(value.v) {
+        e.wide_addr = true
+        push_val(mut e, value.v)
+        return
+    }
+    if op == I32_WRAP_I64 && e.feeds_store && in_register_or_home(value.v) {
+        e.wide_store = e.stack.len()
+        push_val(mut e, value.v)
+        return
+    }
+    let flags = match value.v {
+        VFlags(_) => true,
+        _ => false,
+    }
+    if op == I64_EXTEND_I32_U || (flags && op == I32_WRAP_I64) {
+        push_val(mut e, value.v)
+        return
+    }
+    let a = x_of(mut asm, mut e, value.v, value.p)
+    release_x(mut e, a)
+    let rd = result_x(mut asm, mut e)
+    if op == I64_CLZ {
+        emit(mut asm, clz(rd, a))
+    } else if op == I64_CTZ {
+        emit(mut asm, sub_imm(TEMP_X, a, 1))
+        mov_imm(mut asm, ADDRESS_X, -1)
+        emit(mut asm, eor(ADDRESS_X, a, ADDRESS_X))
+        emit(mut asm, and(ADDRESS_X, ADDRESS_X, TEMP_X))
+        emit(mut asm, clz(ADDRESS_X, ADDRESS_X))
+        mov_imm(mut asm, TEMP_X, 64)
+        emit(mut asm, sub(rd, TEMP_X, ADDRESS_X))
+    } else if op == I64_POPCNT {
+        count_bits(mut asm, rd, a)
+    } else if op == I32_WRAP_I64 {
+        emit(mut asm, mov_w(rd, a))
+    } else {
+        emit(mut asm, sxtw(rd, a))
+    }
+    push_val(mut e, VX(rd))
+}
+
+fn count_bits(asm: mut Asm, rd: Int, rn: Int) -> Unit {
+    emit(mut asm, lsr_imm(ADDRESS_X, rn, 1))
+    mov_imm(mut asm, TEMP_X, SWAR_PAIRS)
+    emit(mut asm, and(ADDRESS_X, ADDRESS_X, TEMP_X))
+    emit(mut asm, sub(rd, rn, ADDRESS_X))
+    mov_imm(mut asm, TEMP_X, SWAR_QUADS)
+    emit(mut asm, and(ADDRESS_X, rd, TEMP_X))
+    emit(mut asm, lsr_imm(rd, rd, 2))
+    emit(mut asm, and(rd, rd, TEMP_X))
+    emit(mut asm, add(rd, ADDRESS_X, rd))
+    emit(mut asm, lsr_imm(ADDRESS_X, rd, 4))
+    emit(mut asm, add(rd, rd, ADDRESS_X))
+    mov_imm(mut asm, TEMP_X, SWAR_NIBBLES)
+    emit(mut asm, and(rd, rd, TEMP_X))
+    mov_imm(mut asm, TEMP_X, SWAR_BYTE_SUM)
+    emit(mut asm, mul(rd, rd, TEMP_X))
+    emit(mut asm, lsr_imm(rd, rd, 56))
+}
+
+fn float_op(asm: mut Asm, e: mut Em, op: Int) -> Unit {
+    if op == F64_ADD || op == F64_SUB || op == F64_MUL || op == F64_DIV || op == F64_COPYSIGN {
+        let second = pop(mut e)
+        let first = pop(mut e)
+        let a = d_of(mut asm, mut e, first.v, first.p)
+        let bv = d_of(mut asm, mut e, second.v, second.p)
+        release_d(mut e, a)
+        release_d(mut e, bv)
+        let d = result_d(mut asm, mut e)
+        if op == F64_COPYSIGN {
+            emit(mut asm, fmov_to_x(ADDRESS_X, a))
+            emit(mut asm, fmov_to_x(TEMP_X, bv))
+            emit(mut asm, and_imm(ADDRESS_X, ADDRESS_X, logical_immediate(ABS_MASK).unwrap_or(0)))
+            emit(mut asm, and_imm(TEMP_X, TEMP_X, logical_immediate(INT_MIN).unwrap_or(0)))
+            emit(mut asm, orr(ADDRESS_X, ADDRESS_X, TEMP_X))
+            emit(mut asm, fmov_to_d(d, ADDRESS_X))
+        } else if op == F64_ADD {
+            emit(mut asm, fadd(d, a, bv))
+        } else if op == F64_SUB {
+            emit(mut asm, fsub(d, a, bv))
+        } else if op == F64_MUL {
+            emit(mut asm, fmul(d, a, bv))
+        } else {
+            emit(mut asm, fdiv(d, a, bv))
+        }
+        push_val(mut e, VD(d))
+        return
+    }
+    let value = pop(mut e)
+    if op == F64_CONVERT_I64_S || op == F64_REINTERPRET_I64 {
+        match value.v {
+            VInt(c) if op == F64_REINTERPRET_I64 => {
+                push_val(mut e, VFlt(c))
+                return
+            }
+            _ => {}
+        }
+        let r = x_of(mut asm, mut e, value.v, value.p)
+        release_x(mut e, r)
+        let d = result_d(mut asm, mut e)
+        emit(mut asm, if op == F64_CONVERT_I64_S { scvtf(d, r) } else { fmov_to_d(d, r) })
+        push_val(mut e, VD(d))
+        return
+    }
+    let a = d_of(mut asm, mut e, value.v, value.p)
+    release_d(mut e, a)
+    if op == I64_TRUNC_F64_S || op == I64_REINTERPRET_F64 {
+        let rd = result_x(mut asm, mut e)
+        if op == I64_TRUNC_F64_S {
+            emit(mut asm, fcmp(a, a))
+            cond_branch(mut asm, e, VS, trap_label(mut asm, mut e, "invalid conversion to integer"))
+            let overflow = trap_label(mut asm, mut e, "integer overflow")
+            load_float_const(mut asm, TEMP_D, TWO_POW_63_BITS)
+            emit(mut asm, fcmp(a, TEMP_D))
+            cond_branch(mut asm, e, GE, overflow)
+            load_float_const(mut asm, TEMP_D, MINUS_TWO_POW_63_BITS)
+            emit(mut asm, fcmp(a, TEMP_D))
+            cond_branch(mut asm, e, MI, overflow)
+            emit(mut asm, fcvtzs(rd, a))
+        } else {
+            emit(mut asm, fmov_to_x(rd, a))
+        }
+        push_val(mut e, VX(rd))
+        return
+    }
+    let d = result_d(mut asm, mut e)
+    emit(mut asm, unary_float_word(op, d, a))
+    push_val(mut e, VD(d))
+}
+
+fn unary_float_word(op: Int, rd: Int, rn: Int) -> Int {
+    if op == F64_ABS {
+        fabs(rd, rn)
+    } else if op == F64_NEG {
+        fneg(rd, rn)
+    } else if op == F64_CEIL {
+        frintp(rd, rn)
+    } else if op == F64_FLOOR {
+        frintm(rd, rn)
+    } else if op == F64_TRUNC {
+        frintz(rd, rn)
+    } else {
+        fsqrt(rd, rn)
+    }
+}
+
+fn is_float_op(op: Int) -> Bool {
+    [F64_ABS, F64_NEG, F64_CEIL, F64_FLOOR, F64_TRUNC, F64_SQRT, F64_ADD, F64_SUB, F64_MUL, F64_DIV, F64_COPYSIGN, I64_TRUNC_F64_S, F64_CONVERT_I64_S, I64_REINTERPRET_F64, F64_REINTERPRET_I64].contains(op)
+}
+
+fn flag_consumer(op: Int) -> Bool {
+    op == OP_IF || op == OP_BR_IF || op == SELECT || op == I32_EQZ || op == OP_LOCAL_SET || op == OP_LOCAL_TEE || op == I32_WRAP_I64 || op == I64_EXTEND_I32_U
+}
+
+fn instr_op(asm: mut Asm, e: mut Em, instr: Instr) -> Unit {
+    let op = instr.op
+    if !flag_consumer(op) {
+        materialize_flags(mut asm, mut e)
+    }
+    if op == OP_BLOCK || op == OP_LOOP || op == OP_IF {
+        block_op(mut asm, mut e, instr)
+    } else if op == ELSE {
+        else_op(mut asm, mut e)
+    } else if op == END {
+        end_op(mut asm, mut e)
+    } else if op == OP_BR {
+        br_op(mut asm, mut e, instr.a)
+    } else if op == OP_BR_IF {
+        br_if_op(mut asm, mut e, instr.a)
+    } else if op == RETURN {
+        emit_return(mut asm, mut e, true, true)
+        e.live = false
+    } else if op == UNREACHABLE {
+        b(mut asm, trap_label(mut asm, mut e, "unreachable"))
+        e.live = false
+    } else if op == OP_CALL {
+        call_op(mut asm, mut e, instr)
+    } else if op == OP_CALL_INDIRECT {
+        call_indirect_op(mut asm, mut e, instr)
+    } else if op == DROP {
+        let entry = pop(mut e)
+        release_val(mut e, entry.v)
+    } else if op == SELECT {
+        select_op(mut asm, mut e)
+    } else if op == OP_LOCAL_GET {
+        get_local(mut e, instr.a)
+    } else if op == OP_LOCAL_SET || op == OP_LOCAL_TEE {
+        let value = pop(mut e)
+        set_local(mut asm, mut e, instr.a, value)
+        if op == OP_LOCAL_TEE {
+            get_local(mut e, instr.a)
+        }
+    } else if op == OP_GLOBAL_GET || op == OP_GLOBAL_SET {
+        global_op(mut asm, mut e, instr)
+    } else if op == OP_I64_LOAD || op == OP_F64_LOAD || op == OP_I64_LOAD8_U {
+        load_op(mut asm, mut e, instr)
+    } else if op == OP_I64_STORE || op == OP_F64_STORE || op == OP_I64_STORE8 {
+        store_op(mut asm, mut e, instr)
+    } else if op == OP_MEMORY_GROW {
+        routine_op(mut asm, mut e, 1, e.grow, 0, true)
+    } else if op == OP_MEMORY_COPY {
+        routine_op(mut asm, mut e, 3, e.move_bytes, 2, false)
+    } else if op == OP_MEMORY_FILL {
+        routine_op(mut asm, mut e, 3, e.fill_bytes, 1, false)
+    } else if op == OP_I32_CONST || op == OP_I64_CONST {
+        push_val(mut e, VInt(instr.a))
+    } else if op == OP_F64_CONST {
+        push_val(mut e, VFlt(instr.a))
+    } else if op == I32_EQZ || op == I64_EQZ {
+        eqz_op(mut asm, mut e, op)
+    } else if op == I32_EQ || op == I32_LE_S || op == I32_GE_U || i64_compare_ops().contains(op) || f64_compare_ops().contains(op) {
+        compare_op(mut asm, mut e, op)
+    } else if op == I64_CLZ || op == I64_CTZ || op == I64_POPCNT || op == I32_WRAP_I64 || op == I64_EXTEND_I32_S || op == I64_EXTEND_I32_U {
+        int_unary_op(mut asm, mut e, op)
+    } else if is_float_op(op) {
+        float_op(mut asm, mut e, op)
+    } else {
+        int_binary_op(mut asm, mut e, op)
+    }
+}
+
+fn outgoing_words(e: Em, f: WasmFunc) -> Int {
+    let mut words = 0
+    for instr in f.body {
+        let ty = if instr.op == OP_CALL {
+            e.func_types[instr.a]
+        } else if instr.op == OP_CALL_INDIRECT {
+            instr.a
+        } else {
+            -1
+        }
+        if ty >= 0 {
+            let needed = max(e.types[ty].params.len(), e.types[ty].results.len())
+            if needed > REGISTER_ARGS && needed > words {
+                words = needed
+            }
+        }
+    }
+    words
+}
+
+const PUSHED_PAIR_BYTES: Int = 16
+
+fn trap_unless_stack_room(asm: mut Asm, e: mut Em, needed: Int) -> Unit {
+    emit(mut asm, mov_sp(TEMP_X, SP))
+    emit(mut asm, and_imm(TEMP_X, TEMP_X, logical_immediate(CONTEXT_SPAN - 1).unwrap_or(0)))
+    mov_imm(mut asm, ADDRESS_X, needed + CONTEXT_LIMIT + GUARD_BYTES + STACK_RESERVE_BYTES)
+    emit(mut asm, cmp(TEMP_X, ADDRESS_X))
+    cond_branch(mut asm, e, LO, trap_label(mut asm, mut e, "call stack exhausted"))
+}
+
+fn translate_func(asm: mut Asm, e: mut Em, f: WasmFunc, label: Int) -> Int {
+    let homes = choose_homes(f)
+    let out_bytes = 8 * outgoing_words(e, f)
+    e.name = f.name
+    e.ty = f.ty
+    e.locals = f.locals
+    e.homes = homes
+    e.spill_base = out_bytes
+    e.locals_base = out_bytes + 8 * f.max_height
+    let save_base = e.locals_base + 8 * homes.slots
+    let frame = (save_base + 8 * (homes.saved_x.len() + homes.saved_d.len()) + 15) / 16 * 16
+    e.stack = []
+    reset_pools(mut e, VOID)
+    e.ctl = [Ctl { kind: KIND_FUNC, result: VOID, height: 0, label: -1, else_label: -1, targeted: false }]
+    e.live = true
+    e.dead_depth = 0
+    e.epilogue = new_label(mut asm)
+    e.traps = []
+    e.far = f.body.len() > 0 && f.body[f.body.len() - 1].at - f.body[0].at > FAR_BODY_BYTES
+    name_label(mut asm, label, "wasm.${f.name}")
+    bind(mut asm, label)
+    if frame + PUSHED_PAIR_BYTES > UNCHECKED_FRAME_BYTES {
+        trap_unless_stack_room(mut asm, mut e, frame + PUSHED_PAIR_BYTES)
+    }
+    emit(mut asm, stp_pre(FP, LR, SP, -16))
+    emit(mut asm, mov_sp(FP, SP))
+    if frame > 0 {
+        sub_imm_any(mut asm, SP, SP, frame)
+    }
+    save_registers(mut asm, homes, save_base, true)
+    take_params(mut asm, e, f)
+    for local in homes.zeroed {
+        match homes.homes[local] {
+            HomeX(h) => emit(mut asm, mov(h, ZR)),
+            HomeD(h) => emit(mut asm, fmov_to_d(h, ZR)),
+            HomeSlot(k) => str_off(mut asm, ZR, SP, local_offset(e, k)),
+            _ => {}
+        }
+    }
+    for index in range(0, f.body.len()) {
+        let instr = f.body[index]
+        if (instr.op == OP_LOCAL_SET || instr.op == OP_LOCAL_GET) && homes.through[instr.a] {
+            continue
+        }
+        if e.live {
+            aim_result(mut e, f.body, index)
+            instr_op(mut asm, mut e, instr)
+        } else {
+            skip_dead(mut asm, mut e, instr.op)
+        }
+    }
+    bind(mut asm, e.epilogue)
+    save_registers(mut asm, homes, save_base, false)
+    emit(mut asm, mov_sp(SP, FP))
+    emit(mut asm, ldp_post(FP, LR, SP, 16))
+    emit(mut asm, ret())
+    for stub in e.traps {
+        bind(mut asm, stub.label)
+        let message = text_bytes("wasm trap: ${stub.kind} in ${f.name}\n")
+        adr_data(mut asm, 1, data_bytes(mut asm, message))
+        mov_imm(mut asm, 2, message.len())
+        b(mut asm, e.trap)
+    }
+    frame
+}
+
+fn skip_dead(asm: mut Asm, e: mut Em, op: Int) -> Unit {
+    if op == OP_BLOCK || op == OP_LOOP || op == OP_IF {
+        e.dead_depth += 1
+    } else if op == END {
+        if e.dead_depth > 0 {
+            e.dead_depth -= 1
+        } else {
+            end_op(mut asm, mut e)
+        }
+    } else if op == ELSE && e.dead_depth == 0 {
+        else_op(mut asm, mut e)
+    }
+}
+
+const PAIR_OFFSET_LIMIT: Int = 504
+
+fn save_registers(asm: mut Asm, homes: Homes, save_base: Int, saving: Bool) -> Unit {
+    save_class(mut asm, homes.saved_x, false, save_base, saving)
+    save_class(mut asm, homes.saved_d, true, save_base + 8 * homes.saved_x.len(), saving)
+}
+
+fn save_class(asm: mut Asm, regs: List[Int], float: Bool, base: Int, saving: Bool) -> Unit {
+    let mut i = 0
+    while i < regs.len() {
+        let offset = base + 8 * i
+        if i + 1 < regs.len() && offset + 8 <= PAIR_OFFSET_LIMIT {
+            emit(mut asm, pair_op(regs[i], regs[i + 1], offset, float, saving))
+            i += 2
+        } else {
+            if float {
+                if saving { str_d_off(mut asm, regs[i], SP, offset) } else { ldr_d_off(mut asm, regs[i], SP, offset) }
+            } else {
+                if saving { str_off(mut asm, regs[i], SP, offset) } else { ldr_off(mut asm, regs[i], SP, offset) }
+            }
+            i += 1
+        }
+    }
+}
+
+fn pair_op(first: Int, second: Int, offset: Int, float: Bool, saving: Bool) -> Int {
+    if float {
+        if saving { stp_d(first, second, SP, offset) } else { ldp_d(first, second, SP, offset) }
+    } else {
+        if saving { stp(first, second, SP, offset) } else { ldp(first, second, SP, offset) }
+    }
+}
+
+fn take_params(asm: mut Asm, e: Em, f: WasmFunc) -> Unit {
+    for i in range(0, f.params) {
+        let float = f.locals[i] == F64
+        let in_register = i < REGISTER_ARGS
+        match e.homes.homes[i] {
+            HomeX(h) => if in_register {
+                emit(mut asm, mov(h, i))
+            } else {
+                ldr_off(mut asm, h, FP, param_offset(i))
+            },
+            HomeD(h) => if in_register {
+                emit(mut asm, fmov_dd(h, i))
+            } else {
+                ldr_d_off(mut asm, h, FP, param_offset(i))
+            },
+            HomeSlot(k) => {
+                let source = if in_register { i } else if float { TEMP_D } else { TEMP_X }
+                if !in_register {
+                    if float {
+                        ldr_d_off(mut asm, TEMP_D, FP, param_offset(i))
+                    } else {
+                        ldr_off(mut asm, TEMP_X, FP, param_offset(i))
+                    }
+                }
+                if float {
+                    str_d_off(mut asm, source, SP, local_offset(e, k))
+                } else {
+                    str_off(mut asm, source, SP, local_offset(e, k))
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn export_index(m: Loaded, name: Str) -> Option[Int] {
+    for entry in m.exports {
+        if entry.kind == 0 && entry.name == name {
+            return Some(entry.index)
+        }
+    }
+    None
+}
+
+pub fn translate_module(asm: mut Asm, m: Loaded, labels: EngineLabels, hosts: Map[Str, Int]) -> Result[Translated, Str] {
+    if m.globals.len() > MAX_GLOBALS {
+        return Err("wasm: ${m.globals.len()} globals (the engine takes at most ${MAX_GLOBALS})")
+    }
+    let start = export_index(m, "start").ok_or("wasm: the module exports no `start` function")?
+    let run_test = export_index(m, "run_test")
+    let mut func_labels: List[Int] = []
+    let mut func_types: List[Int] = []
+    for entry in m.imports {
+        func_labels = func_labels.push(hosts.get(entry.field).ok_or("wasm: import `${entry.field}` has no host function")?)
+        func_types = func_types.push(entry.ty)
+    }
+    for f in m.funcs {
+        func_labels = func_labels.push(new_label(mut asm))
+        func_types = func_types.push(f.ty)
+    }
+    if start < m.imports.len() || m.types[func_types[start]].params.len() != 0 {
+        return Err("wasm: `start` must be a defined function without parameters")
+    }
+    let mut sites: Map[Int, Int] = empty_map()
+    for entry in m.call_sites {
+        sites[entry.at] = entry.site
+    }
+    let bss = reserve_bss(mut asm, 16)
+    let mut table_words: List[Int] = []
+    for func in m.table {
+        if func < m.imports.len() {
+            return Err("wasm: table entry names import ${func}")
+        }
+        table_words = table_words.push(0).push(func_types[func])
+    }
+    let table = data_words(mut asm, table_words.push(0))
+    for index in range(0, m.table.len()) {
+        asm.code_relocs = asm.code_relocs.push(DataReloc { at: table + 16 * index, target: func_labels[m.table[index]] })
+    }
+    let mut e = Em {
+        types: m.types,
+        func_types: func_types,
+        func_labels: func_labels,
+        import_count: m.imports.len(),
+        globals: m.globals.len(),
+        sites: sites,
+        return_sites: [],
+        trap: new_label(mut asm),
+        grow: new_label(mut asm),
+        move_bytes: new_label(mut asm),
+        fill_bytes: new_label(mut asm),
+        table: table,
+        table_size: m.table.len(),
+        name: "",
+        ty: 0,
+        locals: [],
+        homes: empty_homes(),
+        stack: [],
+        free_x: [],
+        free_d: [],
+        ctl: [],
+        live: false,
+        dead_depth: 0,
+        spill_base: 0,
+        locals_base: 0,
+        epilogue: 0,
+        traps: [],
+        far: false,
+        dest_x: -1,
+        dest_d: -1,
+        dest_local: -1,
+        feeds_load: false,
+        feeds_store: false,
+        wide_addr: false,
+        wide_store: -1,
+    }
+    let mut largest = Translated { largest_frame: 0, largest_func: "" }
+    for index in range(0, m.funcs.len()) {
+        let f = m.funcs[index]
+        let frame = translate_func(mut asm, mut e, f, func_labels[m.imports.len() + index])
+        if frame > largest.largest_frame {
+            largest = Translated { largest_frame: frame, largest_func: f.name }
+        }
+    }
+    emit_trap(mut asm, e.trap)
+    emit_grow(mut asm, e.grow, bss)
+    emit_move_bytes(mut asm, e.move_bytes)
+    emit_fill_bytes(mut asm, e.fill_bytes)
+    emit_instantiate(mut asm, labels.instantiate, bss, m, e.move_bytes)
+    let test_label = match run_test {
+        Some(index) => Some(func_labels[index]),
+        None => None,
+    }
+    emit_invoke(mut asm, labels.invoke, bss, func_labels[start], test_label)
+    let mut web_exports: List[Int] = []
+    for name in web_export_names() {
+        web_exports = web_exports.push(match export_index(m, name) {
+            Some(index) => func_labels[index],
+            None => NO_EXPORT,
+        })
+    }
+    emit_call(mut asm, labels.call, bss, web_exports)
+    emit_copies(mut asm, labels, bss, e.move_bytes)
+    emit_trace(mut asm, labels.trace, bss, return_site_table(mut asm, e.return_sites))
+    emit_spawn_test(mut asm, labels, bss)
+    name_label(mut asm, labels.wait_test, "wasm.wait_test")
+    rt_emit_wait_test(mut asm, labels.wait_test)
+    Ok(largest)
+}
+
+fn return_site_table(asm: mut Asm, sites: List[ReturnSite]) -> Int {
+    let mut words = [sites.len()]
+    for entry in sites {
+        words = words.push(0).push(entry.site)
+    }
+    let table = data_words(mut asm, words)
+    for index in range(0, sites.len()) {
+        asm.code_relocs = asm.code_relocs.push(DataReloc { at: table + 8 + 16 * index, target: sites[index].label })
+    }
+    table
+}
+
+fn routine_start(asm: mut Asm, label: Int, name: Str, frame: Int) -> Unit {
+    name_label(mut asm, label, "wasm.${name}")
+    bind(mut asm, label)
+    emit(mut asm, stp_pre(FP, LR, SP, 0 - frame))
+    emit(mut asm, mov_sp(FP, SP))
+}
+
+fn routine_end(asm: mut Asm, frame: Int) -> Unit {
+    emit(mut asm, ldp_post(FP, LR, SP, frame))
+    emit(mut asm, ret())
+}
+
+fn emit_trap(asm: mut Asm, label: Int) -> Unit {
+    routine_start(mut asm, label, "trap", 16)
+    mov_imm(mut asm, 0, 2)
+    syscall(mut asm, SYS_WRITE)
+    syscall(mut asm, SYS_GETPID)
+    mov_imm(mut asm, 1, SIGABRT)
+    syscall(mut asm, SYS_KILL)
+    mov_imm(mut asm, 0, TRAP_EXIT)
+    syscall(mut asm, SYS_EXIT_GROUP)
+    emit(mut asm, brk())
+}
+
+fn load_base(asm: mut Asm, rd: Int, bss: Int) -> Unit {
+    adr_bss(mut asm, rd, bss)
+    emit(mut asm, ldr(rd, rd, 0))
+}
+
+fn emit_grow(asm: mut Asm, label: Int, bss: Int) -> Unit {
+    let fail = new_label(mut asm)
+    let same = new_label(mut asm)
+    let done = new_label(mut asm)
+    routine_start(mut asm, label, "grow", 32)
+    adr_bss(mut asm, 9, bss)
+    emit(mut asm, ldr(10, 9, 8))
+    emit(mut asm, add(11, 10, 0))
+    mov_imm(mut asm, 12, MAX_PAGES)
+    emit(mut asm, cmp(11, 12))
+    b_cond(mut asm, HI, fail)
+    cbz(mut asm, 0, same)
+    emit(mut asm, str(10, SP, 16))
+    emit(mut asm, str(11, SP, 24))
+    emit(mut asm, ldr(9, 9, 0))
+    emit(mut asm, lsl_imm(1, 0, 16))
+    emit(mut asm, lsl_imm(12, 10, 16))
+    emit(mut asm, add(0, 9, 12))
+    mov_imm(mut asm, 2, PROT_READ_WRITE)
+    syscall(mut asm, SYS_MPROTECT)
+    tbnz(mut asm, 0, 63, fail)
+    adr_bss(mut asm, 9, bss)
+    emit(mut asm, ldr(11, SP, 24))
+    emit(mut asm, str(11, 9, 8))
+    emit(mut asm, ldr(0, SP, 16))
+    b(mut asm, done)
+    bind(mut asm, same)
+    emit(mut asm, mov(0, 10))
+    b(mut asm, done)
+    bind(mut asm, fail)
+    mov_imm(mut asm, 0, LOW_32)
+    bind(mut asm, done)
+    routine_end(mut asm, 32)
+}
+
+fn emit_move_bytes(asm: mut Asm, label: Int) -> Unit {
+    let forward = new_label(mut asm)
+    let back_bytes = new_label(mut asm)
+    let fore_bytes = new_label(mut asm)
+    let done = new_label(mut asm)
+    name_label(mut asm, label, "wasm.move_bytes")
+    bind(mut asm, label)
+    emit(mut asm, cmp(0, 1))
+    b_cond(mut asm, LS, forward)
+    emit(mut asm, add(3, 1, 2))
+    emit(mut asm, cmp(0, 3))
+    b_cond(mut asm, HS, forward)
+    emit(mut asm, add(0, 0, 2))
+    emit(mut asm, add(1, 1, 2))
+    let back_blocks = here(mut asm)
+    let back_words = new_label(mut asm)
+    emit(mut asm, cmp_imm(2, 32))
+    b_cond(mut asm, LO, back_words)
+    emit(mut asm, sub_imm(1, 1, 32))
+    emit(mut asm, sub_imm(0, 0, 32))
+    emit(mut asm, ldr_q(TEMP_D, 1, 16))
+    emit(mut asm, str_q(TEMP_D, 0, 16))
+    emit(mut asm, ldr_q(TEMP_D, 1, 0))
+    emit(mut asm, str_q(TEMP_D, 0, 0))
+    emit(mut asm, sub_imm(2, 2, 32))
+    b(mut asm, back_blocks)
+    bind(mut asm, back_words)
+    emit(mut asm, cmp_imm(2, 8))
+    b_cond(mut asm, LO, back_bytes)
+    emit(mut asm, sub_imm(1, 1, 8))
+    emit(mut asm, sub_imm(0, 0, 8))
+    emit(mut asm, ldr(3, 1, 0))
+    emit(mut asm, str(3, 0, 0))
+    emit(mut asm, sub_imm(2, 2, 8))
+    b(mut asm, back_words)
+    bind(mut asm, back_bytes)
+    cbz(mut asm, 2, done)
+    emit(mut asm, sub_imm(1, 1, 1))
+    emit(mut asm, sub_imm(0, 0, 1))
+    emit(mut asm, ldrb(3, 1, 0))
+    emit(mut asm, strb(3, 0, 0))
+    emit(mut asm, sub_imm(2, 2, 1))
+    b(mut asm, back_bytes)
+    bind(mut asm, forward)
+    let fore_blocks = here(mut asm)
+    let fore_words = new_label(mut asm)
+    emit(mut asm, cmp_imm(2, 32))
+    b_cond(mut asm, LO, fore_words)
+    emit(mut asm, ldr_q(TEMP_D, 1, 0))
+    emit(mut asm, str_q(TEMP_D, 0, 0))
+    emit(mut asm, ldr_q(TEMP_D, 1, 16))
+    emit(mut asm, str_q(TEMP_D, 0, 16))
+    emit(mut asm, add_imm(1, 1, 32))
+    emit(mut asm, add_imm(0, 0, 32))
+    emit(mut asm, sub_imm(2, 2, 32))
+    b(mut asm, fore_blocks)
+    bind(mut asm, fore_words)
+    emit(mut asm, cmp_imm(2, 8))
+    b_cond(mut asm, LO, fore_bytes)
+    emit(mut asm, ldr(3, 1, 0))
+    emit(mut asm, str(3, 0, 0))
+    emit(mut asm, add_imm(1, 1, 8))
+    emit(mut asm, add_imm(0, 0, 8))
+    emit(mut asm, sub_imm(2, 2, 8))
+    b(mut asm, fore_words)
+    bind(mut asm, fore_bytes)
+    cbz(mut asm, 2, done)
+    emit(mut asm, ldrb(3, 1, 0))
+    emit(mut asm, strb(3, 0, 0))
+    emit(mut asm, add_imm(1, 1, 1))
+    emit(mut asm, add_imm(0, 0, 1))
+    emit(mut asm, sub_imm(2, 2, 1))
+    b(mut asm, fore_bytes)
+    bind(mut asm, done)
+    emit(mut asm, ret())
+}
+
+fn emit_fill_bytes(asm: mut Asm, label: Int) -> Unit {
+    let bytes = new_label(mut asm)
+    let done = new_label(mut asm)
+    name_label(mut asm, label, "wasm.fill_bytes")
+    bind(mut asm, label)
+    emit(mut asm, and_imm(1, 1, logical_immediate(255).unwrap_or(0)))
+    mov_imm(mut asm, 3, BYTE_SPREAD)
+    emit(mut asm, mul(3, 1, 3))
+    let pairs = here(mut asm)
+    let words = new_label(mut asm)
+    emit(mut asm, cmp_imm(2, 16))
+    b_cond(mut asm, LO, words)
+    emit(mut asm, stp(3, 3, 0, 0))
+    emit(mut asm, add_imm(0, 0, 16))
+    emit(mut asm, sub_imm(2, 2, 16))
+    b(mut asm, pairs)
+    bind(mut asm, words)
+    emit(mut asm, cmp_imm(2, 8))
+    b_cond(mut asm, LO, bytes)
+    emit(mut asm, str(3, 0, 0))
+    emit(mut asm, add_imm(0, 0, 8))
+    emit(mut asm, sub_imm(2, 2, 8))
+    b(mut asm, words)
+    bind(mut asm, bytes)
+    cbz(mut asm, 2, done)
+    emit(mut asm, strb(1, 0, 0))
+    emit(mut asm, add_imm(0, 0, 1))
+    emit(mut asm, sub_imm(2, 2, 1))
+    b(mut asm, bytes)
+    bind(mut asm, done)
+    emit(mut asm, ret())
+}
+
+fn emit_instantiate(asm: mut Asm, label: Int, bss: Int, m: Loaded, move_bytes: Int) -> Unit {
+    let fail = new_label(mut asm)
+    routine_start(mut asm, label, "instantiate", 16)
+    mov_imm(mut asm, 0, 0)
+    mov_imm(mut asm, 1, RESERVATION + GUARD_PREFIX)
+    mov_imm(mut asm, 2, PROT_NONE)
+    mov_imm(mut asm, 3, if asm.darwin { MAP_PRIVATE_ANONYMOUS } else { bor(MAP_PRIVATE_ANONYMOUS, MAP_NORESERVE) })
+    mov_imm(mut asm, 4, -1)
+    mov_imm(mut asm, 5, 0)
+    syscall(mut asm, SYS_MMAP)
+    tbnz(mut asm, 0, 63, fail)
+    add_imm_any(mut asm, 9, 0, GUARD_PREFIX)
+    adr_bss(mut asm, 10, bss)
+    emit(mut asm, str(9, 10, 0))
+    mov_imm(mut asm, 11, m.memory_pages)
+    emit(mut asm, str(11, 10, 8))
+    sub_imm_any(mut asm, 0, 9, GLOBALS_PAGE)
+    mov_imm(mut asm, 1, GLOBALS_PAGE + m.memory_pages * PAGE_BYTES)
+    mov_imm(mut asm, 2, PROT_READ_WRITE)
+    syscall(mut asm, SYS_MPROTECT)
+    tbnz(mut asm, 0, 63, fail)
+    for segment in m.data {
+        load_base(mut asm, 9, bss)
+        mov_imm(mut asm, 0, segment.offset)
+        emit(mut asm, add(0, 9, 0))
+        adr_data(mut asm, 1, data_bytes(mut asm, segment.bytes))
+        mov_imm(mut asm, 2, segment.bytes.len())
+        bl(mut asm, move_bytes)
+    }
+    load_base(mut asm, 9, bss)
+    for g in range(0, m.globals.len()) {
+        mov_imm(mut asm, 10, m.globals[g].init)
+        emit(mut asm, stur(10, 9, 0 - 8 * (g + 1)))
+    }
+    routine_end(mut asm, 16)
+    bind(mut asm, fail)
+    let message = text_bytes("wasm engine: cannot reserve the memory of the module\n")
+    mov_imm(mut asm, 0, 2)
+    adr_data(mut asm, 1, data_bytes(mut asm, message))
+    mov_imm(mut asm, 2, message.len())
+    syscall(mut asm, SYS_WRITE)
+    mov_imm(mut asm, 0, RESERVE_EXIT)
+    syscall(mut asm, SYS_EXIT_GROUP)
+}
+
+fn emit_invoke(asm: mut Asm, label: Int, bss: Int, start: Int, run_test: Option[Int]) -> Unit {
+    let test = new_label(mut asm)
+    let done = new_label(mut asm)
+    routine_start(mut asm, label, "invoke", 32)
+    emit(mut asm, str(BASE_X, SP, 16))
+    load_base(mut asm, BASE_X, bss)
+    cbnz(mut asm, 0, test)
+    bl(mut asm, start)
+    b(mut asm, done)
+    bind(mut asm, test)
+    match run_test {
+        Some(found) => {
+            emit(mut asm, mov(0, 1))
+            bl(mut asm, found)
+        }
+        None => emit(mut asm, brk()),
+    }
+    bind(mut asm, done)
+    emit(mut asm, ldr(BASE_X, SP, 16))
+    routine_end(mut asm, 32)
+}
+
+const CALL_ARGS: Int = 7
+const NO_EXPORT: Int = -1
+
+fn emit_call(asm: mut Asm, label: Int, bss: Int, exports: List[Int]) -> Unit {
+    let done = new_label(mut asm)
+    let mut hits: List[Int] = []
+    for _ in exports {
+        hits = hits.push(new_label(mut asm))
+    }
+    routine_start(mut asm, label, "call", 32)
+    emit(mut asm, str(BASE_X, SP, 16))
+    end_trace_walk_here(mut asm)
+    load_base(mut asm, BASE_X, bss)
+    emit(mut asm, mov(ADDRESS_X, 1))
+    emit(mut asm, mov(TEMP_X, 0))
+    for i in range(0, CALL_ARGS) {
+        emit(mut asm, ldr(i, ADDRESS_X, 16 + 8 * i))
+        emit(mut asm, fmov_to_d(i, i))
+    }
+    for k in range(0, exports.len()) {
+        if exports[k] != NO_EXPORT {
+            emit(mut asm, cmp_imm(TEMP_X, k))
+            b_cond(mut asm, EQ, hits[k])
+        }
+    }
+    emit(mut asm, brk())
+    for k in range(0, exports.len()) {
+        bind(mut asm, hits[k])
+        if exports[k] != NO_EXPORT {
+            bl(mut asm, exports[k])
+        }
+        b(mut asm, done)
+    }
+    bind(mut asm, done)
+    emit(mut asm, ldr(TEMP_X, SP, 24))
+    emit(mut asm, str(TEMP_X, SP, 0))
+    emit(mut asm, ldr(BASE_X, SP, 16))
+    routine_end(mut asm, 32)
+}
+
+fn end_trace_walk_here(asm: mut Asm) -> Unit {
+    emit(mut asm, ldr(ADDRESS_X, SP, 0))
+    emit(mut asm, str(ADDRESS_X, SP, 24))
+    emit(mut asm, str(ZR, SP, 0))
+}
+
+fn emit_spawn_test(asm: mut Asm, labels: EngineLabels, bss: Int) -> Unit {
+    let index = 19
+    let read_end = 20
+    let write_end = 21
+    let failed = new_label(mut asm)
+    let child = new_label(mut asm)
+    routine_start(mut asm, labels.spawn_test, "spawn_test", 48)
+    emit(mut asm, str(index, SP, 16))
+    emit(mut asm, str(read_end, SP, 24))
+    emit(mut asm, str(write_end, SP, 32))
+    emit(mut asm, mov(index, 0))
+    emit(mut asm, sub_imm(SP, SP, 16))
+    emit(mut asm, mov_sp(0, SP))
+    mov_imm(mut asm, 1, 0)
+    syscall(mut asm, SYS_PIPE2)
+    emit(mut asm, ldr(9, SP, 0))
+    emit(mut asm, add_imm(SP, SP, 16))
+    tbnz(mut asm, 0, 63, failed)
+    emit(mut asm, lsl_imm(read_end, 9, 32))
+    emit(mut asm, lsr_imm(read_end, read_end, 32))
+    emit(mut asm, lsr_imm(write_end, 9, 32))
+    mov_imm(mut asm, 0, SIGCHLD)
+    for register in [1, 2, 3, 4] {
+        mov_imm(mut asm, register, 0)
+    }
+    syscall(mut asm, SYS_CLONE)
+    tbnz(mut asm, 0, 63, failed)
+    cbz(mut asm, 0, child)
+    emit(mut asm, mov(0, write_end))
+    syscall(mut asm, SYS_CLOSE)
+    emit(mut asm, mov(0, read_end))
+    bind(mut asm, failed)
+    emit(mut asm, ldr(index, SP, 16))
+    emit(mut asm, ldr(read_end, SP, 24))
+    emit(mut asm, ldr(write_end, SP, 32))
+    routine_end(mut asm, 48)
+    bind(mut asm, child)
+    emit(mut asm, mov(0, write_end))
+    mov_imm(mut asm, 1, FAILURE_FD)
+    mov_imm(mut asm, 2, 0)
+    syscall(mut asm, SYS_DUP3)
+    mov_imm(mut asm, 0, STDERR_FD)
+    mov_imm(mut asm, 1, STDOUT_FD)
+    mov_imm(mut asm, 2, 0)
+    syscall(mut asm, SYS_DUP3)
+    load_base(mut asm, 0, bss)
+    sub_imm_any(mut asm, 0, 0, GUARD_PREFIX)
+    mov_imm(mut asm, 1, RESERVATION + GUARD_PREFIX)
+    syscall(mut asm, SYS_MUNMAP)
+    bl(mut asm, labels.instantiate)
+    mov_imm(mut asm, 0, 1)
+    emit(mut asm, mov(1, index))
+    bl(mut asm, labels.invoke)
+    mov_imm(mut asm, 0, 0)
+    syscall(mut asm, SYS_EXIT_GROUP)
+}
+
+fn emit_copies(asm: mut Asm, labels: EngineLabels, bss: Int, move_bytes: Int) -> Unit {
+    routine_start(mut asm, labels.copy_out, "copy_out", 32)
+    emit(mut asm, str(0, SP, 16))
+    emit(mut asm, add_imm(0, 0, 16))
+    load_base(mut asm, ADDRESS_X, bss)
+    emit(mut asm, add(1, ADDRESS_X, 1))
+    bl(mut asm, move_bytes)
+    emit(mut asm, ldr(0, SP, 16))
+    routine_end(mut asm, 32)
+    name_label(mut asm, labels.copy_in, "wasm.copy_in")
+    bind(mut asm, labels.copy_in)
+    load_base(mut asm, ADDRESS_X, bss)
+    emit(mut asm, add(0, ADDRESS_X, 0))
+    b(mut asm, move_bytes)
+    name_label(mut asm, labels.put_byte, "wasm.put_byte")
+    bind(mut asm, labels.put_byte)
+    load_base(mut asm, ADDRESS_X, bss)
+    emit(mut asm, strb_idx(1, ADDRESS_X, 0))
+    emit(mut asm, ret())
+}
+
+fn emit_site_lookup(asm: mut Asm, found: Int, missing: Int) -> Unit {
+    let search = new_label(mut asm)
+    let less = new_label(mut asm)
+    let hit = new_label(mut asm)
+    emit(mut asm, mov(2, ZR))
+    emit(mut asm, mov(3, 10))
+    bind(mut asm, search)
+    emit(mut asm, cmp(2, 3))
+    b_cond(mut asm, HS, missing)
+    emit(mut asm, add(4, 2, 3))
+    emit(mut asm, lsr_imm(4, 4, 1))
+    emit(mut asm, lsl_imm(5, 4, 1))
+    emit(mut asm, ldr_idx(5, 9, 5))
+    emit(mut asm, cmp(5, 13))
+    b_cond(mut asm, EQ, hit)
+    b_cond(mut asm, LO, less)
+    emit(mut asm, mov(3, 4))
+    b(mut asm, search)
+    bind(mut asm, less)
+    emit(mut asm, add_imm(2, 4, 1))
+    b(mut asm, search)
+    bind(mut asm, hit)
+    emit(mut asm, lsl_imm(5, 4, 1))
+    emit(mut asm, add_imm(5, 5, 1))
+    emit(mut asm, ldr_idx(14, 9, 5))
+    b(mut asm, found)
+}
+
+fn emit_trace(asm: mut Asm, label: Int, bss: Int, table: Int) -> Unit {
+    routine_start(mut asm, label, "trace", 16)
+    adr_data(mut asm, 9, table)
+    emit(mut asm, ldr(10, 9, 0))
+    emit(mut asm, add_imm(9, 9, 8))
+    emit(mut asm, mov(12, ZR))
+    emit(mut asm, mov(11, FP))
+    let first_walk = here(mut asm)
+    let first_done = new_label(mut asm)
+    let first_found = new_label(mut asm)
+    let first_next = new_label(mut asm)
+    cbz(mut asm, 11, first_done)
+    emit(mut asm, ldr(13, 11, 8))
+    emit_site_lookup(mut asm, first_found, first_next)
+    bind(mut asm, first_found)
+    emit(mut asm, add_imm(12, 12, 1))
+    bind(mut asm, first_next)
+    emit(mut asm, ldr(11, 11, 0))
+    b(mut asm, first_walk)
+    bind(mut asm, first_done)
+    emit(mut asm, cmp(12, 1))
+    emit(mut asm, csel(15, 12, 1, LO))
+    emit(mut asm, sub(6, 12, 15))
+    load_base(mut asm, 7, bss)
+    emit(mut asm, add(7, 7, 0))
+    emit(mut asm, mov(12, ZR))
+    emit(mut asm, mov(11, FP))
+    let second_walk = here(mut asm)
+    let second_done = new_label(mut asm)
+    let second_found = new_label(mut asm)
+    let second_next = new_label(mut asm)
+    let counted = new_label(mut asm)
+    cbz(mut asm, 11, second_done)
+    emit(mut asm, ldr(13, 11, 8))
+    emit_site_lookup(mut asm, second_found, second_next)
+    bind(mut asm, second_found)
+    emit(mut asm, cmp(12, 6))
+    b_cond(mut asm, LO, counted)
+    emit(mut asm, sub(3, 12, 6))
+    emit(mut asm, str_idx(14, 7, 3))
+    bind(mut asm, counted)
+    emit(mut asm, add_imm(12, 12, 1))
+    bind(mut asm, second_next)
+    emit(mut asm, ldr(11, 11, 0))
+    b(mut asm, second_walk)
+    bind(mut asm, second_done)
+    emit(mut asm, mov(0, 15))
+    routine_end(mut asm, 16)
+}

@@ -1,0 +1,63 @@
+module main
+
+import std.io (eprint)
+import std.env (args, exit)
+import std.fs (read_bytes, write_bytes)
+import std.crypto (aes_gcm_seal, aes_gcm_open, pbkdf2_sha256, random_bytes)
+
+const SALT_SIZE: Int = 16
+const ITERATIONS: Int = 100_000
+const MINIMUM_SIZE: Int = 44
+
+fn fail(code: Int, reason: Str) -> Unit uses io, env {
+    eprint("error: ${reason}")
+    exit(code)
+}
+
+fn derive(password: Str, salt: Bytes) -> Bytes {
+    pbkdf2_sha256(password, salt, ITERATIONS, 32)
+}
+
+fn lock(password: Str, plain: Bytes) -> Bytes uses rand {
+    let salt = random_bytes(SALT_SIZE)
+    salt + aes_gcm_seal(derive(password, salt), plain, b"vault v1")
+}
+
+fn unlock(password: Str, locked: Bytes) -> Option[Bytes] {
+    if locked.len() < MINIMUM_SIZE {
+        return None
+    }
+    let key = derive(password, locked.slice(0, SALT_SIZE))
+    aes_gcm_open(key, locked.slice(SALT_SIZE, locked.len()), b"vault v1")
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs, rand {
+    let argv = args()
+    if argv.len() != 4 || (argv[0] != "lock" && argv[0] != "unlock") {
+        fail(2, "usage: vault lock|unlock IN OUT PASSWORD")
+        return Ok(())
+    }
+    let input = match read_bytes(argv[1]) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            fail(2, "${argv[1]}: ${e}")
+            return Ok(())
+        },
+    }
+    let result = if argv[0] == "lock" {
+        lock(argv[3], input)
+    } else {
+        match unlock(argv[3], input) {
+            Some(plain) => plain,
+            None => {
+                fail(1, "wrong password or damaged file")
+                return Ok(())
+            },
+        }
+    }
+    match write_bytes(argv[2], result) {
+        Ok(_) => {},
+        Err(e) => fail(2, "${argv[2]}: ${e}"),
+    }
+    Ok(())
+}

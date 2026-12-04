@@ -1,0 +1,146 @@
+module main
+
+import std.io (print, eprint)
+import std.env (args, exit)
+import std.fs (read_file, FsError)
+import std.process (run, command)
+
+const DEFAULT_TIMEOUT_MS: Int = 1000
+
+struct Job {
+    name: Str,
+    program: Str,
+    args: List[Str],
+}
+
+struct Options {
+    path: Str,
+    timeout_ms: Int,
+}
+
+fn is_decimal(text: Str) -> Bool {
+    text.len() > 0 && text.chars().all(fn(c) { c.is_digit() })
+}
+
+fn parse_timeout(text: Str) -> Result[Int, Str] {
+    if !is_decimal(text) {
+        return Err("--timeout-ms needs a positive integer")
+    }
+    let value = to_int(text).ok_or("--timeout-ms needs a positive integer")?
+    if value < 1 {
+        return Err("--timeout-ms needs a positive integer")
+    }
+    Ok(value)
+}
+
+fn parse_options(argv: List[Str]) -> Result[Options, Str] {
+    let mut path: Option[Str] = None
+    let mut timeout: Option[Int] = None
+    let mut i = 0
+    while i < argv.len() {
+        let arg = argv[i]
+        if arg == "--timeout-ms" {
+            if timeout.is_some() || i + 1 >= argv.len() {
+                return Err("--timeout-ms needs exactly one value")
+            }
+            timeout = Some(parse_timeout(argv[i + 1])?)
+            i += 2
+            continue
+        }
+        if arg.starts_with("-") {
+            return Err("unknown option ${arg}")
+        }
+        if path.is_some() {
+            return Err("only one jobs file is allowed")
+        }
+        path = Some(arg)
+        i += 1
+    }
+    let chosen = path.ok_or("missing jobs file")?
+    Ok(Options { path: chosen, timeout_ms: timeout.unwrap_or(DEFAULT_TIMEOUT_MS) })
+}
+
+fn parse_job(line: Str, number: Int) -> Result[Job, Str] {
+    let fields = line.split(" ")
+    if fields.len() < 2 || fields.any(fn(field) { field == "" }) {
+        return Err("line ${number}: expected <name> <program> [<arg> ...]")
+    }
+    Ok(Job { name: fields[0], program: fields[1], args: fields.drop(2) })
+}
+
+fn parse_jobs(text: Str) -> Result[List[Job], Str] {
+    let mut jobs: List[Job] = []
+    for entry in text.split("\n").enumerate() {
+        if entry.item == "" {
+            continue
+        }
+        jobs = jobs.push(parse_job(entry.item, entry.index + 1)?)
+    }
+    Ok(jobs)
+}
+
+fn read_jobs(path: Str) -> Result[List[Job], Str] uses fs {
+    let text = match read_file(path) {
+        Ok(t) => t,
+        Err(NotFound(p)) => return Err("cannot read ${p}: not found"),
+        Err(PermissionDenied(p)) => return Err("cannot read ${p}: permission denied"),
+        Err(Other(m)) => return Err("cannot read ${m}"),
+    }
+    parse_jobs(text)
+}
+
+fn verdict(job: Job, timeout_ms: Int) -> Str uses process {
+    let mut cmd = command(job.program, job.args)
+    cmd.timeout_millis = timeout_ms
+    return match run(cmd) {
+        Err(_) => "${job.name} not started",
+        Ok(out) => if out.timed_out {
+            "${job.name} timeout"
+        } else if out.status == 0 {
+            "${job.name} ok ${out.stdout.len()}"
+        } else {
+            "${job.name} failed ${out.status}"
+        },
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs, process {
+    let options = match parse_options(args()) {
+        Ok(o) => o,
+        Err(m) => {
+            eprint("usage: runjobs <jobs_file> [--timeout-ms N] (${m})")
+            exit(2)
+        },
+    }
+    let jobs = match read_jobs(options.path) {
+        Ok(j) => j,
+        Err(m) => {
+            eprint("error: ${m}")
+            exit(2)
+        },
+    }
+    let mut ok = 0
+    let mut failed = 0
+    let mut timeout = 0
+    let mut not_started = 0
+    for job in jobs {
+        let line = verdict(job, options.timeout_ms)
+        print(line)
+        let words = line.split(" ")
+        let kind = words[1]
+        if kind == "ok" {
+            ok += 1
+        } else if kind == "failed" {
+            failed += 1
+        } else if kind == "timeout" {
+            timeout += 1
+        } else {
+            not_started += 1
+        }
+    }
+    print("summary: ${ok} ok, ${failed} failed, ${timeout} timeout, ${not_started} not started")
+    if ok != jobs.len() {
+        exit(1)
+    }
+    Ok(())
+}

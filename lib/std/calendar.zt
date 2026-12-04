@@ -1,0 +1,426 @@
+module calendar
+
+import std.native (raw_byte_at, str_word, ascii_char, new_str, put_str_word, set_byte_len, fail)
+
+pub struct DateTime {
+    year: Int,
+    month: Int,
+    day: Int,
+    hour: Int,
+    minute: Int,
+    second: Int,
+    nanosecond: Int,
+}
+
+pub enum Weekday {
+    Monday,
+    Tuesday,
+    Wednesday,
+    Thursday,
+    Friday,
+    Saturday,
+    Sunday,
+}
+
+const NANOS_PER_SECOND: Int = 1_000_000_000
+const SECONDS_PER_DAY: Int = 86_400
+const DAYS_FROM_YEAR_ZERO_TO_1970: Int = 719_468
+const DAYS_PER_400_YEARS: Int = 146_097
+const FIRST_SECOND: Int = -9_223_372_037
+const NANOS_IN_FIRST_SECOND: Int = 145_224_192
+const LAST_SECOND: Int = 9_223_372_036
+const NANOS_IN_LAST_SECOND: Int = 854_775_807
+const INT_RANGE_TEXT: Str = "1677-09-21T00:12:43.145224192Z..2262-04-11T23:47:16.854775807Z"
+const RFC3339_LENGTH_WITHOUT_ZONE: Int = 19
+const LONGEST_RFC3339_Z: Int = 30
+const WORD_BYTES: Int = 8
+const DATE_WORD_DIGITS: Int = 0x3030_3030_2D30_302D
+const DATE_WORD_MASK: Int = 0xF0F0_F0F0_FFF0_F0FF
+const DATE_WORD_SIX: Int = 0x0606_0606_0006_0600
+const CLOCK_WORD_DIGITS: Int = 0x3030_0030_303A_3030
+const CLOCK_WORD_MASK: Int = 0xF0F0_00F0_F0FF_F0F0
+const CLOCK_WORD_SIX: Int = 0x0606_0006_0600_0606
+const SECOND_DIGITS: Int = 0x3A_3030
+const SECOND_MASK: Int = 0xFF_F0F0
+const SECOND_SIX: Int = 0x00_0606
+const ZERO_DIGITS: Int = 0x3030_3030_3030_3030
+const LOW_NIBBLES: Int = 0x0F0F_0F0F_0F0F_0F0F
+const HIGH_NIBBLES: Int = 0xF0F0_F0F0_F0F0_F0F0
+const SIX_EACH: Int = 0x0606_0606_0606_0606
+const EVEN_DIGITS: Int = 0x000F_000F_000F_000F
+const PAIR_LANES: Int = 0x0000_FFFF_0000_FFFF
+const QUAD_LANE: Int = 0xFFFF_FFFF
+const DATE_TEXT_ZEROS: Int = 0x2D30_302D_3030_3030
+const CLOCK_TEXT_ZEROS: Int = 0x3030_3A30_3054_3030
+const SECOND_TEXT_ZEROS: Int = 0x3030_3030_2E30_303A
+const FRACTION_TAIL_ZEROS: Int = 0x0000_0030_3030_3030
+const ZERO: Int = 48
+const DASH: Int = 45
+const COLON: Int = 58
+const DOT: Int = 46
+const PLUS: Int = 43
+const SPACE: Int = 32
+const UPPER_T: Int = 84
+const LOWER_T: Int = 116
+const UPPER_Z: Int = 90
+const LOWER_Z: Int = 122
+
+pub fn utc(nanos: Int) -> DateTime {
+    let mut seconds = nanos / NANOS_PER_SECOND
+    let mut nanosecond = nanos % NANOS_PER_SECOND
+    if nanosecond < 0 {
+        seconds -= 1
+        nanosecond += NANOS_PER_SECOND
+    }
+    let days = floor_div(seconds, SECONDS_PER_DAY)
+    let second_of_day = seconds - days * SECONDS_PER_DAY
+    let date = civil_from_days(days)
+    DateTime {
+        year: date.year,
+        month: date.month,
+        day: date.day,
+        hour: second_of_day / 3600,
+        minute: second_of_day % 3600 / 60,
+        second: second_of_day % 60,
+        nanosecond: nanosecond,
+    }
+}
+
+pub fn to_nanos(time: DateTime) -> Int {
+    let carried_seconds = floor_div(time.nanosecond, NANOS_PER_SECOND)
+    let seconds = seconds_since_1970(time) + carried_seconds
+    let nanosecond = time.nanosecond - carried_seconds * NANOS_PER_SECOND
+    if !fits_int_nanos(seconds, nanosecond) {
+        return fail("to_nanos: ${time} is outside the range of Int nanoseconds, ${INT_RANGE_TEXT}")
+    }
+    nanos_from(seconds, nanosecond)
+}
+
+pub fn weekday(time: DateTime) -> Weekday {
+    let seconds = seconds_since_1970(time) + floor_div(time.nanosecond, NANOS_PER_SECOND)
+    match floor_mod(floor_div(seconds, SECONDS_PER_DAY) + 3, 7) {
+        0 => Monday,
+        1 => Tuesday,
+        2 => Wednesday,
+        3 => Thursday,
+        4 => Friday,
+        5 => Saturday,
+        _ => Sunday,
+    }
+}
+
+fn seconds_since_1970(time: DateTime) -> Int {
+    let month_from_zero = time.month - 1
+    let carried_years = floor_div(month_from_zero, 12)
+    let month = month_from_zero - carried_years * 12 + 1
+    let days = days_from_civil(time.year + carried_years, month, 1) + time.day - 1
+    days * SECONDS_PER_DAY + time.hour * 3600 + time.minute * 60 + time.second
+}
+
+pub fn format_rfc3339(nanos: Int) -> Str {
+    let time = utc(nanos)
+    let fraction = time.nanosecond
+    let out = new_str(LONGEST_RFC3339_Z + WORD_BYTES)
+    put_str_word(out, 0, DATE_TEXT_ZEROS + digit_pair(time.year / 100) + shl(digit_pair(time.year % 100), 16) + shl(digit_pair(time.month), 40))
+    put_str_word(out, WORD_BYTES, CLOCK_TEXT_ZEROS + digit_pair(time.day) + shl(digit_pair(time.hour), 24) + shl(digit_pair(time.minute), 48))
+    put_str_word(out, 2 * WORD_BYTES, SECOND_TEXT_ZEROS + shl(digit_pair(time.second), 8) + shl(digit_pair(fraction / 10_000_000), 32) + shl(digit_pair(fraction / 100_000 % 100), 48))
+    let mut end = RFC3339_LENGTH_WITHOUT_ZONE
+    if fraction != 0 {
+        put_str_word(out, 3 * WORD_BYTES, FRACTION_TAIL_ZEROS + digit_pair(fraction / 1_000 % 100) + shl(digit_pair(fraction / 10 % 100), 16) + shl(fraction % 10, 32))
+        end += 1 + fraction_digits(fraction)
+    }
+    put_str_word(out, end, UPPER_Z)
+    set_byte_len(out, end + 1)
+    out
+}
+
+pub fn parse_rfc3339(text: Str) -> Result[Int, Str] {
+    let n = byte_len(text)
+    if n < RFC3339_LENGTH_WITHOUT_ZONE + 1 {
+        return Err(invalid(text, "expected YYYY-MM-DDTHH:MM:SS followed by `Z` or an offset like `+07:00`"))
+    }
+    let date = bxor(str_word(text, 0), DATE_WORD_DIGITS)
+    let clock = bxor(str_word(text, WORD_BYTES), CLOCK_WORD_DIGITS)
+    let seconds_part = bxor(ushr(str_word(text, 2 * WORD_BYTES), 40), SECOND_DIGITS)
+    if !digits_fit(date, DATE_WORD_MASK, DATE_WORD_SIX) || !digits_fit(clock, CLOCK_WORD_MASK, CLOCK_WORD_SIX) || !digits_fit(seconds_part, SECOND_MASK, SECOND_SIX) || !is_date_time_separator(raw_byte_at(text, 10)) {
+        return Err(invalid(text, "expected YYYY-MM-DDTHH:MM:SS at the start"))
+    }
+    let year = digit_in(date, 0) * 1000 + digit_in(date, 1) * 100 + digit_in(date, 2) * 10 + digit_in(date, 3)
+    let month = digit_in(date, 5) * 10 + digit_in(date, 6)
+    let day = digit_in(clock, 0) * 10 + digit_in(clock, 1)
+    let hour = digit_in(clock, 3) * 10 + digit_in(clock, 4)
+    let minute = digit_in(clock, 6) * 10 + digit_in(clock, 7)
+    let second = digit_in(seconds_part, 6) * 10 + digit_in(seconds_part, 7)
+    let mut at = RFC3339_LENGTH_WITHOUT_ZONE
+    let mut nanosecond = 0
+    if raw_byte_at(text, at) == DOT {
+        let fraction_word = bxor(str_word(text, at + 1), ZERO_DIGITS)
+        let digit_values = band(fraction_word, LOW_NIBBLES)
+        let not_digits = band(bor(fraction_word, digit_values + SIX_EACH), HIGH_NIBBLES)
+        let digits = if not_digits == 0 { WORD_BYTES } else { leading_zeros(not_digits) / 8 }
+        if digits == 0 {
+            return Err(invalid(text, "expected digits after `.`"))
+        }
+        let value = eight_digit_value(ushr(digit_values, 64 - 8 * digits))
+        at += 1 + digits
+        if digits < WORD_BYTES {
+            nanosecond = value * nanos_scale(digits)
+        } else {
+            nanosecond = value * 10
+            if at < n && is_digit_byte(raw_byte_at(text, at)) {
+                nanosecond += raw_byte_at(text, at) - ZERO
+            }
+            while at < n && is_digit_byte(raw_byte_at(text, at)) {
+                at += 1
+            }
+        }
+    }
+    if at >= n {
+        return Err(invalid(text, "expected `Z` or an offset like `+07:00` after the seconds"))
+    }
+    let zone = raw_byte_at(text, at)
+    let mut offset_seconds = 0
+    if zone == UPPER_Z || zone == LOWER_Z {
+        at += 1
+    } else if zone == PLUS || zone == DASH {
+        let offset_hour = if at + 6 <= n { digits_at(text, at + 1, 2) } else { -1 }
+        let offset_minute = if offset_hour >= 0 && raw_byte_at(text, at + 3) == COLON { digits_at(text, at + 4, 2) } else { -1 }
+        if offset_minute < 0 {
+            return Err(invalid(text, "expected an offset like `+07:00` after `${ascii_char(zone)}`"))
+        }
+        if offset_hour > 23 {
+            return Err(invalid(text, "offset hour ${offset_hour} is not in 0..23"))
+        }
+        if offset_minute > 59 {
+            return Err(invalid(text, "offset minute ${offset_minute} is not in 0..59"))
+        }
+        offset_seconds = offset_hour * 3600 + offset_minute * 60
+        if zone == PLUS {
+            offset_seconds = -offset_seconds
+        }
+        at += 6
+    } else {
+        return Err(invalid(text, "expected `Z` or an offset like `+07:00` after the seconds"))
+    }
+    if at != n {
+        return Err(invalid(text, "unexpected text after the time zone"))
+    }
+    match field_range_problem(year, month, day, hour, minute, second) {
+        Some(problem) => return Err(invalid(text, problem)),
+        None => {}
+    }
+    let seconds = days_from_civil(year, month, day) * SECONDS_PER_DAY + hour * 3600 + minute * 60 + second + offset_seconds
+    if !fits_int_nanos(seconds, nanosecond) {
+        return Err(invalid(text, "the time is outside the range of Int nanoseconds, ${INT_RANGE_TEXT}"))
+    }
+    Ok(nanos_from(seconds, nanosecond))
+}
+
+struct CivilDate {
+    year: Int,
+    month: Int,
+    day: Int,
+}
+
+fn civil_from_days(days: Int) -> CivilDate {
+    let shifted = days + DAYS_FROM_YEAR_ZERO_TO_1970
+    let era = floor_div(shifted, DAYS_PER_400_YEARS)
+    let day_of_era = shifted - era * DAYS_PER_400_YEARS
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let month_from_march = (5 * day_of_year + 2) / 153
+    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1
+    let month = if month_from_march < 10 { month_from_march + 3 } else { month_from_march - 9 }
+    let year = year_of_era + era * 400
+    CivilDate { year: if month <= 2 { year + 1 } else { year }, month: month, day: day }
+}
+
+fn days_from_civil(year: Int, month: Int, day: Int) -> Int {
+    let march_year = if month <= 2 { year - 1 } else { year }
+    let era = floor_div(march_year, 400)
+    let year_of_era = march_year - era * 400
+    let month_from_march = if month > 2 { month - 3 } else { month + 9 }
+    let day_of_year = (153 * month_from_march + 2) / 5 + day - 1
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year
+    era * DAYS_PER_400_YEARS + day_of_era - DAYS_FROM_YEAR_ZERO_TO_1970
+}
+
+fn days_in_month(year: Int, month: Int) -> Int {
+    if month == 2 {
+        if is_leap_year(year) { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+fn is_leap_year(year: Int) -> Bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+fn field_range_problem(year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int) -> Option[Str] {
+    if month < 1 || month > 12 {
+        return Some("month ${month} is not in 1..12")
+    }
+    let last_day = days_in_month(year, month)
+    if day < 1 || day > last_day {
+        return Some("day ${day} is not in 1..${last_day} for ${pad_left(to_str(year), 4, "0")}-${pad_left(to_str(month), 2, "0")}")
+    }
+    if hour > 23 {
+        return Some("hour ${hour} is not in 0..23")
+    }
+    if minute > 59 {
+        return Some("minute ${minute} is not in 0..59")
+    }
+    if second > 60 {
+        return Some("second ${second} is not in 0..60")
+    }
+    None
+}
+
+fn fits_int_nanos(seconds: Int, nanosecond: Int) -> Bool {
+    if seconds < FIRST_SECOND || seconds > LAST_SECOND {
+        return false
+    }
+    if seconds == FIRST_SECOND {
+        return nanosecond >= NANOS_IN_FIRST_SECOND
+    }
+    if seconds == LAST_SECOND {
+        return nanosecond <= NANOS_IN_LAST_SECOND
+    }
+    true
+}
+
+fn nanos_from(seconds: Int, nanosecond: Int) -> Int {
+    if seconds < 0 {
+        (seconds + 1) * NANOS_PER_SECOND + nanosecond - NANOS_PER_SECOND
+    } else {
+        seconds * NANOS_PER_SECOND + nanosecond
+    }
+}
+
+fn digits_fit(word: Int, mask: Int, six: Int) -> Bool {
+    band(word, mask) == 0 && band(word + six, mask) == 0
+}
+
+fn digit_in(word: Int, byte_index: Int) -> Int {
+    band(ushr(word, 56 - 8 * byte_index), 15)
+}
+
+fn is_date_time_separator(b: Int) -> Bool {
+    b == UPPER_T || b == LOWER_T || b == SPACE
+}
+
+fn eight_digit_value(packed_digits: Int) -> Int {
+    let pairs = band(ushr(packed_digits, 8), EVEN_DIGITS) * 10 + band(packed_digits, EVEN_DIGITS)
+    let quads = band(ushr(pairs, 16), PAIR_LANES) * 100 + band(pairs, PAIR_LANES)
+    ushr(quads, 32) * 10_000 + band(quads, QUAD_LANE)
+}
+
+fn nanos_scale(fraction_digits: Int) -> Int {
+    match fraction_digits {
+        1 => 100_000_000,
+        2 => 10_000_000,
+        3 => 1_000_000,
+        4 => 100_000,
+        5 => 10_000,
+        6 => 1_000,
+        7 => 100,
+        8 => 10,
+        _ => 1,
+    }
+}
+
+fn digits_at(text: Str, at: Int, count: Int) -> Int {
+    let mut value = 0
+    for i in range(at, at + count) {
+        let b = raw_byte_at(text, i)
+        if !is_digit_byte(b) {
+            return -1
+        }
+        value = value * 10 + b - ZERO
+    }
+    value
+}
+
+fn is_digit_byte(b: Int) -> Bool {
+    b >= ZERO && b <= ZERO + 9
+}
+
+fn digit_pair(value: Int) -> Int {
+    value / 10 + shl(value % 10, 8)
+}
+
+fn fraction_digits(nanosecond: Int) -> Int {
+    let mut rest = nanosecond
+    let mut digits = 9
+    while rest % 10 == 0 {
+        rest /= 10
+        digits -= 1
+    }
+    digits
+}
+
+fn invalid(text: Str, reason: Str) -> Str {
+    "invalid RFC 3339 time \"${text}\": ${reason}"
+}
+
+fn floor_div(a: Int, b: Int) -> Int {
+    let quotient = a / b
+    if a % b < 0 { quotient - 1 } else { quotient }
+}
+
+fn floor_mod(a: Int, b: Int) -> Int {
+    let remainder = a % b
+    if remainder < 0 { remainder + b } else { remainder }
+}
+
+test "day numbers and civil dates agree around the epoch and era edges" {
+    assert days_from_civil(1970, 1, 1) == 0
+    assert days_from_civil(2000, 3, 1) == 11_017
+    assert days_from_civil(1600, 1, 1) == -135_140
+    for days in [-135_140, -1, 0, 59, 60, 11_016, 11_017, 106_751] {
+        let date = civil_from_days(days)
+        assert days_from_civil(date.year, date.month, date.day) == days
+    }
+}
+
+test "leap years follow the Gregorian rule" {
+    assert is_leap_year(2000)
+    assert is_leap_year(2024)
+    assert !is_leap_year(1900)
+    assert !is_leap_year(2100)
+    assert days_in_month(1900, 2) == 28
+    assert days_in_month(2000, 2) == 29
+}
+
+test "utc and to_nanos round trip across the whole Int range" {
+    let step = 7_919_000_000_013
+    let mut nanos = -9_223_372_036_854_775_807 - 1
+    while nanos <= 9_223_372_036_854_775_807 - step {
+        assert to_nanos(utc(nanos)) == nanos
+        assert parse_rfc3339(format_rfc3339(nanos)) == Ok(nanos)
+        nanos += step
+    }
+}
+
+test "fields out of range carry into the next unit" {
+    let carried = DateTime { year: 2023, month: 14, day: 31, hour: 25, minute: 61, second: 61, nanosecond: 1_000_000_001 }
+    assert format_rfc3339(to_nanos(carried)) == "2024-03-03T02:02:02.000000001Z"
+    let back = DateTime { year: 2024, month: 1, day: 0, hour: -1, minute: 0, second: 0, nanosecond: -1 }
+    assert format_rfc3339(to_nanos(back)) == "2023-12-30T22:59:59.999999999Z"
+}
+
+test "parse reads fractions, lower-case separators and offsets" {
+    assert parse_rfc3339("1970-01-01t00:00:00.1z") == Ok(100_000_000)
+    assert parse_rfc3339("1970-01-01T00:00:00.1234567891234Z") == Ok(123_456_789)
+    assert parse_rfc3339("1970-01-01T07:00:00+07:00") == Ok(0)
+    assert parse_rfc3339("1969-12-31T19:30:00-04:30") == Ok(0)
+    assert parse_rfc3339("1970-01-01T00:00:00.12345678Z") == Ok(123_456_780)
+    assert parse_rfc3339("1970-01-01T00:00:00.123456789Z") == Ok(123_456_789)
+    assert parse_rfc3339("1970-01-01T00:00:00.000000001+00:00") == Ok(1)
+    assert parse_rfc3339("1970-01-01T00:00:00.9876543210987-00:01") == Ok(60_987_654_321)
+    assert parse_rfc3339("1970-01-01T00:00:00.5") == Err("invalid RFC 3339 time \"1970-01-01T00:00:00.5\": expected `Z` or an offset like `+07:00` after the seconds")
+    assert parse_rfc3339("1970-01-01T00:00:00.1é") == Err("invalid RFC 3339 time \"1970-01-01T00:00:00.1é\": expected `Z` or an offset like `+07:00` after the seconds")
+}

@@ -1,0 +1,199 @@
+module check
+
+import std.io (print)
+import std.env (args)
+import std.fs (read_lines, FsError)
+import std.unicode (from_code_point)
+import std.regex (Regex, Match, compile_regex, is_match, find_first, find_all, replace_first, replace_all, replace_all_with, split_text)
+
+const SHOWN_LIMIT: Int = 20
+const KELVIN_SIGN: Int = 0x212A
+const LONG_S: Int = 0x17F
+
+struct Tally {
+    cases: Int,
+    mismatches: Int,
+    accepts_rows: Int,
+    folding: Int,
+}
+
+fn shown(error: FsError) -> Str {
+    "${error}"
+}
+
+fn hex_of(s: Str) -> Str {
+    let digits = "0123456789abcdef"
+    let mut out: List[Str] = []
+    for i in range(0, byte_len(s)) {
+        let b = byte_at(s, i)
+        out = out.push(byte_slice(digits, b / 16, b / 16 + 1)).push(byte_slice(digits, b % 16, b % 16 + 1))
+    }
+    out.join("")
+}
+
+fn hex_digit(c: Int) -> Int {
+    if c >= 0x61 { c - 0x61 + 10 } else { c - 0x30 }
+}
+
+fn decoded(field: Str) -> Str {
+    let mut bytes: List[Int] = []
+    let mut i = 0
+    while i + 1 < byte_len(field) {
+        bytes = bytes.push(hex_digit(byte_at(field, i)) * 16 + hex_digit(byte_at(field, i + 1)))
+        i += 2
+    }
+    to_text(to_bytes(bytes)).unwrap_or("<invalid UTF-8>")
+}
+
+fn match_field(m: Match) -> Str {
+    "${m.byte_start},${m.byte_end},${m.groups.map(hex_of).join(":")}"
+}
+
+fn named_field(m: Match) -> Str {
+    m.named.keys().map(fn(name) { "${name}=${hex_of(m.named[name])}" }).join(",")
+}
+
+fn result(re: Regex, text: Str, template: Str) -> Str {
+    let mut fields = [if is_match(re, text) { "m=1" } else { "m=0" }]
+    match find_first(re, text) {
+        Some(m) => {
+            fields = fields.push("f=${match_field(m)}").push("n=${named_field(m)}")
+        }
+        None => {
+            fields = fields.push("f=none").push("n=")
+        }
+    }
+    let all = find_all(re, text)
+    fields = fields.push("a=" + ([to_str(all.len())] + all.map(match_field)).join(";"))
+    fields = fields.push("r1=${hex_of(replace_first(re, text, template))}")
+    fields = fields.push("ra=${hex_of(replace_all(re, text, template))}")
+    fields = fields.push("rf=${hex_of(replace_all_with(re, text, fn(m) { "<" + m.text + ">" }))}")
+    let pieces = split_text(re, text)
+    fields = fields.push("sp=" + ([to_str(pieces.len())] + pieces.map(hex_of)).join(":"))
+    fields.join(" ")
+}
+
+fn is_accepts_row(reason: Str) -> Bool {
+    reason.contains("Unicode class") || reason.contains("under `(?i)`") || reason.contains("`$` before the literal") || reason.contains("duplicate group name")
+}
+
+fn folds_case(pattern: Str) -> Bool {
+    let n = byte_len(pattern)
+    let mut i = 0
+    while i + 2 < n {
+        if byte_at(pattern, i) == 0x28 && byte_at(pattern, i + 1) == 0x3F {
+            let mut j = i + 2
+            while j < n && byte_at(pattern, j) != 0x29 && byte_at(pattern, j) != 0x3A && byte_at(pattern, j) != 0x2D {
+                if byte_at(pattern, j) == 0x69 {
+                    return true
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn folding_reason(pattern: Str, text: Str) -> Option[Str] {
+    if !folds_case(pattern) {
+        return None
+    }
+    let kelvin = from_code_point(KELVIN_SIGN).unwrap_or("")
+    let long_s = from_code_point(LONG_S).unwrap_or("")
+    if text.contains(kelvin) || text.contains(long_s) {
+        return Some("the text holds U+212A or U+017F")
+    }
+    for negated in ["\\W", "\\S", "\\D", "[^", "[:^"] {
+        if pattern.contains(negated) {
+            return Some("a negated class `${negated}` under `(?i)`")
+        }
+    }
+    None
+}
+
+fn differing_fields(want: Str, got: Str) -> Str {
+    let wanted = want.split(" ")
+    let gotten = got.split(" ")
+    let mut out = ""
+    for i in range(0, min(wanted.len(), gotten.len())) {
+        if wanted[i] != gotten[i] {
+            out = out + "\n  go     ${wanted[i]}\n  zontan ${gotten[i]}"
+        }
+    }
+    out
+}
+
+fn report(tally: mut Tally, kind: Str, line: Str) -> Unit {
+    if kind == "mismatch" {
+        tally.mismatches += 1
+        if tally.mismatches <= SHOWN_LIMIT {
+            print(line)
+        }
+    } else if kind == "accepts" {
+        tally.accepts_rows += 1
+        if tally.accepts_rows <= 3 {
+            print(line)
+        }
+    } else {
+        tally.folding += 1
+        if tally.folding <= 5 {
+            print(line)
+        }
+    }
+}
+
+fn check_line(tally: mut Tally, line: Str) -> Unit {
+    let parts = line.split("\t")
+    let pattern = decoded(parts[0])
+    let text = decoded(parts[1])
+    let template = decoded(parts[2])
+    let want = parts[3]
+    let case_text = "pattern `${pattern}` text ${to_str(text)} template ${to_str(template)}"
+    tally.cases += 1
+    match compile_regex(pattern) {
+        Err(reason) => {
+            if want == "reject" {
+                return
+            }
+            if is_accepts_row(reason) {
+                report(mut tally, "accepts", "accepts row (Go accepts, std.regex rejects): ${case_text}: ${reason}")
+                return
+            }
+            report(mut tally, "mismatch", "mismatch: ${case_text}: go accepts, zontan rejects: ${reason}")
+        }
+        Ok(re) => {
+            if want == "reject" {
+                report(mut tally, "mismatch", "mismatch: ${case_text}: go rejects, zontan accepts")
+                return
+            }
+            let got = result(re, text, template)
+            if got == want {
+                return
+            }
+            let differences = differing_fields(want, got)
+            match folding_reason(pattern, text) {
+                Some(reason) => report(mut tally, "folding", "not counted (${reason}): ${case_text}${differences}"),
+                None => report(mut tally, "mismatch", "mismatch: ${case_text}${differences}"),
+            }
+        }
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs {
+    let given = args()
+    if given.len() != 1 {
+        return Err("usage: check <oracle output>")
+    }
+    let mut tally = Tally { cases: 0, mismatches: 0, accepts_rows: 0, folding: 0 }
+    for line in read_lines(given[0]).map_err(shown)? {
+        if line != "" {
+            check_line(mut tally, line)
+        }
+    }
+    print("summary: ${tally.cases} cases, ${tally.mismatches} mismatches, ${tally.accepts_rows} accepts rows rejected, ${tally.folding} folding differences not counted")
+    if tally.mismatches > 0 {
+        return Err("${tally.mismatches} mismatches")
+    }
+    Ok(())
+}

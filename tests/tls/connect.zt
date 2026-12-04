@@ -1,0 +1,90 @@
+module connect
+
+import std.io (print)
+import std.fs (read_file)
+import std.env (getenv)
+import std.task (spawn, wait)
+import std.net (connect_tls, set_ca_certs, read, read_all, write, close, Conn, NetError)
+
+fn error_text(error: NetError) -> Str {
+    match error {
+        BadCertificate(message) => "BadCertificate(${message})",
+        BadResponse(message) => "BadResponse(${message})",
+        Closed(message) => "Closed(${message})",
+        Timeout(message) => "Timeout(${message})",
+        NetOther(message) => "NetOther(${message})",
+        Refused(message) => "Refused(${message})",
+        _ => "another error",
+    }
+}
+
+fn masked(text: Str, port: Int) -> Str {
+    text.replace(":${port}", ":PORT")
+}
+
+fn handshake(site: Str, port: Int) -> Str uses net {
+    match connect_tls(site, port) {
+        Ok(conn) => {
+            close(conn)
+            "ok"
+        }
+        Err(error) => masked(error_text(error), port),
+    }
+}
+
+fn outcome(result: Result[Str, NetError], port: Int) -> Str {
+    match result {
+        Ok(text) => text.trim(),
+        Err(error) => masked(error_text(error), port),
+    }
+}
+
+fn echoed(conn: Conn, text: Str) -> Result[Str, NetError] uses net {
+    write(conn, text)?
+    read(conn)
+}
+
+fn main() -> Result[Unit, Str] uses io, fs, env, net, task {
+    let port = getenv("FIXTURE_PORT").unwrap_or("").to_int().unwrap_or(0)
+    let ca_path = getenv("FIXTURE_CA").unwrap_or("")
+    if port == 0 || ca_path == "" {
+        return Err("set FIXTURE_PORT and FIXTURE_CA (tests/tls/run.sh does)")
+    }
+    print("embedded roots: ${handshake("good.localhost", port)}")
+    set_ca_certs(read_file(ca_path).map_err(fn(e) { "cannot read ${ca_path}" })?).map_err(fn(e) { error_text(e) })?
+    for site in ["good", "rsa", "p384", "chain-reversed", "big-chain", "expired", "wrong", "untrusted", "client-auth"] {
+        print("${site}: ${handshake(site + ".localhost", port)}")
+    }
+    print("IP literal: ${handshake("127.0.0.1", port)}")
+    let refused = connect_tls("client-auth.localhost", port).map_err(fn(e) { error_text(e) })?
+    print("client-auth after Finished: ${outcome(echoed(refused, "GET / HTTP/1.1\r\n\r\n"), port)}")
+    close(refused)
+
+    let conn = connect_tls("echo.localhost", port).map_err(fn(e) { error_text(e) })?
+    print("peer: ${masked(conn.peer, port)}")
+    print("echo: ${echoed(conn, "hello over TLS\n").map_err(fn(e) { error_text(e) })?.trim()}")
+    let mut big = "0123456789"
+    while big.len() < 100000 {
+        big = big + big
+    }
+    write(conn, big).map_err(fn(e) { error_text(e) })?
+    let mut back = ""
+    while back.len() < big.len() {
+        back = back + read(conn).map_err(fn(e) { error_text(e) })?
+    }
+    print("echo ${big.len()} bytes: ${back == big}")
+    let copy = conn
+    let other_task = wait(spawn(fn() { outcome(echoed(copy, "from a task\n"), port) }))?
+    print("forked task: ${other_task}")
+    print("parent after the task: ${echoed(conn, "still mine\n").map_err(fn(e) { error_text(e) })?.trim()}")
+    close(conn)
+    print("read after close: ${outcome(read(conn), port)}")
+    print("write after close: ${outcome(write(copy, "x").map(fn(u) { "ok" }), port)}")
+    close(copy)
+
+    let unnotified = connect_tls("close-no-notify.localhost", port).map_err(fn(e) { error_text(e) })?
+    write(unnotified, "GET / HTTP/1.1\r\nHost: close-no-notify.localhost\r\n\r\n").map_err(fn(e) { error_text(e) })?
+    print("close without close_notify: ${read_all(unnotified).map_err(fn(e) { error_text(e) })?.split("\r\n\r\n")[1].trim()}")
+    close(unnotified)
+    Ok(())
+}

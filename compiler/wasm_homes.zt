@@ -1,0 +1,500 @@
+module wasm_homes
+
+import wasm_encode (I32, I64, F64, ELSE, END)
+import wasm_load (WasmFunc, Instr, OP_BLOCK, OP_LOOP, OP_IF, OP_CALL, OP_CALL_INDIRECT, OP_MEMORY_GROW, OP_MEMORY_COPY, OP_MEMORY_FILL, OP_LOCAL_GET, OP_LOCAL_SET, OP_LOCAL_TEE, OP_I32_CONST, OP_I64_CONST, OP_F64_CONST)
+
+pub enum Home {
+    HomeX(Int),
+    HomeD(Int),
+    HomeSlot(Int),
+    HomeParam(Int),
+    HomeConst(Int),
+}
+
+pub struct Homes {
+    homes: List[Home],
+    through: List[Bool],
+    zeroed: List[Int],
+    slots: Int,
+    saved_x: List[Int],
+    saved_d: List[Int],
+}
+
+const REGISTER_ARGS: Int = 8
+const MAX_LOOP_WEIGHT: Int = 4
+const LOOP_FACTOR: Int = 8
+
+struct Use {
+    weight: Int,
+    gets: List[Int],
+    sets: List[Int],
+}
+
+fn segment_closers(body: List[Instr]) -> List[Int] {
+    let mut closer = body.map(fn(_) { -1 })
+    let mut open: List[Int] = []
+    for index in range(0, body.len()) {
+        let op = body[index].op
+        if op == OP_BLOCK || op == OP_LOOP || op == OP_IF {
+            open = open.push(index)
+        } else if op == ELSE {
+            let start = open[open.len() - 1]
+            closer[start] = index
+            open[open.len() - 1] = index
+        } else if op == END && open.len() > 0 {
+            let start = open[open.len() - 1]
+            closer[start] = index
+            open = open.take(open.len() - 1)
+        }
+    }
+    closer
+}
+
+pub fn segment_ends(body: List[Instr]) -> List[Int] {
+    let closer = segment_closers(body)
+    let mut ends = body.map(fn(_) { 0 })
+    let mut stack = [body.len() - 1]
+    for index in range(0, body.len()) {
+        let op = body[index].op
+        ends[index] = stack[stack.len() - 1]
+        if op == OP_BLOCK || op == OP_LOOP || op == OP_IF {
+            stack = stack.push(closer[index])
+        } else if op == ELSE {
+            stack[stack.len() - 1] = closer[index]
+        } else if op == END && stack.len() > 1 {
+            stack = stack.take(stack.len() - 1)
+        }
+    }
+    ends
+}
+
+fn local_uses(f: WasmFunc) -> List[Use] {
+    let mut counts = f.locals.map(fn(_) { Use { weight: 0, gets: [], sets: [] } })
+    let mut loops: List[Bool] = []
+    let mut depth = 0
+    for index in range(0, f.body.len()) {
+        let instr = f.body[index]
+        let op = instr.op
+        if op == OP_BLOCK || op == OP_IF || op == OP_LOOP {
+            loops = loops.push(op == OP_LOOP)
+            if op == OP_LOOP {
+                depth += 1
+            }
+        } else if op == END && loops.len() > 0 {
+            if loops[loops.len() - 1] {
+                depth -= 1
+            }
+            loops = loops.take(loops.len() - 1)
+        } else if op == OP_LOCAL_GET || op == OP_LOCAL_SET || op == OP_LOCAL_TEE {
+            let mut weight = 1
+            for _ in range(0, min(depth, MAX_LOOP_WEIGHT)) {
+                weight = weight * LOOP_FACTOR
+            }
+            counts[instr.a].weight = counts[instr.a].weight + weight
+            if op == OP_LOCAL_GET {
+                counts[instr.a].gets = counts[instr.a].gets.push(index)
+            } else {
+                counts[instr.a].sets = counts[instr.a].sets.push(index)
+            }
+            if op == OP_LOCAL_TEE {
+                counts[instr.a].gets = counts[instr.a].gets.push(index + 1)
+            }
+        }
+    }
+    counts
+}
+
+fn const_op(ty: Int) -> Int {
+    if ty == I32 {
+        OP_I32_CONST
+    } else if ty == I64 {
+        OP_I64_CONST
+    } else {
+        OP_F64_CONST
+    }
+}
+
+fn constant_set_pair(f: WasmFunc, homes: List[Home], at: Int) -> Bool {
+    if at + 1 >= f.body.len() || f.body[at + 1].op != OP_LOCAL_SET {
+        return false
+    }
+    let op = f.body[at].op
+    if op != OP_I32_CONST && op != OP_I64_CONST && op != OP_F64_CONST {
+        return false
+    }
+    match homes[f.body[at + 1].a] {
+        HomeConst(_) => true,
+        _ => false,
+    }
+}
+
+fn passes_through(f: WasmFunc, local: Int, usage: Use, homes: List[Home]) -> Bool {
+    if local < f.params || usage.sets.len() != 1 || usage.gets.len() != 1 || f.body[usage.sets[0]].op != OP_LOCAL_SET {
+        return false
+    }
+    let mut at = usage.sets[0] + 1
+    while constant_set_pair(f, homes, at) {
+        at += 2
+    }
+    at == usage.gets[0] && f.body[at].op == OP_LOCAL_GET
+}
+
+fn gets_within(gets: List[Int], set: Int, ends: List[Int]) -> Bool {
+    gets.all(fn(get) { get > set && get <= ends[set] })
+}
+
+fn constant_value(f: WasmFunc, local: Int, usage: Use, ends: List[Int]) -> Option[Int] {
+    if local < f.params || usage.sets.len() != 1 {
+        return None
+    }
+    let set = usage.sets[0]
+    if set == 0 || f.body[set - 1].op != const_op(f.locals[local]) || !gets_within(usage.gets, set, ends) {
+        return None
+    }
+    Some(f.body[set - 1].a)
+}
+
+pub fn scratch_x_pool() -> List[Int] {
+    [12, 11, 10, 9]
+}
+
+pub fn scratch_d_pool() -> List[Int] {
+    [23, 22, 21, 20, 19, 18, 17, 16]
+}
+
+pub fn is_scratch_x(r: Int) -> Bool {
+    r >= 9 && r <= 12
+}
+
+pub fn is_scratch_d(r: Int) -> Bool {
+    r >= 16 && r <= 23
+}
+
+fn callee_x_pool() -> List[Int] {
+    [26, 25, 24, 23, 22, 21, 20, 19]
+}
+
+fn caller_x_pool() -> List[Int] {
+    [15, 14, 13, 8]
+}
+
+fn callee_d_pool() -> List[Int] {
+    [15, 14, 13, 12, 11, 10, 9, 8]
+}
+
+fn caller_d_pool() -> List[Int] {
+    [30, 29, 28, 27, 26, 25, 24]
+}
+
+pub fn is_caller_saved_home(home: Home) -> Bool {
+    match home {
+        HomeX(r) => r < 19,
+        HomeD(r) => r >= 16,
+        _ => false,
+    }
+}
+
+struct Loops {
+    starts: List[Int],
+    ends: List[Int],
+    parents: List[Int],
+    innermost: List[Int],
+}
+
+fn find_loops(body: List[Instr]) -> Loops {
+    let mut loops = Loops { starts: [], ends: [], parents: [], innermost: body.map(fn(_) { -1 }) }
+    let mut open: List[Int] = []
+    let mut current = -1
+    for index in range(0, body.len()) {
+        let op = body[index].op
+        if op == OP_LOOP {
+            let k = loops.starts.len()
+            loops.starts = loops.starts.push(index)
+            loops.ends = loops.ends.push(index)
+            loops.parents = loops.parents.push(current)
+            current = k
+            open = open.push(k)
+        } else if op == OP_BLOCK || op == OP_IF {
+            open = open.push(-1)
+        } else if op == END && open.len() > 0 {
+            let k = open[open.len() - 1]
+            open = open.take(open.len() - 1)
+            if k >= 0 {
+                loops.ends[k] = index
+                loops.innermost[index] = k
+                current = loops.parents[k]
+                continue
+            }
+        }
+        loops.innermost[index] = current
+    }
+    loops
+}
+
+fn innermost_at(loops: Loops, p: Int) -> Int {
+    if p < 0 {
+        -1
+    } else {
+        loops.innermost[p]
+    }
+}
+
+fn loop_contains(loops: Loops, k: Int, p: Int) -> Bool {
+    p >= loops.starts[k] && p <= loops.ends[k]
+}
+
+struct Interval {
+    local: Int,
+    start: Int,
+    end: Int,
+    weight: Int,
+    crosses: Bool,
+}
+
+fn first_access(usage: Use) -> Int {
+    if usage.gets.len() == 0 {
+        usage.sets[0]
+    } else {
+        min(usage.gets[0], usage.sets[0])
+    }
+}
+
+fn last_access(usage: Use) -> Int {
+    let last_set = usage.sets[usage.sets.len() - 1]
+    if usage.gets.len() == 0 {
+        last_set
+    } else {
+        max(usage.gets[usage.gets.len() - 1], last_set)
+    }
+}
+
+fn loop_extended(loops: Loops, start: Int, end: Int) -> Interval {
+    let mut e = end
+    let mut k = innermost_at(loops, end)
+    while k >= 0 && !loop_contains(loops, k, start) {
+        e = loops.ends[k]
+        k = loops.parents[k]
+    }
+    let mut s = start
+    k = innermost_at(loops, start)
+    while k >= 0 && !loop_contains(loops, k, e) {
+        s = loops.starts[k]
+        k = loops.parents[k]
+    }
+    Interval { local: -1, start: s, end: e, weight: 0, crosses: false }
+}
+
+fn is_call(op: Int) -> Bool {
+    op == OP_CALL || op == OP_CALL_INDIRECT || op == OP_MEMORY_GROW || op == OP_MEMORY_COPY || op == OP_MEMORY_FILL
+}
+
+fn calls_before(body: List[Instr]) -> List[Int] {
+    let mut counts = [0]
+    let mut count = 0
+    for instr in body {
+        if is_call(instr.op) {
+            count += 1
+        }
+        counts = counts.push(count)
+    }
+    counts
+}
+
+struct Scan {
+    homes: List[Home],
+    active: List[Interval],
+    active_regs: List[Int],
+    free_callee: List[Int],
+    free_caller: List[Int],
+    used_callee: List[Int],
+    spilled: List[Interval],
+}
+
+fn new_scan(homes: List[Home], callee: List[Int], caller: List[Int]) -> Scan {
+    Scan { homes: homes, active: [], active_regs: [], free_callee: callee, free_caller: caller, used_callee: [], spilled: [] }
+}
+
+fn release_reg(scan: mut Scan, r: Int, callee: Bool) -> Unit {
+    if callee {
+        scan.free_callee = scan.free_callee.push(r)
+    } else {
+        scan.free_caller = scan.free_caller.push(r)
+    }
+}
+
+fn expire(scan: mut Scan, start: Int, callee_pool: List[Int]) -> Unit {
+    let mut index = 0
+    while index < scan.active.len() {
+        if scan.active[index].end < start {
+            release_reg(mut scan, scan.active_regs[index], callee_pool.contains(scan.active_regs[index]))
+            drop_active(mut scan, index)
+        } else {
+            index += 1
+        }
+    }
+}
+
+fn drop_active(scan: mut Scan, index: Int) -> Unit {
+    let last = scan.active.len() - 1
+    scan.active[index] = scan.active[last]
+    scan.active_regs[index] = scan.active_regs[last]
+    scan.active = scan.active.take(last)
+    scan.active_regs = scan.active_regs.take(last)
+}
+
+fn take_reg(pool: List[Int]) -> Int {
+    pool[pool.len() - 1]
+}
+
+fn eviction_candidate(scan: Scan, iv: Interval, callee_pool: List[Int]) -> Int {
+    let mut best = -1
+    for index in range(0, scan.active.len()) {
+        let a = scan.active[index]
+        if iv.crosses && !callee_pool.contains(scan.active_regs[index]) {
+            continue
+        }
+        if best < 0 || a.weight < scan.active[best].weight || (a.weight == scan.active[best].weight && a.end > scan.active[best].end) {
+            best = index
+        }
+    }
+    best
+}
+
+fn place(scan: mut Scan, iv: Interval, callee_pool: List[Int], float: Bool) -> Unit {
+    let mut r = -1
+    if !iv.crosses && scan.free_caller.len() > 0 {
+        r = take_reg(scan.free_caller)
+        scan.free_caller = scan.free_caller.take(scan.free_caller.len() - 1)
+    } else if scan.free_callee.len() > 0 {
+        r = take_reg(scan.free_callee)
+        scan.free_callee = scan.free_callee.take(scan.free_callee.len() - 1)
+    } else {
+        let victim = eviction_candidate(scan, iv, callee_pool)
+        if victim < 0 || scan.active[victim].weight >= iv.weight {
+            scan.spilled = scan.spilled.push(iv)
+            return
+        }
+        r = scan.active_regs[victim]
+        scan.spilled = scan.spilled.push(scan.active[victim])
+        drop_active(mut scan, victim)
+    }
+    if callee_pool.contains(r) && !scan.used_callee.contains(r) {
+        scan.used_callee = scan.used_callee.push(r)
+    }
+    scan.active = scan.active.push(iv)
+    scan.active_regs = scan.active_regs.push(r)
+    scan.homes[iv.local] = if float { HomeD(r) } else { HomeX(r) }
+}
+
+fn scan_class(homes: List[Home], intervals: List[Interval], callee: List[Int], caller: List[Int], float: Bool) -> Scan {
+    let mut scan = new_scan(homes, callee, caller)
+    for iv in intervals {
+        expire(mut scan, iv.start, callee)
+        place(mut scan, iv, callee, float)
+    }
+    for index in range(0, scan.active.len()) {
+        scan.homes[scan.active[index].local] = if float { HomeD(scan.active_regs[index]) } else { HomeX(scan.active_regs[index]) }
+    }
+    scan
+}
+
+fn by_start(intervals: List[Interval]) -> List[Interval] {
+    intervals.sort_by(fn(a, b) { a.start < b.start || (a.start == b.start && a.local < b.local) })
+}
+
+struct SlotPlan {
+    homes: List[Home],
+    slots: Int,
+    busy: List[Interval],
+    busy_slots: List[Int],
+    free: List[Int],
+}
+
+fn expire_slots(plan: mut SlotPlan, start: Int) -> Unit {
+    let mut index = 0
+    while index < plan.busy.len() {
+        if plan.busy[index].end < start {
+            plan.free = plan.free.push(plan.busy_slots[index])
+            let last = plan.busy.len() - 1
+            plan.busy[index] = plan.busy[last]
+            plan.busy_slots[index] = plan.busy_slots[last]
+            plan.busy = plan.busy.take(last)
+            plan.busy_slots = plan.busy_slots.take(last)
+        } else {
+            index += 1
+        }
+    }
+}
+
+fn assign_slots(homes: List[Home], spilled: List[Interval], params: Int) -> SlotPlan {
+    let mut plan = SlotPlan { homes: homes, slots: 0, busy: [], busy_slots: [], free: [] }
+    for iv in by_start(spilled) {
+        if iv.local < params && iv.local >= REGISTER_ARGS {
+            plan.homes[iv.local] = HomeParam(iv.local)
+            continue
+        }
+        expire_slots(mut plan, iv.start)
+        let mut k = plan.slots
+        if plan.free.len() > 0 {
+            k = plan.free[plan.free.len() - 1]
+            plan.free = plan.free.take(plan.free.len() - 1)
+        } else {
+            plan.slots += 1
+        }
+        plan.busy = plan.busy.push(iv)
+        plan.busy_slots = plan.busy_slots.push(k)
+        plan.homes[iv.local] = HomeSlot(k)
+    }
+    plan
+}
+
+pub fn choose_homes(f: WasmFunc) -> Homes {
+    let counts = local_uses(f)
+    let ends = segment_ends(f.body)
+    let loops = find_loops(f.body)
+    let calls = calls_before(f.body)
+    let mut homes = f.locals.map(fn(_) { HomeConst(0) })
+    let mut ints: List[Interval] = []
+    let mut floats: List[Interval] = []
+    let mut zeroed: List[Int] = []
+    let mut through = f.locals.map(fn(_) { false })
+    let mut candidates: List[Int] = []
+    for local in range(0, f.locals.len()) {
+        let usage = counts[local]
+        if usage.gets.len() == 0 {
+            continue
+        }
+        if local >= f.params && usage.sets.len() == 0 {
+            continue
+        }
+        match constant_value(f, local, usage, ends) {
+            Some(value) => homes[local] = HomeConst(value),
+            None => candidates = candidates.push(local),
+        }
+    }
+    for local in candidates {
+        let usage = counts[local]
+        if passes_through(f, local, usage, homes) {
+            through[local] = true
+            continue
+        }
+        let dominated = local >= f.params && gets_within(usage.gets, usage.sets[0], ends)
+        if local >= f.params && !dominated {
+            zeroed = zeroed.push(local)
+        }
+        let first = if dominated { first_access(usage) } else { -1 }
+        let last = if usage.sets.len() == 0 { usage.gets[usage.gets.len() - 1] } else { last_access(usage) }
+        let span = loop_extended(loops, first, last)
+        let crosses = calls[span.end] - calls[span.start + 1] > 0
+        let iv = Interval { local: local, start: span.start, end: span.end, weight: usage.weight, crosses: crosses }
+        if f.locals[local] == F64 {
+            floats = floats.push(iv)
+        } else {
+            ints = ints.push(iv)
+        }
+    }
+    let int_scan = scan_class(homes, by_start(ints), callee_x_pool(), caller_x_pool(), false)
+    let float_scan = scan_class(int_scan.homes, by_start(floats), callee_d_pool(), caller_d_pool(), true)
+    let plan = assign_slots(float_scan.homes, int_scan.spilled.concat(float_scan.spilled), f.params)
+    Homes { homes: plan.homes, through: through, zeroed: zeroed, slots: plan.slots, saved_x: int_scan.used_callee.sort_by(fn(a, b) { a < b }), saved_d: float_scan.used_callee.sort_by(fn(a, b) { a < b }) }
+}

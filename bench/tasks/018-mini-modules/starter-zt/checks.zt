@@ -1,0 +1,127 @@
+module checks
+
+import nodes (Expr, FnDecl, Pos, Problem, Program, Stmt, functions, messages, top_level)
+
+struct Checker {
+    arities: Map[Str, Int],
+    problems: List[Problem],
+}
+
+pub fn builtin_arity(name: Str) -> Option[Int] {
+    match name {
+        "min" => Some(2),
+        "max" => Some(2),
+        "abs" => Some(1),
+        _ => None,
+    }
+}
+
+pub fn check_program(program: Program) -> List[Str] {
+    let mut c = Checker { arities: empty_map(), problems: [] }
+    for function in program.functions() {
+        if c.arities.has_key(function.name) || builtin_arity(function.name).is_some() {
+            c.report(function.pos, "duplicate function ${function.name}")
+        } else {
+            c.arities = c.arities.insert(function.name, function.params.len())
+        }
+    }
+    for function in program.functions() {
+        c.check_function(function)
+    }
+    c.check_block(program.top_level(), [], false)
+    messages(c.problems)
+}
+
+fn report(c: mut Checker, pos: Pos, message: Str) -> Unit {
+    c.problems = c.problems.push(Problem { pos: pos, message: message })
+}
+
+fn check_function(c: mut Checker, function: FnDecl) -> Unit {
+    let mut names: List[Str] = []
+    for param in function.params {
+        if names.contains(param.name) {
+            c.report(param.pos, "duplicate parameter ${param.name}")
+        }
+        names = names.push(param.name)
+    }
+    c.check_block(function.body, names, true)
+}
+
+fn check_block(c: mut Checker, statements: List[Stmt], outer: List[Str], in_function: Bool) -> Unit {
+    let mut defined = outer
+    for statement in statements {
+        c.check_statement(statement, mut defined, in_function)
+    }
+}
+
+fn check_statement(c: mut Checker, statement: Stmt, defined: mut List[Str], in_function: Bool) -> Unit {
+    match statement {
+        Let { name, value, .. } => {
+            c.check_expr(value, defined)
+            defined = defined.push(name)
+        }
+        Assign { name, value, pos } => {
+            if !defined.contains(name) {
+                c.report(pos, "unknown variable ${name}")
+            }
+            c.check_expr(value, defined)
+        }
+        Print { value, .. } => c.check_expr(value, defined),
+        CallStmt { call, .. } => c.check_expr(call, defined),
+        Return { value, pos } => {
+            if !in_function {
+                c.report(pos, "return outside function")
+            }
+            c.check_expr(value, defined)
+        }
+        If { condition, then_body, else_body, .. } => {
+            c.check_expr(condition, defined)
+            c.check_block(then_body, defined, in_function)
+            match else_body {
+                Some(body) => c.check_block(body, defined, in_function),
+                None => {}
+            }
+        }
+        While { condition, body, .. } => {
+            c.check_expr(condition, defined)
+            c.check_block(body, defined, in_function)
+        }
+    }
+}
+
+fn check_expr(c: mut Checker, expr: Expr, defined: List[Str]) -> Unit {
+    match expr {
+        Num(_) => {}
+        Var { name, pos } => {
+            if !defined.contains(name) {
+                c.report(pos, "unknown variable ${name}")
+            }
+        }
+        Unary { operand, .. } => c.check_expr(operand, defined),
+        Binary { left, right, .. } => {
+            c.check_expr(left, defined)
+            c.check_expr(right, defined)
+        }
+        Call { name, args, pos } => {
+            c.check_call(name, args.len(), pos)
+            for arg in args {
+                c.check_expr(arg, defined)
+            }
+        }
+    }
+}
+
+fn check_call(c: mut Checker, name: Str, count: Int, pos: Pos) -> Unit {
+    let arity = match builtin_arity(name) {
+        Some(n) => n,
+        None => {
+            match c.arities.get(name) {
+                Some(n) => n,
+                None => return c.report(pos, "unknown function ${name}"),
+            }
+        }
+    }
+    if arity != count {
+        c.report(pos, "wrong arity ${name}")
+    }
+}

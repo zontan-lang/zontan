@@ -1,0 +1,3572 @@
+module tls_client
+
+import std.native (new_str, put_range, fail, sys_read, sys_send, sys_poll, object_at, object_address, str_from_bytes, sys_socket, sys_connect, sys_close, sys_sigpipe)
+import std.env (getenv, target)
+import std.fs (read_file)
+import std.time (monotonic_nanos, now_nanos)
+import std.io (print)
+import std.crypto (constant_time_equal, from_hex, hex, sha256, sha384, sha512, random_bytes)
+import std.tls_wire (Der, Writer, der_of, der_len, der_bytes, is_empty, skip, read_uint8, read_uint16, read_uint24, read_uint32, read_uint8_length_prefixed, read_uint16_length_prefixed, read_uint24_length_prefixed, read_slice, writer, written, put_uint8, put_uint16, put_uint24, put_bytes, open_uint8_block, open_uint16_block, open_uint24_block, close_block, mutated, mutation_count)
+import std.tls_keys (SuiteHash, TrafficKeys, hash_size, digest, handshake_secret, master_secret, derive_secret, traffic_keys, finished_mac, updated_secret, message_hash, extended_master_secret, key_block, finished_data, erase)
+import std.tls_record (Cipher, Protection, Record, Fault, Step, Heard, Receiver, plaintext, protection, is_protected, erase_protection, sealed_batch, receiver, buffered, read_room, received, release_when_drained, bad_response, heard, next_record, alert_text, alert_record)
+import std.tls_record (CHANGE_CIPHER_SPEC, ALERT, HANDSHAKE, APPLICATION_DATA, NO_ALERT, ALERT_CLOSE_NOTIFY, ALERT_UNEXPECTED_MESSAGE, ALERT_HANDSHAKE_FAILURE, ALERT_BAD_CERTIFICATE, ALERT_UNSUPPORTED_CERTIFICATE, ALERT_ILLEGAL_PARAMETER, ALERT_DECODE_ERROR, ALERT_DECRYPT_ERROR, ALERT_PROTOCOL_VERSION, ALERT_INTERNAL_ERROR, ALERT_MISSING_EXTENSION, ALERT_UNSUPPORTED_EXTENSION, ALERT_NO_RENEGOTIATION, MAX_PLAINTEXT, BATCH_BYTES)
+import std.tls_cert (PublicKey, parse_certificate, verify_server_certificates, ecdsa_verify_asn1, parse_ip, parse_ca_certs)
+import std.tls_rsa (SignatureHash, rsa_verify_pss, rsa_verify_pkcs1v15)
+import std.tls_ec (Curve, p256_ecdh_public, p256_ecdh_shared, p256_ecdh_scalar_in_range)
+import std.tls_x25519 (x25519, x25519_base)
+import std.tls_cipher (supports_aes_gcm)
+
+pub enum Wire {
+    Socket { fd: Int, deadline: Int },
+    Script { input: Bytes, at: Int, output: Bytes, chunk: Int },
+}
+
+pub enum Trust {
+    Store(Bytes),
+    LeafOnly(Int),
+}
+
+pub struct Params {
+    min_version: Int,
+    max_version: Int,
+    groups: List[Int],
+    name: Str,
+    aes_first: Bool,
+    random: Bytes,
+    session_id: Bytes,
+}
+
+pub struct Scalars {
+    x25519: Bytes,
+    p256: Bytes,
+}
+
+pub struct Hello {
+    bytes: Bytes,
+    head: Bytes,
+    extensions: List[Int],
+    bodies: List[Bytes],
+    random: Bytes,
+    session_id: Bytes,
+    suites: List[Int],
+    versions: List[Int],
+    groups: List[Int],
+    schemes: List[Int],
+    share_group: Int,
+    share: Bytes,
+    cookie: Bytes,
+}
+
+struct ServerHello {
+    legacy_version: Int,
+    random: Bytes,
+    session_id: Bytes,
+    suite: Int,
+    compression: Int,
+    extensions: List[Int],
+    bodies: List[Bytes],
+}
+
+pub struct Session {
+    wire: Wire,
+    rx: Receiver,
+    read: Protection,
+    write: Protection,
+    host: Str,
+    failure: Str,
+    done: Bool,
+    peer_closed: Bool,
+    close_sent: Bool,
+    version_known: Bool,
+    ccs_allowed: Bool,
+    hash: SuiteHash,
+    cipher: Cipher,
+    key_size: Int,
+    read_secret: Bytes,
+    write_secret: Bytes,
+    key_limit: Int,
+    pending: Bytes,
+    transcript: Bytes,
+    ccs_sent: Bool,
+    transient: Str,
+    ccs_awaited: Bool,
+    next_read: Protection,
+    compatible: Bool,
+    group: Int,
+}
+
+pub const TLS12: Int = 0x0303
+pub const TLS13: Int = 0x0304
+pub const X25519_GROUP: Int = 0x001d
+pub const P256_GROUP: Int = 0x0017
+pub const CLOSED: Str = "X"
+pub const TIMEOUT: Str = "T"
+pub const ERRNO: Str = "E"
+pub const BAD_CERTIFICATE: Str = "C"
+pub const BAD_RESPONSE: Str = "R"
+
+const CLIENT_HELLO: Int = 1
+const SERVER_HELLO: Int = 2
+const NEW_SESSION_TICKET: Int = 4
+const ENCRYPTED_EXTENSIONS: Int = 8
+const CERTIFICATE: Int = 11
+const CERTIFICATE_REQUEST: Int = 13
+const CERTIFICATE_VERIFY: Int = 15
+const FINISHED: Int = 20
+const KEY_UPDATE: Int = 24
+const HELLO_REQUEST_KIND: Int = 0
+const SERVER_KEY_EXCHANGE: Int = 12
+const SERVER_HELLO_DONE: Int = 14
+const CLIENT_KEY_EXCHANGE: Int = 16
+
+const EXT_SERVER_NAME: Int = 0
+const EXT_SUPPORTED_GROUPS: Int = 10
+const EXT_POINT_FORMATS: Int = 11
+const EXT_SIGNATURE_ALGORITHMS: Int = 13
+const EXT_EXTENDED_MASTER_SECRET: Int = 23
+const EXT_SUPPORTED_VERSIONS: Int = 43
+const EXT_COOKIE: Int = 44
+const EXT_SIGNATURE_ALGORITHMS_CERT: Int = 50
+const EXT_KEY_SHARE: Int = 51
+const EXT_RENEGOTIATION_INFO: Int = 0xff01
+const EXT_PADDING: Int = 21
+
+const IN_SERVER_HELLO: Int = 1
+const IN_RETRY_REQUEST: Int = 2
+const IN_ENCRYPTED_EXTENSIONS: Int = 4
+const IN_CERTIFICATE: Int = 8
+const IN_CERTIFICATE_REQUEST: Int = 16
+const IN_TICKET: Int = 32
+const UNKNOWN_PLACES: Int = -1
+
+const MESSAGE_LIMIT: Int = 65536
+const CERTIFICATE_LIMIT: Int = 262144
+const HANDSHAKE_NANOS: Int = 30_000_000_000
+const NANOS_PER_MILLI: Int = 1_000_000
+const AES_GCM_KEY_LIMIT: Int = 16_777_216
+const RANDOM_SIZE: Int = 32
+const X25519_SHARE_SIZE: Int = 32
+const P256_SHARE_SIZE: Int = 65
+const P256_POINT_FORM: Int = 4
+const POLLIN: Int = 1
+const POLLFD_SIZE: Int = 8
+const MACOS: Str = "macos-arm64"
+const NO_SIGNAL: Int = 16384
+const EINTR: Int = 4
+const WARNING: Int = 1
+const FATAL: Int = 2
+const UPDATE_NOT_REQUESTED: Int = 0
+const UPDATE_REQUESTED: Int = 1
+
+const RETRY_RANDOM: Bytes = b"\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c"
+const DOWNGRADE_MARK: Bytes = b"DOWNGRD"
+const VERIFY_CONTEXT: Bytes = b"TLS 1.3, server CertificateVerify\x00"
+const SIGNATURE_PAD: Int = 64
+const CHANGE_CIPHER_SPEC_RECORD: Bytes = b"\x14\x03\x03\x00\x01\x01"
+const FIRST_RECORD_MINOR: Int = 1
+const NO_GROUP: Int = -1
+
+fn eagain() -> List[Int] {
+    [11, 35]
+}
+
+fn etimedout() -> List[Int] {
+    [110, 60]
+}
+
+fn econnreset() -> List[Int] {
+    [104, 54]
+}
+
+fn tls13_suites() -> List[Int] {
+    [0x1301, 0x1302, 0x1303]
+}
+
+fn tls13_suites_chacha_first() -> List[Int] {
+    [0x1303, 0x1301, 0x1302]
+}
+
+fn tls12_suites() -> List[Int] {
+    [0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8]
+}
+
+fn tls12_suites_chacha_first() -> List[Int] {
+    [0xcca9, 0xcca8, 0xc02b, 0xc02f, 0xc02c, 0xc030]
+}
+
+fn signature_schemes() -> List[Int] {
+    [0x0804, 0x0403, 0x0805, 0x0806, 0x0503, 0x0603, 0x0401, 0x0501, 0x0601]
+}
+
+fn certificate_schemes() -> List[Int] {
+    [0x0804, 0x0403, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0503, 0x0603]
+}
+
+pub fn production_params(host: Str, randomness: Bytes) -> Params {
+    let name = without_trailing_dot(host)
+    let sni = match parse_ip(to_bytes(name)) {
+        Some(_) => "",
+        None => name,
+    }
+    Params { min_version: TLS12, max_version: TLS13, groups: [X25519_GROUP, P256_GROUP], name: sni, aes_first: supports_aes_gcm(), random: randomness.slice(0, RANDOM_SIZE), session_id: randomness.slice(RANDOM_SIZE, 2 * RANDOM_SIZE) }
+}
+
+pub fn production_scalars(randomness: Bytes) -> Scalars {
+    Scalars { x25519: randomness.slice(2 * RANDOM_SIZE, 3 * RANDOM_SIZE), p256: randomness.slice(3 * RANDOM_SIZE, 4 * RANDOM_SIZE) }
+}
+
+pub fn randomness_size() -> Int {
+    4 * RANDOM_SIZE
+}
+
+pub fn usable_randomness(randomness: Bytes) -> Bool {
+    randomness.len() == randomness_size() && p256_ecdh_scalar_in_range(randomness.slice(3 * RANDOM_SIZE, 4 * RANDOM_SIZE))
+}
+
+pub fn production_randomness() -> Bytes uses rand {
+    let mut randomness = random_bytes(randomness_size())
+    while !usable_randomness(randomness) {
+        randomness = random_bytes(randomness_size())
+    }
+    randomness
+}
+
+fn without_trailing_dot(host: Str) -> Str {
+    let n = byte_len(host)
+    if n > 0 && byte_slice(host, n - 1, n) == "." { byte_slice(host, 0, n - 1) } else { host }
+}
+
+fn offered(xs: List[Int], x: Int) -> Bool {
+    xs.contains(x)
+}
+
+fn uint16s(values: List[Int]) -> Bytes {
+    let mut w = writer()
+    open_uint16_block(mut w)
+    for v in values {
+        put_uint16(mut w, v)
+    }
+    close_block(mut w)
+    written(w)
+}
+
+fn share_body(group: Int, share: Bytes) -> Bytes {
+    let mut w = writer()
+    open_uint16_block(mut w)
+    put_uint16(mut w, group)
+    open_uint16_block(mut w)
+    put_bytes(mut w, share)
+    close_block(mut w)
+    close_block(mut w)
+    written(w)
+}
+
+fn cookie_body(cookie: Bytes) -> Bytes {
+    let mut w = writer()
+    open_uint16_block(mut w)
+    put_bytes(mut w, cookie)
+    close_block(mut w)
+    written(w)
+}
+
+fn name_body(name: Str) -> Bytes {
+    let mut w = writer()
+    open_uint16_block(mut w)
+    put_uint8(mut w, 0)
+    open_uint16_block(mut w)
+    put_bytes(mut w, to_bytes(name))
+    close_block(mut w)
+    close_block(mut w)
+    written(w)
+}
+
+fn versions_body(params: Params) -> Bytes {
+    let mut w = writer()
+    open_uint8_block(mut w)
+    if params.max_version >= TLS13 {
+        put_uint16(mut w, TLS13)
+    }
+    if params.min_version <= TLS12 {
+        put_uint16(mut w, TLS12)
+    }
+    close_block(mut w)
+    written(w)
+}
+
+fn suites_of(params: Params) -> List[Int] {
+    let mut suites: List[Int] = []
+    if params.max_version >= TLS13 {
+        suites = suites + if params.aes_first { tls13_suites() } else { tls13_suites_chacha_first() }
+    }
+    if params.min_version <= TLS12 {
+        suites = suites + if params.aes_first { tls12_suites() } else { tls12_suites_chacha_first() }
+    }
+    suites
+}
+
+fn encoded_hello(head: Bytes, extensions: List[Int], bodies: List[Bytes]) -> Bytes {
+    let mut w = writer()
+    put_uint8(mut w, CLIENT_HELLO)
+    open_uint24_block(mut w)
+    put_bytes(mut w, head)
+    open_uint16_block(mut w)
+    for i in range(0, extensions.len()) {
+        put_uint16(mut w, extensions[i])
+        open_uint16_block(mut w)
+        put_bytes(mut w, bodies[i])
+        close_block(mut w)
+    }
+    close_block(mut w)
+    close_block(mut w)
+    written(w)
+}
+
+pub fn client_hello(params: Params, scalars: Scalars) -> Hello {
+    let tls13 = params.max_version >= TLS13
+    let tls12 = params.min_version <= TLS12
+    let session_id = if tls13 { params.session_id } else { b"" }
+    let mut head = writer()
+    put_uint16(mut head, TLS12)
+    put_bytes(mut head, params.random)
+    open_uint8_block(mut head)
+    put_bytes(mut head, session_id)
+    close_block(mut head)
+    put_bytes(mut head, uint16s(suites_of(params)))
+    put_bytes(mut head, b"\x01\x00")
+    let mut extensions: List[Int] = []
+    let mut bodies: List[Bytes] = []
+    if params.name != "" {
+        extensions = extensions.push(EXT_SERVER_NAME)
+        bodies = bodies.push(name_body(params.name))
+    }
+    extensions = extensions.push(EXT_SUPPORTED_GROUPS)
+    bodies = bodies.push(uint16s(params.groups))
+    if tls12 {
+        extensions = extensions.push(EXT_POINT_FORMATS)
+        bodies = bodies.push(b"\x01\x00")
+    }
+    extensions = extensions.push(EXT_SIGNATURE_ALGORITHMS).push(EXT_SIGNATURE_ALGORITHMS_CERT)
+    bodies = bodies.push(uint16s(signature_schemes())).push(uint16s(certificate_schemes()))
+    if tls12 {
+        extensions = extensions.push(EXT_EXTENDED_MASTER_SECRET).push(EXT_RENEGOTIATION_INFO)
+        bodies = bodies.push(b"").push(b"\x00")
+    }
+    if tls13 {
+        let group = params.groups[0]
+        extensions = extensions.push(EXT_SUPPORTED_VERSIONS).push(EXT_KEY_SHARE)
+        bodies = bodies.push(versions_body(params)).push(share_body(group, public_share(group, scalars)))
+    }
+    match parse_client_hello(encoded_hello(written(head), extensions, bodies)) {
+        Some(hello) => hello,
+        None => fail("client_hello: the built hello does not parse"),
+    }
+}
+
+fn public_share(group: Int, scalars: Scalars) -> Bytes {
+    if group == P256_GROUP { p256_ecdh_public(scalars.p256) } else { x25519_base(scalars.x25519) }
+}
+
+fn read_uint16_list(d: mut Der, width: Int, out: mut List[Int]) -> Bool {
+    let mut block = der_of(b"")
+    let ok = if width == 1 { read_uint8_length_prefixed(mut d, mut block) } else { read_uint16_length_prefixed(mut d, mut block) }
+    if !ok || der_len(block) % 2 != 0 {
+        return false
+    }
+    let mut values: List[Int] = []
+    let mut v = 0
+    while !is_empty(block) {
+        let read = read_uint16(mut block, mut v)
+        values = values.push(v)
+    }
+    out = values
+    true
+}
+
+fn read_extensions(d: mut Der, types: mut List[Int], bodies: mut List[Bytes]) -> Bool {
+    if is_empty(d) {
+        return true
+    }
+    let mut block = der_of(b"")
+    if !read_uint16_length_prefixed(mut d, mut block) || !is_empty(d) {
+        return false
+    }
+    read_extension_entries(mut block, mut types, mut bodies)
+}
+
+fn read_extension_entries(block: mut Der, types: mut List[Int], bodies: mut List[Bytes]) -> Bool {
+    let mut kind = 0
+    let mut body = der_of(b"")
+    while !is_empty(block) {
+        if !read_uint16(mut block, mut kind) || !read_uint16_length_prefixed(mut block, mut body) {
+            return false
+        }
+        types = types.push(kind)
+        bodies = bodies.push(der_bytes(body))
+    }
+    true
+}
+
+pub fn parse_client_hello(bytes: Bytes) -> Option[Hello] {
+    let mut d = der_of(bytes)
+    let mut kind = 0
+    let mut body = der_of(b"")
+    if !read_uint8(mut d, mut kind) || kind != CLIENT_HELLO || !read_uint24_length_prefixed(mut d, mut body) || !is_empty(d) {
+        return None
+    }
+    let start = body.at
+    let mut version = 0
+    let mut random = b""
+    let mut session_id = der_of(b"")
+    let mut suites: List[Int] = []
+    let mut compression = der_of(b"")
+    if !read_uint16(mut body, mut version) || !read_slice(mut body, mut random, RANDOM_SIZE) || !read_uint8_length_prefixed(mut body, mut session_id) || !read_uint16_list(mut body, 2, mut suites) || !read_uint8_length_prefixed(mut body, mut compression) {
+        return None
+    }
+    let head = bytes.slice(start, body.at)
+    let mut extensions: List[Int] = []
+    let mut bodies: List[Bytes] = []
+    if !read_extensions(mut body, mut extensions, mut bodies) {
+        return None
+    }
+    let mut hello = Hello { bytes: bytes, head: head, extensions: extensions, bodies: bodies, random: random, session_id: der_bytes(session_id), suites: suites, versions: [TLS12], groups: [], schemes: [], share_group: NO_GROUP, share: b"", cookie: b"" }
+    for i in range(0, extensions.len()) {
+        let mut e = der_of(bodies[i])
+        let ok = if extensions[i] == EXT_SUPPORTED_GROUPS {
+            read_uint16_list(mut e, 2, mut hello.groups)
+        } else if extensions[i] == EXT_SIGNATURE_ALGORITHMS {
+            read_uint16_list(mut e, 2, mut hello.schemes)
+        } else if extensions[i] == EXT_SUPPORTED_VERSIONS {
+            read_uint16_list(mut e, 1, mut hello.versions)
+        } else if extensions[i] == EXT_COOKIE {
+            let mut cookie = der_of(b"")
+            let read = read_uint16_length_prefixed(mut e, mut cookie)
+            hello.cookie = der_bytes(cookie)
+            read
+        } else if extensions[i] == EXT_KEY_SHARE {
+            first_share(mut e, mut hello)
+        } else {
+            true
+        }
+        if !ok {
+            return None
+        }
+    }
+    Some(hello)
+}
+
+fn first_share(e: mut Der, hello: mut Hello) -> Bool {
+    let mut shares = der_of(b"")
+    let mut share = der_of(b"")
+    if !read_uint16_length_prefixed(mut e, mut shares) || !read_uint16(mut shares, mut hello.share_group) || !read_uint16_length_prefixed(mut shares, mut share) {
+        return false
+    }
+    hello.share = der_bytes(share)
+    true
+}
+
+fn retried_hello(hello: Hello, cookie: Bytes, group: Int, share: Bytes) -> Hello {
+    let mut extensions: List[Int] = []
+    let mut bodies: List[Bytes] = []
+    for i in range(0, hello.extensions.len()) {
+        let kind = hello.extensions[i]
+        if kind == EXT_KEY_SHARE && cookie.len() > 0 && !offered(hello.extensions, EXT_COOKIE) {
+            extensions = extensions.push(EXT_COOKIE)
+            bodies = bodies.push(cookie_body(cookie))
+        }
+        if kind == EXT_KEY_SHARE {
+            extensions = extensions.push(kind)
+            bodies = bodies.push(share_body(group, share))
+        } else if kind == EXT_COOKIE {
+            if cookie.len() > 0 {
+                extensions = extensions.push(kind)
+                bodies = bodies.push(cookie_body(cookie))
+            }
+        } else {
+            extensions = extensions.push(kind)
+            bodies = bodies.push(hello.bodies[i])
+        }
+    }
+    match parse_client_hello(encoded_hello(hello.head, extensions, bodies)) {
+        Some(again) => again,
+        None => fail("retried_hello: the second hello does not parse"),
+    }
+}
+
+pub fn script(input: Bytes, chunk: Int) -> Wire {
+    Script { input: input, at: 0, output: b"", chunk: chunk }
+}
+
+pub fn socket(fd: Int) -> Wire uses time {
+    Socket { fd: fd, deadline: monotonic_nanos() + HANDSHAKE_NANOS }
+}
+
+pub fn script_output(w: Wire) -> Bytes {
+    match w {
+        Script { output, .. } => output,
+        _ => b"",
+    }
+}
+
+pub fn session(wire: Wire, host: Str) -> Session {
+    Session { wire: wire, rx: receiver(), read: plaintext(), write: plaintext(), host: host, failure: "", done: false, peer_closed: false, close_sent: false, version_known: false, ccs_allowed: false, hash: SuiteSha256, cipher: Plaintext, key_size: 0, read_secret: b"", write_secret: b"", key_limit: AES_GCM_KEY_LIMIT, pending: b"", transcript: b"", ccs_sent: false, transient: "", ccs_awaited: false, next_read: plaintext(), compatible: false, group: NO_GROUP }
+}
+
+fn errno_fault(errno: Int) -> Fault {
+    Fault { alert: NO_ALERT, code: ERRNO + "${errno}" }
+}
+
+fn timeout_fault(text: Str) -> Fault {
+    Fault { alert: NO_ALERT, code: TIMEOUT + text }
+}
+
+fn closed_fault(text: Str) -> Fault {
+    Fault { alert: NO_ALERT, code: CLOSED + text }
+}
+
+fn handshake_timeout() -> Fault {
+    timeout_fault("TLS handshake took more than 30 s")
+}
+
+fn pollfd(fd: Int) -> Str {
+    str_from_bytes([band(fd, 255), band(ushr(fd, 8), 255), band(ushr(fd, 16), 255), band(ushr(fd, 24), 255), POLLIN, 0, 0, 0], 0, POLLFD_SIZE)
+}
+
+fn readable_before(fd: Int, deadline: Int) -> Result[Unit, Fault] uses time {
+    while true {
+        let left = (deadline - monotonic_nanos()) / NANOS_PER_MILLI
+        if left <= 0 {
+            return Err(handshake_timeout())
+        }
+        let ready = sys_poll(pollfd(fd), 1, left)
+        if ready > 0 {
+            return Ok(())
+        }
+        if ready == 0 {
+            return Err(handshake_timeout())
+        }
+        if ready != 0 - EINTR {
+            return Err(errno_fault(0 - ready))
+        }
+    }
+    Ok(())
+}
+
+fn socket_read(fd: Int, deadline: Int, buffer: Bytes, at: Int, max: Int) -> Result[Int, Fault] uses time {
+    while true {
+        if deadline > 0 {
+            readable_before(fd, deadline)?
+        }
+        let text: Str = object_at(object_address(buffer))
+        let n = sys_read(fd, text, at, max)
+        if n >= 0 {
+            return Ok(n)
+        }
+        let errno = 0 - n
+        if errno != EINTR {
+            return Err(read_fault(errno, deadline > 0))
+        }
+    }
+    Ok(0)
+}
+
+fn read_fault(errno: Int, handshaking: Bool) -> Fault {
+    if eagain().contains(errno) || etimedout().contains(errno) {
+        return if handshaking { handshake_timeout() } else { timeout_fault("") }
+    }
+    if handshaking && econnreset().contains(errno) {
+        return closed_fault("connection reset during the TLS handshake")
+    }
+    errno_fault(errno)
+}
+
+fn wire_read(w: mut Wire, buffer: Bytes, at: Int, max: Int) -> Result[Int, Fault] uses time {
+    match w {
+        Socket { fd, deadline } => socket_read(fd, deadline, buffer, at, max),
+        Script { input, at: from, output, chunk } => {
+            let n = min(min(max, chunk), input.len() - from)
+            put_range(buffer, at, input, from, n)
+            w = Script { input: input, at: from + n, output: output, chunk: chunk }
+            Ok(n)
+        },
+    }
+}
+
+fn send_flags() -> Int {
+    if target() == MACOS { 0 } else { NO_SIGNAL }
+}
+
+fn wire_send(w: mut Wire, data: Bytes) -> Result[Unit, Fault] {
+    match w {
+        Socket { fd, .. } => {
+            let text: Str = object_at(object_address(data))
+            let mut at = 0
+            while at < data.len() {
+                let n = sys_send(fd, text, at, data.len() - at, send_flags())
+                if n > 0 {
+                    at += n
+                } else if n != 0 - EINTR {
+                    let errno = 0 - n
+                    return Err(if eagain().contains(errno) || etimedout().contains(errno) { timeout_fault("") } else { errno_fault(errno) })
+                }
+            }
+            Ok(())
+        },
+        Script { input, at, output, chunk } => {
+            w = Script { input: input, at: at, output: output + data, chunk: chunk }
+            Ok(())
+        },
+    }
+}
+
+fn end_handshake_deadline(w: mut Wire) -> Unit {
+    match w {
+        Socket { fd, .. } => w = Socket { fd: fd, deadline: 0 },
+        _ => {},
+    }
+}
+
+fn failed(s: mut Session, fault: Fault) -> Str {
+    if s.failure == "" {
+        s.failure = fault.code
+        if fault.alert != NO_ALERT {
+            match alert_record(mut s.write, FATAL, fault.alert) {
+                Some(record) => {
+                    let sent = wire_send(mut s.wire, ccs_before_alert(mut s) + record)
+                },
+                None => {},
+            }
+        }
+    }
+    s.failure
+}
+
+fn ccs_before_alert(s: mut Session) -> Bytes {
+    if !s.compatible || s.ccs_sent || !s.write.tls13 || !is_protected(s.write) {
+        return b""
+    }
+    s.ccs_sent = true
+    CHANGE_CIPHER_SPEC_RECORD
+}
+
+fn malformed(message: Str) -> Fault {
+    bad_response(ALERT_DECODE_ERROR, "the server's ${message} is malformed")
+}
+
+fn illegal(text: Str) -> Fault {
+    bad_response(ALERT_ILLEGAL_PARAMETER, text)
+}
+
+fn unexpected(text: Str) -> Fault {
+    bad_response(ALERT_UNEXPECTED_MESSAGE, text)
+}
+
+pub fn message_name(kind: Int) -> Str {
+    match kind {
+        0 => "hello_request",
+        1 => "client_hello",
+        2 => "server_hello",
+        4 => "new_session_ticket",
+        5 => "end_of_early_data",
+        8 => "encrypted_extensions",
+        11 => "certificate",
+        12 => "server_key_exchange",
+        13 => "certificate_request",
+        14 => "server_hello_done",
+        15 => "certificate_verify",
+        16 => "client_key_exchange",
+        20 => "finished",
+        24 => "key_update",
+        254 => "message_hash",
+        _ => "${kind}",
+    }
+}
+
+fn waited(kind: Int, expected: Int) -> Fault {
+    unexpected("received unexpected handshake message of type ${message_name(kind)} when waiting for ${message_name(expected)}")
+}
+
+fn alert_fault(s: Session, data: Bytes) -> Option[Fault] {
+    match heard(data, s.read.tls13) {
+        Harmless => None,
+        Malformed => Some(malformed("alert")),
+        CloseNotify => Some(if s.done { Fault { alert: NO_ALERT, code: "" } } else { closed_fault("connection closed during the TLS handshake") }),
+        Fatal(code) => Some(if code == ALERT_PROTOCOL_VERSION && !s.version_known { bad_response(NO_ALERT, "${alert_text(code)}: it speaks neither TLS 1.2 nor TLS 1.3, the versions std.net offers") } else { bad_response(NO_ALERT, alert_text(code)) }),
+    }
+}
+
+fn filled(s: mut Session) -> Result[Bool, Fault] uses time {
+    let room = read_room(mut s.rx)
+    let buffer = s.rx.rx
+    let n = wire_read(mut s.wire, buffer, s.rx.end, room)?
+    if n == 0 {
+        return Ok(false)
+    }
+    received(mut s.rx, n)
+    Ok(true)
+}
+
+fn next_handshake_record(s: mut Session) -> Result[Record, Fault] uses time {
+    while true {
+        let mut rx = s.rx
+        let mut read = s.read
+        let step = next_record(mut rx, mut read)
+        s.rx = rx
+        s.read = read
+        match step {
+            Got(record) => return Ok(record),
+            Broken(fault) => return Err(fault),
+            Short => {
+                if !filled(mut s)? {
+                    return Err(closed_fault("connection closed during the TLS handshake"))
+                }
+            },
+        }
+    }
+    Err(closed_fault("unreachable"))
+}
+
+fn whole_message(pending: Bytes) -> Int {
+    if pending.len() < 4 {
+        return -1
+    }
+    let len = pending[1] * 65536 + be16(pending, 2)
+    if pending.len() < 4 + len { -1 } else { 4 + len }
+}
+
+fn over_limit(pending: Bytes) -> Option[Fault] {
+    if pending.len() < 4 {
+        return None
+    }
+    let len = pending[1] * 65536 + be16(pending, 2)
+    let limit = if pending[0] == CERTIFICATE { CERTIFICATE_LIMIT } else { MESSAGE_LIMIT }
+    if len > limit { Some(bad_response(ALERT_DECODE_ERROR, "TLS handshake message of ${len} bytes is over the limit")) } else { None }
+}
+
+fn taken_message(s: mut Session) -> Option[Bytes] {
+    let n = whole_message(s.pending)
+    if n < 0 {
+        return None
+    }
+    let message = if n == s.pending.len() { s.pending } else { s.pending.slice(0, n) }
+    s.pending = if n == s.pending.len() { b"" } else { s.pending.slice(n, s.pending.len()) }
+    Some(message)
+}
+
+fn next_message(s: mut Session) -> Result[Bytes, Fault] uses time {
+    while true {
+        match over_limit(s.pending) {
+            Some(fault) => return Err(fault),
+            None => {},
+        }
+        match taken_message(mut s) {
+            Some(message) => {
+                s.transcript = s.transcript + message
+                return Ok(message)
+            },
+            None => {},
+        }
+        let record = next_handshake_record(mut s)?
+        if record.kind == HANDSHAKE {
+            if record.data.len() == 0 {
+                return Err(unexpected("the server sent an empty TLS handshake record"))
+            }
+            s.pending = s.pending + record.data
+        } else if s.pending.len() > 0 {
+            return Err(unexpected("the server interleaved a TLS record of type ${record.kind} with a handshake message"))
+        } else if record.kind == ALERT {
+            match alert_fault(s, record.data) {
+                Some(fault) => return Err(fault),
+                None => {},
+            }
+        } else if record.kind == CHANGE_CIPHER_SPEC {
+            if s.ccs_awaited {
+                if record.data != b"\x01" {
+                    return Err(malformed("ChangeCipherSpec"))
+                }
+                s.read = s.next_read
+                s.ccs_awaited = false
+            } else if !s.ccs_allowed || record.data != b"\x01" {
+                return Err(unexpected("the server sent an unexpected ChangeCipherSpec"))
+            }
+        } else {
+            return Err(unexpected("the server sent application data during the TLS handshake"))
+        }
+    }
+    Err(closed_fault("unreachable"))
+}
+
+fn expected_message(s: mut Session, expected: Int) -> Result[Bytes, Fault] uses time {
+    let message = next_message(mut s)?
+    if message[0] != expected {
+        return Err(waited(message[0], expected))
+    }
+    Ok(message)
+}
+
+fn body_of(message: Bytes) -> Der {
+    Der { data: message, at: 4, end: message.len() }
+}
+
+fn aligned(s: Session, after: Str) -> Result[Unit, Fault] {
+    if s.pending.len() > 0 {
+        return Err(unexpected("the server's handshake data continues past ${after} in the same record"))
+    }
+    Ok(())
+}
+
+fn handshake_record(s: mut Session, message: Bytes, record_minor: Int) -> Result[Bytes, Fault] {
+    match sealed_batch(mut s.write, HANDSHAKE, message, 0, message.len()) {
+        Some(record) => {
+            let mut out = record
+            out[2] = record_minor
+            Ok(out)
+        },
+        None => Err(sequence_exhausted()),
+    }
+}
+
+fn sequence_exhausted() -> Fault {
+    bad_response(ALERT_INTERNAL_ERROR, "the TLS write sequence number reached its limit")
+}
+
+fn send_handshake(s: mut Session, message: Bytes, record_minor: Int) -> Result[Unit, Fault] {
+    let record = handshake_record(mut s, message, record_minor)?
+    wire_send(mut s.wire, record)
+}
+
+const NO_SUITE: Int = -1
+const SESSION_ID_LIMIT: Int = 32
+const AES_128_GCM_SHA256: Int = 0x1301
+const AES_256_GCM_SHA384: Int = 0x1302
+const EMPTY_CERTIFICATE: Bytes = b"\x0b\x00\x00\x04\x00\x00\x00\x00"
+const KEY_UPDATE_ANSWER: Bytes = b"\x18\x00\x00\x01\x00"
+const DOWNGRADE_AT: Int = 24
+const ECDSA_P256_SHA256: Int = 0x0403
+const ECDSA_P384_SHA384: Int = 0x0503
+const ECDSA_P521_SHA512: Int = 0x0603
+const PSS_SHA256: Int = 0x0804
+const PSS_SHA512: Int = 0x0806
+const RSA_PKCS1_SHA256: Int = 0x0401
+const RSA_PKCS1_SHA384: Int = 0x0501
+const RSA_PKCS1_SHA512: Int = 0x0601
+const ECDHE_ECDSA_AES128_GCM: Int = 0xc02b
+const ECDHE_RSA_AES128_GCM: Int = 0xc02f
+const ECDHE_ECDSA_AES256_GCM: Int = 0xc02c
+const ECDHE_RSA_AES256_GCM: Int = 0xc030
+const ECDHE_ECDSA_CHACHA20: Int = 0xcca9
+const NAMED_CURVE: Int = 3
+const UNCOMPRESSED_POINTS: Int = 0
+const GCM_FIXED_IV_SIZE: Int = 4
+const CHACHA_IV_SIZE: Int = 12
+const TLS12_EMPTY_CERTIFICATE: Bytes = b"\x0b\x00\x00\x03\x00\x00\x00"
+const TLS12_FINISHED_HEADER: Bytes = b"\x14\x00\x00\x0c"
+
+fn hex16(value: Int) -> Str {
+    "0x${hex(be16(value))}"
+}
+
+pub fn group_name(group: Int) -> Str {
+    match group {
+        23 => "secp256r1",
+        24 => "secp384r1",
+        25 => "secp521r1",
+        29 => "x25519",
+        30 => "x448",
+        4588 => "X25519MLKEM768",
+        _ => "${group}",
+    }
+}
+
+fn place_name(place: Int) -> Str {
+    if place == IN_SERVER_HELLO {
+        "ServerHello"
+    } else if place == IN_RETRY_REQUEST {
+        "HelloRetryRequest"
+    } else if place == IN_ENCRYPTED_EXTENSIONS {
+        "EncryptedExtensions"
+    } else if place == IN_CERTIFICATE {
+        "Certificate"
+    } else if place == IN_CERTIFICATE_REQUEST {
+        "CertificateRequest"
+    } else {
+        "NewSessionTicket"
+    }
+}
+
+fn extension_places(kind: Int) -> Int {
+    match kind {
+        0 => IN_ENCRYPTED_EXTENSIONS,
+        1 => IN_ENCRYPTED_EXTENSIONS,
+        5 => IN_CERTIFICATE + IN_CERTIFICATE_REQUEST,
+        10 => IN_ENCRYPTED_EXTENSIONS,
+        11 => 0,
+        13 => IN_CERTIFICATE_REQUEST,
+        14 => IN_ENCRYPTED_EXTENSIONS,
+        15 => IN_ENCRYPTED_EXTENSIONS,
+        16 => IN_ENCRYPTED_EXTENSIONS,
+        18 => IN_CERTIFICATE + IN_CERTIFICATE_REQUEST,
+        19 => IN_ENCRYPTED_EXTENSIONS,
+        20 => IN_ENCRYPTED_EXTENSIONS,
+        21 => 0,
+        23 => 0,
+        28 => IN_ENCRYPTED_EXTENSIONS,
+        35 => 0,
+        41 => IN_SERVER_HELLO,
+        42 => IN_ENCRYPTED_EXTENSIONS + IN_TICKET,
+        43 => IN_SERVER_HELLO + IN_RETRY_REQUEST,
+        44 => IN_RETRY_REQUEST,
+        45 => 0,
+        47 => IN_CERTIFICATE_REQUEST,
+        48 => IN_CERTIFICATE_REQUEST,
+        49 => 0,
+        50 => IN_CERTIFICATE_REQUEST,
+        51 => IN_SERVER_HELLO + IN_RETRY_REQUEST,
+        65281 => 0,
+        _ => UNKNOWN_PLACES,
+    }
+}
+
+fn unique_extensions(types: List[Int], place: Str) -> Result[Unit, Fault] {
+    for i in range(0, types.len()) {
+        for j in range(0, i) {
+            if types[j] == types[i] {
+                return Err(bad_response(ALERT_DECODE_ERROR, "the server sent extension ${types[i]} twice in its ${place}"))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_extensions(types: List[Int], place: Int, hello: Hello) -> Result[Unit, Fault] {
+    unique_extensions(types, place_name(place))?
+    for i in range(0, types.len()) {
+        let kind = types[i]
+        let solicited = hello.extensions.contains(kind) || (place == IN_RETRY_REQUEST && kind == EXT_COOKIE)
+        if !solicited {
+            return Err(bad_response(ALERT_UNSUPPORTED_EXTENSION, "the server sent extension ${kind} in its ${place_name(place)}, which the client did not offer"))
+        }
+        let places = extension_places(kind)
+        if places != UNKNOWN_PLACES && band(places, place) == 0 {
+            return Err(illegal("the server sent extension ${kind} in its ${place_name(place)}, where TLS 1.3 does not allow it"))
+        }
+    }
+    Ok(())
+}
+
+fn extension_body(types: List[Int], bodies: List[Bytes], kind: Int) -> Option[Bytes] {
+    for i in range(0, types.len()) {
+        if types[i] == kind {
+            return Some(bodies[i])
+        }
+    }
+    None
+}
+
+fn parse_server_hello(message: Bytes) -> Option[ServerHello] {
+    let mut d = body_of(message)
+    let mut version = 0
+    let mut random = b""
+    let mut session_id = der_of(b"")
+    let mut suite = 0
+    let mut compression = 0
+    if !read_uint16(mut d, mut version) || !read_slice(mut d, mut random, RANDOM_SIZE) || !read_uint8_length_prefixed(mut d, mut session_id) || der_len(session_id) > SESSION_ID_LIMIT || !read_uint16(mut d, mut suite) || !read_uint8(mut d, mut compression) {
+        return None
+    }
+    let mut extensions: List[Int] = []
+    let mut bodies: List[Bytes] = []
+    if !read_extensions(mut d, mut extensions, mut bodies) {
+        return None
+    }
+    Some(ServerHello { legacy_version: version, random: random, session_id: der_bytes(session_id), suite: suite, compression: compression, extensions: extensions, bodies: bodies })
+}
+
+fn downgrade_marked(random: Bytes) -> Bool {
+    let last = random[RANDOM_SIZE - 1]
+    random.slice(DOWNGRADE_AT, RANDOM_SIZE - 1) == DOWNGRADE_MARK && (last == 0 || last == 1)
+}
+
+fn chosen_version(sh: ServerHello, hello: Hello) -> Result[Int, Fault] {
+    match extension_body(sh.extensions, sh.bodies, EXT_SUPPORTED_VERSIONS) {
+        Some(body) => {
+            if body.len() != 2 {
+                return Err(malformed("ServerHello"))
+            }
+            let version = be16(body, 0)
+            if version != TLS13 || !hello.versions.contains(TLS13) {
+                return Err(illegal("the server chose TLS version ${hex16(version)}, which the client did not offer"))
+            }
+            Ok(TLS13)
+        },
+        None => {
+            if sh.legacy_version < TLS12 {
+                return Err(bad_response(ALERT_PROTOCOL_VERSION, "the server chose TLS version ${hex16(sh.legacy_version)}: it speaks neither TLS 1.2 nor TLS 1.3, the versions std.net offers"))
+            }
+            if sh.legacy_version != TLS12 || !hello.versions.contains(TLS12) {
+                return Err(bad_response(ALERT_PROTOCOL_VERSION, "the server chose TLS version ${hex16(sh.legacy_version)}, which the client did not offer"))
+            }
+            if hello.versions.contains(TLS13) && downgrade_marked(sh.random) {
+                return Err(illegal("the server's random says a TLS 1.3 server was downgraded to TLS 1.2 (RFC 8446 section 4.1.3); something between client and server changed the handshake"))
+            }
+            Ok(TLS12)
+        },
+    }
+}
+
+fn checked_tls13_hello(sh: ServerHello, hello: Hello) -> Result[Unit, Fault] {
+    if sh.legacy_version != TLS12 {
+        return Err(illegal("the server's TLS 1.3 ServerHello has legacy version ${hex16(sh.legacy_version)}"))
+    }
+    if sh.session_id != hello.session_id {
+        return Err(illegal("the server's ServerHello does not echo the client's session id"))
+    }
+    if sh.compression != 0 {
+        return Err(illegal("the server chose compression method ${sh.compression}"))
+    }
+    if !hello.suites.contains(sh.suite) || !tls13_suites().contains(sh.suite) {
+        return Err(illegal("the server chose cipher suite ${hex16(sh.suite)}, which the client did not offer for TLS 1.3"))
+    }
+    Ok(())
+}
+
+fn suite_hash(suite: Int) -> SuiteHash {
+    if suite == AES_256_GCM_SHA384 { SuiteSha384 } else { SuiteSha256 }
+}
+
+fn suite_cipher(suite: Int) -> Cipher {
+    if suite == AES_128_GCM_SHA256 {
+        Aes128Gcm
+    } else if suite == AES_256_GCM_SHA384 {
+        Aes256Gcm
+    } else {
+        ChaCha20Poly1305
+    }
+}
+
+fn cipher_key_size(cipher: Cipher) -> Int {
+    match cipher {
+        Aes128Gcm => 16,
+        _ => 32,
+    }
+}
+
+pub fn handshake(s: mut Session, hello: Hello, scalars: Scalars, trust: Trust, now: Int) -> Result[Unit, Str] uses time {
+    let outcome = client_handshake(mut s, hello, scalars, trust, now)
+    erase(scalars.x25519)
+    erase(scalars.p256)
+    match outcome {
+        Ok(_) => {
+            release_when_drained(mut s.rx)
+            Ok(())
+        }
+        Err(fault) => Err(failed(mut s, fault)),
+    }
+}
+
+fn client_handshake(s: mut Session, first: Hello, scalars: Scalars, trust: Trust, now: Int) -> Result[Unit, Fault] uses time {
+    send_handshake(mut s, first.bytes, FIRST_RECORD_MINOR)?
+    s.compatible = first.session_id.len() > 0
+    s.transcript = first.bytes
+    s.ccs_allowed = true
+    let mut hello = first
+    let mut retry_suite = NO_SUITE
+    while true {
+        let message = expected_message(mut s, SERVER_HELLO)?
+        let sh = match parse_server_hello(message) {
+            Some(parsed) => parsed,
+            None => return Err(malformed("ServerHello")),
+        }
+        let version = chosen_version(sh, hello)?
+        s.version_known = true
+        if version == TLS12 {
+            if retry_suite != NO_SUITE {
+                return Err(illegal("the server answered its own HelloRetryRequest with TLS 1.2"))
+            }
+            return tls12_handshake(mut s, hello, sh, scalars, trust, now)
+        }
+        aligned(s, "the ServerHello")?
+        checked_tls13_hello(sh, hello)?
+        if sh.random == RETRY_RANDOM {
+            if retry_suite != NO_SUITE {
+                return Err(unexpected("the server sent a second HelloRetryRequest"))
+            }
+            check_extensions(sh.extensions, IN_RETRY_REQUEST, hello)?
+            retry_suite = sh.suite
+            hello = retry(mut s, hello, sh, message, scalars)?
+        } else {
+            if retry_suite != NO_SUITE && sh.suite != retry_suite {
+                return Err(illegal("the server's ServerHello names cipher suite ${hex16(sh.suite)}, its HelloRetryRequest ${hex16(retry_suite)}"))
+            }
+            check_extensions(sh.extensions, IN_SERVER_HELLO, hello)?
+            return tls13_handshake(mut s, hello, sh, scalars, trust, now)
+        }
+    }
+    Err(closed_fault("unreachable"))
+}
+
+struct KeyExchange {
+    group: Int,
+    point: Bytes,
+}
+
+fn tls12_handshake(s: mut Session, hello: Hello, sh: ServerHello, scalars: Scalars, trust: Trust, now: Int) -> Result[Unit, Fault] uses time {
+    checked_tls12_hello(sh, hello)?
+    s.ccs_allowed = false
+    s.hash = tls12_hash(sh.suite)
+    s.cipher = tls12_cipher(sh.suite)
+    s.key_size = cipher_key_size(s.cipher)
+    let certificate = expected_message(mut s, CERTIFICATE)?
+    let key = tls12_server_key(s.host, certificate, sh.suite, trust, now)?
+    let exchange = expected_message(mut s, SERVER_KEY_EXCHANGE)?
+    let offer = checked_key_exchange(exchange, key, hello, sh.random)?
+    let mut message = next_message(mut s)?
+    let requested = message[0] == CERTIFICATE_REQUEST
+    if requested {
+        checked_tls12_certificate_request(message)?
+        message = next_message(mut s)?
+    }
+    if message[0] != SERVER_HELLO_DONE {
+        return Err(waited(message[0], SERVER_HELLO_DONE))
+    }
+    if message.len() != 4 {
+        return Err(malformed("ServerHelloDone"))
+    }
+    aligned(s, "the ServerHelloDone")?
+    let premaster = group_secret(offer.group, offer.point, scalars)?
+    s.group = offer.group
+    let mut flight = b""
+    if requested {
+        flight = handshake_record(mut s, TLS12_EMPTY_CERTIFICATE, 3)?
+        s.transcript = s.transcript + TLS12_EMPTY_CERTIFICATE
+    }
+    let share = public_share(offer.group, scalars)
+    let key_exchange = b"".push(CLIENT_KEY_EXCHANGE).push(0).push(0).push(share.len() + 1).push(share.len()) + share
+    flight = flight + handshake_record(mut s, key_exchange, 3)?
+    s.transcript = s.transcript + key_exchange
+    let master = extended_master_secret(s.hash, premaster, digest(s.hash, s.transcript))
+    erase(premaster)
+    let outcome = tls12_finished(mut s, hello, sh, master, flight)
+    erase(master)
+    outcome
+}
+
+fn tls12_finished(s: mut Session, hello: Hello, sh: ServerHello, master: Bytes, flight: Bytes) -> Result[Unit, Fault] uses time {
+    let iv_size = match s.cipher {
+        ChaCha20Poly1305 => CHACHA_IV_SIZE,
+        _ => GCM_FIXED_IV_SIZE,
+    }
+    let keys = key_block(s.hash, master, hello.random, sh.random, s.key_size, iv_size)
+    s.write = protection(s.cipher, false, keys.client)
+    s.next_read = protection(s.cipher, false, keys.server)
+    let finished = TLS12_FINISHED_HEADER + finished_data(s.hash, master, b"client finished", digest(s.hash, s.transcript))
+    s.transcript = s.transcript + finished
+    let sealed = handshake_record(mut s, finished, 3)?
+    wire_send(mut s.wire, flight + CHANGE_CIPHER_SPEC_RECORD + sealed)?
+    s.ccs_awaited = true
+    let expected = finished_data(s.hash, master, b"server finished", digest(s.hash, s.transcript))
+    let message = expected_message(mut s, FINISHED)?
+    if s.ccs_awaited {
+        return Err(unexpected("the server sent its Finished before its ChangeCipherSpec"))
+    }
+    aligned(s, "the server's Finished")?
+    if message.len() != 4 + expected.len() || !constant_time_equal(message.slice(4, message.len()), expected) {
+        return Err(bad_response(ALERT_DECRYPT_ERROR, "the server's Finished does not verify"))
+    }
+    s.done = true
+    s.transcript = b""
+    end_handshake_deadline(mut s.wire)
+    Ok(())
+}
+
+fn tls12_extensions() -> List[Int] {
+    [EXT_SERVER_NAME, EXT_SUPPORTED_GROUPS, EXT_POINT_FORMATS, EXT_SIGNATURE_ALGORITHMS, EXT_SIGNATURE_ALGORITHMS_CERT, EXT_EXTENDED_MASTER_SECRET, EXT_RENEGOTIATION_INFO, EXT_SUPPORTED_VERSIONS, EXT_KEY_SHARE]
+}
+
+fn checked_tls12_hello(sh: ServerHello, hello: Hello) -> Result[Unit, Fault] {
+    if !hello.suites.contains(sh.suite) || !tls12_suites().contains(sh.suite) {
+        return Err(illegal("the server chose cipher suite ${hex16(sh.suite)}, which the client did not offer for TLS 1.2"))
+    }
+    if sh.compression != 0 {
+        return Err(illegal("the server chose compression method ${sh.compression}"))
+    }
+    if hello.session_id.len() > 0 && sh.session_id == hello.session_id {
+        return Err(illegal("the server resumes a TLS 1.2 session the client never offered"))
+    }
+    unique_extensions(sh.extensions, "ServerHello")?
+    for i in range(0, sh.extensions.len()) {
+        checked_tls12_extension(sh, i, hello)?
+    }
+    if !sh.extensions.contains(EXT_EXTENDED_MASTER_SECRET) {
+        return Err(bad_response(ALERT_HANDSHAKE_FAILURE, "the server does not support the extended master secret (RFC 7627), which std.net requires for TLS 1.2"))
+    }
+    Ok(())
+}
+
+fn checked_tls12_extension(sh: ServerHello, i: Int, hello: Hello) -> Result[Unit, Fault] {
+    let kind = sh.extensions[i]
+    let body = sh.bodies[i]
+    if !hello.extensions.contains(kind) || !tls12_extensions().contains(kind) {
+        return Err(bad_response(ALERT_UNSUPPORTED_EXTENSION, "the server sent extension ${kind} in its ServerHello, which the client did not offer"))
+    }
+    if kind == EXT_EXTENDED_MASTER_SECRET || kind == EXT_SERVER_NAME {
+        return if body.len() == 0 { Ok(()) } else { Err(malformed("ServerHello")) }
+    }
+    if kind == EXT_RENEGOTIATION_INFO {
+        return if body == b"\x00" { Ok(()) } else { Err(bad_response(ALERT_HANDSHAKE_FAILURE, "the server's renegotiation_info is not empty")) }
+    }
+    if kind == EXT_POINT_FORMATS {
+        return checked_point_formats(body)
+    }
+    if kind == EXT_SUPPORTED_GROUPS {
+        return Ok(())
+    }
+    Err(illegal("the server sent extension ${kind} in its ServerHello, where TLS 1.2 does not allow it"))
+}
+
+fn checked_point_formats(body: Bytes) -> Result[Unit, Fault] {
+    let mut d = der_of(body)
+    let mut formats = der_of(b"")
+    if !read_uint8_length_prefixed(mut d, mut formats) || !is_empty(d) || der_len(formats) == 0 {
+        return Err(malformed("ServerHello"))
+    }
+    let listed = der_bytes(formats)
+    for i in range(0, listed.len()) {
+        if listed[i] == UNCOMPRESSED_POINTS {
+            return Ok(())
+        }
+    }
+    Err(illegal("the server's ec_point_formats leaves out uncompressed points"))
+}
+
+fn tls12_hash(suite: Int) -> SuiteHash {
+    if suite == ECDHE_ECDSA_AES256_GCM || suite == ECDHE_RSA_AES256_GCM { SuiteSha384 } else { SuiteSha256 }
+}
+
+fn tls12_cipher(suite: Int) -> Cipher {
+    if suite == ECDHE_ECDSA_AES128_GCM || suite == ECDHE_RSA_AES128_GCM {
+        Aes128Gcm
+    } else if suite == ECDHE_ECDSA_AES256_GCM || suite == ECDHE_RSA_AES256_GCM {
+        Aes256Gcm
+    } else {
+        ChaCha20Poly1305
+    }
+}
+
+fn ecdsa_suite(suite: Int) -> Bool {
+    suite == ECDHE_ECDSA_AES128_GCM || suite == ECDHE_ECDSA_AES256_GCM || suite == ECDHE_ECDSA_CHACHA20
+}
+
+fn tls12_server_key(host: Str, message: Bytes, suite: Int, trust: Trust, now: Int) -> Result[PublicKey, Fault] {
+    let mut d = body_of(message)
+    let mut list = der_of(b"")
+    if !read_uint24_length_prefixed(mut d, mut list) || !is_empty(d) {
+        return Err(malformed("Certificate"))
+    }
+    let mut certificates: List[Bytes] = []
+    while !is_empty(list) {
+        let mut data = der_of(b"")
+        if !read_uint24_length_prefixed(mut list, mut data) || der_len(data) == 0 {
+            return Err(malformed("Certificate"))
+        }
+        certificates = certificates.push(der_bytes(data))
+    }
+    if certificates.len() == 0 {
+        return Err(bad_response(ALERT_DECODE_ERROR, "the server sent no certificate"))
+    }
+    let key = supported_key(trusted_key(certificates, host, trust, now)?)?
+    let fits = match key {
+        EcdsaPublicKey { .. } => ecdsa_suite(suite),
+        _ => !ecdsa_suite(suite),
+    }
+    if !fits {
+        return Err(Fault { alert: ALERT_UNSUPPORTED_CERTIFICATE, code: BAD_CERTIFICATE + "the server's certificate key does not match the cipher suite it chose" })
+    }
+    Ok(key)
+}
+
+fn checked_key_exchange(message: Bytes, key: PublicKey, hello: Hello, server_random: Bytes) -> Result[KeyExchange, Fault] {
+    let mut d = body_of(message)
+    let mut curve_type = 0
+    let mut group = 0
+    let mut point = der_of(b"")
+    if !read_uint8(mut d, mut curve_type) || !read_uint16(mut d, mut group) || !read_uint8_length_prefixed(mut d, mut point) {
+        return Err(malformed("ServerKeyExchange"))
+    }
+    let params = message.slice(4, d.at)
+    let mut scheme = 0
+    let mut signature = der_of(b"")
+    if !read_uint16(mut d, mut scheme) || !read_uint16_length_prefixed(mut d, mut signature) || !is_empty(d) {
+        return Err(malformed("ServerKeyExchange"))
+    }
+    if curve_type != NAMED_CURVE {
+        return Err(illegal("the server's ServerKeyExchange uses curve type ${curve_type}; std.net accepts named curves only"))
+    }
+    if group != X25519_GROUP && group != P256_GROUP {
+        return Err(illegal("the server requires key exchange group ${group_name(group)}; std.net offers x25519 and secp256r1"))
+    }
+    if !hello.groups.contains(group) {
+        return Err(illegal("the server chose key exchange group ${group_name(group)}, which the client did not offer"))
+    }
+    if !hello.schemes.contains(scheme) || !tls12_scheme_fits(scheme, key) {
+        return Err(illegal("the server signed with scheme ${hex16(scheme)}, which the client did not offer for its key"))
+    }
+    let hashed = scheme_digest(scheme, hello.random + server_random + params)
+    if !signature_verifies(key, scheme, hashed, der_bytes(signature)) {
+        return Err(Fault { alert: ALERT_DECRYPT_ERROR, code: BAD_CERTIFICATE + "the server's handshake signature does not verify" })
+    }
+    Ok(KeyExchange { group: group, point: der_bytes(point) })
+}
+
+fn tls12_scheme_fits(scheme: Int, key: PublicKey) -> Bool {
+    match key {
+        EcdsaPublicKey { .. } => scheme == ECDSA_P256_SHA256 || scheme == ECDSA_P384_SHA384 || scheme == ECDSA_P521_SHA512,
+        RsaPublicKey { .. } => scheme == RSA_PKCS1_SHA256 || scheme == RSA_PKCS1_SHA384 || scheme == RSA_PKCS1_SHA512 || is_pss(scheme),
+        NoPublicKey => false,
+    }
+}
+
+fn checked_tls12_certificate_request(message: Bytes) -> Result[Unit, Fault] {
+    let mut d = body_of(message)
+    let mut types = der_of(b"")
+    let mut schemes: List[Int] = []
+    let mut names = der_of(b"")
+    if !read_uint8_length_prefixed(mut d, mut types) || der_len(types) == 0 || !read_uint16_list(mut d, 2, mut schemes) || !read_uint16_length_prefixed(mut d, mut names) || !is_empty(d) {
+        return Err(malformed("CertificateRequest"))
+    }
+    Ok(())
+}
+
+fn retry_group(hrr: ServerHello, hello: Hello) -> Result[Int, Fault] {
+    match extension_body(hrr.extensions, hrr.bodies, EXT_KEY_SHARE) {
+        None => Ok(hello.share_group),
+        Some(body) => {
+            if body.len() != 2 {
+                return Err(malformed("HelloRetryRequest"))
+            }
+            let group = be16(body, 0)
+            if group != X25519_GROUP && group != P256_GROUP {
+                return Err(illegal("the server requires key exchange group ${group_name(group)}; std.net offers x25519 and secp256r1"))
+            }
+            if !hello.groups.contains(group) || group == hello.share_group {
+                return Err(illegal("the server's HelloRetryRequest asks for group ${group_name(group)}, which the client did not offer or already sent"))
+            }
+            Ok(group)
+        },
+    }
+}
+
+fn retry_cookie(hrr: ServerHello) -> Result[Bytes, Fault] {
+    match extension_body(hrr.extensions, hrr.bodies, EXT_COOKIE) {
+        None => Ok(b""),
+        Some(body) => {
+            let mut d = der_of(body)
+            let mut cookie = der_of(b"")
+            if !read_uint16_length_prefixed(mut d, mut cookie) || !is_empty(d) || der_len(cookie) == 0 {
+                return Err(malformed("HelloRetryRequest"))
+            }
+            Ok(der_bytes(cookie))
+        },
+    }
+}
+
+fn retry(s: mut Session, hello: Hello, hrr: ServerHello, message: Bytes, scalars: Scalars) -> Result[Hello, Fault] {
+    let group = retry_group(hrr, hello)?
+    let cookie = retry_cookie(hrr)?
+    if group == hello.share_group && cookie.len() == 0 {
+        return Err(illegal("the server's HelloRetryRequest changes nothing"))
+    }
+    let share = if group == hello.share_group { hello.share } else { public_share(group, scalars) }
+    let again = retried_hello(hello, cookie, group, share)
+    s.transcript = message_hash(suite_hash(hrr.suite), hello.bytes) + message
+    let record = handshake_record(mut s, again.bytes, 3)?
+    let mut out = b""
+    if hello.session_id.len() > 0 {
+        out = CHANGE_CIPHER_SPEC_RECORD
+        s.ccs_sent = true
+    }
+    wire_send(mut s.wire, out + record)?
+    s.transcript = s.transcript + again.bytes
+    Ok(again)
+}
+
+fn all_zero(data: Bytes) -> Bool {
+    let mut seen = 0
+    for i in range(0, data.len()) {
+        seen = bor(seen, data[i])
+    }
+    seen == 0
+}
+
+fn shared_secret(sh: ServerHello, hello: Hello, scalars: Scalars) -> Result[Bytes, Fault] {
+    let body = match extension_body(sh.extensions, sh.bodies, EXT_KEY_SHARE) {
+        Some(found) => found,
+        None => return Err(bad_response(ALERT_MISSING_EXTENSION, "the server's ServerHello has no key_share")),
+    }
+    let mut d = der_of(body)
+    let mut group = 0
+    let mut key = der_of(b"")
+    if !read_uint16(mut d, mut group) || !read_uint16_length_prefixed(mut d, mut key) || !is_empty(d) {
+        return Err(malformed("ServerHello"))
+    }
+    if group != hello.share_group || (group != X25519_GROUP && group != P256_GROUP) {
+        return Err(illegal("the server's key share is for group ${group_name(group)}, the client sent ${group_name(hello.share_group)}"))
+    }
+    group_secret(group, der_bytes(key), scalars)
+}
+
+fn group_secret(group: Int, point: Bytes, scalars: Scalars) -> Result[Bytes, Fault] {
+    if group == X25519_GROUP {
+        if point.len() != X25519_SHARE_SIZE {
+            return Err(illegal("the server's x25519 share has ${point.len()} bytes"))
+        }
+        let shared = x25519(scalars.x25519, point)
+        if all_zero(shared) {
+            return Err(illegal("the server's x25519 share gives an all-zero secret"))
+        }
+        return Ok(shared)
+    }
+    if point.len() != P256_SHARE_SIZE || point[0] != P256_POINT_FORM {
+        return Err(illegal("the server's secp256r1 share is not an uncompressed point"))
+    }
+    match p256_ecdh_shared(scalars.p256, point) {
+        Ok(shared) => Ok(shared),
+        Err(_) => Err(illegal("the server's secp256r1 share is not a point of the curve")),
+    }
+}
+
+fn tls13_handshake(s: mut Session, hello: Hello, sh: ServerHello, scalars: Scalars, trust: Trust, now: Int) -> Result[Unit, Fault] uses time {
+    let shared = shared_secret(sh, hello, scalars)?
+    s.group = hello.share_group
+    s.hash = suite_hash(sh.suite)
+    s.cipher = suite_cipher(sh.suite)
+    s.key_size = cipher_key_size(s.cipher)
+    let secret = handshake_secret(s.hash, shared)
+    erase(shared)
+    let hello_hash = digest(s.hash, s.transcript)
+    let client_secret = derive_secret(s.hash, secret, b"c hs traffic", hello_hash)
+    let server_secret = derive_secret(s.hash, secret, b"s hs traffic", hello_hash)
+    s.read = protection(s.cipher, true, traffic_keys(s.hash, server_secret, s.key_size))
+    s.write = protection(s.cipher, true, traffic_keys(s.hash, client_secret, s.key_size))
+    let outcome = server_flight(mut s, hello, trust, now, secret, client_secret, server_secret)
+    erase(secret)
+    erase(client_secret)
+    erase(server_secret)
+    outcome
+}
+
+fn server_flight(s: mut Session, hello: Hello, trust: Trust, now: Int, secret: Bytes, client_secret: Bytes, server_secret: Bytes) -> Result[Unit, Fault] uses time {
+    let extensions = expected_message(mut s, ENCRYPTED_EXTENSIONS)?
+    checked_encrypted_extensions(extensions, hello)?
+    let mut message = next_message(mut s)?
+    let requested = message[0] == CERTIFICATE_REQUEST
+    if requested {
+        checked_certificate_request(message)?
+        message = next_message(mut s)?
+    }
+    if message[0] != CERTIFICATE {
+        return Err(waited(message[0], CERTIFICATE))
+    }
+    let key = server_key(s.host, message, hello, trust, now)?
+    let signed_hash = digest(s.hash, s.transcript)
+    let verify = expected_message(mut s, CERTIFICATE_VERIFY)?
+    checked_signature(verify, key, hello, signed_hash)?
+    let finished_hash = digest(s.hash, s.transcript)
+    let finished = expected_message(mut s, FINISHED)?
+    aligned(s, "the server's Finished")?
+    let expected = finished_mac(s.hash, server_secret, finished_hash)
+    if finished.len() != 4 + expected.len() || !constant_time_equal(finished.slice(4, finished.len()), expected) {
+        return Err(bad_response(ALERT_DECRYPT_ERROR, "the server's Finished does not verify"))
+    }
+    let application_hash = digest(s.hash, s.transcript)
+    let master = master_secret(s.hash, secret)
+    let client_application = derive_secret(s.hash, master, b"c ap traffic", application_hash)
+    let server_application = derive_secret(s.hash, master, b"s ap traffic", application_hash)
+    erase(master)
+    erase_protection(s.read)
+    s.read = protection(s.cipher, true, traffic_keys(s.hash, server_application, s.key_size))
+    s.read_secret = server_application
+    s.ccs_allowed = false
+    client_flight(mut s, hello, requested, client_secret, client_application)
+}
+
+fn client_flight(s: mut Session, hello: Hello, requested: Bool, client_secret: Bytes, client_application: Bytes) -> Result[Unit, Fault] {
+    let mut out = b""
+    if hello.session_id.len() > 0 && !s.ccs_sent {
+        out = CHANGE_CIPHER_SPEC_RECORD
+        s.ccs_sent = true
+    }
+    let mut messages = b""
+    if requested {
+        messages = EMPTY_CERTIFICATE
+        s.transcript = s.transcript + messages
+    }
+    let mac = finished_mac(s.hash, client_secret, digest(s.hash, s.transcript))
+    messages = messages + b"\x14\x00\x00".push(mac.len()) + mac
+    let record = handshake_record(mut s, messages, 3)?
+    wire_send(mut s.wire, out + record)?
+    erase_protection(s.write)
+    s.write = protection(s.cipher, true, traffic_keys(s.hash, client_application, s.key_size))
+    s.write_secret = client_application
+    s.done = true
+    s.transcript = b""
+    end_handshake_deadline(mut s.wire)
+    Ok(())
+}
+
+fn message_extensions(d: mut Der, types: mut List[Int], bodies: mut List[Bytes]) -> Bool {
+    let mut block = der_of(b"")
+    read_uint16_length_prefixed(mut d, mut block) && is_empty(d) && read_extension_entries(mut block, mut types, mut bodies)
+}
+
+fn checked_encrypted_extensions(message: Bytes, hello: Hello) -> Result[Unit, Fault] {
+    let mut d = body_of(message)
+    let mut types: List[Int] = []
+    let mut bodies: List[Bytes] = []
+    if !message_extensions(mut d, mut types, mut bodies) {
+        return Err(malformed("EncryptedExtensions"))
+    }
+    check_extensions(types, IN_ENCRYPTED_EXTENSIONS, hello)?
+    for i in range(0, types.len()) {
+        let mut e = der_of(bodies[i])
+        let mut groups: List[Int] = []
+        let ok = if types[i] == EXT_SERVER_NAME {
+            is_empty(e)
+        } else if types[i] == EXT_SUPPORTED_GROUPS {
+            read_uint16_list(mut e, 2, mut groups) && is_empty(e)
+        } else {
+            true
+        }
+        if !ok {
+            return Err(malformed("EncryptedExtensions"))
+        }
+    }
+    Ok(())
+}
+
+fn checked_certificate_request(message: Bytes) -> Result[Unit, Fault] {
+    let mut d = body_of(message)
+    let mut context = der_of(b"")
+    let mut types: List[Int] = []
+    let mut bodies: List[Bytes] = []
+    if !read_uint8_length_prefixed(mut d, mut context) || !message_extensions(mut d, mut types, mut bodies) {
+        return Err(malformed("CertificateRequest"))
+    }
+    if der_len(context) != 0 {
+        return Err(illegal("the server's CertificateRequest has a context"))
+    }
+    match extension_body(types, bodies, EXT_SIGNATURE_ALGORITHMS) {
+        None => Err(bad_response(ALERT_MISSING_EXTENSION, "the server's CertificateRequest has no signature_algorithms")),
+        Some(body) => {
+            let mut e = der_of(body)
+            let mut schemes: List[Int] = []
+            if !read_uint16_list(mut e, 2, mut schemes) || !is_empty(e) {
+                return Err(malformed("CertificateRequest"))
+            }
+            Ok(())
+        },
+    }
+}
+
+fn server_key(host: Str, message: Bytes, hello: Hello, trust: Trust, now: Int) -> Result[PublicKey, Fault] {
+    let mut d = body_of(message)
+    let mut context = der_of(b"")
+    let mut list = der_of(b"")
+    if !read_uint8_length_prefixed(mut d, mut context) || !read_uint24_length_prefixed(mut d, mut list) || !is_empty(d) {
+        return Err(malformed("Certificate"))
+    }
+    if der_len(context) != 0 {
+        return Err(illegal("the server's Certificate has a context"))
+    }
+    let mut certificates: List[Bytes] = []
+    while !is_empty(list) {
+        let mut data = der_of(b"")
+        let mut block = der_of(b"")
+        let mut types: List[Int] = []
+        let mut bodies: List[Bytes] = []
+        if !read_uint24_length_prefixed(mut list, mut data) || der_len(data) == 0 || !read_uint16_length_prefixed(mut list, mut block) || !read_extension_entries(mut block, mut types, mut bodies) {
+            return Err(malformed("Certificate"))
+        }
+        check_extensions(types, IN_CERTIFICATE, hello)?
+        certificates = certificates.push(der_bytes(data))
+    }
+    if certificates.len() == 0 {
+        return Err(bad_response(ALERT_DECODE_ERROR, "the server sent no certificate"))
+    }
+    supported_key(trusted_key(certificates, host, trust, now)?)
+}
+
+fn supported_key(key: PublicKey) -> Result[PublicKey, Fault] {
+    match key {
+        NoPublicKey => Err(Fault { alert: ALERT_UNSUPPORTED_CERTIFICATE, code: BAD_CERTIFICATE + "the server's certificate contains an unsupported type of public key" }),
+        _ => Ok(key),
+    }
+}
+
+fn certificate_fault(text: Str) -> Fault {
+    Fault { alert: ALERT_BAD_CERTIFICATE, code: BAD_CERTIFICATE + text }
+}
+
+fn trusted_key(certificates: List[Bytes], host: Str, trust: Trust, now: Int) -> Result[PublicKey, Fault] {
+    match trust {
+        Store(store) => match verify_server_certificates(certificates, host, now, store) {
+            Ok(key) => Ok(key),
+            Err(text) => Err(certificate_fault(text)),
+        },
+        LeafOnly(min_bits) => match parse_certificate(certificates[0]) {
+            Err(text) => Err(certificate_fault("the server's certificate does not parse: ${text}")),
+            Ok(leaf) => {
+                let weak = match leaf.public_key {
+                    RsaPublicKey { .. } => leaf.rsa_bits < min_bits,
+                    _ => false,
+                }
+                if weak { Err(certificate_fault("the server's certificate has a ${leaf.rsa_bits}-bit RSA key; at least ${min_bits} bits are needed")) } else { Ok(leaf.public_key) }
+            },
+        },
+    }
+}
+
+fn signed_content(transcript_hash: Bytes) -> Bytes {
+    let mut out = b""
+    for _ in range(0, SIGNATURE_PAD) {
+        out = out.push(32)
+    }
+    out + VERIFY_CONTEXT + transcript_hash
+}
+
+fn ecdsa_scheme(curve: Curve) -> Int {
+    match curve {
+        P256 => ECDSA_P256_SHA256,
+        P384 => ECDSA_P384_SHA384,
+        P521 => ECDSA_P521_SHA512,
+    }
+}
+
+fn is_pss(scheme: Int) -> Bool {
+    scheme >= PSS_SHA256 && scheme <= PSS_SHA512
+}
+
+fn scheme_hash(scheme: Int) -> SignatureHash {
+    let code = if is_pss(scheme) { band(scheme, 255) } else { scheme / 256 }
+    if code == 4 {
+        Sha256
+    } else if code == 5 {
+        Sha384
+    } else {
+        Sha512
+    }
+}
+
+fn scheme_digest(scheme: Int, content: Bytes) -> Bytes {
+    match scheme_hash(scheme) {
+        Sha256 => sha256(content),
+        Sha384 => sha384(content),
+        _ => sha512(content),
+    }
+}
+
+fn signature_verifies(key: PublicKey, scheme: Int, hashed: Bytes, signature: Bytes) -> Bool {
+    match key {
+        EcdsaPublicKey { curve, point } => ecdsa_verify_asn1(curve, point, hashed, signature),
+        RsaPublicKey { modulus, exponent } => if is_pss(scheme) { rsa_verify_pss(modulus, exponent, scheme_hash(scheme), hashed, signature).is_ok() } else { rsa_verify_pkcs1v15(modulus, exponent, scheme_hash(scheme), hashed, signature).is_ok() },
+        NoPublicKey => false,
+    }
+}
+
+fn scheme_fits(scheme: Int, key: PublicKey) -> Bool {
+    match key {
+        EcdsaPublicKey { curve, .. } => scheme == ecdsa_scheme(curve),
+        RsaPublicKey { .. } => is_pss(scheme),
+        NoPublicKey => false,
+    }
+}
+
+fn checked_signature(message: Bytes, key: PublicKey, hello: Hello, transcript_hash: Bytes) -> Result[Unit, Fault] {
+    let mut d = body_of(message)
+    let mut scheme = 0
+    let mut signature = der_of(b"")
+    if !read_uint16(mut d, mut scheme) || !read_uint16_length_prefixed(mut d, mut signature) || !is_empty(d) {
+        return Err(malformed("CertificateVerify"))
+    }
+    if !hello.schemes.contains(scheme) || !scheme_fits(scheme, key) {
+        return Err(illegal("the server signed with scheme ${hex16(scheme)}, which the client did not offer for its key"))
+    }
+    let hashed = scheme_digest(scheme, signed_content(transcript_hash))
+    if !signature_verifies(key, scheme, hashed, der_bytes(signature)) {
+        return Err(Fault { alert: ALERT_DECRYPT_ERROR, code: BAD_CERTIFICATE + "the server's handshake signature does not verify" })
+    }
+    Ok(())
+}
+
+pub fn read_data(s: mut Session) -> Bytes uses time {
+    s.transient = ""
+    if s.failure != "" || s.peer_closed || !s.done {
+        return b""
+    }
+    let outcome = next_data(mut s)
+    release_when_drained(mut s.rx)
+    match outcome {
+        Ok(data) => data,
+        Err(fault) => {
+            if fault.code == "" {
+                s.peer_closed = true
+            } else if fault.code == TIMEOUT {
+                s.transient = fault.code
+            } else {
+                let code = failed(mut s, fault)
+            }
+            b""
+        },
+    }
+}
+
+fn clean_end() -> Fault {
+    Fault { alert: NO_ALERT, code: "" }
+}
+
+fn next_data(s: mut Session) -> Result[Bytes, Fault] uses time {
+    while true {
+        let mut rx = s.rx
+        let mut read = s.read
+        let step = next_record(mut rx, mut read)
+        s.rx = rx
+        s.read = read
+        match step {
+            Got(record) => {
+                match after_handshake(mut s, record)? {
+                    Some(data) => return Ok(data),
+                    None => {},
+                }
+            },
+            Broken(fault) => return Err(fault),
+            Short => {
+                if !filled(mut s)? {
+                    return Err(if buffered(s.rx) > 0 || s.pending.len() > 0 { closed_fault("connection closed in the middle of a TLS record") } else { clean_end() })
+                }
+            },
+        }
+    }
+    Ok(b"")
+}
+
+fn after_handshake(s: mut Session, record: Record) -> Result[Option[Bytes], Fault] {
+    if record.kind == HANDSHAKE {
+        if record.data.len() == 0 {
+            return Err(unexpected("the server sent an empty TLS handshake record"))
+        }
+        s.pending = s.pending + record.data
+        post_handshake_messages(mut s)?
+        return Ok(None)
+    }
+    if s.pending.len() > 0 {
+        return Err(unexpected("the server interleaved a TLS record of type ${record.kind} with a handshake message"))
+    }
+    if record.kind == APPLICATION_DATA {
+        return Ok(if record.data.len() == 0 { None } else { Some(record.data) })
+    }
+    if record.kind == ALERT {
+        return match alert_fault(s, record.data) {
+            Some(fault) => Err(fault),
+            None => Ok(None),
+        }
+    }
+    Err(unexpected("the server sent a ChangeCipherSpec after Finished"))
+}
+
+fn post_handshake_messages(s: mut Session) -> Result[Unit, Fault] {
+    while true {
+        match over_limit(s.pending) {
+            Some(fault) => return Err(fault),
+            None => {},
+        }
+        match taken_message(mut s) {
+            None => return Ok(()),
+            Some(message) => post_handshake_message(mut s, message)?,
+        }
+    }
+    Ok(())
+}
+
+fn checked_ticket(message: Bytes) -> Result[Unit, Fault] {
+    let mut d = body_of(message)
+    let mut lifetime = 0
+    let mut age_add = 0
+    let mut nonce = der_of(b"")
+    let mut ticket = der_of(b"")
+    let mut types: List[Int] = []
+    let mut bodies: List[Bytes] = []
+    if !read_uint32(mut d, mut lifetime) || !read_uint32(mut d, mut age_add) || !read_uint8_length_prefixed(mut d, mut nonce) || !read_uint16_length_prefixed(mut d, mut ticket) || der_len(ticket) == 0 || !message_extensions(mut d, mut types, mut bodies) {
+        return Err(malformed("NewSessionTicket"))
+    }
+    Ok(())
+}
+
+fn post_handshake_message(s: mut Session, message: Bytes) -> Result[Unit, Fault] {
+    if !s.read.tls13 {
+        return tls12_post_handshake_message(mut s, message)
+    }
+    let kind = message[0]
+    if kind == NEW_SESSION_TICKET {
+        return checked_ticket(message)
+    }
+    if kind != KEY_UPDATE {
+        return Err(unexpected("unexpected TLS message ${message_name(kind)} after Finished"))
+    }
+    if message.len() != 5 {
+        return Err(malformed("KeyUpdate"))
+    }
+    let request = message[4]
+    if request != UPDATE_NOT_REQUESTED && request != UPDATE_REQUESTED {
+        return Err(illegal("the server's KeyUpdate has request value ${request}"))
+    }
+    aligned(s, "the KeyUpdate")?
+    let next = updated_secret(s.hash, s.read_secret)
+    erase(s.read_secret)
+    erase_protection(s.read)
+    s.read = protection(s.cipher, true, traffic_keys(s.hash, next, s.key_size))
+    s.read_secret = next
+    if request == UPDATE_REQUESTED {
+        send_key_update(mut s)?
+    }
+    Ok(())
+}
+
+fn tls12_post_handshake_message(s: mut Session, message: Bytes) -> Result[Unit, Fault] {
+    let kind = message[0]
+    if kind != HELLO_REQUEST_KIND {
+        return Err(unexpected("unexpected TLS message ${message_name(kind)} after Finished"))
+    }
+    if message.len() != 4 {
+        return Err(malformed("HelloRequest"))
+    }
+    match alert_record(mut s.write, WARNING, ALERT_NO_RENEGOTIATION) {
+        Some(record) => wire_send(mut s.wire, record),
+        None => Err(sequence_exhausted()),
+    }
+}
+
+fn send_key_update(s: mut Session) -> Result[Unit, Fault] {
+    let record = handshake_record(mut s, KEY_UPDATE_ANSWER, 3)?
+    wire_send(mut s.wire, record)?
+    let next = updated_secret(s.hash, s.write_secret)
+    erase(s.write_secret)
+    erase_protection(s.write)
+    s.write = protection(s.cipher, true, traffic_keys(s.hash, next, s.key_size))
+    s.write_secret = next
+    Ok(())
+}
+
+fn needs_key_update(s: Session, len: Int) -> Bool {
+    let aes = match s.cipher {
+        Aes128Gcm => true,
+        Aes256Gcm => true,
+        _ => false,
+    }
+    s.write.tls13 && aes && s.write.seq + (len + MAX_PLAINTEXT - 1) / MAX_PLAINTEXT + 1 > s.key_limit
+}
+
+fn sent_batch(s: mut Session, data: Bytes, at: Int, len: Int) -> Result[Unit, Fault] {
+    if needs_key_update(s, len) {
+        send_key_update(mut s)?
+    }
+    match sealed_batch(mut s.write, APPLICATION_DATA, data, at, len) {
+        Some(out) => wire_send(mut s.wire, out),
+        None => Err(sequence_exhausted()),
+    }
+}
+
+pub fn write_data(s: mut Session, data: Bytes) -> Str {
+    if s.failure != "" {
+        return s.failure
+    }
+    if !s.done || s.close_sent {
+        return CLOSED + "the TLS connection is closed for writing"
+    }
+    let mut at = 0
+    while at < data.len() {
+        let len = min(BATCH_BYTES, data.len() - at)
+        match sent_batch(mut s, data, at, len) {
+            Ok(_) => {},
+            Err(fault) => return if fault.code == TIMEOUT { fault.code } else { failed(mut s, fault) },
+        }
+        at += len
+    }
+    ""
+}
+
+pub fn failure_of(s: Session) -> Str {
+    if s.failure != "" { s.failure } else { s.transient }
+}
+
+pub fn close_session(s: mut Session) -> Unit {
+    if s.failure == "" && s.done && !s.close_sent {
+        match alert_record(mut s.write, WARNING, ALERT_CLOSE_NOTIFY) {
+            Some(record) => {
+                let sent = wire_send(mut s.wire, record)
+            },
+            None => {},
+        }
+    }
+    s.close_sent = true
+    erase_protection(s.read)
+    erase_protection(s.write)
+    erase_protection(s.next_read)
+    erase(s.read_secret)
+    erase(s.write_secret)
+}
+
+
+struct BogoRun {
+    port: Int,
+    shim_id: Int,
+    ipv6: Bool,
+    trust: Str,
+    host: Str,
+    min_version: Int,
+    max_version: Int,
+    groups: List[Int],
+    expected_group: Int,
+    writes_first: Bool,
+    unimplemented: Str,
+}
+
+const BOGO_DRAIN_NANOS: Int = 5_000_000_000
+
+fn bogo_switches() -> List[Str] {
+    ["-ipv6", "-shim-writes-first", "-no-tls13", "-no-tls12", "-no-tls11", "-no-tls1", "-async"]
+}
+
+fn bogo_valued_flags() -> List[Str] {
+    ["-port", "-shim-id", "-trust-cert", "-host-name", "-min-version", "-max-version", "-curves", "-expect-curve-id", "-resume-count"]
+}
+
+fn bogo_run(flags: List[Str]) -> BogoRun {
+    let mut run = BogoRun { port: 0, shim_id: 0, ipv6: false, trust: "", host: "", min_version: TLS12, max_version: TLS13, groups: [], expected_group: NO_GROUP, writes_first: false, unimplemented: "" }
+    let mut i = 0
+    while i < flags.len() && run.unimplemented == "" {
+        if bogo_switches().contains(flags[i]) {
+            bogo_switch(mut run, flags[i])
+            i += 1
+        } else if bogo_valued_flags().contains(flags[i]) && i + 1 < flags.len() {
+            bogo_value(mut run, flags[i], flags[i + 1])
+            i += 2
+        } else {
+            run.unimplemented = flags[i]
+        }
+    }
+    if run.unimplemented == "" && run.min_version > run.max_version {
+        run.unimplemented = "a version range without TLS 1.2 or TLS 1.3"
+    }
+    run
+}
+
+fn bogo_switch(run: mut BogoRun, flag: Str) -> Unit {
+    if flag == "-ipv6" {
+        run.ipv6 = true
+    } else if flag == "-shim-writes-first" {
+        run.writes_first = true
+    } else if flag == "-no-tls13" {
+        run.max_version = min(run.max_version, TLS12)
+    } else if flag == "-no-tls12" {
+        run.min_version = max(run.min_version, TLS13)
+    }
+}
+
+fn bogo_number(text: Str) -> Int {
+    match to_int(text) {
+        Some(n) => n,
+        None => -1,
+    }
+}
+
+fn bogo_value(run: mut BogoRun, flag: Str, text: Str) -> Unit {
+    let n = bogo_number(text)
+    if flag == "-port" {
+        run.port = n
+    } else if flag == "-shim-id" {
+        run.shim_id = n
+    } else if flag == "-trust-cert" {
+        run.trust = text
+    } else if flag == "-host-name" {
+        run.host = text
+    } else if flag == "-min-version" {
+        run.min_version = max(run.min_version, n)
+    } else if flag == "-max-version" {
+        run.max_version = min(run.max_version, n)
+    } else if flag == "-curves" {
+        if n == X25519_GROUP || n == P256_GROUP {
+            run.groups = run.groups.push(n)
+        } else {
+            run.unimplemented = "-curves ${text}"
+        }
+    } else if flag == "-expect-curve-id" {
+        if n == X25519_GROUP || n == P256_GROUP {
+            run.expected_group = n
+        } else {
+            run.unimplemented = "-expect-curve-id ${text}"
+        }
+    } else if flag == "-resume-count" && n != 0 {
+        run.unimplemented = "-resume-count ${text}"
+    }
+}
+
+fn bogo_address(run: BogoRun) -> Str {
+    let macos = target() == MACOS
+    let port = [shr(run.port, 8), band(run.port, 255)]
+    if run.ipv6 {
+        let head = if macos { [28, 30] } else { [10, 0] }
+        str_from_bytes(head + port + [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0], 0, 28)
+    } else {
+        let head = if macos { [16, 2] } else { [2, 0] }
+        str_from_bytes(head + port + [127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0], 0, 16)
+    }
+}
+
+fn bogo_connected(run: BogoRun) -> Int {
+    let family = if !run.ipv6 { 2 } else if target() == MACOS { 30 } else { 10 }
+    let address = bogo_address(run)
+    let fd = sys_socket(family, 1)
+    if fd < 0 || sys_connect(fd, address, byte_len(address)) != 0 {
+        fail("bogo: cannot connect to the runner on port ${run.port}")
+    }
+    fd
+}
+
+fn bogo_store(path: Str) -> Bytes uses fs {
+    let pem = match read_file(path) {
+        Ok(text) => text,
+        Err(_) => fail("bogo: cannot read ${path}"),
+    }
+    match parse_ca_certs(pem) {
+        Ok(store) => store,
+        Err(why) => fail("bogo: ${path}: ${why}"),
+    }
+}
+
+fn bogo_params(run: BogoRun, randomness: Bytes) -> Params {
+    let base = production_params(run.host, randomness)
+    let groups = if run.groups.len() == 0 { base.groups } else { run.groups }
+    Params { min_version: run.min_version, max_version: run.max_version, groups: groups, name: base.name, aes_first: base.aes_first, random: base.random, session_id: base.session_id }
+}
+
+fn flipped(data: Bytes) -> Bytes {
+    let mut out = b"" + data
+    for i in range(0, out.len()) {
+        out[i] = bxor(out[i], 255)
+    }
+    out
+}
+
+fn drained_before(fd: Int, deadline: Int, buffer: Str) -> Bool uses time {
+    match readable_before(fd, deadline) {
+        Ok(_) => sys_read(fd, buffer, 0, 4096) <= 0,
+        Err(_) => true,
+    }
+}
+
+fn bogo_failed(fd: Int, code: Str) -> Str uses time {
+    let deadline = monotonic_nanos() + BOGO_DRAIN_NANOS
+    let buffer = new_str(4096)
+    while !drained_before(fd, deadline, buffer) {}
+    let closed = sys_close(fd)
+    code
+}
+
+fn bogo_echo(s: mut Session, fd: Int) -> Str uses time {
+    while true {
+        let data = read_data(mut s)
+        if failure_of(s) != "" {
+            return bogo_failed(fd, failure_of(s))
+        }
+        if s.peer_closed {
+            close_session(mut s)
+            let closed = sys_close(fd)
+            return ""
+        }
+        if data.len() > 0 {
+            let code = write_data(mut s, flipped(data))
+            if code != "" {
+                return bogo_failed(fd, code)
+            }
+        }
+    }
+    ""
+}
+
+fn bogo_shim(run: BogoRun) -> Str uses fs, rand, time {
+    let ignored = sys_sigpipe(true)
+    let store = bogo_store(run.trust)
+    let fd = bogo_connected(run)
+    let mut s = session(socket(fd), if run.host == "" { "test" } else { run.host })
+    match wire_send(mut s.wire, le64(run.shim_id)) {
+        Ok(_) => {},
+        Err(fault) => return bogo_failed(fd, fault.code),
+    }
+    let randomness = production_randomness()
+    let scalars = production_scalars(randomness)
+    match handshake(mut s, client_hello(bogo_params(run, randomness), scalars), scalars, Store(store), now_nanos()) {
+        Ok(_) => {},
+        Err(code) => return bogo_failed(fd, code),
+    }
+    if run.expected_group != NO_GROUP && s.group != run.expected_group {
+        return bogo_failed(fd, "the handshake used group ${group_name(s.group)}, not ${group_name(run.expected_group)}")
+    }
+    s.wire = socket(fd)
+    if run.writes_first {
+        let code = write_data(mut s, b"hello")
+        if code != "" {
+            return bogo_failed(fd, code)
+        }
+    }
+    bogo_echo(mut s, fd)
+}
+
+fn bogo_flags(text: Str) -> List[Str] {
+    let lines = text.split("\n")
+    if lines.len() > 0 && lines[lines.len() - 1] == "" { lines.slice(0, lines.len() - 1) } else { lines }
+}
+
+test "BoGo shim: one runner connection driven by the flags in ZONTAN_BOGO_FLAGS, one per line (tests/tls/bogo.sh)" uses env, fs, io, rand, time {
+    let text = match getenv("ZONTAN_BOGO_FLAGS") {
+        None => return,
+        Some(found) => found,
+    }
+    let run = bogo_run(bogo_flags(text))
+    if run.unimplemented != "" {
+        print("bogo: unimplemented ${run.unimplemented}")
+        return
+    }
+    assert bogo_shim(run) == ""
+}
+
+test "the production hello parses back to its own offer" {
+    let randomness = to_bytes(range(0, 128).map(fn(i) { i }))
+    let hello = client_hello(production_params("example.com.", randomness), production_scalars(randomness))
+    assert hello.versions == [TLS13, TLS12] && hello.share_group == X25519_GROUP && hello.share.len() == 32
+    assert parse_client_hello(hello.bytes) == Some(hello)
+}
+
+fn framed_message(kind: Int, body: Bytes) -> Bytes {
+    let mut w = writer()
+    put_uint8(mut w, kind)
+    open_uint24_block(mut w)
+    put_bytes(mut w, body)
+    close_block(mut w)
+    written(w)
+}
+
+test "parse_client_hello reads hellos without extensions, with groups first and with a cookie, and refuses malformed ones" {
+    let randomness = to_bytes(range(0, 128).map(fn(i) { i }))
+    let head = client_hello(production_params("example.com.", randomness), production_scalars(randomness)).head
+    let bare = injected(framed_message(CLIENT_HELLO, head))
+    assert bare.extensions == [] && bare.versions == [TLS12] && bare.groups == []
+    assert injected(encoded_hello(head, [], [])).extensions == []
+    let groups_first = injected(encoded_hello(head, [EXT_SUPPORTED_GROUPS, EXT_SERVER_NAME], [uint16s([29, 23]), b""]))
+    assert groups_first.groups == [29, 23]
+    assert injected(encoded_hello(head, [EXT_COOKIE], [cookie_body(b"abc")])).cookie == b"abc"
+    assert parse_client_hello(framed_message(CLIENT_HELLO + 1, head + b"\x00\x00")) == None
+    assert parse_client_hello(encoded_hello(head, [], []) + b"\x00") == None
+    assert parse_client_hello(framed_message(CLIENT_HELLO, head + b"\x00\x00\x00")) == None
+    assert parse_client_hello(framed_message(CLIENT_HELLO, head + b"\x00\x05\x00")) == None
+    assert parse_client_hello(framed_message(CLIENT_HELLO, head + b"\x00\x03\x00\x0a\x00")) == None
+    assert parse_client_hello(framed_message(CLIENT_HELLO, head.slice(0, head.len() - 1))) == None
+    assert parse_client_hello(framed_message(CLIENT_HELLO, head.slice(0, head.len() - 2))) == None
+    assert parse_client_hello(encoded_hello(head, [EXT_SUPPORTED_GROUPS], [b"\x00\x03\x00\x1d\x00"])) == None
+    assert parse_client_hello(encoded_hello(head, [EXT_KEY_SHARE], [b"\x00\x01\x00"])) == None
+}
+
+test "retried_hello carries a one-byte cookie and drops an empty one" {
+    let randomness = to_bytes(range(0, 128).map(fn(i) { i }))
+    let hello = client_hello(production_params("example.com.", randomness), production_scalars(randomness))
+    let again = retried_hello(hello, b"\x07", X25519_GROUP, hello.share)
+    assert again.cookie == b"\x07" && again.extensions.contains(EXT_COOKIE)
+    let without = retried_hello(again, b"", X25519_GROUP, hello.share)
+    assert without.cookie == b"" && !without.extensions.contains(EXT_COOKIE)
+    let replaced = retried_hello(again, b"\x09", X25519_GROUP, hello.share)
+    assert replaced.cookie == b"\x09" && replaced.extensions == again.extensions
+}
+
+fn zeros(n: Int) -> Bytes {
+    to_bytes(range(0, n).map(fn(i) { 0 }))
+}
+
+fn p256_share_failure(point: Bytes) -> Str {
+    match group_secret(P256_GROUP, point, go_scalars()) {
+        Ok(_) => "accepted",
+        Err(fault) => fault.code,
+    }
+}
+
+test "client tables pinned with literal codes: TLS 1.2 schemes and suites, PSS range, signature digests, key limits, downgrade marker, zero check, P-256 share form, message lengths" {
+    let ecdsa = EcdsaPublicKey { curve: P256, point: b"" }
+    let rsa = RsaPublicKey { modulus: b"\x01", exponent: 3 }
+    assert [0x0403, 0x0503, 0x0603, 0x0401, 0x0804].map(fn(scheme) { tls12_scheme_fits(scheme, ecdsa) }) == [true, true, true, false, false]
+    assert [0x0401, 0x0501, 0x0601, 0x0804, 0x0805, 0x0806, 0x0403, 0x0807].map(fn(scheme) { tls12_scheme_fits(scheme, rsa) }) == [true, true, true, true, true, true, false, false]
+    assert !tls12_scheme_fits(0x0403, NoPublicKey) && !scheme_fits(0x0403, NoPublicKey) && !signature_verifies(NoPublicKey, 0x0403, b"", b"")
+    assert [0x0803, 0x0804, 0x0805, 0x0806, 0x0807].map(fn(scheme) { is_pss(scheme) }) == [false, true, true, true, false]
+    let content = b"abc"
+    assert scheme_digest(0x0403, content) == sha256(content) && scheme_digest(0x0503, content) == sha384(content) && scheme_digest(0x0603, content) == sha512(content)
+    assert scheme_digest(0x0804, content) == sha256(content) && scheme_digest(0x0805, content) == sha384(content) && scheme_digest(0x0806, content) == sha512(content)
+    assert tls12_hash(0xc030) == SuiteSha384 && tls12_cipher(0xc030) == Aes256Gcm
+    let mut limits = session(script(b"", 1), "")
+    assert limits.key_limit == 16_777_216
+    limits.write = protection(Aes256Gcm, true, TrafficKeys { key: zeros(32), iv: zeros(12) })
+    limits.cipher = Aes256Gcm
+    limits.key_limit = 1
+    assert needs_key_update(limits, 1)
+    limits.cipher = ChaCha20Poly1305
+    assert !needs_key_update(limits, 1)
+    limits.cipher = Aes128Gcm
+    assert needs_key_update(limits, 1)
+    limits.key_limit = 2
+    assert !needs_key_update(limits, MAX_PLAINTEXT - 1) && !needs_key_update(limits, MAX_PLAINTEXT) && needs_key_update(limits, MAX_PLAINTEXT + 1)
+    assert !downgrade_marked(to_bytes(range(0, 31).map(fn(i) { 7 })).push(0)) && !downgrade_marked(to_bytes(range(0, 31).map(fn(i) { 7 })).push(1))
+    assert !all_zero(b"\x01\x00") && all_zero(b"\x00\x00")
+    assert p256_share_failure(b"\x04" + zeros(63)).contains("not an uncompressed point") && p256_share_failure(b"\x03" + zeros(64)).contains("not an uncompressed point")
+    let longest = b"\x0b\x01\x00\x00" + zeros(65536)
+    assert whole_message(longest) == 65540 && whole_message(longest.slice(0, 65539)) == -1
+    assert whole_message(b"\x14\x00\x00\x02\x00") == -1 && whole_message(b"\x14\x00\x00\x02\x00\x00") == 6
+}
+
+fn h(text: Str) -> Bytes {
+    match from_hex(text) {
+        Ok(data) => data,
+        Err(reason) => fail("test hex: ${reason}"),
+    }
+}
+
+fn rfc8448(section: Str) -> Map[Str, Bytes] uses fs, env {
+    let mut values: Map[Str, Bytes] = empty_map()
+    let text = match getenv("ZONTAN_TLS_VECTORS") {
+        None => "",
+        Some(dir) => match read_file("${dir}/rfc8448.txt") {
+            Ok(found) => found,
+            Err(_) => fail("cannot read ${dir}/rfc8448.txt"),
+        },
+    }
+    for row in text.split("\n") {
+        let parts = row.split(" ")
+        if parts.len() == 3 && parts[0] == section {
+            values = values.insert(parts[1], h(parts[2]))
+        }
+    }
+    values
+}
+
+fn value(values: Map[Str, Bytes], name: Str) -> Bytes {
+    match values.get(name) {
+        Some(data) => data,
+        None => fail("RFC 8448 vector ${name} is missing"),
+    }
+}
+
+fn injected(payload: Bytes) -> Hello {
+    match parse_client_hello(payload) {
+        Some(hello) => hello,
+        None => fail("the injected hello does not parse"),
+    }
+}
+
+test "RFC 8448 section 3: the client's whole output byte for byte, read returns the data, drops the ticket, ends at close_notify (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, time {
+    let v = rfc8448("3")
+    if v.len() > 0 {
+        let server = value(v, "server_send_handshake_record/complete_record") + value(v, "server_send_handshake_record/complete_record/2") + value(v, "server_send_handshake_record/complete_record/3") + value(v, "server_send_application_data_record/complete_record") + value(v, "server_send_alert_record/complete_record")
+        let mut s = session(script(server, 65536), "")
+        let scalars = Scalars { x25519: value(v, "client_create_an_ephemeral_x25519_key_pair/private_key"), p256: b"" }
+        assert handshake(mut s, injected(value(v, "client_send_handshake_record/payload")), scalars, LeafOnly(1024), 0) == Ok(())
+        assert write_data(mut s, value(v, "client_send_application_data_record/payload")) == ""
+        assert read_data(mut s) == value(v, "server_send_application_data_record/payload")
+        assert read_data(mut s) == b"" && failure_of(s) == "" && s.peer_closed
+        close_session(mut s)
+        assert script_output(s.wire) == value(v, "client_send_handshake_record/complete_record") + value(v, "client_send_handshake_record/complete_record/2") + value(v, "client_send_application_data_record/complete_record") + value(v, "client_send_alert_record/complete_record")
+    }
+}
+
+test "RFC 8448 section 7: compatibility mode, the client's whole output byte for byte with its change_cipher_spec (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, time {
+    let v = rfc8448("7")
+    if v.len() > 0 {
+        let server = value(v, "server_send_handshake_record/complete_record") + value(v, "server_send_change_cipher_spec_record/complete_record") + value(v, "server_send_handshake_record/complete_record/2") + value(v, "server_send_alert_record/complete_record")
+        let mut s = session(script(server, 65536), "")
+        let scalars = Scalars { x25519: value(v, "client_create_an_ephemeral_x25519_key_pair/private_key"), p256: b"" }
+        assert handshake(mut s, injected(value(v, "client_send_handshake_record/payload")), scalars, LeafOnly(1024), 0) == Ok(())
+        assert read_data(mut s) == b"" && failure_of(s) == "" && s.peer_closed
+        close_session(mut s)
+        assert script_output(s.wire) == value(v, "client_send_handshake_record/complete_record") + value(v, "client_send_change_cipher_spec_record/complete_record") + value(v, "client_send_handshake_record/complete_record/2") + value(v, "client_send_alert_record/complete_record")
+    }
+}
+
+fn without_padding(hello: Hello) -> Hello {
+    let mut extensions: List[Int] = []
+    let mut bodies: List[Bytes] = []
+    for i in range(0, hello.extensions.len()) {
+        if hello.extensions[i] != EXT_PADDING {
+            extensions = extensions.push(hello.extensions[i])
+            bodies = bodies.push(hello.bodies[i])
+        }
+    }
+    let mut stripped = hello
+    stripped.bytes = b""
+    stripped.extensions = extensions.sort()
+    stripped.bodies = []
+    stripped
+}
+
+fn section5_scalars(v: Map[Str, Bytes]) -> Scalars {
+    Scalars { x25519: value(v, "client_create_an_ephemeral_x25519_key_pair/private_key"), p256: value(v, "client_create_an_ephemeral_p_256_key_pair/private_key") }
+}
+
+test "RFC 8448 section 5: the second hello carries the RFC's cookie and P-256 share; the RFC orders and pads it differently (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, time {
+    let v = rfc8448("5")
+    if v.len() > 0 {
+        let server = value(v, "server_send_handshake_record/complete_record") + value(v, "server_send_handshake_record/complete_record/2") + value(v, "server_send_handshake_record/complete_record/3")
+        let mut s = session(script(server, 65536), "")
+        assert handshake(mut s, injected(value(v, "client_send_handshake_record/payload")), section5_scalars(v), LeafOnly(1024), 0) != Ok(())
+        let output = script_output(s.wire)
+        let first = value(v, "client_send_handshake_record/complete_record")
+        assert output.slice(0, first.len()) == first
+        let second = injected(output.slice(first.len() + 5, first.len() + 5 + be16(output, first.len() + 3)))
+        let expected = injected(value(v, "client_send_handshake_record/payload/2"))
+        assert second.share_group == P256_GROUP && second.share == expected.share && second.cookie == expected.cookie
+        assert without_padding(second) == without_padding(expected)
+    }
+}
+
+test "RFC 8448 section 5: from the RFC's second hello on, the client's Finished and alert byte for byte (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, time {
+    let v = rfc8448("5")
+    if v.len() > 0 {
+        let server = value(v, "server_send_handshake_record/complete_record/2") + value(v, "server_send_handshake_record/complete_record/3") + value(v, "server_send_alert_record/complete_record")
+        let mut s = session(script(server, 65536), "")
+        let second = injected(value(v, "client_send_handshake_record/payload/2"))
+        s.transcript = message_hash(SuiteSha256, value(v, "client_send_handshake_record/payload")) + value(v, "server_send_handshake_record/payload") + second.bytes
+        let message = match expected_message(mut s, SERVER_HELLO) {
+            Ok(found) => found,
+            Err(fault) => fail("section 5 ServerHello: ${fault.code}"),
+        }
+        let sh = match parse_server_hello(message) {
+            Some(parsed) => parsed,
+            None => fail("section 5 ServerHello does not parse"),
+        }
+        assert tls13_handshake(mut s, second, sh, section5_scalars(v), LeafOnly(1024), 0).is_ok()
+        assert s.group == P256_GROUP
+        assert read_data(mut s) == b"" && failure_of(s) == "" && s.peer_closed
+        close_session(mut s)
+        assert script_output(s.wire) == value(v, "client_send_handshake_record/complete_record/3") + value(v, "client_send_alert_record/complete_record")
+    }
+}
+
+fn go_rows(flow: Str, side: Str) -> List[Bytes] uses fs, env {
+    go_file_rows("go_client_tls13.txt", flow, side)
+}
+
+fn go12_rows(flow: Str, side: Str) -> List[Bytes] uses fs, env {
+    go_file_rows("go_client_tls12.txt", flow, side)
+}
+
+fn go_file_rows(file: Str, flow: Str, side: Str) -> List[Bytes] uses fs, env {
+    let text = match getenv("ZONTAN_TLS_VECTORS") {
+        None => "",
+        Some(dir) => match read_file("${dir}/${file}") {
+            Ok(found) => found,
+            Err(_) => fail("cannot read ${dir}/${file}"),
+        },
+    }
+    let mut rows: List[Bytes] = []
+    for row in text.split("\n") {
+        let parts = row.split(" ")
+        if parts.len() == 3 && parts[0] == flow && parts[1] == side {
+            rows = rows.push(h(parts[2]))
+        }
+    }
+    rows
+}
+
+fn joined(rows: List[Bytes]) -> Bytes {
+    let mut out = b""
+    for row in rows {
+        out = out + row
+    }
+    out
+}
+
+fn go_scalars() -> Scalars {
+    Scalars { x25519: to_bytes(range(0, 32).map(fn(i) { 0 })), p256: to_bytes(range(0, 32).map(fn(i) { if i == 31 { 1 } else { 0 } })) }
+}
+
+fn go_session(flow: Str) -> Session uses fs, env {
+    session(script(joined(go_rows(flow, "s")), 65536), "")
+}
+
+fn go_hello(flow: Str) -> Hello uses fs, env {
+    let first = go_rows(flow, "c")[0]
+    injected(first.slice(5, first.len()))
+}
+
+fn offer_of(hello: Hello) -> Hello {
+    let mut offer = without_padding(hello)
+    offer.share = b""
+    offer
+}
+
+test "Go's recorded TLS 1.3 flows replay byte for byte: AES128-SHA256, AES256-SHA384, CHACHA20-SHA256, ECDSA, X25519-ECDHE (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, time {
+    for flow in ["AES128-SHA256", "AES256-SHA384", "CHACHA20-SHA256", "ECDSA", "X25519-ECDHE"] {
+        if go_rows(flow, "c").len() > 0 {
+            let mut s = go_session(flow)
+            assert s.group == NO_GROUP
+            assert handshake(mut s, go_hello(flow), go_scalars(), LeafOnly(1024), 0) == Ok(())
+            assert s.group == X25519_GROUP
+            assert write_data(mut s, b"hello\n") == ""
+            close_session(mut s)
+            assert script_output(s.wire) == joined(go_rows(flow, "c"))
+        }
+    }
+}
+
+test "Go's recorded KeyUpdate flow: read answers the server's update request and returns its data (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, time {
+    if go_rows("KeyUpdate", "c").len() > 0 {
+        let mut s = go_session("KeyUpdate")
+        assert handshake(mut s, go_hello("KeyUpdate"), go_scalars(), LeafOnly(1024), 0) == Ok(())
+        assert write_data(mut s, b"hello\n") == ""
+        assert read_data(mut s).len() > 0 && failure_of(s) == ""
+        assert write_data(mut s, b"hello again\n") == ""
+        close_session(mut s)
+        assert script_output(s.wire) == joined(go_rows("KeyUpdate", "c"))
+    }
+}
+
+test "Go's recorded HelloRetryRequest flow: the second hello equals Go's but for the P-256 share, then the keys differ (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, time {
+    let client = go_rows("HelloRetryRequest", "c")
+    if client.len() > 0 {
+        let mut s = go_session("HelloRetryRequest")
+        assert handshake(mut s, go_hello("HelloRetryRequest"), go_scalars(), LeafOnly(1024), 0) != Ok(())
+        let output = script_output(s.wire)
+        assert output.slice(0, client[0].len()) == client[0]
+        let at = client[0].len()
+        assert output.slice(at, at + 6) == client[1].slice(0, 6)
+        let ours = injected(output.slice(at + 11, at + 11 + be16(output, at + 9)))
+        let theirs = injected(client[1].slice(11, client[1].len()))
+        assert ours.share_group == P256_GROUP && theirs.share_group == P256_GROUP && ours.share.len() == 65
+        assert offer_of(ours) == offer_of(theirs)
+    }
+}
+
+test "Go's recorded P256-ECDHE flow fails where the P-256 share differs (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, time {
+    let client = go_rows("P256-ECDHE", "c")
+    if client.len() > 0 {
+        let mut s = go_session("P256-ECDHE")
+        assert handshake(mut s, go_hello("P256-ECDHE"), go_scalars(), LeafOnly(1024), 0) != Ok(())
+        assert script_output(s.wire).slice(0, client[0].len()) == client[0] && failure_of(s) != ""
+    }
+}
+
+test "Go's recorded Ed25519 flow stops at the unsupported public key (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, time {
+    if go_rows("Ed25519", "c").len() > 0 {
+        let mut s = go_session("Ed25519")
+        let expected = BAD_CERTIFICATE + "the server's certificate contains an unsupported type of public key"
+        assert handshake(mut s, go_hello("Ed25519"), go_scalars(), LeafOnly(1024), 0) == Err(expected)
+        assert s.failure == expected
+    }
+}
+
+fn go12_session(flow: Str) -> Session uses fs, env {
+    session(script(joined(go12_rows(flow, "s")), 65536), "")
+}
+
+fn go12_hello(flow: Str) -> Hello uses fs, env {
+    let first = go12_rows(flow, "c")[0]
+    injected(first.slice(5, first.len()))
+}
+
+fn go12_run(flow: Str) -> Session uses fs, env, time {
+    let mut s = go12_session(flow)
+    let outcome = handshake(mut s, go12_hello(flow), go_scalars(), LeafOnly(1024), 0)
+    s
+}
+
+test "Go's recorded TLS 1.2 flows replay byte for byte: X25519-ECDHE, ECDSA AES-GCM, ECDSA AES256-GCM-SHA384, ECDSA and RSA ChaCha20-Poly1305 (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, time {
+    for flow in ["X25519-ECDHE", "ECDHE-ECDSA-AES-GCM", "ECDHE-ECDSA-AES256-GCM-SHA384", "ECDHE-ECDSA-CHACHA20-POLY1305", "ECDHE-RSA-CHACHA20-POLY1305", "ExportKeyingMaterial"] {
+        if go12_rows(flow, "c").len() > 0 {
+            let mut s = go12_session(flow)
+            assert handshake(mut s, go12_hello(flow), go_scalars(), LeafOnly(1024), 0) == Ok(())
+            assert s.group == X25519_GROUP
+            assert write_data(mut s, b"hello\n") == ""
+            close_session(mut s)
+            assert script_output(s.wire) == joined(go12_rows(flow, "c"))
+        }
+    }
+}
+
+test "Go's recorded TLS 1.2 RenegotiationRejected flow: a HelloRequest after Finished is answered with a warning no_renegotiation, byte for byte (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, time {
+    if go12_rows("RenegotiationRejected", "c").len() > 0 {
+        let mut s = go12_session("RenegotiationRejected")
+        assert handshake(mut s, go12_hello("RenegotiationRejected"), go_scalars(), LeafOnly(1024), 0) == Ok(())
+        assert write_data(mut s, b"hello\n") == ""
+        assert read_data(mut s) == b"" && failure_of(s) == ""
+        close_session(mut s)
+        assert script_output(s.wire) == joined(go12_rows("RenegotiationRejected", "c"))
+    }
+}
+
+test "Go's recorded TLS 1.2 flows the client refuses: CBC and RSA key exchange suites, ALPN and SCT in the ServerHello (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, time {
+    if go12_rows("ALPN", "c").len() > 0 {
+        assert refused_plain(go12_run("ECDHE-RSA-AES"), "cipher suite 0xc013, which the client did not offer for TLS 1.2", ALERT_ILLEGAL_PARAMETER) == ""
+        assert refused_plain(go12_run("ECDHE-ECDSA-AES"), "cipher suite 0xc009, which the client did not offer for TLS 1.2", ALERT_ILLEGAL_PARAMETER) == ""
+        assert refused_plain(go12_run("AES128-GCM-SHA256"), "cipher suite 0x009c, which the client did not offer for TLS 1.2", ALERT_ILLEGAL_PARAMETER) == ""
+        assert refused_plain(go12_run("RSA-RC4"), "cipher suite 0x0005, which the client did not offer for TLS 1.2", ALERT_ILLEGAL_PARAMETER) == ""
+        assert refused_plain(go12_run("ALPN"), "extension 16 in its ServerHello, which the client did not offer", ALERT_UNSUPPORTED_EXTENSION) == ""
+        assert refused_plain(go12_run("SCT"), "extension 18 in its ServerHello, which the client did not offer", ALERT_UNSUPPORTED_EXTENSION) == ""
+    }
+}
+
+test "Go's recorded TLS 1.2 ClientCert-RSA-RSA and P256-ECDHE flows: the hello matches, the client's flight differs from Go's, the server's Finished then fails (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, time {
+    for flow in ["ClientCert-RSA-RSA", "P256-ECDHE"] {
+        let client = go12_rows(flow, "c")
+        if client.len() > 0 {
+            let s = go12_run(flow)
+            let output = script_output(s.wire)
+            assert output.slice(0, client[0].len()) == client[0] && output.len() > client[0].len() && failure_of(s) != ""
+            assert output.slice(client[0].len(), output.len()) != client[1]
+        }
+    }
+    let client = go12_rows("ClientCert-RSA-RSA", "c")
+    if client.len() > 0 {
+        let output = script_output(go12_run("ClientCert-RSA-RSA").wire)
+        let at = client[0].len()
+        assert output.slice(at, at + 12) == b"\x16\x03\x03\x00\x07\x0b\x00\x00\x03\x00\x00\x00"
+    }
+}
+
+fn record_of(kind: Int, data: Bytes) -> Bytes {
+    b"".push(kind).push(3).push(3).push(data.len() / 256).push(data.len() % 256) + data
+}
+
+fn keys3(v: Map[Str, Bytes], name: Str) -> Protection {
+    protection(Aes128Gcm, true, TrafficKeys { key: b"" + value(v, "${name}/key_expanded"), iv: b"" + value(v, "${name}/iv_expanded") })
+}
+
+fn sealed_record(p: mut Protection, kind: Int, data: Bytes) -> Bytes {
+    match sealed_batch(mut p, kind, data, 0, data.len()) {
+        Some(out) => out,
+        None => fail("test seal"),
+    }
+}
+
+fn extension_block(types: List[Int], bodies: List[Bytes]) -> Bytes {
+    let mut w = writer()
+    open_uint16_block(mut w)
+    for i in range(0, types.len()) {
+        put_uint16(mut w, types[i])
+        open_uint16_block(mut w)
+        put_bytes(mut w, bodies[i])
+        close_block(mut w)
+    }
+    close_block(mut w)
+    written(w)
+}
+
+fn message_of(kind: Int, body: Bytes) -> Bytes {
+    let mut w = writer()
+    put_uint8(mut w, kind)
+    open_uint24_block(mut w)
+    put_bytes(mut w, body)
+    close_block(mut w)
+    written(w)
+}
+
+fn sh_bytes(sh: ServerHello) -> Bytes {
+    let mut w = writer()
+    put_uint16(mut w, sh.legacy_version)
+    put_bytes(mut w, sh.random)
+    open_uint8_block(mut w)
+    put_bytes(mut w, sh.session_id)
+    close_block(mut w)
+    put_uint16(mut w, sh.suite)
+    put_uint8(mut w, sh.compression)
+    message_of(SERVER_HELLO, written(w) + extension_block(sh.extensions, sh.bodies))
+}
+
+fn sh3(v: Map[Str, Bytes]) -> ServerHello {
+    match parse_server_hello(value(v, "server_send_handshake_record/payload")) {
+        Some(sh) => sh,
+        None => fail("RFC 8448 section 3 ServerHello does not parse"),
+    }
+}
+
+fn with_extension(sh: ServerHello, kind: Int, body: Bytes) -> ServerHello {
+    let mut changed = sh
+    changed.extensions = sh.extensions.push(kind)
+    changed.bodies = sh.bodies.push(body)
+    changed
+}
+
+fn without_extension(sh: ServerHello, kind: Int) -> ServerHello {
+    let mut changed = sh
+    changed.extensions = []
+    changed.bodies = []
+    for i in range(0, sh.extensions.len()) {
+        if sh.extensions[i] != kind {
+            changed.extensions = changed.extensions.push(sh.extensions[i])
+            changed.bodies = changed.bodies.push(sh.bodies[i])
+        }
+    }
+    changed
+}
+
+fn retry_request(extensions: List[Int], bodies: List[Bytes]) -> ServerHello {
+    ServerHello { legacy_version: TLS12, random: RETRY_RANDOM, session_id: b"", suite: 0x1301, compression: 0, extensions: [EXT_SUPPORTED_VERSIONS].concat(extensions), bodies: [b"\x03\x04"].concat(bodies) }
+}
+
+fn ee3(v: Map[Str, Bytes]) -> Bytes {
+    value(v, "server_construct_an_encryptedextensions_handshake_message/encryptedextensions")
+}
+
+fn certificate3(v: Map[Str, Bytes]) -> Bytes {
+    value(v, "server_construct_a_certificate_handshake_message/certificate")
+}
+
+fn verify3(v: Map[Str, Bytes]) -> Bytes {
+    value(v, "server_construct_a_certificateverify_handshake_message/certificateverify")
+}
+
+fn finished3(v: Map[Str, Bytes]) -> Bytes {
+    value(v, "server_construct_a_finished_handshake_message/finished")
+}
+
+fn leaf3(v: Map[Str, Bytes]) -> Bytes {
+    let message = certificate3(v)
+    message.slice(11, 11 + be16(message, 9))
+}
+
+fn certificate_message(context: Bytes, leaf: Bytes, entry_extensions: Bytes) -> Bytes {
+    let mut w = writer()
+    open_uint8_block(mut w)
+    put_bytes(mut w, context)
+    close_block(mut w)
+    open_uint24_block(mut w)
+    if leaf.len() > 0 {
+        open_uint24_block(mut w)
+        put_bytes(mut w, leaf)
+        close_block(mut w)
+        put_bytes(mut w, entry_extensions)
+    }
+    close_block(mut w)
+    message_of(CERTIFICATE, written(w))
+}
+
+fn flipped(data: Bytes, at: Int) -> Bytes {
+    let mut out = b"" + data
+    out[at] = bxor(out[at], 1)
+    out
+}
+
+fn server_flight3(v: Map[Str, Bytes], sh: Bytes, messages: Bytes) -> Bytes {
+    let mut p = keys3(v, "server_derive_write_traffic_keys_for_handshake_data")
+    record_of(HANDSHAKE, sh) + sealed_record(mut p, HANDSHAKE, messages)
+}
+
+fn flight_with3(v: Map[Str, Bytes], messages: Bytes) -> Bytes {
+    server_flight3(v, value(v, "server_send_handshake_record/payload"), messages)
+}
+
+fn whole_flight3(v: Map[Str, Bytes]) -> Bytes {
+    value(v, "server_send_handshake_record/complete_record") + value(v, "server_send_handshake_record/complete_record/2")
+}
+
+fn after_handshake3(v: Map[Str, Bytes], records: List[Record]) -> Bytes {
+    let mut p = keys3(v, "server_derive_write_traffic_keys_for_application_data")
+    let mut out = whole_flight3(v)
+    for record in records {
+        out = out + if record.data.len() == 0 { sealed_record(mut p, 0, b"".push(record.kind)) } else { sealed_record(mut p, record.kind, record.data) }
+    }
+    out
+}
+
+fn run_with(hello: Hello, scalars: Scalars, input: Bytes, trust: Trust) -> Session uses time {
+    let mut s = session(script(input, 65536), "")
+    let outcome = handshake(mut s, hello, scalars, trust, 0)
+    s
+}
+
+fn run3(v: Map[Str, Bytes], input: Bytes) -> Session uses time {
+    let scalars = Scalars { x25519: b"" + value(v, "client_create_an_ephemeral_x25519_key_pair/private_key"), p256: go_scalars().p256 }
+    run_with(injected(value(v, "client_send_handshake_record/payload")), scalars, input, LeafOnly(1024))
+}
+
+fn connected3(v: Map[Str, Bytes], records: List[Record]) -> Session uses time {
+    let mut s = run3(v, after_handshake3(v, records))
+    assert s.done && s.failure == ""
+    s
+}
+
+fn hs_reader3(v: Map[Str, Bytes]) -> Protection {
+    keys3(v, "server_derive_read_traffic_keys_for_handshake_data")
+}
+
+fn ap_reader3(v: Map[Str, Bytes]) -> Protection {
+    keys3(v, "client_derive_write_traffic_keys_for_application_data")
+}
+
+fn last_record_at(output: Bytes) -> Int {
+    let mut at = 0
+    let mut last = output.len()
+    while at + 5 <= output.len() {
+        last = at
+        at = at + 5 + be16(output, at + 3)
+    }
+    last
+}
+
+fn alert_sent(output: Bytes, p: Protection) -> Str uses time {
+    let last = last_record_at(output)
+    if last == output.len() {
+        return "no alert"
+    }
+    let mut reader = session(script(output.slice(last, output.len()), 65536), "")
+    reader.read = p
+    match next_handshake_record(mut reader) {
+        Ok(record) => if record.kind == ALERT && record.data.len() == 2 { (if record.data[0] == 2 { BAD_RESPONSE } else { "warning " }) + alert_text(record.data[1]) } else { "a record of type ${record.kind}" },
+        Err(fault) => fault.code,
+    }
+}
+
+fn refused(s: Session, p: Protection, kind: Str, fragment: Str, alert: Int) -> Str uses time {
+    let sent = alert_sent(script_output(s.wire), p)
+    if s.failure.starts_with(kind) && s.failure.contains(fragment) && sent == BAD_RESPONSE + alert_text(alert) {
+        ""
+    } else {
+        "failure `${s.failure}`, alert `${sent}`"
+    }
+}
+
+fn refused_plain(s: Session, fragment: Str, alert: Int) -> Str uses time {
+    refused(s, plaintext(), BAD_RESPONSE, fragment, alert)
+}
+
+fn refused_protected(v: Map[Str, Bytes], s: Session, fragment: Str, alert: Int) -> Str uses time {
+    refused(s, hs_reader3(v), BAD_RESPONSE, fragment, alert)
+}
+
+fn refused_after(v: Map[Str, Bytes], s: Session, fragment: Str, alert: Int) -> Str uses time {
+    refused(s, ap_reader3(v), BAD_RESPONSE, fragment, alert)
+}
+
+fn silent(v: Map[Str, Bytes], s: Session, failure: Str) -> Str {
+    let output = script_output(s.wire)
+    let first = value(v, "client_send_handshake_record/complete_record")
+    if s.failure == failure && output == first { "" } else { "failure `${s.failure}`, ${output.len() - first.len()} bytes after the hello" }
+}
+
+fn sh_record(sh: ServerHello) -> Bytes {
+    record_of(HANDSHAKE, sh_bytes(sh))
+}
+
+test "scripted TLS 1.3 ServerHello: version, echo, compression, suite and key share checks (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, time {
+    let v = rfc8448("3")
+    if v.len() > 0 {
+        let sh = sh3(v)
+        let mut older = without_extension(sh, EXT_SUPPORTED_VERSIONS)
+        assert refused_plain(run3(v, sh_record(older)), "the server chose TLS version 0x0303, which the client did not offer", ALERT_PROTOCOL_VERSION) == ""
+        older.legacy_version = 0x0302
+        assert refused_plain(run3(v, sh_record(older)), "it speaks neither TLS 1.2 nor TLS 1.3", ALERT_PROTOCOL_VERSION) == ""
+        assert refused_plain(run3(v, sh_record(with_extension(without_extension(sh, EXT_SUPPORTED_VERSIONS), EXT_SUPPORTED_VERSIONS, b"\x03\x03"))), "the server chose TLS version 0x0303", ALERT_ILLEGAL_PARAMETER) == ""
+        assert refused_plain(run3(v, sh_record(with_extension(without_extension(sh, EXT_SUPPORTED_VERSIONS), EXT_SUPPORTED_VERSIONS, b"\x03\x04\x00"))), "the server's ServerHello is malformed", ALERT_DECODE_ERROR) == ""
+        let mut changed = sh
+        changed.legacy_version = 0x0301
+        assert refused_plain(run3(v, sh_record(changed)), "legacy version 0x0301", ALERT_ILLEGAL_PARAMETER) == ""
+        changed = sh
+        changed.session_id = b"\x01"
+        assert refused_plain(run3(v, sh_record(changed)), "does not echo the client's session id", ALERT_ILLEGAL_PARAMETER) == ""
+        changed = sh
+        changed.compression = 1
+        assert refused_plain(run3(v, sh_record(changed)), "compression method 1", ALERT_ILLEGAL_PARAMETER) == ""
+        changed = sh
+        changed.suite = 0xc02f
+        assert refused_plain(run3(v, sh_record(changed)), "cipher suite 0xc02f", ALERT_ILLEGAL_PARAMETER) == ""
+        changed = sh
+        changed.suite = 0x1304
+        assert refused_plain(run3(v, sh_record(changed)), "cipher suite 0x1304", ALERT_ILLEGAL_PARAMETER) == ""
+        assert refused_plain(run3(v, sh_record(without_extension(sh, EXT_KEY_SHARE))), "has no key_share", ALERT_MISSING_EXTENSION) == ""
+        let p256_share = b"\x00\x17\x00\x41\x04" + to_bytes(range(0, 64).map(fn(i) { 1 }))
+        assert refused_plain(run3(v, sh_record(with_extension(without_extension(sh, EXT_KEY_SHARE), EXT_KEY_SHARE, p256_share))), "for group secp256r1, the client sent x25519", ALERT_ILLEGAL_PARAMETER) == ""
+        assert refused_plain(run3(v, sh_record(with_extension(without_extension(sh, EXT_KEY_SHARE), EXT_KEY_SHARE, b"\x00\x1d\x00\x1f" + to_bytes(range(0, 31).map(fn(i) { 9 }))))), "x25519 share has 31 bytes", ALERT_ILLEGAL_PARAMETER) == ""
+        assert refused_plain(run3(v, sh_record(with_extension(without_extension(sh, EXT_KEY_SHARE), EXT_KEY_SHARE, b"\x00\x1d\x00\x20" + to_bytes(range(0, 32).map(fn(i) { 0 }))))), "all-zero secret", ALERT_ILLEGAL_PARAMETER) == ""
+        assert refused_plain(run3(v, sh_record(with_extension(without_extension(sh, EXT_KEY_SHARE), EXT_KEY_SHARE, b"\x00\x1d\x00\x21" + to_bytes(range(0, 32).map(fn(i) { 9 }))))), "the server's ServerHello is malformed", ALERT_DECODE_ERROR) == ""
+        assert refused_plain(run3(v, record_of(HANDSHAKE, b"\x02\x00\x00\x02\x03\x03")), "the server's ServerHello is malformed", ALERT_DECODE_ERROR) == ""
+        assert refused_plain(run3(v, sh_record(with_extension(without_extension(sh, EXT_KEY_SHARE), EXT_KEY_SHARE, b"\x00\x1d\x00\x20" + to_bytes(range(0, 32).map(fn(i) { 9 })) + b"\x00"))), "the server's ServerHello is malformed", ALERT_DECODE_ERROR) == ""
+        assert refused_plain(run3(v, sh_record(with_extension(sh, EXT_COOKIE, b"\x00\x01\x07"))), "extension 44 in its ServerHello, which the client did not offer", ALERT_UNSUPPORTED_EXTENSION) == ""
+        changed = sh
+        changed.session_id = zeros(33)
+        assert refused_plain(run3(v, sh_record(changed)), "the server's ServerHello is malformed", ALERT_DECODE_ERROR) == ""
+        let message = sh_bytes(sh)
+        assert refused_plain(run3(v, record_of(HANDSHAKE, message_of(SERVER_HELLO, message.slice(4, message.len()) + b"\x00"))), "the server's ServerHello is malformed", ALERT_DECODE_ERROR) == ""
+        let mut narrow = injected(value(v, "client_send_handshake_record/payload"))
+        narrow.suites = [0x1301]
+        changed = sh
+        changed.suite = 0x1302
+        let scalars = Scalars { x25519: b"" + value(v, "client_create_an_ephemeral_x25519_key_pair/private_key"), p256: b"" }
+        assert refused_plain(run_with(narrow, scalars, sh_record(changed), LeafOnly(1024)), "cipher suite 0x1302, which the client did not offer for TLS 1.3", ALERT_ILLEGAL_PARAMETER) == ""
+    }
+}
+
+test "scripted TLS 1.3 ServerHello: a downgrade sentinel is refused when TLS 1.3 was offered" uses time {
+    let randomness = to_bytes(range(0, 128).map(fn(i) { i }))
+    let hello = client_hello(production_params("example.com", randomness), production_scalars(randomness))
+    for last in [0, 1] {
+        let random = to_bytes(range(0, 24).map(fn(i) { 7 })) + b"DOWNGRD".push(last)
+        let sh = ServerHello { legacy_version: TLS12, random: random, session_id: hello.session_id, suite: 0xc02f, compression: 0, extensions: [], bodies: [] }
+        let s = run_with(hello, production_scalars(randomness), sh_record(sh), LeafOnly(1024))
+        assert refused_plain(s, "downgraded to TLS 1.2", ALERT_ILLEGAL_PARAMETER) == ""
+    }
+}
+
+test "scripted TLS 1.3 extensions in the ServerHello, EncryptedExtensions and certificate entries (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, time {
+    let v = rfc8448("3")
+    if v.len() > 0 {
+        let sh = sh3(v)
+        assert refused_plain(run3(v, sh_record(with_extension(sh, 0x1234, b""))), "extension 4660 in its ServerHello, which the client did not offer", ALERT_UNSUPPORTED_EXTENSION) == ""
+        assert refused_plain(run3(v, sh_record(with_extension(sh, EXT_SERVER_NAME, b""))), "extension 0 in its ServerHello, where TLS 1.3 does not allow it", ALERT_ILLEGAL_PARAMETER) == ""
+        assert refused_plain(run3(v, sh_record(with_extension(sh, EXT_KEY_SHARE, b""))), "extension 51 twice", ALERT_DECODE_ERROR) == ""
+        let rest = certificate3(v) + verify3(v) + finished3(v)
+        assert refused_protected(v, run3(v, flight_with3(v, message_of(ENCRYPTED_EXTENSIONS, extension_block([0x1234], [b""])) + rest)), "extension 4660 in its EncryptedExtensions", ALERT_UNSUPPORTED_EXTENSION) == ""
+        assert refused_protected(v, run3(v, flight_with3(v, message_of(ENCRYPTED_EXTENSIONS, extension_block([EXT_KEY_SHARE], [b""])) + rest)), "extension 51 in its EncryptedExtensions, where", ALERT_ILLEGAL_PARAMETER) == ""
+        assert refused_protected(v, run3(v, flight_with3(v, message_of(ENCRYPTED_EXTENSIONS, extension_block([EXT_SERVER_NAME], [b"\x00"])) + rest)), "EncryptedExtensions is malformed", ALERT_DECODE_ERROR) == ""
+        assert refused_protected(v, run3(v, flight_with3(v, message_of(ENCRYPTED_EXTENSIONS, extension_block([], []) + b"\x00") + rest)), "EncryptedExtensions is malformed", ALERT_DECODE_ERROR) == ""
+        let after_ee = verify3(v) + finished3(v)
+        assert refused_protected(v, run3(v, flight_with3(v, ee3(v) + certificate_message(b"", leaf3(v), extension_block([5], [b""])) + after_ee)), "extension 5 in its Certificate", ALERT_UNSUPPORTED_EXTENSION) == ""
+        assert refused_protected(v, run3(v, flight_with3(v, ee3(v) + certificate_message(b"", leaf3(v), extension_block([0x1c], [b"\x40\x01"])) + after_ee)), "extension 28 in its Certificate", ALERT_ILLEGAL_PARAMETER) == ""
+    }
+}
+
+fn bad_extension_flight(v: Map[Str, Bytes], ccs: Bytes) -> Bytes {
+    let mut p = keys3(v, "server_derive_write_traffic_keys_for_handshake_data")
+    value(v, "server_send_handshake_record/complete_record") + ccs + sealed_record(mut p, HANDSHAKE, message_of(ENCRYPTED_EXTENSIONS, extension_block([0x1234], [b""])))
+}
+
+fn bad_extension_run(v: Map[Str, Bytes], ccs: Bytes) -> Session uses time {
+    let scalars = Scalars { x25519: b"" + value(v, "client_create_an_ephemeral_x25519_key_pair/private_key"), p256: b"" }
+    run_with(injected(value(v, "client_send_handshake_record/payload")), scalars, bad_extension_flight(v, ccs), LeafOnly(1024))
+}
+
+test "scripted TLS 1.3 alert under the handshake keys: after the client's change_cipher_spec in compatibility mode, alone otherwise (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, time {
+    let v7 = rfc8448("7")
+    if v7.len() > 0 {
+        let s = bad_extension_run(v7, value(v7, "server_send_change_cipher_spec_record/complete_record"))
+        let before_alert = value(v7, "client_send_handshake_record/complete_record") + value(v7, "client_send_change_cipher_spec_record/complete_record")
+        let output = script_output(s.wire)
+        assert output.slice(0, before_alert.len()) == before_alert && last_record_at(output) == before_alert.len()
+        assert refused(s, keys3(v7, "server_derive_read_traffic_keys_for_handshake_data"), BAD_RESPONSE, "extension 4660 in its EncryptedExtensions", ALERT_UNSUPPORTED_EXTENSION) == ""
+        let v3 = rfc8448("3")
+        let plain = bad_extension_run(v3, b"")
+        assert last_record_at(script_output(plain.wire)) == value(v3, "client_send_handshake_record/complete_record").len()
+        assert refused_protected(v3, plain, "extension 4660 in its EncryptedExtensions", ALERT_UNSUPPORTED_EXTENSION) == ""
+        let server = value(v7, "server_send_handshake_record/complete_record") + value(v7, "server_send_change_cipher_spec_record/complete_record") + value(v7, "server_send_handshake_record/complete_record/2") + record_of(APPLICATION_DATA, zeros(32))
+        let scalars = Scalars { x25519: b"" + value(v7, "client_create_an_ephemeral_x25519_key_pair/private_key"), p256: b"" }
+        let mut done = run_with(injected(value(v7, "client_send_handshake_record/payload")), scalars, server, LeafOnly(1024))
+        assert done.done && read_data(mut done) == b"" && failure_of(done) != ""
+        let flight = value(v7, "client_send_handshake_record/complete_record") + value(v7, "client_send_change_cipher_spec_record/complete_record") + value(v7, "client_send_handshake_record/complete_record/2")
+        let output = script_output(done.wire)
+        assert output.slice(0, flight.len()) == flight && last_record_at(output) == flight.len()
+    }
+}
+
+test "scripted TLS 1.3 compatibility mode: one change_cipher_spec after a HelloRetryRequest, none again before a later alert" uses time {
+    let randomness = to_bytes(range(0, 128).map(fn(i) { i }))
+    let hello = client_hello(production_params("example.com", randomness), production_scalars(randomness))
+    let mut hrr = retry_request([EXT_KEY_SHARE], [b"\x00\x17"])
+    hrr.session_id = hello.session_id
+    let share = p256_ecdh_public(go_scalars().p256)
+    let sh = ServerHello { legacy_version: TLS12, random: to_bytes(range(0, 32).map(fn(i) { 5 })), session_id: hello.session_id, suite: 0x1301, compression: 0, extensions: [EXT_SUPPORTED_VERSIONS, EXT_KEY_SHARE], bodies: [b"\x03\x04", b"\x00\x17\x00\x41" + share] }
+    let s = run_with(hello, production_scalars(randomness), sh_record(hrr) + sh_record(sh) + record_of(APPLICATION_DATA, zeros(32)), LeafOnly(1024))
+    assert s.failure != "" && records_of(script_output(s.wire)).map(fn(record) { record[0] }) == [HANDSHAKE, CHANGE_CIPHER_SPEC, HANDSHAKE, APPLICATION_DATA]
+}
+
+test "scripted TLS 1.3 HelloRetryRequest checks (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, time {
+    let v = rfc8448("3")
+    if v.len() > 0 {
+        assert refused_plain(run3(v, sh_record(retry_request([EXT_KEY_SHARE], [b"\x00\x18"]))), "the server requires key exchange group secp384r1; std.net offers x25519 and secp256r1", ALERT_ILLEGAL_PARAMETER) == ""
+        assert refused_plain(run3(v, sh_record(retry_request([EXT_KEY_SHARE], [b"\x00\x1d"]))), "asks for group x25519, which the client did not offer or already sent", ALERT_ILLEGAL_PARAMETER) == ""
+        assert refused_plain(run3(v, sh_record(retry_request([], []))), "changes nothing", ALERT_ILLEGAL_PARAMETER) == ""
+        assert refused_plain(run3(v, sh_record(retry_request([EXT_COOKIE], [b"\x00\x00"]))), "HelloRetryRequest is malformed", ALERT_DECODE_ERROR) == ""
+        assert refused_plain(run3(v, sh_record(retry_request([EXT_COOKIE], [b"\x00\x01\x07\x00"]))), "HelloRetryRequest is malformed", ALERT_DECODE_ERROR) == ""
+        assert refused_plain(run3(v, sh_record(retry_request([EXT_KEY_SHARE, 0x1234], [b"\x00\x17", b""]))), "extension 4660 in its HelloRetryRequest, which the client did not offer", ALERT_UNSUPPORTED_EXTENSION) == ""
+        assert refused_plain(run3(v, sh_record(retry_request([EXT_KEY_SHARE], [b"\x00\x17\x00"]))), "HelloRetryRequest is malformed", ALERT_DECODE_ERROR) == ""
+        let p256 = sh_record(retry_request([EXT_KEY_SHARE], [b"\x00\x17"]))
+        assert refused_plain(run3(v, p256 + p256), "a second HelloRetryRequest", ALERT_UNEXPECTED_MESSAGE) == ""
+        let mut other_suite = sh3(v)
+        other_suite.suite = 0x1302
+        assert refused_plain(run3(v, p256 + sh_record(other_suite)), "names cipher suite 0x1302, its HelloRetryRequest 0x1301", ALERT_ILLEGAL_PARAMETER) == ""
+        let s = run3(v, p256 + sh_record(retry_request([EXT_COOKIE], [b"\x00\x02\xab\xcd"])))
+        let output = script_output(s.wire)
+        let first = value(v, "client_send_handshake_record/complete_record")
+        let second = injected(output.slice(first.len() + 5, first.len() + 5 + be16(output, first.len() + 3)))
+        assert second.share_group == P256_GROUP && second.share == p256_ecdh_public(go_scalars().p256) && second.cookie == b"" && output[first.len() + 2] == 3
+        let after_retry = run3(v, p256)
+        let retried = script_output(after_retry.wire)
+        assert after_retry.transcript == message_hash(SuiteSha256, value(v, "client_send_handshake_record/payload")) + sh_bytes(retry_request([EXT_KEY_SHARE], [b"\x00\x17"])) + retried.slice(first.len() + 5, retried.len())
+        assert refused_plain(s, "a second HelloRetryRequest", ALERT_UNEXPECTED_MESSAGE) == ""
+    }
+}
+
+test "scripted TLS 1.3 HelloRetryRequest answered with TLS 1.2 is refused" uses time {
+    let randomness = to_bytes(range(0, 128).map(fn(i) { i }))
+    let hello = client_hello(production_params("example.com", randomness), production_scalars(randomness))
+    let mut hrr = retry_request([EXT_KEY_SHARE], [b"\x00\x17"])
+    hrr.session_id = hello.session_id
+    let sh = ServerHello { legacy_version: TLS12, random: to_bytes(range(0, 32).map(fn(i) { 5 })), session_id: hello.session_id, suite: 0xc02f, compression: 0, extensions: [], bodies: [] }
+    let s = run_with(hello, production_scalars(randomness), sh_record(hrr) + sh_record(sh), LeafOnly(1024))
+    assert refused_plain(s, "answered its own HelloRetryRequest with TLS 1.2", ALERT_ILLEGAL_PARAMETER) == ""
+    assert script_output(s.wire).slice(hello.bytes.len() + 5, hello.bytes.len() + 11) == CHANGE_CIPHER_SPEC_RECORD
+}
+
+test "scripted TLS 1.3 server flight: message order, CertificateRequest, Certificate, CertificateVerify and Finished checks (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, time {
+    let v = rfc8448("3")
+    if v.len() > 0 {
+        let ee = ee3(v)
+        let cert = certificate3(v)
+        let cv = verify3(v)
+        let fin = finished3(v)
+        assert refused_protected(v, run3(v, flight_with3(v, cert + cv + fin)), "message of type certificate when waiting for encrypted_extensions", ALERT_UNEXPECTED_MESSAGE) == ""
+        assert refused_protected(v, run3(v, flight_with3(v, ee + cv + fin)), "message of type certificate_verify when waiting for certificate", ALERT_UNEXPECTED_MESSAGE) == ""
+        assert refused_protected(v, run3(v, flight_with3(v, ee + cert + fin)), "message of type finished when waiting for certificate_verify", ALERT_UNEXPECTED_MESSAGE) == ""
+        let request = message_of(CERTIFICATE_REQUEST, b"\x00" + extension_block([EXT_SIGNATURE_ALGORITHMS], [b"\x00\x02\x08\x04"]))
+        assert refused(run3(v, flight_with3(v, ee + request + cert + cv + fin)), hs_reader3(v), BAD_CERTIFICATE, "the server's handshake signature does not verify", ALERT_DECRYPT_ERROR) == ""
+        assert refused_protected(v, run3(v, flight_with3(v, ee + message_of(CERTIFICATE_REQUEST, b"\x01\x00" + extension_block([EXT_SIGNATURE_ALGORITHMS], [b"\x00\x02\x08\x04"])) + cert + cv + fin)), "CertificateRequest has a context", ALERT_ILLEGAL_PARAMETER) == ""
+        assert refused_protected(v, run3(v, flight_with3(v, ee + message_of(CERTIFICATE_REQUEST, b"\x00" + extension_block([0x1234], [b""])) + cert + cv + fin)), "no signature_algorithms", ALERT_MISSING_EXTENSION) == ""
+        assert refused_protected(v, run3(v, flight_with3(v, ee + message_of(CERTIFICATE_REQUEST, b"\x00" + extension_block([EXT_SIGNATURE_ALGORITHMS], [b"\x00\x03\x08\x04\x00"])) + cert + cv + fin)), "CertificateRequest is malformed", ALERT_DECODE_ERROR) == ""
+        assert refused_protected(v, run3(v, flight_with3(v, ee + certificate_message(b"\x01", leaf3(v), b"\x00\x00") + cv + fin)), "Certificate has a context", ALERT_ILLEGAL_PARAMETER) == ""
+        assert refused_protected(v, run3(v, flight_with3(v, ee + certificate_message(b"", b"", b"") + cv + fin)), "sent no certificate", ALERT_DECODE_ERROR) == ""
+        assert refused_protected(v, run3(v, flight_with3(v, ee + certificate_message(b"", leaf3(v), b"\x00") + cv + fin)), "Certificate is malformed", ALERT_DECODE_ERROR) == ""
+        assert refused_protected(v, run3(v, flight_with3(v, ee + message_of(CERTIFICATE, cert.slice(4, cert.len()) + b"\x00") + cv + fin)), "Certificate is malformed", ALERT_DECODE_ERROR) == ""
+        assert refused_protected(v, run3(v, flight_with3(v, ee + message_of(CERTIFICATE, b"\x00\x00\x00\x05") + cv + fin)), "Certificate is malformed", ALERT_DECODE_ERROR) == ""
+        assert refused_protected(v, run3(v, flight_with3(v, ee + message_of(CERTIFICATE, b"\x00\x00\x00\x05\x00\x00\x00\x00\x00") + cv + fin)), "Certificate is malformed", ALERT_DECODE_ERROR) == ""
+        assert refused_protected(v, run3(v, flight_with3(v, message_of(ENCRYPTED_EXTENSIONS, extension_block([EXT_SUPPORTED_GROUPS], [b"\x00\x02\x00\x1d\x00"])) + cert + cv + fin)), "EncryptedExtensions is malformed", ALERT_DECODE_ERROR) == ""
+        assert refused_protected(v, run3(v, flight_with3(v, ee + message_of(CERTIFICATE_REQUEST, b"\x00") + cert + cv + fin)), "CertificateRequest is malformed", ALERT_DECODE_ERROR) == ""
+        let mut weak = session(script(whole_flight3(v), 65536), "")
+        let scalars = Scalars { x25519: b"" + value(v, "client_create_an_ephemeral_x25519_key_pair/private_key"), p256: b"" }
+        let outcome = handshake(mut weak, injected(value(v, "client_send_handshake_record/payload")), scalars, LeafOnly(2048), 0)
+        assert refused(weak, hs_reader3(v), BAD_CERTIFICATE, "1024-bit RSA key; at least 2048 bits", ALERT_BAD_CERTIFICATE) == ""
+        let mut pkcs1 = b"" + cv
+        pkcs1[4] = 4
+        pkcs1[5] = 1
+        assert refused_protected(v, run3(v, flight_with3(v, ee + cert + pkcs1 + fin)), "scheme 0x0401", ALERT_ILLEGAL_PARAMETER) == ""
+        let mut ecdsa = b"" + cv
+        ecdsa[4] = 4
+        ecdsa[5] = 3
+        assert refused_protected(v, run3(v, flight_with3(v, ee + cert + ecdsa + fin)), "scheme 0x0403", ALERT_ILLEGAL_PARAMETER) == ""
+        let mut unoffered = b"" + cv
+        unoffered[5] = 9
+        assert refused_protected(v, run3(v, flight_with3(v, ee + cert + unoffered + fin)), "scheme 0x0809", ALERT_ILLEGAL_PARAMETER) == ""
+        assert refused(run3(v, flight_with3(v, ee + cert + flipped(cv, cv.len() - 1) + fin)), hs_reader3(v), BAD_CERTIFICATE, "the server's handshake signature does not verify", ALERT_DECRYPT_ERROR) == ""
+        assert refused_protected(v, run3(v, flight_with3(v, ee + cert + message_of(CERTIFICATE_VERIFY, cv.slice(4, cv.len()) + b"\x00") + fin)), "CertificateVerify is malformed", ALERT_DECODE_ERROR) == ""
+        assert refused_protected(v, run3(v, flight_with3(v, ee + cert + cv + flipped(fin, fin.len() - 1))), "the server's Finished does not verify", ALERT_DECRYPT_ERROR) == ""
+        assert refused_protected(v, run3(v, flight_with3(v, ee + cert + cv + message_of(FINISHED, fin.slice(4, fin.len()) + b"\x00"))), "Finished does not verify", ALERT_DECRYPT_ERROR) == ""
+        assert refused_protected(v, run3(v, flight_with3(v, ee + cert + cv + fin + message_of(KEY_UPDATE, b"\x00"))), "continues past the server's Finished", ALERT_UNEXPECTED_MESSAGE) == ""
+        assert refused_plain(run3(v, record_of(HANDSHAKE, value(v, "server_send_handshake_record/payload") + ee)), "continues past the ServerHello", ALERT_UNEXPECTED_MESSAGE) == ""
+    }
+}
+
+test "scripted TLS 1.3 records during the handshake: alerts, close, change_cipher_spec, data, empty and interleaved records (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, time {
+    let v = rfc8448("3")
+    if v.len() > 0 {
+        assert silent(v, run3(v, record_of(ALERT, b"\x02\x28")), BAD_RESPONSE + "the server sent TLS alert handshake_failure") == ""
+        assert silent(v, run3(v, record_of(ALERT, b"\x01\x28")), CLOSED + "connection closed during the TLS handshake") == ""
+        assert silent(v, run3(v, record_of(ALERT, b"\x02\x46")), BAD_RESPONSE + "the server sent TLS alert protocol_version: it speaks neither TLS 1.2 nor TLS 1.3, the versions std.net offers") == ""
+        assert silent(v, run3(v, record_of(ALERT, b"\x01\x00")), CLOSED + "connection closed during the TLS handshake") == ""
+        assert silent(v, run3(v, b""), CLOSED + "connection closed during the TLS handshake") == ""
+        assert refused_plain(run3(v, record_of(ALERT, b"\x02\x28\x00")), "alert is malformed", ALERT_DECODE_ERROR) == ""
+        assert refused_plain(run3(v, record_of(APPLICATION_DATA, b"x")), "application data during the TLS handshake", ALERT_UNEXPECTED_MESSAGE) == ""
+        assert refused_plain(run3(v, record_of(HANDSHAKE, b"")), "empty TLS handshake record", ALERT_UNEXPECTED_MESSAGE) == ""
+        assert refused_plain(run3(v, record_of(CHANGE_CIPHER_SPEC, b"\x02")), "unexpected ChangeCipherSpec", ALERT_UNEXPECTED_MESSAGE) == ""
+        let sh = value(v, "server_send_handshake_record/payload")
+        assert refused_plain(run3(v, record_of(HANDSHAKE, sh.slice(0, 10)) + record_of(ALERT, b"\x02\x28")), "interleaved a TLS record of type 21", ALERT_UNEXPECTED_MESSAGE) == ""
+        assert refused_plain(run3(v, record_of(HANDSHAKE, sh.slice(0, 1)) + record_of(ALERT, b"\x02\x28")), "interleaved a TLS record of type 21", ALERT_UNEXPECTED_MESSAGE) == ""
+        let mut p = keys3(v, "server_derive_write_traffic_keys_for_handshake_data")
+        let mut q = keys3(v, "server_derive_write_traffic_keys_for_handshake_data")
+        assert silent(v, run3(v, record_of(HANDSHAKE, sh) + sealed_record(mut q, ALERT, b"\x02\x46")), BAD_RESPONSE + "the server sent TLS alert protocol_version") == ""
+        let protected_ccs = record_of(HANDSHAKE, sh) + sealed_record(mut p, CHANGE_CIPHER_SPEC, b"\x01")
+        let s = run3(v, protected_ccs)
+        assert s.failure.starts_with(BAD_RESPONSE) && alert_sent(script_output(s.wire), hs_reader3(v)) == BAD_RESPONSE + alert_text(ALERT_UNEXPECTED_MESSAGE)
+        let ccs = record_of(CHANGE_CIPHER_SPEC, b"\x01")
+        let tolerated = run3(v, value(v, "server_send_handshake_record/complete_record") + ccs + value(v, "server_send_handshake_record/complete_record/2"))
+        assert tolerated.done && tolerated.failure == ""
+    }
+}
+
+test "scripted TLS 1.3 after Finished: tickets, KeyUpdate, alerts, change_cipher_spec, ends (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, time {
+    let v = rfc8448("3")
+    if v.len() > 0 {
+        let ticket = value(v, "server_send_handshake_record/payload/3")
+        let mut s = connected3(v, [Record { kind: HANDSHAKE, data: ticket }, Record { kind: APPLICATION_DATA, data: b"" }, Record { kind: APPLICATION_DATA, data: b"one" }])
+        assert read_data(mut s) == b"one" && read_data(mut s) == b"" && failure_of(s) == "" && s.peer_closed
+        s = connected3(v, [Record { kind: HANDSHAKE, data: message_of(NEW_SESSION_TICKET, b"\x00\x00\x00\x01\x00\x00\x00\x02\x00\x00\x00\x00\x00") }])
+        assert read_data(mut s) == b""
+        assert refused_after(v, s, "NewSessionTicket is malformed", ALERT_DECODE_ERROR) == ""
+        s = connected3(v, [Record { kind: HANDSHAKE, data: message_of(KEY_UPDATE, b"\x02") }])
+        assert read_data(mut s) == b"" && refused_after(v, s, "request value 2", ALERT_ILLEGAL_PARAMETER) == ""
+        s = connected3(v, [Record { kind: HANDSHAKE, data: message_of(KEY_UPDATE, b"\x00\x00") }])
+        assert read_data(mut s) == b"" && refused_after(v, s, "KeyUpdate is malformed", ALERT_DECODE_ERROR) == ""
+        s = connected3(v, [Record { kind: HANDSHAKE, data: message_of(KEY_UPDATE, b"\x00") + b"\x04" }])
+        assert read_data(mut s) == b"" && refused_after(v, s, "continues past the KeyUpdate", ALERT_UNEXPECTED_MESSAGE) == ""
+        s = connected3(v, [Record { kind: HANDSHAKE, data: certificate3(v) }])
+        assert read_data(mut s) == b"" && refused_after(v, s, "unexpected TLS message", ALERT_UNEXPECTED_MESSAGE) == ""
+        s = connected3(v, [Record { kind: HANDSHAKE, data: ticket.slice(0, 10) }, Record { kind: APPLICATION_DATA, data: b"x" }])
+        assert read_data(mut s) == b"" && refused_after(v, s, "interleaved", ALERT_UNEXPECTED_MESSAGE) == ""
+        s = connected3(v, [Record { kind: HANDSHAKE, data: b"" }])
+        assert read_data(mut s) == b"" && refused_after(v, s, "empty TLS handshake record", ALERT_UNEXPECTED_MESSAGE) == ""
+        s = connected3(v, [Record { kind: CHANGE_CIPHER_SPEC, data: b"\x01" }])
+        assert read_data(mut s) == b""
+        assert refused_after(v, s, "protected TLS record of inner type 20", ALERT_UNEXPECTED_MESSAGE) == ""
+        s = run3(v, whole_flight3(v) + record_of(CHANGE_CIPHER_SPEC, b"\x01"))
+        assert s.done && read_data(mut s) == b""
+        assert refused_after(v, s, "ChangeCipherSpec after Finished", ALERT_UNEXPECTED_MESSAGE) == ""
+        s = connected3(v, [Record { kind: ALERT, data: b"\x02\x74" }])
+        let before = script_output(s.wire).len()
+        assert read_data(mut s) == b"" && failure_of(s) == BAD_RESPONSE + "the server sent TLS alert certificate_required" && script_output(s.wire).len() == before
+        assert write_data(mut s, b"x") == s.failure
+        s = run3(v, whole_flight3(v) + b"\x17\x03\x03")
+        assert read_data(mut s) == b"" && failure_of(s) == CLOSED + "connection closed in the middle of a TLS record"
+        s = run3(v, whole_flight3(v))
+        assert read_data(mut s) == b"" && failure_of(s) == "" && s.peer_closed && read_data(mut s) == b""
+    }
+}
+
+fn read_back(output: Bytes, p: Protection) -> Bytes uses time {
+    let mut reader = session(script(output, 65536), "")
+    reader.read = p
+    reader.version_known = true
+    let mut out = b""
+    while true {
+        match next_handshake_record(mut reader) {
+            Ok(record) => out = out + record.data,
+            Err(_) => return out,
+        }
+    }
+    out
+}
+
+test "scripted TLS 1.3 reads and writes at the edges: records cut at EOF, reads after an end, writes before and after the connection, batches, sequence exhaustion, close, erased secrets (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, time {
+    let v = rfc8448("3")
+    if v.len() > 0 {
+        let middle = CLOSED + "connection closed in the middle of a TLS record"
+        let mut s = run3(v, whole_flight3(v) + b"\x17")
+        assert read_data(mut s) == b"" && failure_of(s) == middle
+        s = connected3(v, [Record { kind: HANDSHAKE, data: b"\x04" }])
+        assert read_data(mut s) == b"" && failure_of(s) == middle
+        s = connected3(v, [Record { kind: HANDSHAKE, data: b"\x04\x00\x00" }])
+        assert read_data(mut s) == b"" && failure_of(s) == middle
+        s = connected3(v, [Record { kind: HANDSHAKE, data: b"\x04" }, Record { kind: APPLICATION_DATA, data: b"x" }])
+        assert read_data(mut s) == b"" && refused_after(v, s, "interleaved", ALERT_UNEXPECTED_MESSAGE) == ""
+        s = connected3(v, [Record { kind: ALERT, data: b"\x02\x28" }, Record { kind: APPLICATION_DATA, data: b"late" }])
+        assert read_data(mut s) == b"" && failure_of(s) != "" && read_data(mut s) == b""
+        let failed_output = script_output(s.wire).len()
+        close_session(mut s)
+        assert script_output(s.wire).len() == failed_output
+        s = connected3(v, [Record { kind: ALERT, data: b"\x01\x00" }, Record { kind: APPLICATION_DATA, data: b"late" }])
+        assert read_data(mut s) == b"" && s.peer_closed && read_data(mut s) == b"" && failure_of(s) == ""
+
+        let closed = CLOSED + "the TLS connection is closed for writing"
+        let mut fresh = session(script(b"", 65536), "")
+        assert write_data(mut fresh, b"x") == closed
+        close_session(mut fresh)
+        assert script_output(fresh.wire) == b""
+
+        let mut big = connected3(v, [])
+        let start = script_output(big.wire).len()
+        let data = to_bytes(range(0, BATCH_BYTES + 1).map(fn(i) { i % 251 }))
+        assert write_data(mut big, data) == ""
+        assert read_back(script_output(big.wire).slice(start, script_output(big.wire).len()), ap_reader3(v)) == data
+
+        let mut worn = connected3(v, [])
+        worn.cipher = ChaCha20Poly1305
+        worn.write.seq = 0x7fff_ffff_ffff_ffff
+        let refusal = write_data(mut worn, b"x")
+        assert refusal != "" && failure_of(worn) == refusal
+
+        let mut closing = connected3(v, [])
+        let read_secret = closing.read_secret
+        let write_secret = closing.write_secret
+        let read_key = closing.read.key
+        let write_key = closing.write.key
+        close_session(mut closing)
+        let once = script_output(closing.wire).len()
+        close_session(mut closing)
+        assert script_output(closing.wire).len() == once && write_data(mut closing, b"x") == closed
+        assert read_secret.len() > 0 && write_key.len() > 0 && all_zero(read_secret) && all_zero(write_secret) && all_zero(read_key) && all_zero(write_key)
+        let scalars = Scalars { x25519: b"" + value(v, "client_create_an_ephemeral_x25519_key_pair/private_key"), p256: b"" + go_scalars().p256 }
+        let shook = run_with(injected(value(v, "client_send_handshake_record/payload")), scalars, whole_flight3(v), LeafOnly(1024))
+        assert shook.done && scalars.p256.len() > 0 && all_zero(scalars.x25519) && all_zero(scalars.p256)
+    }
+}
+
+test "scripted TLS 1.3 two KeyUpdates in a row move each secret twice and erase the old ones (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, time {
+    let v = rfc8448("3")
+    if v.len() > 0 {
+        let server_secret = b"" + value(v, "server_derive_secret_tls13_s_ap_traffic/expanded")
+        let client_secret = b"" + value(v, "server_derive_secret_tls13_c_ap_traffic/expanded")
+        let server_once = updated_secret(SuiteSha256, server_secret)
+        let mut p = keys3(v, "server_derive_write_traffic_keys_for_application_data")
+        let mut once = protection(Aes128Gcm, true, traffic_keys(SuiteSha256, server_once, 16))
+        let mut twice = protection(Aes128Gcm, true, traffic_keys(SuiteSha256, updated_secret(SuiteSha256, server_once), 16))
+        let update = message_of(KEY_UPDATE, b"\x00")
+        let mut s = run3(v, whole_flight3(v) + sealed_record(mut p, HANDSHAKE, update) + sealed_record(mut once, HANDSHAKE, update) + sealed_record(mut twice, APPLICATION_DATA, b"twice"))
+        let old_secret = s.read_secret
+        let old_key = s.read.key
+        assert read_data(mut s) == b"twice" && failure_of(s) == "" && all_zero(old_secret) && all_zero(old_key)
+
+        let mut limited = run3(v, whole_flight3(v))
+        limited.key_limit = 2
+        let start = script_output(limited.wire).len()
+        let old_write_secret = limited.write_secret
+        let old_write_key = limited.write.key
+        assert write_data(mut limited, b"a") == "" && write_data(mut limited, b"b") == "" && write_data(mut limited, b"c") == ""
+        assert all_zero(old_write_secret) && all_zero(old_write_key)
+        let mut out = session(script(script_output(limited.wire).slice(start, script_output(limited.wire).len()), 65536), "")
+        out.read = ap_reader3(v)
+        out.version_known = true
+        let answer = Ok(Record { kind: HANDSHAKE, data: b"\x18\x00\x00\x01\x00" })
+        assert next_handshake_record(mut out) == Ok(Record { kind: APPLICATION_DATA, data: b"a" }) && next_handshake_record(mut out) == answer
+        let client_once = updated_secret(SuiteSha256, client_secret)
+        out.read = protection(Aes128Gcm, true, traffic_keys(SuiteSha256, client_once, 16))
+        assert next_handshake_record(mut out) == Ok(Record { kind: APPLICATION_DATA, data: b"b" }) && next_handshake_record(mut out) == answer
+        out.read = protection(Aes128Gcm, true, traffic_keys(SuiteSha256, updated_secret(SuiteSha256, client_once), 16))
+        assert next_handshake_record(mut out) == Ok(Record { kind: APPLICATION_DATA, data: b"c" })
+    }
+}
+
+test "scripted TLS 1.3 KeyUpdate: the read secret moves, a request is answered at once, AES-GCM's limit starts one (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, time {
+    let v = rfc8448("3")
+    if v.len() > 0 {
+        let server_secret = b"" + value(v, "server_derive_secret_tls13_s_ap_traffic/expanded")
+        let client_secret = b"" + value(v, "server_derive_secret_tls13_c_ap_traffic/expanded")
+        let mut p = keys3(v, "server_derive_write_traffic_keys_for_application_data")
+        let mut input = whole_flight3(v) + sealed_record(mut p, HANDSHAKE, message_of(KEY_UPDATE, b"\x01"))
+        let mut next = protection(Aes128Gcm, true, traffic_keys(SuiteSha256, updated_secret(SuiteSha256, server_secret), 16))
+        input = input + sealed_record(mut next, APPLICATION_DATA, b"after")
+        let mut s = run3(v, input)
+        let flight_end = script_output(s.wire).len()
+        assert read_data(mut s) == b"after" && failure_of(s) == ""
+        assert write_data(mut s, b"reply") == ""
+        let mut reader = session(script(script_output(s.wire).slice(flight_end, script_output(s.wire).len()), 65536), "")
+        reader.read = ap_reader3(v)
+        reader.version_known = true
+        assert next_handshake_record(mut reader) == Ok(Record { kind: HANDSHAKE, data: b"\x18\x00\x00\x01\x00" })
+        reader.read = protection(Aes128Gcm, true, traffic_keys(SuiteSha256, updated_secret(SuiteSha256, client_secret), 16))
+        assert next_handshake_record(mut reader) == Ok(Record { kind: APPLICATION_DATA, data: b"reply" })
+
+        let mut limited = run3(v, whole_flight3(v))
+        limited.key_limit = 2
+        let start = script_output(limited.wire).len()
+        assert write_data(mut limited, b"first") == ""
+        assert write_data(mut limited, b"second") == ""
+        let mut out = session(script(script_output(limited.wire).slice(start, script_output(limited.wire).len()), 65536), "")
+        out.read = ap_reader3(v)
+        out.version_known = true
+        assert next_handshake_record(mut out) == Ok(Record { kind: APPLICATION_DATA, data: b"first" })
+        assert next_handshake_record(mut out) == Ok(Record { kind: HANDSHAKE, data: b"\x18\x00\x00\x01\x00" })
+        out.read = protection(Aes128Gcm, true, traffic_keys(SuiteSha256, updated_secret(SuiteSha256, client_secret), 16))
+        assert next_handshake_record(mut out) == Ok(Record { kind: APPLICATION_DATA, data: b"second" })
+    }
+}
+
+fn records_of(data: Bytes) -> List[Bytes] {
+    let mut out: List[Bytes] = []
+    let mut at = 0
+    while at + 5 <= data.len() {
+        let end = at + 5 + be16(data, at + 3)
+        out = out.push(data.slice(at, end))
+        at = end
+    }
+    out
+}
+
+fn flight12() -> List[Bytes] uses fs, env {
+    records_of(go12_rows("X25519-ECDHE", "s")[0])
+}
+
+fn finish12() -> Bytes uses fs, env {
+    go12_rows("X25519-ECDHE", "s")[1]
+}
+
+fn sh12() -> ServerHello uses fs, env {
+    let record = flight12()[0]
+    match parse_server_hello(record.slice(5, record.len())) {
+        Some(sh) => sh,
+        None => fail("Go's TLS 1.2 ServerHello does not parse"),
+    }
+}
+
+fn ske12() -> Bytes uses fs, env {
+    let record = flight12()[2]
+    record.slice(5, record.len())
+}
+
+fn run12(input: Bytes) -> Session uses fs, env, time {
+    run_with(go12_hello("X25519-ECDHE"), go_scalars(), input, LeafOnly(1024))
+}
+
+fn sh_run12(sh: ServerHello) -> Session uses fs, env, time {
+    sh_run_with12(go12_hello("X25519-ECDHE"), sh)
+}
+
+fn sh_run_with12(hello: Hello, sh: ServerHello) -> Session uses fs, env, time {
+    let rest = flight12()
+    run_with(hello, go_scalars(), sh_record(sh) + rest[1] + rest[2] + rest[3], LeafOnly(1024))
+}
+
+fn named_hello12() -> Hello uses fs, env {
+    let mut hello = go12_hello("X25519-ECDHE")
+    hello.extensions = hello.extensions.push(EXT_SERVER_NAME)
+    hello.bodies = hello.bodies.push(b"")
+    hello
+}
+
+fn ske_run12(message: Bytes) -> Session uses fs, env, time {
+    let records = flight12()
+    run12(records[0] + records[1] + record_of(HANDSHAKE, message) + records[3])
+}
+
+fn connected12(after: Bytes) -> Session uses fs, env, time {
+    run12(joined(go12_rows("X25519-ECDHE", "s").slice(0, 2)) + after)
+}
+
+fn server_writer12() -> Protection uses fs, env, time {
+    connected12(b"").next_read
+}
+
+fn client_writer12() -> Protection uses fs, env, time {
+    connected12(b"").write
+}
+
+fn finish_with12(records: List[Record]) -> Bytes uses fs, env, time {
+    let mut p = server_writer12()
+    let mut out = go12_rows("X25519-ECDHE", "s")[0] + record_of(CHANGE_CIPHER_SPEC, b"\x01")
+    for record in records {
+        out = out + sealed_record(mut p, record.kind, record.data)
+    }
+    out
+}
+
+fn after_finished12(records: List[Record]) -> Session uses fs, env, time {
+    let mut p = connected12(b"").read
+    let mut out = b""
+    for record in records {
+        out = out + sealed_record(mut p, record.kind, record.data)
+    }
+    connected12(out)
+}
+
+fn refused12(s: Session, fragment: Str, alert: Int) -> Str uses fs, env, time {
+    refused(s, client_writer12(), BAD_RESPONSE, fragment, alert)
+}
+
+test "scripted TLS 1.2 ServerHello: suite, compression, resumption, extension and extended master secret checks; certificate key against the suite (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, time {
+    if go12_rows("X25519-ECDHE", "s").len() > 0 {
+        let sh = sh12()
+        assert sh_run12(sh).failure.contains("connection closed during the TLS handshake")
+        let mut changed = sh
+        changed.suite = 0x1301
+        assert refused_plain(sh_run12(changed), "cipher suite 0x1301, which the client did not offer for TLS 1.2", ALERT_ILLEGAL_PARAMETER) == ""
+        changed = sh
+        changed.suite = 0xc027
+        assert refused_plain(sh_run12(changed), "cipher suite 0xc027, which the client did not offer for TLS 1.2", ALERT_ILLEGAL_PARAMETER) == ""
+        changed = sh
+        changed.compression = 1
+        assert refused_plain(sh_run12(changed), "compression method 1", ALERT_ILLEGAL_PARAMETER) == ""
+        changed = sh
+        changed.session_id = go12_hello("X25519-ECDHE").session_id
+        assert refused_plain(sh_run12(changed), "resumes a TLS 1.2 session", ALERT_ILLEGAL_PARAMETER) == ""
+        assert refused_plain(sh_run12(with_extension(sh, EXT_EXTENDED_MASTER_SECRET, b"")), "extension 23 twice", ALERT_DECODE_ERROR) == ""
+        assert refused_plain(sh_run12(with_extension(sh, 0x1234, b"")), "extension 4660 in its ServerHello, which the client did not offer", ALERT_UNSUPPORTED_EXTENSION) == ""
+        assert refused_plain(sh_run12(with_extension(sh, 16, b"\x00\x03\x02h2")), "extension 16 in its ServerHello, which the client did not offer", ALERT_UNSUPPORTED_EXTENSION) == ""
+        assert refused_plain(sh_run12(with_extension(without_extension(sh, EXT_EXTENDED_MASTER_SECRET), EXT_EXTENDED_MASTER_SECRET, b"\x00")), "ServerHello is malformed", ALERT_DECODE_ERROR) == ""
+        assert refused_plain(sh_run12(with_extension(sh, EXT_SERVER_NAME, b"")), "extension 0 in its ServerHello, which the client did not offer", ALERT_UNSUPPORTED_EXTENSION) == ""
+        assert refused_plain(sh_run_with12(named_hello12(), with_extension(sh, EXT_SERVER_NAME, b"\x00")), "ServerHello is malformed", ALERT_DECODE_ERROR) == ""
+        assert sh_run_with12(named_hello12(), with_extension(sh, EXT_SERVER_NAME, b"")).failure.contains("connection closed during the TLS handshake")
+        assert refused_plain(sh_run12(with_extension(without_extension(sh, EXT_RENEGOTIATION_INFO), EXT_RENEGOTIATION_INFO, b"\x01\x00")), "renegotiation_info is not empty", ALERT_HANDSHAKE_FAILURE) == ""
+        assert refused_plain(sh_run12(with_extension(without_extension(sh, EXT_POINT_FORMATS), EXT_POINT_FORMATS, b"\x01\x01")), "leaves out uncompressed points", ALERT_ILLEGAL_PARAMETER) == ""
+        assert refused_plain(sh_run12(with_extension(without_extension(sh, EXT_POINT_FORMATS), EXT_POINT_FORMATS, b"\x00")), "ServerHello is malformed", ALERT_DECODE_ERROR) == ""
+        assert refused_plain(sh_run12(with_extension(without_extension(sh, EXT_POINT_FORMATS), EXT_POINT_FORMATS, b"\x02\x00")), "ServerHello is malformed", ALERT_DECODE_ERROR) == ""
+        assert refused_plain(sh_run12(with_extension(without_extension(sh, EXT_POINT_FORMATS), EXT_POINT_FORMATS, b"\x01\x00\x00")), "ServerHello is malformed", ALERT_DECODE_ERROR) == ""
+        assert refused_plain(sh_run12(with_extension(sh, EXT_KEY_SHARE, b"")), "extension 51 in its ServerHello, where TLS 1.2 does not allow it", ALERT_ILLEGAL_PARAMETER) == ""
+        assert sh_run12(with_extension(sh, EXT_SUPPORTED_GROUPS, b"\x00\x02\x00\x1d")).failure.contains("connection closed during the TLS handshake")
+        assert refused_plain(sh_run12(with_extension(with_extension(sh, 0x1234, b""), 0x1234, b"")), "extension 4660 twice", ALERT_DECODE_ERROR) == ""
+        assert refused_plain(sh_run12(without_extension(sh, EXT_EXTENDED_MASTER_SECRET)), "extended master secret (RFC 7627)", ALERT_HANDSHAKE_FAILURE) == ""
+        changed = sh
+        changed.suite = 0xc02b
+        assert refused(sh_run12(changed), plaintext(), BAD_CERTIFICATE, "does not match the cipher suite it chose", ALERT_UNSUPPORTED_CERTIFICATE) == ""
+    }
+}
+
+test "scripted TLS 1.2 ServerKeyExchange, CertificateRequest and ServerHelloDone checks (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, time {
+    if go12_rows("X25519-ECDHE", "s").len() > 0 {
+        let ske = ske12()
+        assert ske_run12(ske).failure.contains("connection closed during the TLS handshake")
+        let mut changed = b"" + ske
+        changed[4] = 1
+        assert refused_plain(ske_run12(changed), "curve type 1", ALERT_ILLEGAL_PARAMETER) == ""
+        changed = b"" + ske
+        changed[6] = 0x18
+        assert refused_plain(ske_run12(changed), "requires key exchange group secp384r1; std.net offers x25519 and secp256r1", ALERT_ILLEGAL_PARAMETER) == ""
+        changed = b"" + ske
+        changed[40] = 4
+        changed[41] = 3
+        assert refused_plain(ske_run12(changed), "signed with scheme 0x0403, which the client did not offer for its key", ALERT_ILLEGAL_PARAMETER) == ""
+        assert refused(ske_run12(flipped(ske, 20)), plaintext(), BAD_CERTIFICATE, "handshake signature does not verify", ALERT_DECRYPT_ERROR) == ""
+        assert refused(ske_run12(flipped(ske, ske.len() - 1)), plaintext(), BAD_CERTIFICATE, "handshake signature does not verify", ALERT_DECRYPT_ERROR) == ""
+        assert refused_plain(ske_run12(message_of(SERVER_KEY_EXCHANGE, ske.slice(4, ske.len()) + b"\x00")), "ServerKeyExchange is malformed", ALERT_DECODE_ERROR) == ""
+        assert refused_plain(ske_run12(message_of(SERVER_KEY_EXCHANGE, ske.slice(4, 30))), "ServerKeyExchange is malformed", ALERT_DECODE_ERROR) == ""
+        assert refused_plain(ske_run12(message_of(SERVER_KEY_EXCHANGE, ske.slice(4, 40))), "ServerKeyExchange is malformed", ALERT_DECODE_ERROR) == ""
+        assert refused_plain(ske_run12(message_of(SERVER_KEY_EXCHANGE, b"\x03\x00\x1d\xff\x01\x00\x00")), "ServerKeyExchange is malformed", ALERT_DECODE_ERROR) == ""
+        let records = flight12()
+        let certificate = records[1].slice(9, records[1].len())
+        let with_certificate = fn(body: Bytes) { run12(records[0] + record_of(HANDSHAKE, message_of(CERTIFICATE, body)) + records[2] + records[3]) }
+        assert refused_plain(with_certificate(certificate + b"\x00"), "Certificate is malformed", ALERT_DECODE_ERROR) == ""
+        assert refused_plain(with_certificate(b"\x00\x00\x05\x00\x00"), "Certificate is malformed", ALERT_DECODE_ERROR) == ""
+        assert refused_plain(with_certificate(b"\x00\x00\x03\x00\x00\x00"), "Certificate is malformed", ALERT_DECODE_ERROR) == ""
+        assert refused_plain(with_certificate(b"\x00\x00\x00"), "the server sent no certificate", ALERT_DECODE_ERROR) == ""
+        let mut hello = go12_hello("X25519-ECDHE")
+        hello.groups = [X25519_GROUP]
+        changed = b"" + ske
+        changed[6] = 0x17
+        assert refused_plain(run_with(hello, go_scalars(), records[0] + records[1] + record_of(HANDSHAKE, changed) + records[3], LeafOnly(1024)), "group secp256r1, which the client did not offer", ALERT_ILLEGAL_PARAMETER) == ""
+        assert refused_plain(run12(records[0] + records[1] + records[3]), "type server_hello_done when waiting for server_key_exchange", ALERT_UNEXPECTED_MESSAGE) == ""
+        assert refused_plain(run12(records[0] + records[2] + records[3]), "type server_key_exchange when waiting for certificate", ALERT_UNEXPECTED_MESSAGE) == ""
+        assert refused_plain(run12(records[0] + records[1] + records[2] + record_of(HANDSHAKE, message_of(SERVER_HELLO_DONE, b"\x00"))), "ServerHelloDone is malformed", ALERT_DECODE_ERROR) == ""
+        assert refused_plain(run12(records[0] + records[1] + records[2] + record_of(HANDSHAKE, message_of(SERVER_HELLO_DONE, b"") + message_of(SERVER_HELLO_DONE, b""))), "continues past the ServerHelloDone", ALERT_UNEXPECTED_MESSAGE) == ""
+        assert refused_plain(run12(records[0] + records[1] + records[2] + record_of(HANDSHAKE, message_of(CERTIFICATE_REQUEST, b"\x00\x00\x02\x08\x04\x00\x00")) + records[3]), "CertificateRequest is malformed", ALERT_DECODE_ERROR) == ""
+        assert refused_plain(run12(records[0] + records[1] + records[2] + record_of(HANDSHAKE, message_of(CERTIFICATE_REQUEST, b"\x01\x01\x00\x02\x08\x04\x00\x00\x00")) + records[3]), "CertificateRequest is malformed", ALERT_DECODE_ERROR) == ""
+        let s = run12(records[0] + records[1] + records[2] + record_of(HANDSHAKE, message_of(CERTIFICATE_REQUEST, b"\x01\x01\x00\x02\x08\x04\x00\x00")) + records[3] + finish12())
+        let hello_record = go12_rows("X25519-ECDHE", "c")[0]
+        let output = script_output(s.wire)
+        assert output.slice(hello_record.len(), hello_record.len() + 12) == b"\x16\x03\x03\x00\x07\x0b\x00\x00\x03\x00\x00\x00" && failure_of(s) != ""
+    }
+}
+
+test "scripted TLS 1.2 ChangeCipherSpec and Finished: injection, skipped CCS, plaintext Finished, tickets and data before Finished, bad Finished (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, time {
+    if go12_rows("X25519-ECDHE", "s").len() > 0 {
+        let records = flight12()
+        let ccs = record_of(CHANGE_CIPHER_SPEC, b"\x01")
+        assert connected12(b"").done
+        assert refused_plain(run12(records[0] + ccs + records[1] + records[2] + records[3]), "unexpected ChangeCipherSpec", ALERT_UNEXPECTED_MESSAGE) == ""
+        assert refused_plain(run12(records[0] + records[1] + records[2] + ccs + records[3]), "unexpected ChangeCipherSpec", ALERT_UNEXPECTED_MESSAGE) == ""
+        let finished = message_of(FINISHED, to_bytes(range(0, 12).map(fn(i) { 0 })))
+        let flight = go12_rows("X25519-ECDHE", "s")[0]
+        assert refused12(run12(flight + record_of(HANDSHAKE, finished)), "its Finished before its ChangeCipherSpec", ALERT_UNEXPECTED_MESSAGE) == ""
+        assert refused12(run12(flight + record_of(HANDSHAKE, message_of(NEW_SESSION_TICKET, b"\x00\x00\x00\x01\x00\x01\x00")) + finish12()), "new_session_ticket when waiting for finished", ALERT_UNEXPECTED_MESSAGE) == ""
+        assert refused12(run12(flight + record_of(APPLICATION_DATA, b"x") + finish12()), "application data during the TLS handshake", ALERT_UNEXPECTED_MESSAGE) == ""
+        assert refused12(run12(flight + record_of(CHANGE_CIPHER_SPEC, b"\x02")), "ChangeCipherSpec is malformed", ALERT_DECODE_ERROR) == ""
+        assert refused12(run12(flight + record_of(CHANGE_CIPHER_SPEC, b"\x01\x01")), "ChangeCipherSpec is malformed", ALERT_DECODE_ERROR) == ""
+        assert refused12(run12(finish_with12([Record { kind: APPLICATION_DATA, data: b"x" }])), "application data during the TLS handshake", ALERT_UNEXPECTED_MESSAGE) == ""
+        assert refused12(run12(finish_with12([Record { kind: CHANGE_CIPHER_SPEC, data: b"\x01" }])), "unexpected ChangeCipherSpec", ALERT_UNEXPECTED_MESSAGE) == ""
+        assert refused12(run12(finish_with12([Record { kind: HANDSHAKE, data: finished }])), "Finished does not verify", ALERT_DECRYPT_ERROR) == ""
+        let mut compatible = go12_hello("X25519-ECDHE")
+        compatible.session_id = to_bytes(range(0, 32).map(fn(i) { 1 }))
+        let bad_finished = run_with(compatible, go_scalars(), finish_with12([Record { kind: HANDSHAKE, data: finished }]), LeafOnly(1024))
+        assert bad_finished.failure.contains("Finished does not verify") && records_of(script_output(bad_finished.wire)).map(fn(record) { record[0] }) == [HANDSHAKE, HANDSHAKE, CHANGE_CIPHER_SPEC, HANDSHAKE, ALERT]
+        let mut opener = session(script(records_of(finish12())[1], 65536), "")
+        opener.read = server_writer12()
+        opener.version_known = true
+        let server_finished = match next_handshake_record(mut opener) {
+            Ok(record) => record.data,
+            Err(_) => fail("Go's TLS 1.2 server Finished does not open"),
+        }
+        assert run12(finish_with12([Record { kind: HANDSHAKE, data: server_finished }])).done
+        assert refused12(run12(finish_with12([Record { kind: HANDSHAKE, data: server_finished + message_of(HELLO_REQUEST_KIND, b"") }])), "continues past the server's Finished", ALERT_UNEXPECTED_MESSAGE) == ""
+        assert refused12(run12(finish_with12([Record { kind: HANDSHAKE, data: message_of(FINISHED, to_bytes(range(0, 13).map(fn(i) { 0 }))) }])), "Finished does not verify", ALERT_DECRYPT_ERROR) == ""
+        assert refused12(run12(finish_with12([Record { kind: HANDSHAKE, data: message_of(NEW_SESSION_TICKET, b"\x00\x00\x00\x01\x00\x01\x00") }])), "new_session_ticket when waiting for finished", ALERT_UNEXPECTED_MESSAGE) == ""
+    }
+}
+
+test "scripted TLS 1.2 after Finished: HelloRequest answered and counted, warnings harmless, tickets, ChangeCipherSpec and KeyUpdate refused (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, time {
+    if go12_rows("X25519-ECDHE", "s").len() > 0 {
+        let hello_request = Record { kind: HANDSHAKE, data: message_of(HELLO_REQUEST_KIND, b"") }
+        let data = Record { kind: APPLICATION_DATA, data: b"one" }
+        let mut s = after_finished12([hello_request, data])
+        assert read_data(mut s) == b"one" && failure_of(s) == ""
+        assert alert_sent(script_output(s.wire), client_writer12()) == "warning " + alert_text(ALERT_NO_RENEGOTIATION)
+        s = after_finished12([Record { kind: ALERT, data: b"\x01\x5a" }, Record { kind: ALERT, data: b"\x01\x64" }, data])
+        assert read_data(mut s) == b"one" && failure_of(s) == ""
+        s = after_finished12(range(0, 16).map(fn(i) { hello_request }).push(data))
+        assert read_data(mut s) == b"one" && failure_of(s) == ""
+        s = after_finished12(range(0, 17).map(fn(i) { hello_request }).push(data))
+        assert read_data(mut s) == b"" && failure_of(s).contains("more than 16 TLS records in a row")
+        s = after_finished12([Record { kind: HANDSHAKE, data: message_of(HELLO_REQUEST_KIND, b"\x00") }])
+        assert read_data(mut s) == b"" && refused12(s, "HelloRequest is malformed", ALERT_DECODE_ERROR) == ""
+        s = after_finished12([Record { kind: HANDSHAKE, data: message_of(NEW_SESSION_TICKET, b"\x00\x00\x00\x01\x00\x01\x00") }])
+        assert read_data(mut s) == b"" && refused12(s, "unexpected TLS message new_session_ticket after Finished", ALERT_UNEXPECTED_MESSAGE) == ""
+        s = after_finished12([Record { kind: HANDSHAKE, data: message_of(KEY_UPDATE, b"\x00") }])
+        assert read_data(mut s) == b"" && refused12(s, "after Finished", ALERT_UNEXPECTED_MESSAGE) == ""
+        s = after_finished12([Record { kind: CHANGE_CIPHER_SPEC, data: b"\x01" }])
+        assert read_data(mut s) == b""
+        assert refused12(s, "ChangeCipherSpec after Finished", ALERT_UNEXPECTED_MESSAGE) == ""
+        s = after_finished12([data])
+        s.key_limit = 0
+        assert !needs_key_update(s, 1) && write_data(mut s, b"x") == ""
+    }
+}
+
+fn is_prefix(data: Bytes, whole: Bytes) -> Bool {
+    data.len() <= whole.len() && whole.slice(0, data.len()) == data
+}
+
+fn read_to_end(s: mut Session) -> Bytes uses time {
+    let mut out = b""
+    while true {
+        let data = read_data(mut s)
+        if data.len() == 0 {
+            return out
+        }
+        out = out + data
+    }
+    out
+}
+
+test "never abort: mutations of RFC 8448 section 3's server stream end in Err or a clean end with a prefix of the RFC's data (ZONTAN_TLS_VECTORS=<dir> for 20,000)" uses fs, env, time {
+    let v = rfc8448("3")
+    if v.len() > 0 {
+        let stream = whole_flight3(v) + value(v, "server_send_handshake_record/complete_record/3") + value(v, "server_send_application_data_record/complete_record") + value(v, "server_send_alert_record/complete_record")
+        let expected = value(v, "server_send_application_data_record/payload")
+        let hello = injected(value(v, "client_send_handshake_record/payload"))
+        let scalar = value(v, "client_create_an_ephemeral_x25519_key_pair/private_key")
+        let mut state = 8448
+        let mut refused_count = 0
+        for i in range(0, mutation_count()) {
+            let mut s = session(script(mutated(b"" + stream, mut state), 1 + i % 700), "")
+            let outcome = handshake(mut s, hello, Scalars { x25519: b"" + scalar, p256: b"" }, LeafOnly(1024), 0)
+            let data = read_to_end(mut s)
+            if failure_of(s) == "" {
+                assert outcome == Ok(()) && is_prefix(data, expected)
+            } else {
+                refused_count += 1
+            }
+            close_session(mut s)
+        }
+        assert refused_count > mutation_count() / 2
+    }
+}
+
+test "never abort: mutations of Go's recorded TLS 1.2 X25519-ECDHE server stream end in Err or a clean end with a prefix of its data (ZONTAN_TLS_VECTORS=<dir> for 20,000)" uses fs, env, time {
+    if go12_rows("X25519-ECDHE", "s").len() > 0 {
+        let expected = b"hello\n"
+        let mut p = connected12(b"").read
+        let tail = sealed_record(mut p, HANDSHAKE, message_of(HELLO_REQUEST_KIND, b"")) + sealed_record(mut p, APPLICATION_DATA, expected) + sealed_record(mut p, ALERT, b"\x01\x00")
+        let stream = joined(go12_rows("X25519-ECDHE", "s").slice(0, 2)) + tail
+        let hello = go12_hello("X25519-ECDHE")
+        let mut clean = session(script(b"" + stream, 65536), "")
+        assert handshake(mut clean, hello, go_scalars(), LeafOnly(1024), 0) == Ok(()) && read_to_end(mut clean) == expected && failure_of(clean) == ""
+        let mut state = 5246
+        let mut refused_count = 0
+        for i in range(0, mutation_count()) {
+            let mut s = session(script(mutated(b"" + stream, mut state), 1 + i % 700), "")
+            let outcome = handshake(mut s, hello, go_scalars(), LeafOnly(1024), 0)
+            let data = read_to_end(mut s)
+            if failure_of(s) == "" {
+                assert outcome == Ok(()) && is_prefix(data, expected)
+            } else {
+                refused_count += 1
+            }
+            close_session(mut s)
+        }
+        assert refused_count > mutation_count() / 2
+    }
+}
+
+fn params_for(host: Str, min_version: Int, max_version: Int, aes_first: Bool) -> Params {
+    let randomness = to_bytes(range(0, 128).map(fn(i) { i }))
+    let mut params = production_params(host, randomness)
+    params.min_version = min_version
+    params.max_version = max_version
+    params.aes_first = aes_first
+    params
+}
+
+fn hello_for(params: Params) -> Hello {
+    let randomness = to_bytes(range(0, 128).map(fn(i) { i }))
+    client_hello(params, production_scalars(randomness))
+}
+
+test "hello bytes for the production parameters, pinned" {
+    let hello = hello_for(params_for("example.com", TLS12, TLS13, true))
+    assert hex(hello.bytes) == "010000eb0303000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f0012130113021303c02bc02fc02cc030cca9cca80100009000000010000e00000b6578616d706c652e636f6d000a00060004001d0017000b00020100000d0014001208040403080508060503060304010501060100320014001208040403080508060401050106010503060300170000ff01000100002b00050403040303003300260024001d002079a631eede1bf9c98f12032cdeadd0e7a079398fc786b88cc846ec89af85a51a"
+}
+
+test "hello offers: TLS 1.3 only and TLS 1.2 only ranges, suite order, round trip" {
+    let both = hello_for(params_for("example.com", TLS12, TLS13, true))
+    assert both.versions == [TLS13, TLS12] && both.suites.slice(0, 3) == [0x1301, 0x1302, 0x1303] && both.session_id.len() == 32
+    assert both.extensions == [EXT_SERVER_NAME, EXT_SUPPORTED_GROUPS, EXT_POINT_FORMATS, EXT_SIGNATURE_ALGORITHMS, EXT_SIGNATURE_ALGORITHMS_CERT, EXT_EXTENDED_MASTER_SECRET, EXT_RENEGOTIATION_INFO, EXT_SUPPORTED_VERSIONS, EXT_KEY_SHARE]
+    let chacha = hello_for(params_for("example.com", TLS12, TLS13, false))
+    assert chacha.suites == [0x1303, 0x1301, 0x1302, 0xcca9, 0xcca8, 0xc02b, 0xc02f, 0xc02c, 0xc030]
+    let tls13 = hello_for(params_for("example.com", TLS13, TLS13, true))
+    assert tls13.versions == [TLS13] && tls13.suites == [0x1301, 0x1302, 0x1303] && tls13.session_id.len() == 32
+    assert tls13.extensions == [EXT_SERVER_NAME, EXT_SUPPORTED_GROUPS, EXT_SIGNATURE_ALGORITHMS, EXT_SIGNATURE_ALGORITHMS_CERT, EXT_SUPPORTED_VERSIONS, EXT_KEY_SHARE]
+    let tls12 = hello_for(params_for("example.com", TLS12, TLS12, true))
+    assert tls12.versions == [TLS12] && !tls12.suites.contains(0x1301) && tls12.session_id.len() == 0 && tls12.share_group == NO_GROUP
+    assert tls12.extensions == [EXT_SERVER_NAME, EXT_SUPPORTED_GROUPS, EXT_POINT_FORMATS, EXT_SIGNATURE_ALGORITHMS, EXT_SIGNATURE_ALGORITHMS_CERT, EXT_EXTENDED_MASTER_SECRET, EXT_RENEGOTIATION_INFO]
+    for hello in [both, chacha, tls13, tls12] {
+        assert parse_client_hello(hello.bytes) == Some(hello)
+    }
+}
+
+test "hello server_name: absent for IP literals, trailing dot dropped" {
+    for host in ["127.0.0.1", "::1", "2001:db8::1", "10.0.0.1."] {
+        assert !hello_for(params_for(host, TLS12, TLS13, true)).extensions.contains(EXT_SERVER_NAME)
+    }
+    let dotted = hello_for(params_for("example.com.", TLS12, TLS13, true))
+    assert dotted.bodies[0] == name_body("example.com") && dotted.bytes == hello_for(params_for("example.com", TLS12, TLS13, true)).bytes
+}
+
+fn rfc8446_places(kind: Int) -> List[Str] {
+    match kind {
+        0 => ["EncryptedExtensions"],
+        1 => ["EncryptedExtensions"],
+        5 => ["Certificate", "CertificateRequest"],
+        10 => ["EncryptedExtensions"],
+        13 => ["CertificateRequest"],
+        14 => ["EncryptedExtensions"],
+        15 => ["EncryptedExtensions"],
+        16 => ["EncryptedExtensions"],
+        18 => ["Certificate", "CertificateRequest"],
+        19 => ["EncryptedExtensions"],
+        20 => ["EncryptedExtensions"],
+        28 => ["EncryptedExtensions"],
+        41 => ["ServerHello"],
+        42 => ["EncryptedExtensions", "NewSessionTicket"],
+        43 => ["ServerHello", "HelloRetryRequest"],
+        44 => ["HelloRetryRequest"],
+        47 => ["CertificateRequest"],
+        48 => ["CertificateRequest"],
+        50 => ["CertificateRequest"],
+        51 => ["ServerHello", "HelloRetryRequest"],
+        0x1234 => ["ServerHello", "HelloRetryRequest", "EncryptedExtensions", "Certificate", "CertificateRequest", "NewSessionTicket"],
+        _ => [],
+    }
+}
+
+test "extension placement follows RFC 8446 section 4.2: each extension is accepted in exactly the messages the table lists; TLS 1.2 and client-only extensions nowhere, unknown ones anywhere" {
+    let places = [IN_SERVER_HELLO, IN_RETRY_REQUEST, IN_ENCRYPTED_EXTENSIONS, IN_CERTIFICATE, IN_CERTIFICATE_REQUEST, IN_TICKET]
+    assert places.map(fn(place) { place_name(place) }) == ["ServerHello", "HelloRetryRequest", "EncryptedExtensions", "Certificate", "CertificateRequest", "NewSessionTicket"]
+    let kinds = [0, 1, 5, 10, 11, 13, 14, 15, 16, 18, 19, 20, 21, 23, 28, 35, 41, 42, 43, 44, 45, 47, 48, 49, 50, 51, 0xff01, 0x1234]
+    let mut hello = hello_for(params_for("example.com", TLS12, TLS13, true))
+    hello.extensions = kinds
+    for place in places {
+        for kind in kinds {
+            let accepted = check_extensions([kind], place, hello) == Ok(())
+            assert accepted == rfc8446_places(kind).contains(place_name(place))
+        }
+    }
+}
+
+test "handshake message limits: Certificate 2^18 bytes, other messages 2^16; one byte over is decode_error" {
+    assert over_limit(b"\x0b\x04\x00\x00") == None
+    assert over_limit(b"\x0b\x04\x00\x01") == Some(bad_response(ALERT_DECODE_ERROR, "TLS handshake message of 262145 bytes is over the limit"))
+    assert over_limit(b"\x08\x01\x00\x00") == None
+    assert over_limit(b"\x08\x01\x00\x01") == Some(bad_response(ALERT_DECODE_ERROR, "TLS handshake message of 65537 bytes is over the limit"))
+}
+
+test "production randomness: 128 bytes whose last 32 are a P-256 scalar below the group order; host names lose one trailing dot" {
+    let randomness = to_bytes(range(0, 128).map(fn(i) { i }))
+    assert randomness_size() == 128 && usable_randomness(randomness)
+    assert !usable_randomness(randomness.slice(0, 127)) && !usable_randomness(randomness + b"\x00")
+    let high = to_bytes(range(0, 32).map(fn(i) { 255 }))
+    assert usable_randomness(randomness.slice(0, 64) + high + randomness.slice(96, 128))
+    assert !usable_randomness(randomness.slice(0, 96) + high)
+    assert production_params(".", randomness).name == "" && production_params("", randomness).name == ""
+    assert production_params("a..", randomness).name == "a."
+}

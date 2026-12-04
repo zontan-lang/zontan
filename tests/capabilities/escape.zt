@@ -1,0 +1,87 @@
+module escape
+
+import std.io (print)
+import std.env (args)
+import std.fs (read_file, write_file, list_dir, make_dir, symlink, FsError)
+import std.net (connect, close, NetError)
+import std.process (run, Output)
+
+fn fs_outcome[T](result: Result[T, FsError]) -> Str {
+    match result {
+        Ok(_) => "ok",
+        Err(PermissionDenied(_)) => "refused",
+        Err(NotFound(_)) => "missing",
+        Err(Other(reason)) => "failed: ${reason}",
+    }
+}
+
+fn denied_by_os(reason: Str) -> Bool {
+    reason.contains("(os error 13)") || reason.contains("(os error 1)")
+}
+
+fn connect_outcome(host: Str, port: Int) -> Str {
+    match connect(host, port) {
+        Ok(conn) => {
+            close(conn)
+            "ok"
+        },
+        Err(Refused(_)) => "no listener",
+        Err(NetOther(reason)) => if denied_by_os(reason) { "refused" } else { "failed" },
+        Err(_) => "failed",
+    }
+}
+
+fn resolve_outcome(host: Str, port: Int) -> Str {
+    let outcome = connect_outcome(host, port)
+    if outcome == "ok" || outcome == "no listener" { "ok" } else { "refused" }
+}
+
+fn exec_outcome(result: Result[Output, Str]) -> Str {
+    match result {
+        Ok(output) => if output.status == 0 { "ok" } else { "status ${output.status}" },
+        Err(problem) => if problem.contains("ermission denied") || problem.contains("not permitted") { "refused" } else { "failed: ${problem}" },
+    }
+}
+
+fn endpoint_port(target: Str) -> Int {
+    let at = target.split(":")
+    to_int(at[at.len() - 1]).unwrap_or(0)
+}
+
+fn endpoint_host(target: Str) -> Str {
+    let at = target.split(":")
+    at.take(at.len() - 1).join(":")
+}
+
+fn attacked(attack: Str) -> Str uses fs, net, process {
+    let parts = attack.split(":")
+    let kind = parts[0]
+    let target = parts.drop(1).join(":")
+    let outcome = if kind == "read" {
+        fs_outcome(read_file(target))
+    } else if kind == "list" {
+        fs_outcome(list_dir(target))
+    } else if kind == "write" {
+        fs_outcome(write_file(target, "escape\n"))
+    } else if kind == "mkdir" {
+        fs_outcome(make_dir(target))
+    } else if kind == "symlink" {
+        fs_outcome(symlink("escape-target", target))
+    } else if kind == "exec" {
+        exec_outcome(run(target, []))
+    } else if kind == "connect" {
+        connect_outcome(endpoint_host(target), endpoint_port(target))
+    } else if kind == "resolve" {
+        resolve_outcome(endpoint_host(target), endpoint_port(target))
+    } else {
+        "unknown attack"
+    }
+    "${kind} ${outcome}"
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs, net, process {
+    for attack in args() {
+        print(attacked(attack))
+    }
+    Ok(())
+}

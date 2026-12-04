@@ -1,0 +1,128 @@
+module cache
+
+import std.io (print)
+import std.net (listen, serve, set_timeout, read_request, write_response, http_get, Conn, NetError)
+import std.time (monotonic_nanos, sleep_millis)
+import std.task (Shared, Change, spawn, wait, stop, share, inspect, change)
+
+const TTL_NANOS: Int = 30_000_000_000
+const SWEEP_MILLIS: Int = 5000
+
+struct Page {
+    body: Str,
+    stored: Int,
+}
+
+fn fresh(pages: Map[Str, Page], url: Str, now: Int) -> Option[Str] {
+    let page = pages.get(url)?
+    if now - page.stored > TTL_NANOS { None } else { Some(page.body) }
+}
+
+fn put(pages: Map[Str, Page], url: Str, body: Str, now: Int) -> Change[Map[Str, Page], Unit] {
+    Change { state: pages.insert(url, Page { body: body, stored: now }), reply: () }
+}
+
+fn sweep(pages: Map[Str, Page], now: Int) -> Change[Map[Str, Page], Int] {
+    let mut kept: Map[Str, Page] = empty_map()
+    for entry in pages {
+        if now - entry.value.stored <= TTL_NANOS {
+            kept[entry.key] = entry.value
+        }
+    }
+    Change { state: kept, reply: pages.len() - kept.len() }
+}
+
+fn cached_get(pages: Shared[Map[Str, Page]], url: Str) -> Result[Str, NetError] uses net, time, task {
+    let now = monotonic_nanos()
+    match pages.inspect(fn(p) { fresh(p, url, now) }) {
+        Some(body) => Ok(body),
+        None => {
+            let body = http_get(url)?.body
+            pages.change(fn(p) { put(p, url, body, now) })
+            Ok(body)
+        }
+    }
+}
+
+fn sweep_forever(pages: Shared[Map[Str, Page]]) -> Unit uses io, time, task {
+    while true {
+        sleep_millis(SWEEP_MILLIS)
+        let now = monotonic_nanos()
+        let dropped = pages.change(fn(p) { sweep(p, now) })
+        if dropped > 0 {
+            print("dropped ${dropped} stale pages")
+        }
+    }
+}
+
+fn handle(conn: Conn, pages: Shared[Map[Str, Page]], upstream: Int) -> Unit uses net, time, task {
+    match set_timeout(conn, 2000).and_then(fn(_) { read_request(conn) }) {
+        Ok(request) => {
+            let _ = match cached_get(pages, "http://127.0.0.1:${upstream}${request.path}") {
+                Ok(body) => write_response(conn, 200, [], body),
+                Err(e) => write_response(conn, 502, [], "${to_str(e)}\n"),
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+fn serve_upstream(conn: Conn, hits: Shared[Int]) -> Unit uses net, task {
+    match read_request(conn) {
+        Ok(request) => {
+            let _ = hits.change(fn(n) { Change { state: n + 1, reply: () } })
+            let _ = write_response(conn, 200, [], "page ${request.path}")
+        }
+        Err(_) => {}
+    }
+}
+
+fn described(error: NetError) -> Str {
+    "${error}"
+}
+
+fn fetch(port: Int, path: Str) -> Result[Str, Str] uses net {
+    Ok(http_get("http://127.0.0.1:${port}${path}").map_err(described)?.body)
+}
+
+fn main() -> Result[Unit, Str] uses io, net, time, task {
+    let upstream_listener = listen("127.0.0.1", 0).map_err(described)?
+    let hits = share(0)
+    let upstream = spawn(fn() { serve(upstream_listener, 4, fn(conn) { serve_upstream(conn, hits) }) })
+    let listener = listen("127.0.0.1", 0).map_err(described)?
+    let empty: Map[Str, Page] = empty_map()
+    let pages = share(empty)
+    let sweeper = spawn(fn() { sweep_forever(pages) })
+    let upstream_port = upstream_listener.port
+    let server = spawn(fn() { serve(listener, 8, fn(conn) { handle(conn, pages, upstream_port) }) })
+    let paths = ["/a", "/b", "/c"]
+    for round in range(0, 2) {
+        let bodies = paths.map(fn(path) { fetch(listener.port, path).unwrap_or("failed") })
+        print("round ${round}: ${bodies}, upstream hits ${hits.inspect(fn(n) { n })}")
+    }
+    let readers = range(0, 6).map(fn(i) { spawn(fn() {
+        let mut same = 0
+        for k in range(0, 20) {
+            let path = paths[(i + k) % 3]
+            if fetch(listener.port, path) == Ok("page ${path}") {
+                same += 1
+            }
+        }
+        same
+    }) })
+    let mut right = 0
+    for reader in readers {
+        match wait(reader) {
+            Ok(count) => right += count,
+            Err(text) => print("reader aborted: ${text}"),
+        }
+    }
+    print("right answers: ${right}, upstream hits ${hits.inspect(fn(n) { n })}")
+    let later = monotonic_nanos() + TTL_NANOS + 1
+    print("swept: ${pages.change(fn(p) { sweep(p, later) })}, left: ${pages.inspect(fn(p) { p.len() })}")
+    stop(server)
+    stop(sweeper)
+    stop(upstream)
+    print("stopped")
+    Ok(())
+}

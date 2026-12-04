@@ -1,0 +1,314 @@
+module json
+
+import std.io (print, read_line)
+
+const MODULUS: Int = 1000000007
+
+enum Json {
+    Null,
+    Flag(Bool),
+    Num(Int),
+    Text(Str),
+    Arr(List[Json]),
+    Obj(Map[Str, Json]),
+}
+
+struct Rng {
+    state: Int,
+}
+
+fn next(rng: mut Rng, bound: Int) -> Int {
+    rng.state = (rng.state * 1103515245 + 12345) % 2147483648
+    (rng.state / 65536) % bound
+}
+
+fn word(seed: Int, letters: List[Str]) -> Str {
+    let mut k = seed
+    let mut text = ""
+    while true {
+        text = text + letters[k % 26]
+        k = k / 26
+        if k == 0 {
+            return text
+        }
+    }
+    unreachable("the digit loop returns")
+}
+
+fn gen_value(depth: Int, rng: mut Rng, letters: List[Str]) -> Json {
+    let kind = next(mut rng, if depth == 0 { 4 } else { 6 })
+    if kind == 0 {
+        return Num(next(mut rng, 200000) - 100000)
+    }
+    if kind == 1 {
+        return Text(word(next(mut rng, 5000), letters))
+    }
+    if kind == 2 {
+        return Flag(next(mut rng, 2) == 0)
+    }
+    if kind == 3 {
+        return Null
+    }
+    let count = next(mut rng, 4)
+    if kind == 4 {
+        let mut items: List[Json] = []
+        for _ in range(0, count) {
+            items = items.push(gen_value(depth - 1, mut rng, letters))
+        }
+        return Arr(items)
+    }
+    let mut fields: Map[Str, Json] = empty_map()
+    for _ in range(0, count) {
+        let key = word(next(mut rng, 40), letters)
+        fields[key] = gen_value(depth - 1, mut rng, letters)
+    }
+    Obj(fields)
+}
+
+fn gen_record(id: Int, rng: mut Rng, letters: List[Str]) -> Json {
+    let mut fields: Map[Str, Json] = empty_map()
+    fields["id"] = Num(id)
+    fields["name"] = Text(word(next(mut rng, 100000), letters))
+    let mut tags: List[Json] = []
+    let tag_count = next(mut rng, 4)
+    for _ in range(0, tag_count) {
+        tags = tags.push(Text(word(next(mut rng, 30), letters)))
+    }
+    fields["tags"] = Arr(tags)
+    fields["score"] = Num(next(mut rng, 1000) - 400)
+    fields["active"] = Flag(next(mut rng, 3) != 0)
+    fields["meta"] = gen_value(3, mut rng, letters)
+    Obj(fields)
+}
+
+fn render(v: Json) -> Str {
+    match v {
+        Null => "null",
+        Flag(b) => if b { "true" } else { "false" },
+        Num(n) => to_str(n),
+        Text(s) => "\"" + s + "\"",
+        Arr(items) => "[" + items.map(fn(x) { render(x) }).join(",") + "]",
+        Obj(fields) => "{" + fields.entries().map(fn(e) { "\"" + e.key + "\":" + render(e.value) }).join(",") + "}",
+    }
+}
+
+struct Parser {
+    cs: List[Str],
+    pos: Int,
+}
+
+fn peek(p: Parser) -> Str {
+    if p.pos < p.cs.len() { p.cs[p.pos] } else { "" }
+}
+
+fn skip_space(p: mut Parser) -> Unit {
+    while p.pos < p.cs.len() && p.cs[p.pos].is_space() {
+        p.pos += 1
+    }
+}
+
+fn expect(p: mut Parser, c: Str) -> Result[Unit, Str] {
+    skip_space(mut p)
+    if peek(p) != c {
+        return Err("expected ${c} at ${p.pos}")
+    }
+    p.pos += 1
+    Ok(())
+}
+
+fn expect_word(p: mut Parser, w: Str) -> Result[Unit, Str] {
+    for c in w.chars() {
+        if peek(p) != c {
+            return Err("expected ${w} at ${p.pos}")
+        }
+        p.pos += 1
+    }
+    Ok(())
+}
+
+fn parse_string(p: mut Parser) -> Result[Str, Str] {
+    expect(mut p, "\"")?
+    let mut s = ""
+    while p.pos < p.cs.len() && p.cs[p.pos] != "\"" {
+        s = s + p.cs[p.pos]
+        p.pos += 1
+    }
+    expect(mut p, "\"")?
+    Ok(s)
+}
+
+fn parse_number(p: mut Parser) -> Result[Json, Str] {
+    let mut digits = ""
+    if peek(p) == "-" {
+        digits = "-"
+        p.pos += 1
+    }
+    while p.pos < p.cs.len() && p.cs[p.pos].is_digit() {
+        digits = digits + p.cs[p.pos]
+        p.pos += 1
+    }
+    let n = to_int(digits).ok_or("bad number ${digits}")?
+    Ok(Num(n))
+}
+
+fn parse_array(p: mut Parser) -> Result[Json, Str] {
+    expect(mut p, "[")?
+    let mut items: List[Json] = []
+    skip_space(mut p)
+    if peek(p) == "]" {
+        p.pos += 1
+        return Ok(Arr(items))
+    }
+    while true {
+        items = items.push(parse_value(mut p)?)
+        skip_space(mut p)
+        if peek(p) == "]" {
+            p.pos += 1
+            return Ok(Arr(items))
+        }
+        expect(mut p, ",")?
+    }
+    unreachable("the item loop returns")
+}
+
+fn parse_object(p: mut Parser) -> Result[Json, Str] {
+    expect(mut p, "{")?
+    let mut fields: Map[Str, Json] = empty_map()
+    skip_space(mut p)
+    if peek(p) == "}" {
+        p.pos += 1
+        return Ok(Obj(fields))
+    }
+    while true {
+        skip_space(mut p)
+        let key = parse_string(mut p)?
+        expect(mut p, ":")?
+        fields[key] = parse_value(mut p)?
+        skip_space(mut p)
+        if peek(p) == "}" {
+            p.pos += 1
+            return Ok(Obj(fields))
+        }
+        expect(mut p, ",")?
+    }
+    unreachable("the field loop returns")
+}
+
+fn parse_value(p: mut Parser) -> Result[Json, Str] {
+    skip_space(mut p)
+    let c = peek(p)
+    if c == "{" {
+        return parse_object(mut p)
+    }
+    if c == "[" {
+        return parse_array(mut p)
+    }
+    if c == "\"" {
+        return Ok(Text(parse_string(mut p)?))
+    }
+    if c == "t" {
+        expect_word(mut p, "true")?
+        return Ok(Flag(true))
+    }
+    if c == "f" {
+        expect_word(mut p, "false")?
+        return Ok(Flag(false))
+    }
+    if c == "n" {
+        expect_word(mut p, "null")?
+        return Ok(Null)
+    }
+    if c == "-" || c.is_digit() {
+        return parse_number(mut p)
+    }
+    Err("unexpected ${c} at ${p.pos}")
+}
+
+struct Stats {
+    nodes: Int,
+    number_sum: Int,
+    key_chars: Int,
+}
+
+fn tally(v: Json, s: mut Stats) -> Unit {
+    s.nodes += 1
+    match v {
+        Num(n) => s.number_sum = (s.number_sum + n + 100000) % MODULUS,
+        Arr(items) => {
+            for x in items {
+                tally(x, mut s)
+            }
+        }
+        Obj(fields) => {
+            for e in fields {
+                s.key_chars += e.key.len()
+                tally(e.value, mut s)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn group_key(fields: Map[Str, Json]) -> Option[Str] {
+    let score = match fields.get("score") {
+        Some(Num(n)) => n,
+        _ => return None,
+    }
+    let active = match fields.get("active") {
+        Some(Flag(b)) => b,
+        _ => return None,
+    }
+    if score <= 0 || !active {
+        return None
+    }
+    match fields.get("tags") {
+        Some(Arr([Text(t), .._])) => Some(t),
+        _ => Some("none"),
+    }
+}
+
+fn read_count() -> Result[Int, Str] uses io {
+    let line = read_line().ok_or("missing input")?
+    to_int(line.trim()).ok_or("input is not an integer")
+}
+
+fn main() -> Result[Unit, Str] uses io {
+    let n = read_count()?
+    let letters = "abcdefghijklmnopqrstuvwxyz".chars()
+    let mut rng = Rng { state: 11 }
+    let mut records: List[Json] = []
+    for id in range(0, n) {
+        records = records.push(gen_record(id, mut rng, letters))
+    }
+    let text = render(Arr(records))
+    let mut p = Parser { cs: text.chars(), pos: 0 }
+    let doc = parse_value(mut p)?
+    let again = render(doc)
+    let mut stats = Stats { nodes: 0, number_sum: 0, key_chars: 0 }
+    tally(doc, mut stats)
+    let mut groups: Map[Str, Int] = empty_map()
+    match doc {
+        Arr(items) => {
+            for item in items {
+                match item {
+                    Obj(fields) => match group_key(fields) {
+                        Some(key) => groups[key] = groups.get(key).unwrap_or(0) + 1,
+                        None => {}
+                    },
+                    _ => {}
+                }
+            }
+        }
+        _ => return Err("document is not an array"),
+    }
+    let mut best_tag = ""
+    let mut best_count = 0
+    for e in groups {
+        if e.value > best_count {
+            best_tag = e.key
+            best_count = e.value
+        }
+    }
+    print("${text.byte_len()} ${again == text} ${stats.nodes} ${stats.number_sum} ${stats.key_chars} ${groups.len()} ${best_tag} ${best_count}")
+    Ok(())
+}

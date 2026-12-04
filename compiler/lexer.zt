@@ -1,0 +1,1050 @@
+module lexer
+
+import diag (Span, Diagnostic, Fix, new_span, make_error, with_fix)
+import text (contains_text, ends_with_text, without_byte, lower_ascii_byte)
+import decimal (decimal_value, is_finite_float)
+
+pub enum Keyword {
+    KwModule,
+    KwImport,
+    KwPub,
+    KwFn,
+    KwLet,
+    KwMut,
+    KwConst,
+    KwStruct,
+    KwEnum,
+    KwIf,
+    KwElse,
+    KwMatch,
+    KwFor,
+    KwIn,
+    KwWhile,
+    KwBreak,
+    KwContinue,
+    KwReturn,
+    KwAssert,
+    KwRequires,
+    KwEnsures,
+    KwUses,
+    KwTrue,
+    KwFalse,
+}
+
+pub enum StrPart {
+    PartText(Str),
+    PartInterp(Span),
+}
+
+pub enum Tok {
+    TkName(Str),
+    TkTypeName(Str),
+    TkInt(Int),
+    TkFloat(Float),
+    TkStr(List[StrPart]),
+    TkBytes(List[Int]),
+    TkKeyword(Keyword),
+    TkLParen,
+    TkRParen,
+    TkLBracket,
+    TkRBracket,
+    TkLBrace,
+    TkRBrace,
+    TkComma,
+    TkDot,
+    TkDotDot,
+    TkColon,
+    TkColonColon,
+    TkAmp,
+    TkPipe,
+    TkCaret,
+    TkTilde,
+    TkShiftLeft,
+    TkShiftRight,
+    TkArrow,
+    TkFatArrow,
+    TkQuestion,
+    TkAssign,
+    TkPlusAssign,
+    TkMinusAssign,
+    TkStarAssign,
+    TkSlashAssign,
+    TkPercentAssign,
+    TkEq,
+    TkNotEq,
+    TkLt,
+    TkLtEq,
+    TkGt,
+    TkGtEq,
+    TkPlus,
+    TkMinus,
+    TkStar,
+    TkSlash,
+    TkPercent,
+    TkBang,
+    TkAndAnd,
+    TkOrOr,
+    TkNewline,
+    TkEof,
+}
+
+pub struct Token {
+    kind: Tok,
+    span: Span,
+}
+
+pub struct Lexed {
+    tokens: List[Token],
+    diagnostics: List[Diagnostic],
+}
+
+struct Lexer {
+    src: Str,
+    size: Int,
+    pos: Int,
+    tokens: List[Token],
+    diagnostics: List[Diagnostic],
+}
+
+const VALID_ESCAPES: Str = "\\n \\t \\r \\\\ \\\" \\$"
+
+fn regex_escapes() -> List[Str] {
+    ["d", "D", "w", "W", "s", "S", "b", "B", "A", "z", "p", "P", "Q", "E", ".", "+", "*", "?", "(", ")", "[", "]", "|", "^", "-", "/"]
+}
+
+const VALID_BYTE_ESCAPES: Str = "\\n \\t \\r \\0 \\\\ \\\" \\xNN \\$"
+
+fn keyword_from_word(word: Str) -> Option[Keyword] {
+    match word {
+        "module" => Some(KwModule),
+        "import" => Some(KwImport),
+        "pub" => Some(KwPub),
+        "fn" => Some(KwFn),
+        "let" => Some(KwLet),
+        "mut" => Some(KwMut),
+        "const" => Some(KwConst),
+        "struct" => Some(KwStruct),
+        "enum" => Some(KwEnum),
+        "if" => Some(KwIf),
+        "else" => Some(KwElse),
+        "match" => Some(KwMatch),
+        "for" => Some(KwFor),
+        "in" => Some(KwIn),
+        "while" => Some(KwWhile),
+        "break" => Some(KwBreak),
+        "continue" => Some(KwContinue),
+        "return" => Some(KwReturn),
+        "assert" => Some(KwAssert),
+        "requires" => Some(KwRequires),
+        "ensures" => Some(KwEnsures),
+        "uses" => Some(KwUses),
+        "true" => Some(KwTrue),
+        "false" => Some(KwFalse),
+        _ => None,
+    }
+}
+
+fn keyword_ends_statement(keyword: Keyword) -> Bool {
+    match keyword {
+        KwBreak => true,
+        KwContinue => true,
+        KwReturn => true,
+        KwTrue => true,
+        KwFalse => true,
+        _ => false,
+    }
+}
+
+fn tok_ends_statement(kind: Tok) -> Bool {
+    match kind {
+        TkName(_) => true,
+        TkTypeName(_) => true,
+        TkInt(_) => true,
+        TkFloat(_) => true,
+        TkStr(_) => true,
+        TkBytes(_) => true,
+        TkRParen => true,
+        TkRBracket => true,
+        TkRBrace => true,
+        TkQuestion => true,
+        TkKeyword(keyword) => keyword_ends_statement(keyword),
+        _ => false,
+    }
+}
+
+pub fn lex(source: Str) -> Lexed {
+    let mut lx = Lexer { src: source, size: byte_len(source), pos: 0, tokens: [], diagnostics: [] }
+    while lx.pos < lx.size {
+        let byte = byte_at(lx.src, lx.pos)
+        if byte == 32 || byte == 9 || byte == 13 {
+            lx.pos += 1
+        } else if byte == 10 {
+            lx.pos += 1
+            end_line(mut lx, new_span(lx.pos - 1, lx.pos))
+        } else if byte == 47 && byte_or_none(lx, lx.pos + 1) == 47 {
+            skip_line_comment(mut lx)
+        } else if byte == 47 && byte_or_none(lx, lx.pos + 1) == 42 {
+            block_comment(mut lx)
+        } else if byte == 34 {
+            lex_string(mut lx)
+        } else if byte == 98 && byte_or_none(lx, lx.pos + 1) == 34 {
+            lex_bytes(mut lx)
+        } else if is_digit_byte(byte) {
+            lex_number(mut lx)
+        } else if is_lower_byte(byte) || byte == 95 {
+            lex_lower_word(mut lx)
+        } else if is_upper_byte(byte) {
+            lex_upper_word(mut lx)
+        } else {
+            lex_punctuation(mut lx)
+        }
+    }
+    let end = new_span(lx.pos, lx.pos)
+    end_line(mut lx, end)
+    push_token(mut lx, TkEof, end)
+    Lexed { tokens: lx.tokens, diagnostics: lx.diagnostics }
+}
+
+fn is_digit_byte(byte: Int) -> Bool {
+    byte >= 48 && byte <= 57
+}
+
+fn is_lower_byte(byte: Int) -> Bool {
+    byte >= 97 && byte <= 122
+}
+
+fn is_upper_byte(byte: Int) -> Bool {
+    byte >= 65 && byte <= 90
+}
+
+fn is_word_byte(byte: Int) -> Bool {
+    is_digit_byte(byte) || is_lower_byte(byte) || is_upper_byte(byte) || byte == 95
+}
+
+pub fn is_ascii_space(byte: Int) -> Bool {
+    byte == 32 || (byte >= 9 && byte <= 13)
+}
+
+fn byte_or_none(lx: Lexer, at: Int) -> Int {
+    if at < lx.size { byte_at(lx.src, at) } else { -1 }
+}
+
+fn peek_byte(lx: Lexer) -> Int {
+    byte_or_none(lx, lx.pos)
+}
+
+fn char_width(lead: Int) -> Int {
+    if lead < 128 {
+        1
+    } else if lead < 224 {
+        2
+    } else if lead < 240 {
+        3
+    } else {
+        4
+    }
+}
+
+fn advance_char(lx: mut Lexer) -> Unit {
+    if lx.pos < lx.size {
+        lx.pos += char_width(byte_at(lx.src, lx.pos))
+    }
+}
+
+fn push_token(lx: mut Lexer, kind: Tok, at: Span) -> Unit {
+    lx.tokens = lx.tokens.push(Token { kind: kind, span: at })
+}
+
+fn report(lx: mut Lexer, diagnostic: Diagnostic) -> Unit {
+    lx.diagnostics = lx.diagnostics.push(diagnostic)
+}
+
+fn end_line(lx: mut Lexer, at: Span) -> Unit {
+    let count = lx.tokens.len()
+    let previous_ends_statement = count > 0 && tok_ends_statement(lx.tokens[count - 1].kind)
+    if previous_ends_statement && !next_line_continues(lx) {
+        push_token(mut lx, TkNewline, at)
+    }
+}
+
+fn next_line_continues(lx: Lexer) -> Bool {
+    let at = next_code_start(lx)
+    let first = byte_or_none(lx, at)
+    let second = byte_or_none(lx, at + 1)
+    if first == 46 {
+        return second != 46
+    }
+    if first < 0 || first >= 128 || second < 0 || second >= 128 {
+        return single_continues(first, second)
+    }
+    match byte_slice(lx.src, at, at + 2) {
+        "==" => true,
+        "!=" => true,
+        "<=" => true,
+        ">=" => true,
+        "&&" => true,
+        "||" => true,
+        _ => single_continues(first, second),
+    }
+}
+
+fn single_continues(first: Int, second: Int) -> Bool {
+    let arithmetic = first == 43 || first == 42 || first == 47 || first == 37
+    let comparison = first == 60 || first == 62
+    let opens_block_comment = first == 47 && second == 42
+    (arithmetic && second != 61 && !opens_block_comment) || (comparison && second != first)
+}
+
+fn skip_ascii_space(lx: Lexer, from: Int) -> Int {
+    let mut i = from
+    while i < lx.size && is_ascii_space(byte_at(lx.src, i)) {
+        i += 1
+    }
+    i
+}
+
+fn starts_comment(lx: Lexer, at: Int) -> Bool {
+    byte_or_none(lx, at) == 47 && byte_or_none(lx, at + 1) == 47
+}
+
+fn after_line(lx: Lexer, from: Int) -> Int {
+    let mut i = from
+    while i < lx.size && byte_at(lx.src, i) != 10 {
+        i += 1
+    }
+    min(i + 1, lx.size)
+}
+
+fn next_code_start(lx: Lexer) -> Int {
+    let mut i = skip_ascii_space(lx, lx.pos)
+    while starts_comment(lx, i) {
+        i = skip_ascii_space(lx, after_line(lx, i))
+    }
+    i
+}
+
+fn skip_line_comment(lx: mut Lexer) -> Unit {
+    while lx.pos < lx.size && byte_at(lx.src, lx.pos) != 10 {
+        lx.pos += 1
+    }
+}
+
+fn block_comment(lx: mut Lexer) -> Unit {
+    let start = lx.pos
+    let mut end = start + 2
+    while end < lx.size && !(byte_at(lx.src, end) == 42 && byte_or_none(lx, end + 1) == 47) {
+        end += 1
+    }
+    let closed = end < lx.size
+    if closed {
+        end += 2
+    }
+    lx.pos = end
+    let at = new_span(start, end)
+    let message = "block comments do not exist; start each comment line with `//`"
+    let text = byte_slice(lx.src, start + 2, if closed { end - 2 } else { end })
+    if closed && !contains_text(text, "\n") && blank_until_line_end(lx, end) {
+        report(mut lx, with_fix(make_error("E0009", at, message), at, "// ${text.trim()}"))
+    } else {
+        report(mut lx, make_error("E0009", at, message))
+    }
+}
+
+fn blank_until_line_end(lx: Lexer, from: Int) -> Bool {
+    let mut i = from
+    while i < lx.size && (byte_at(lx.src, i) == 32 || byte_at(lx.src, i) == 9 || byte_at(lx.src, i) == 13) {
+        i += 1
+    }
+    i == lx.size || byte_at(lx.src, i) == 10
+}
+
+fn eat_word(lx: mut Lexer) -> Unit {
+    while lx.pos < lx.size && is_word_byte(byte_at(lx.src, lx.pos)) {
+        lx.pos += 1
+    }
+}
+
+fn has_uppercase(word: Str) -> Bool {
+    let mut i = 0
+    let size = byte_len(word)
+    while i < size && !is_upper_byte(byte_at(word, i)) {
+        i += 1
+    }
+    i < size
+}
+
+fn lex_lower_word(lx: mut Lexer) -> Unit {
+    let start = lx.pos
+    eat_word(mut lx)
+    let at = new_span(start, lx.pos)
+    let word = byte_slice(lx.src, start, lx.pos)
+    match keyword_from_word(word) {
+        Some(keyword) => return push_token(mut lx, TkKeyword(keyword), at),
+        None => {}
+    }
+    if has_uppercase(word) {
+        let suggestion = to_snake_case(word)
+        let message = "value and function names must be snake_case: `${word}` should be `${suggestion}`"
+        report(mut lx, with_fix(make_error("E0007", at, message), at, suggestion))
+    }
+    push_token(mut lx, TkName(word), at)
+}
+
+fn lex_upper_word(lx: mut Lexer) -> Unit {
+    let start = lx.pos
+    eat_word(mut lx)
+    push_token(mut lx, TkTypeName(byte_slice(lx.src, start, lx.pos)), new_span(start, lx.pos))
+}
+
+fn eat_digits(lx: mut Lexer) -> Unit {
+    while lx.pos < lx.size && (is_digit_byte(byte_at(lx.src, lx.pos)) || byte_at(lx.src, lx.pos) == 95) {
+        lx.pos += 1
+    }
+}
+
+fn has_misplaced_separator(text: Str) -> Bool {
+    ends_with_text(text, "_") || contains_text(text, "__") || contains_text(text, "_.") || contains_text(text, "._")
+}
+
+fn radix_after_zero(lx: Lexer) -> Int {
+    if peek_byte(lx) != 48 {
+        return 10
+    }
+    let marker = byte_or_none(lx, lx.pos + 1)
+    if marker == 120 { 16 } else if marker == 98 { 2 } else { 10 }
+}
+
+fn digit_bits(digit: Int, radix: Int) -> List[Int] {
+    if radix == 2 { [digit] } else { [digit / 8, digit / 4 % 2, digit / 2 % 2, digit % 2] }
+}
+
+fn radix_digit(byte: Int, radix: Int) -> Option[Int] {
+    let digit = hex_digit(byte)?
+    if digit < radix { Some(digit) } else { None }
+}
+
+fn significant_bits(digits: Str, radix: Int) -> List[Int] {
+    let mut bits: List[Int] = []
+    for at in range(0, byte_len(digits)) {
+        match radix_digit(byte_at(digits, at), radix) {
+            Some(digit) => {
+                for bit in digit_bits(digit, radix) {
+                    if bits.len() > 0 || bit == 1 {
+                        bits = bits.push(bit)
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    bits
+}
+
+fn bit_pattern_value(bits: List[Int]) -> Int {
+    let negative = bits.len() == 64
+    let mut value = 0
+    for at in range(if negative { 1 } else { 0 }, bits.len()) {
+        value = value * 2 + bits[at]
+    }
+    if negative { value - 9_223_372_036_854_775_807 - 1 } else { value }
+}
+
+fn first_bad_digit(digits: Str, radix: Int) -> Option[Str] {
+    for at in range(0, byte_len(digits)) {
+        let byte = byte_at(digits, at)
+        if byte != 95 && radix_digit(byte, radix).is_none() {
+            return Some(byte_slice(digits, at, at + 1))
+        }
+    }
+    None
+}
+
+fn radix_problem(text: Str, digits: Str, radix: Int) -> Str {
+    let kind = if radix == 16 { "hex" } else { "binary" }
+    let example = if radix == 16 { "0xff" } else { "0b1010" }
+    if without_byte(digits, 95) == "" {
+        return "${kind} literal `${text}` needs digits, as in `${example}`"
+    }
+    match first_bad_digit(digits, radix) {
+        Some(bad) => return "`${bad}` is not a ${kind} digit in `${text}`",
+        None => {}
+    }
+    if digits.starts_with("_") || has_misplaced_separator(digits) {
+        return "misplaced `_` in number literal `${text}`; `_` may only separate digits"
+    }
+    if significant_bits(digits, radix).len() > 64 {
+        return "${kind} literal `${text}` does not fit in 64 bits"
+    }
+    ""
+}
+
+fn lex_radix_number(lx: mut Lexer, radix: Int) -> Unit {
+    let start = lx.pos
+    lx.pos += 2
+    eat_word(mut lx)
+    let at = new_span(start, lx.pos)
+    let text = byte_slice(lx.src, start, lx.pos)
+    let digits = byte_slice(lx.src, start + 2, lx.pos)
+    let problem = radix_problem(text, digits, radix)
+    if problem != "" {
+        report(mut lx, make_error("E0006", at, problem))
+        return push_token(mut lx, TkInt(0), at)
+    }
+    push_token(mut lx, TkInt(bit_pattern_value(significant_bits(digits, radix))), at)
+}
+
+fn exponent_digits_start(lx: Lexer) -> Int {
+    let marker = peek_byte(lx)
+    if marker != 101 && marker != 69 {
+        return 0
+    }
+    let sign = byte_or_none(lx, lx.pos + 1)
+    let first = if sign == 43 || sign == 45 { lx.pos + 2 } else { lx.pos + 1 }
+    if is_digit_byte(byte_or_none(lx, first)) { first } else { 0 }
+}
+
+fn lex_number(lx: mut Lexer) -> Unit {
+    let radix = radix_after_zero(lx)
+    if radix != 10 {
+        return lex_radix_number(mut lx, radix)
+    }
+    let start = lx.pos
+    eat_digits(mut lx)
+    let has_fraction = peek_byte(lx) == 46 && is_digit_byte(byte_or_none(lx, lx.pos + 1))
+    if has_fraction {
+        lx.pos += 1
+        eat_digits(mut lx)
+    }
+    let mantissa_end = lx.pos
+    let exponent_digits_at = exponent_digits_start(lx)
+    let has_exponent = exponent_digits_at > 0
+    if has_exponent {
+        lx.pos = exponent_digits_at
+        eat_digits(mut lx)
+    }
+    let at = new_span(start, lx.pos)
+    let text = byte_slice(lx.src, start, lx.pos)
+    let digits = without_byte(text, 95)
+    if has_misplaced_separator(text) || (has_exponent && byte_at(lx.src, mantissa_end - 1) == 95) {
+        let message = "misplaced `_` in number literal `${text}`; `_` may only separate digits"
+        report(mut lx, with_fix(make_error("E0006", at, message), at, digits))
+    }
+    if has_fraction || has_exponent {
+        let value = decimal_value(digits)
+        if !is_finite_float(value) {
+            report(mut lx, make_error("E0006", at, "float literal `${text}` is too large for Float (64-bit, at most about 1.8e308)"))
+        }
+        return push_token(mut lx, TkFloat(value), at)
+    }
+    match to_int(digits) {
+        Some(value) => push_token(mut lx, TkInt(value), at),
+        None => {
+            report(mut lx, make_error("E0006", at, "integer literal `${text}` does not fit in Int (64-bit signed)"))
+            push_token(mut lx, TkInt(0), at)
+        }
+    }
+}
+
+fn flush_text(parts: List[StrPart], pieces: List[Str]) -> List[StrPart] {
+    let text = pieces.join("")
+    if text == "" { parts } else { parts.push(PartText(text)) }
+}
+
+fn lex_string(lx: mut Lexer) -> Unit {
+    let start = lx.pos
+    lx.pos += 1
+    let mut parts: List[StrPart] = []
+    let mut pieces: List[Str] = []
+    let mut run_start = lx.pos
+    let mut open = true
+    while open {
+        let byte = peek_byte(lx)
+        if byte == -1 || byte == 10 {
+            pieces = pieces.push(byte_slice(lx.src, run_start, lx.pos))
+            let message = "unterminated string literal; strings cannot span lines"
+            let at = new_span(lx.pos, lx.pos)
+            report(mut lx, with_fix(make_error("E0002", new_span(start, lx.pos), message), at, "\""))
+            open = false
+        } else if byte == 34 {
+            pieces = pieces.push(byte_slice(lx.src, run_start, lx.pos))
+            lx.pos += 1
+            open = false
+        } else if byte == 92 {
+            pieces = pieces.push(byte_slice(lx.src, run_start, lx.pos))
+            pieces = pieces.push(lex_escape(mut lx))
+            run_start = lx.pos
+        } else if byte == 36 && byte_or_none(lx, lx.pos + 1) == 123 {
+            pieces = pieces.push(byte_slice(lx.src, run_start, lx.pos))
+            parts = flush_text(parts, pieces)
+            pieces = []
+            open = lex_interpolation(mut lx, mut parts)
+            run_start = lx.pos
+        } else {
+            advance_char(mut lx)
+        }
+    }
+    parts = flush_text(parts, pieces)
+    push_token(mut lx, TkStr(parts), new_span(start, lx.pos))
+}
+
+fn lex_bytes(lx: mut Lexer) -> Unit {
+    let start = lx.pos
+    lx.pos += 2
+    let mut bytes: List[Int] = []
+    while true {
+        let byte = peek_byte(lx)
+        if byte == -1 || byte == 10 {
+            let message = "unterminated byte literal; byte literals cannot span lines"
+            let at = new_span(lx.pos, lx.pos)
+            report(mut lx, with_fix(make_error("E0002", new_span(start, lx.pos), message), at, "\""))
+            break
+        }
+        lx.pos += 1
+        if byte == 34 {
+            break
+        }
+        if byte == 92 {
+            match lex_byte_escape(mut lx) {
+                Some(value) => bytes = bytes.push(value),
+                None => {}
+            }
+        } else {
+            bytes = bytes.push(byte)
+        }
+    }
+    push_token(mut lx, TkBytes(bytes), new_span(start, lx.pos))
+}
+
+fn hex_digit(byte: Int) -> Option[Int] {
+    if is_digit_byte(byte) {
+        Some(byte - 48)
+    } else if byte >= 97 && byte <= 102 {
+        Some(byte - 87)
+    } else if byte >= 65 && byte <= 70 {
+        Some(byte - 55)
+    } else {
+        None
+    }
+}
+
+fn lex_byte_escape(lx: mut Lexer) -> Option[Int] {
+    let start = lx.pos - 1
+    let byte = peek_byte(lx)
+    if byte == -1 || byte == 10 {
+        return None
+    }
+    if byte == 120 {
+        lx.pos += 1
+        let high = hex_digit(peek_byte(lx))
+        let low = hex_digit(byte_or_none(lx, lx.pos + 1))
+        if high.is_some() && low.is_some() {
+            lx.pos += 2
+            return Some(16 * high.unwrap_or(0) + low.unwrap_or(0))
+        }
+        report(mut lx, make_error("E0003", new_span(start, lx.pos), "`\\x` takes exactly two hex digits, as in `\\x0a` or `\\xff`"))
+        return None
+    }
+    let char_start = lx.pos
+    advance_char(mut lx)
+    let ch = byte_slice(lx.src, char_start, lx.pos)
+    match ch {
+        "n" => Some(10),
+        "t" => Some(9),
+        "r" => Some(13),
+        "0" => Some(0),
+        "\\" => Some(92),
+        "\"" => Some(34),
+        "$" => Some(36),
+        _ => {
+            let message = "unknown escape `\\${ch}` in a byte literal; valid escapes are ${VALID_BYTE_ESCAPES}"
+            report(mut lx, make_error("E0003", new_span(start, lx.pos), message))
+            None
+        }
+    }
+}
+
+fn lex_escape(lx: mut Lexer) -> Str {
+    let start = lx.pos
+    lx.pos += 1
+    let byte = peek_byte(lx)
+    if byte == -1 || byte == 10 {
+        return ""
+    }
+    let char_start = lx.pos
+    advance_char(mut lx)
+    let ch = byte_slice(lx.src, char_start, lx.pos)
+    match ch {
+        "n" => "\n",
+        "t" => "\t",
+        "r" => "\r",
+        "\\" => ch,
+        "\"" => ch,
+        "$" => ch,
+        "{" => ch,
+        "}" => ch,
+        _ => {
+            let at = new_span(start, lx.pos)
+            let message = "unknown escape `\\${ch}`; valid escapes are ${VALID_ESCAPES}"
+            if regex_escapes().contains(ch) {
+                let doubled = "\\\\${ch}"
+                report(mut lx, with_fix(make_error("E0003", at, "${message}; in a regular expression write `${doubled}`"), at, doubled))
+            } else {
+                report(mut lx, make_error("E0003", at, message))
+            }
+            ch
+        }
+    }
+}
+
+fn is_blank(text: Str) -> Bool {
+    let mut i = 0
+    let size = byte_len(text)
+    while i < size && is_ascii_space(byte_at(text, i)) {
+        i += 1
+    }
+    i == size
+}
+
+fn lex_interpolation(lx: mut Lexer, parts: mut List[StrPart]) -> Bool {
+    let open = lx.pos
+    lx.pos += 2
+    let expr_start = lx.pos
+    if !scan_to_closing_brace(mut lx) {
+        let message = "unclosed `\${` in string interpolation; write `\\\${` for a literal `\${`"
+        let at = new_span(lx.pos, lx.pos)
+        report(mut lx, with_fix(make_error("E0004", new_span(open, lx.pos), message), at, "}\""))
+        return false
+    }
+    let expr = new_span(expr_start, lx.pos)
+    lx.pos += 1
+    if is_blank(byte_slice(lx.src, expr.start, expr.end)) {
+        let at = new_span(open, lx.pos)
+        let message = "empty interpolation `\${}`; write `\\\${}` for literal text"
+        report(mut lx, with_fix(make_error("E0008", at, message), at, "\\\${}"))
+        return true
+    }
+    let inside = byte_slice(lx.src, expr.start, expr.end).trim()
+    if is_integer_literal(inside) {
+        let at = new_span(open, lx.pos)
+        let message = "`\${${inside}}` interpolates the number ${inside}; write `${inside}` for the text, or `$${inside}` for group ${inside} in a std.regex template"
+        report(mut lx, with_fix(make_error("E0008", at, message), at, "$${inside}"))
+        return true
+    }
+    parts = parts.push(PartInterp(expr))
+    true
+}
+
+fn is_integer_literal(text: Str) -> Bool {
+    if text == "" || !is_digit_byte(byte_at(text, 0)) {
+        return false
+    }
+    for i in range(0, byte_len(text)) {
+        let byte = byte_at(text, i)
+        if !is_digit_byte(byte) && byte != 95 {
+            return false
+        }
+    }
+    true
+}
+
+fn scan_to_closing_brace(lx: mut Lexer) -> Bool {
+    let mut depth = 0
+    while lx.pos < lx.size {
+        let byte = byte_at(lx.src, lx.pos)
+        if byte == 10 {
+            return false
+        }
+        if byte == 34 {
+            skip_nested_string(mut lx)
+        } else if byte == 125 && depth == 0 {
+            return true
+        } else if byte == 123 {
+            depth += 1
+            lx.pos += 1
+        } else if byte == 125 {
+            depth -= 1
+            lx.pos += 1
+        } else {
+            advance_char(mut lx)
+        }
+    }
+    false
+}
+
+fn skip_nested_string(lx: mut Lexer) -> Unit {
+    lx.pos += 1
+    while lx.pos < lx.size {
+        let byte = byte_at(lx.src, lx.pos)
+        if byte == 10 {
+            return
+        }
+        if byte == 34 {
+            lx.pos += 1
+            return
+        }
+        if byte == 92 {
+            lx.pos += 1
+            if peek_byte(lx) != 10 {
+                advance_char(mut lx)
+            }
+        } else if byte == 36 && byte_or_none(lx, lx.pos + 1) == 123 {
+            lx.pos += 2
+            if !scan_to_closing_brace(mut lx) {
+                return
+            }
+            lx.pos += 1
+        } else {
+            advance_char(mut lx)
+        }
+    }
+}
+
+fn double_token(pair: Str) -> Option[Tok] {
+    match pair {
+        "->" => Some(TkArrow),
+        "=>" => Some(TkFatArrow),
+        "==" => Some(TkEq),
+        "!=" => Some(TkNotEq),
+        "<=" => Some(TkLtEq),
+        ">=" => Some(TkGtEq),
+        "&&" => Some(TkAndAnd),
+        "||" => Some(TkOrOr),
+        "+=" => Some(TkPlusAssign),
+        "-=" => Some(TkMinusAssign),
+        "*=" => Some(TkStarAssign),
+        "/=" => Some(TkSlashAssign),
+        "%=" => Some(TkPercentAssign),
+        ".." => Some(TkDotDot),
+        "::" => Some(TkColonColon),
+        "<<" => Some(TkShiftLeft),
+        ">>" => Some(TkShiftRight),
+        _ => None,
+    }
+}
+
+fn single_token(ch: Str) -> Option[Tok] {
+    match ch {
+        "(" => Some(TkLParen),
+        ")" => Some(TkRParen),
+        "[" => Some(TkLBracket),
+        "]" => Some(TkRBracket),
+        "{" => Some(TkLBrace),
+        "}" => Some(TkRBrace),
+        "," => Some(TkComma),
+        "." => Some(TkDot),
+        ":" => Some(TkColon),
+        "?" => Some(TkQuestion),
+        "=" => Some(TkAssign),
+        "<" => Some(TkLt),
+        ">" => Some(TkGt),
+        "+" => Some(TkPlus),
+        "-" => Some(TkMinus),
+        "*" => Some(TkStar),
+        "/" => Some(TkSlash),
+        "%" => Some(TkPercent),
+        "!" => Some(TkBang),
+        "&" => Some(TkAmp),
+        "|" => Some(TkPipe),
+        "^" => Some(TkCaret),
+        "~" => Some(TkTilde),
+        _ => None,
+    }
+}
+
+fn ascii_pair(lx: Lexer) -> Str {
+    let first = peek_byte(lx)
+    let second = byte_or_none(lx, lx.pos + 1)
+    if first < 128 && second >= 0 && second < 128 { byte_slice(lx.src, lx.pos, lx.pos + 2) } else { "" }
+}
+
+fn lex_punctuation(lx: mut Lexer) -> Unit {
+    let start = lx.pos
+    match double_token(ascii_pair(lx)) {
+        Some(kind) => {
+            lx.pos += 2
+            return push_token(mut lx, kind, new_span(start, lx.pos))
+        }
+        None => {}
+    }
+    advance_char(mut lx)
+    let at = new_span(start, lx.pos)
+    let ch = byte_slice(lx.src, start, lx.pos)
+    match single_token(ch) {
+        Some(kind) => push_token(mut lx, kind, at),
+        None => unexpected_char(mut lx, ch, at),
+    }
+}
+
+fn unexpected_char(lx: mut Lexer, ch: Str, at: Span) -> Unit {
+    if ch == ";" {
+        report(mut lx, with_fix(make_error("E0001", at, "semicolons are not used; end statements with a newline"), at, ""))
+    } else if ch == "'" {
+        report(mut lx, make_error("E0001", at, "use double quotes for strings"))
+    } else {
+        report(mut lx, make_error("E0001", at, "unexpected character `${ch}`"))
+    }
+}
+
+fn to_snake_case(word: Str) -> Str {
+    let size = byte_len(word)
+    let mut out: List[Str] = []
+    for i in range(0, size) {
+        let ch = byte_at(word, i)
+        if is_upper_byte(ch) && i > 0 {
+            let previous = byte_at(word, i - 1)
+            let next_is_lower = i + 1 < size && is_lower_byte(byte_at(word, i + 1))
+            let starts_word = is_lower_byte(previous) || is_digit_byte(previous) || (is_upper_byte(previous) && next_is_lower)
+            if starts_word {
+                out = out.push("_")
+            }
+        }
+        out = out.push(if is_upper_byte(ch) { lower_ascii_byte(ch) } else { byte_slice(word, i, i + 1) })
+    }
+    out.join("")
+}
+
+fn kinds(source: Str) -> List[Tok] {
+    lex(source).tokens.map(fn(token) { token.kind })
+}
+
+fn codes(source: Str) -> List[Str] {
+    lex(source).diagnostics.map(fn(diagnostic) { diagnostic.code })
+}
+
+fn fix_texts(source: Str) -> List[Str] {
+    lex(source).diagnostics.map(fn(diagnostic) {
+        match diagnostic.fix {
+            Some(fix) => fix.replacement,
+            None => "",
+        }
+    })
+}
+
+test "function signature" {
+    assert kinds("fn add(a: Int) -> Result[Int, Str] uses fs {}") == [
+        TkKeyword(KwFn), TkName("add"), TkLParen, TkName("a"), TkColon, TkTypeName("Int"), TkRParen, TkArrow,
+        TkTypeName("Result"), TkLBracket, TkTypeName("Int"), TkComma, TkTypeName("Str"), TkRBracket,
+        TkKeyword(KwUses), TkName("fs"), TkLBrace, TkRBrace, TkNewline, TkEof,
+    ]
+}
+
+test "newlines end statements after values only" {
+    assert kinds("x = 1\ny = 2") == [TkName("x"), TkAssign, TkInt(1), TkNewline, TkName("y"), TkAssign, TkInt(2), TkNewline, TkEof]
+    assert kinds("x = 1 +\n    2") == [TkName("x"), TkAssign, TkInt(1), TkPlus, TkInt(2), TkNewline, TkEof]
+    assert kinds("f(a,\n  b)") == [TkName("f"), TkLParen, TkName("a"), TkComma, TkName("b"), TkRParen, TkNewline, TkEof]
+}
+
+test "leading dot continues a chain across comments" {
+    assert kinds("xs\n    // keep evens\n    .filter(even)") == [TkName("xs"), TkDot, TkName("filter"), TkLParen, TkName("even"), TkRParen, TkNewline, TkEof]
+    assert kinds("a\n\n// note\n\nb") == [TkName("a"), TkNewline, TkName("b"), TkNewline, TkEof]
+}
+
+test "a line starting with a binary operator other than minus continues the previous line" {
+    assert kinds("a\n    || b") == [TkName("a"), TkOrOr, TkName("b"), TkNewline, TkEof]
+    assert kinds("a\n  // why\n  && b") == [TkName("a"), TkAndAnd, TkName("b"), TkNewline, TkEof]
+    assert kinds("a\n+ b\n* c\n/ d\n% e") == [TkName("a"), TkPlus, TkName("b"), TkStar, TkName("c"), TkSlash, TkName("d"), TkPercent, TkName("e"), TkNewline, TkEof]
+    assert kinds("a\n== b\n!= c\n< d\n<= e\n> f\n>= g") == [
+        TkName("a"), TkEq, TkName("b"), TkNotEq, TkName("c"), TkLt, TkName("d"), TkLtEq, TkName("e"), TkGt, TkName("f"),
+        TkGtEq, TkName("g"), TkNewline, TkEof,
+    ]
+    assert kinds("a\n- b") == [TkName("a"), TkNewline, TkMinus, TkName("b"), TkNewline, TkEof]
+    assert kinds("a\n!b") == [TkName("a"), TkNewline, TkBang, TkName("b"), TkNewline, TkEof]
+    assert kinds("a\n+= b") == [TkName("a"), TkNewline, TkPlusAssign, TkName("b"), TkNewline, TkEof]
+    assert kinds("a\n<< b") == [TkName("a"), TkNewline, TkShiftLeft, TkName("b"), TkNewline, TkEof]
+    assert kinds("a\n|x| b") == [TkName("a"), TkNewline, TkPipe, TkName("x"), TkPipe, TkName("b"), TkNewline, TkEof]
+    assert kinds("a\n..b") == [TkName("a"), TkNewline, TkDotDot, TkName("b"), TkNewline, TkEof]
+}
+
+test "numbers" {
+    assert kinds("1_000 3.25") == [TkInt(1000), TkFloat(3.25), TkNewline, TkEof]
+    assert kinds("1.len") == [TkInt(1), TkDot, TkName("len"), TkNewline, TkEof]
+    assert kinds("0..n") == [TkInt(0), TkDotDot, TkName("n"), TkNewline, TkEof]
+    assert decimal_value("0.1") == 0.1
+    assert decimal_value("123456.789") == 123456.789
+    assert decimal_value("2.5") == 2.5
+}
+
+test "float literals with an exponent" {
+    assert kinds("1e5 2.5e-3 1E+2 1_000e1_0") == [TkFloat(100000.0), TkFloat(0.0025), TkFloat(100.0), TkFloat(10000000000000.0), TkNewline, TkEof]
+    assert kinds("2e x") == [TkInt(2), TkName("e"), TkName("x"), TkNewline, TkEof]
+    assert kinds("1.5.e5") == [TkFloat(1.5), TkDot, TkName("e5"), TkNewline, TkEof]
+    assert codes("1e309") == ["E0006"]
+    assert codes("1_e5") == ["E0006"]
+    assert codes("1e30_") == ["E0006"]
+    assert codes("12345678901234567890123e-5") == []
+}
+
+test "string interpolation records the expression span" {
+    assert kinds("\"total: \${price * qty}!\"") == [
+        TkStr([PartText("total: "), PartInterp(new_span(10, 21)), PartText("!")]), TkNewline, TkEof,
+    ]
+}
+
+test "string escapes" {
+    assert kinds("\"a\\n\\{b\\}\\\"\"") == [TkStr([PartText("a\n{b}\"")]), TkNewline, TkEof]
+    assert kinds("\"{a} } { $x \\\${b}\"") == [TkStr([PartText("{a} } { $x \${b}")]), TkNewline, TkEof]
+    assert kinds("\"\"") == [TkStr([]), TkNewline, TkEof]
+}
+
+test "byte literals" {
+    assert kinds("b\"a\\n\\x41\\xff\"") == [TkBytes([97, 10, 65, 255]), TkNewline, TkEof]
+    assert kinds("b\"\\$x \\\"\\0\\\\é\"") == [TkBytes([36, 120, 32, 34, 0, 92, 195, 169]), TkNewline, TkEof]
+    assert kinds("b + b\"\"") == [TkName("b"), TkPlus, TkBytes([]), TkNewline, TkEof]
+    assert codes("b\"\\x4\"") == ["E0003"]
+    assert codes("b\"\\q\"") == ["E0003"]
+    assert codes("b\"abc\nx") == ["E0002"]
+}
+
+test "camel case names suggest snake case" {
+    assert codes("let getUserID = parseHTTPRequest") == ["E0007", "E0007"]
+    assert fix_texts("let getUserID = parseHTTPRequest") == ["get_user_id", "parse_http_request"]
+}
+
+test "semicolons are rejected and lexing recovers" {
+    let lexed = lex("let x = 1;\nlet y = 2")
+    assert lexed.diagnostics.len() == 1
+    assert lexed.diagnostics[0].fix == Some(Fix { span: new_span(9, 10), replacement: "" })
+    assert lexed.tokens.filter(fn(token) { token.kind == TkNewline }).len() == 2
+}
+
+test "unterminated string suggests a closing quote" {
+    let found = lex("let s = \"abc\nlet t = 1").diagnostics
+    assert found.len() == 1
+    assert found[0].code == "E0002"
+    assert found[0].fix == Some(Fix { span: new_span(12, 12), replacement: "\"" })
+}
+
+test "invalid literals report codes" {
+    assert codes("1__0") == ["E0006"]
+    assert codes("99999999999999999999") == ["E0006"]
+    assert codes("\"\\q\"") == ["E0003"]
+    assert codes("\"\${}\"") == ["E0008"]
+    assert codes("\"\${1}-\${2_0}\"") == ["E0008", "E0008"]
+    assert codes("\"\${-1} \${x1} \${1.5}\"") == []
+    assert codes("\"\\d+\"") == ["E0003"]
+    assert codes("\"\${join(xs, \", \")}\"") == []
+    assert codes("\"\${f(\"a\${g(\"}\")}b\")}\"") == []
+    assert codes("\"\${f(\"a)}\"")[0] == "E0004"
+    assert codes("\"\${xs.map(fn(x) { x })}\"") == []
+    assert codes("a & b | c :: d ^ ~e << f >> g") == []
+    assert codes("0x") == ["E0006"]
+    assert codes("0b") == ["E0006"]
+    assert codes("0xfg") == ["E0006"]
+    assert codes("0b102") == ["E0006"]
+    assert codes("0x_ff") == ["E0006"]
+    assert codes("0xff_") == ["E0006"]
+    assert codes("0x1__0") == ["E0006"]
+    assert codes("0x1_0000_0000_0000_0000") == ["E0006"]
+    assert codes("0x0000_ffff_ffff_ffff_ffff") == []
+}
+
+test "hex and binary literals are 64-bit patterns" {
+    assert kinds("0xff 0xFF") == [TkInt(255), TkInt(255), TkNewline, TkEof]
+    assert kinds("0xDead_Beef 0b1010 0x0 0b0") == [TkInt(3_735_928_559), TkInt(10), TkInt(0), TkInt(0), TkNewline, TkEof]
+    assert kinds("0x7fff_ffff_ffff_ffff") == [TkInt(9_223_372_036_854_775_807), TkNewline, TkEof]
+    assert kinds("0xffff_ffff_ffff_ffff") == [TkInt(-1), TkNewline, TkEof]
+    assert kinds("0x8000_0000_0000_0000") == [TkInt(-9_223_372_036_854_775_807 - 1), TkNewline, TkEof]
+    assert kinds("0b1000000000000000000000000000000000000000000000000000000000000000") == [TkInt(-9_223_372_036_854_775_807 - 1), TkNewline, TkEof]
+    assert kinds("0x10.len") == [TkInt(16), TkDot, TkName("len"), TkNewline, TkEof]
+    assert kinds("a << b >> c ^ ~d") == [TkName("a"), TkShiftLeft, TkName("b"), TkShiftRight, TkName("c"), TkCaret, TkTilde, TkName("d"), TkNewline, TkEof]
+}

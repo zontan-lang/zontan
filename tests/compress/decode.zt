@@ -1,0 +1,127 @@
+module decode
+
+import std.io (print)
+import std.env (args)
+import std.fs (read_bytes, read_chunks, write_bytes, create, close, FsError)
+import std.crypto (sha256, hex)
+import std.compress (deflate, gunzip, gzip, inflate, zlib_compress, zlib_decompress)
+
+fn decoded(kind: Int, stream: Bytes) -> Result[Bytes, Str] {
+    match kind {
+        0 => inflate(stream),
+        1 => zlib_decompress(stream),
+        _ => gunzip(stream),
+    }
+}
+
+fn verdict(result: Result[Bytes, Str]) -> Str {
+    match result {
+        Ok(out) => "ok ${sha256(out).hex()}",
+        Err(problem) => "err\t${problem}",
+    }
+}
+
+fn print_case_verdicts(path: Str) -> Result[Unit, Str] uses io, fs {
+    let packed = read_bytes(path).map_err(fn(e) { "${path}: ${e}" })?
+    let mut pos = 0
+    while pos < packed.len() {
+        let length = le32(packed, pos + 1)
+        let stream = packed.slice(pos + 5, pos + 5 + length)
+        print(verdict(decoded(packed[pos], stream)))
+        pos += 5 + length
+    }
+    Ok(())
+}
+
+fn check_gzip_files(original_path: Str, paths: List[Str]) -> Result[Unit, Str] uses io, fs {
+    let original = read_bytes(original_path).map_err(fn(e) { "${original_path}: ${e}" })?
+    let mut failures = 0
+    for path in paths {
+        let whole = gunzip(read_bytes(path).map_err(fn(e) { "${path}: ${e}" })?)
+        let streamed = gunzip(read_chunks(path).map_err(fn(e) { "${path}: ${e}" })?)
+        if whole == Ok(original) && streamed == Ok(original) {
+            print("ok ${path}")
+        } else {
+            failures += 1
+            print("FAIL ${path}: ${verdict(whole)} / ${verdict(streamed)}, want ${verdict(Ok(original))}")
+        }
+    }
+    if failures > 0 {
+        return Err("${failures} of ${paths.len()} files did not gunzip to ${original_path}")
+    }
+    Ok(())
+}
+
+fn saved(path: Str, data: Bytes) -> Result[Unit, Str] uses fs {
+    write_bytes(path, data).map_err(fn(e) { "${path}: ${e}" })
+}
+
+fn write_gzip_files(original_path: Str, dir: Str) -> Result[Unit, Str] uses io, fs {
+    let original = read_bytes(original_path).map_err(fn(e) { "${original_path}: ${e}" })?
+    let mut failures = 0
+    for level in range(0, 10) {
+        let whole = gzip(original, level)
+        let streamed = gzip(read_chunks(original_path).map_err(fn(e) { "${original_path}: ${e}" })?, level)
+        saved("${dir}/whole${level}.gz", whole)?
+        saved("${dir}/streamed${level}.gz", streamed)?
+        let ours = gunzip(whole) == Ok(original) && gunzip(streamed) == Ok(original)
+        let others = inflate(deflate(original, level)) == Ok(original) && zlib_decompress(zlib_compress(original, level)) == Ok(original)
+        if ours && others {
+            print("ok level ${level}")
+        } else {
+            failures += 1
+            print("FAIL level ${level}: gzip ${ours}, deflate and zlib ${others}")
+        }
+    }
+    if failures > 0 {
+        return Err("${failures} of 10 levels did not round trip")
+    }
+    Ok(())
+}
+
+fn encoded(kind: Int, input: Bytes, level: Int) -> Bytes {
+    match kind {
+        0 => deflate(input, level),
+        1 => zlib_compress(input, level),
+        _ => gzip(input, level),
+    }
+}
+
+fn shown(e: FsError) -> Str {
+    "${e}"
+}
+
+fn pack_encodings(inputs_path: Str, out_path: Str) -> Result[Unit, Str] uses fs {
+    let inputs = read_bytes(inputs_path).map_err(fn(e) { "${inputs_path}: ${e}" })?
+    let out = create(out_path).map_err(shown)?
+    let mut pos = 0
+    while pos < inputs.len() {
+        let length = le32(inputs, pos)
+        let input = inputs.slice(pos + 4, pos + 4 + length)
+        for level in range(0, 10) {
+            for kind in range(0, 3) {
+                let stream = encoded(kind, input, level)
+                write_bytes(out, le32(stream.len()) + stream).map_err(shown)?
+            }
+        }
+        pos += 4 + length
+    }
+    close(out).map_err(shown)
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs {
+    let given = args()
+    if given.len() == 2 && given[0] == "cases" {
+        return print_case_verdicts(given[1])
+    }
+    if given.len() >= 3 && given[0] == "files" {
+        return check_gzip_files(given[1], given.slice(2, given.len()))
+    }
+    if given.len() == 3 && given[0] == "encode" {
+        return write_gzip_files(given[1], given[2])
+    }
+    if given.len() == 3 && given[0] == "pack" {
+        return pack_encodings(given[1], given[2])
+    }
+    Err("usage: decode cases <packed cases> | decode files <original> <file.gz>... | decode encode <original> <dir> | decode pack <inputs> <out>")
+}

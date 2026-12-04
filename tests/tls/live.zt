@@ -1,0 +1,98 @@
+module live
+
+import std.io (print)
+import std.net (connect_tls, close, NetError)
+
+struct Target {
+    host: Str,
+    port: Int,
+}
+
+fn agent_hosts() -> List[Str] {
+    ["api.openai.com", "generativelanguage.googleapis.com", "api.mistral.ai", "api.cohere.com",
+        "api.groq.com", "api.together.xyz", "openrouter.ai", "huggingface.co", "api.github.com", "github.com",
+        "raw.githubusercontent.com", "objects.githubusercontent.com", "codeload.github.com", "gitlab.com", "bitbucket.org",
+        "registry.npmjs.org", "pypi.org", "files.pythonhosted.org", "crates.io", "static.crates.io", "index.crates.io",
+        "proxy.golang.org", "sum.golang.org", "rubygems.org", "repo.maven.apache.org", "registry-1.docker.io", "ghcr.io",
+        "quay.io", "cdn.jsdelivr.net", "unpkg.com", "cdnjs.cloudflare.com", "fonts.googleapis.com", "www.google.com",
+        "www.cloudflare.com", "api.cloudflare.com", "s3.amazonaws.com", "sts.amazonaws.com", "management.azure.com",
+        "login.microsoftonline.com", "storage.googleapis.com", "oauth2.googleapis.com", "api.stripe.com",
+        "api.twilio.com", "slack.com", "hooks.slack.com", "discord.com", "api.telegram.org", "en.wikipedia.org",
+        "stackoverflow.com", "www.python.org", "nodejs.org", "go.dev", "docs.rs", "deb.debian.org", "dl.google.com"]
+}
+
+fn badssl_hosts() -> List[Str] {
+    ["expired", "wrong.host", "self-signed", "untrusted-root", "sha256", "ecc256", "ecc384", "rsa2048", "rsa4096", "rsa8192"]
+}
+
+fn targets() -> List[Target] {
+    let mut all = agent_hosts().map(fn(host) { Target { host: host, port: 443 } })
+    for name in badssl_hosts() {
+        all = all.push(Target { host: "${name}.badssl.com", port: 443 })
+    }
+    all.push(Target { host: "tls-v1-2.badssl.com", port: 1012 })
+}
+
+fn error_text(error: NetError) -> Str {
+    match error {
+        BadCertificate(message) => "BadCertificate(${message})",
+        BadResponse(message) => "BadResponse(${message})",
+        Closed(message) => "Closed(${message})",
+        Timeout(message) => "Timeout(${message})",
+        Refused(message) => "Refused(${message})",
+        Unreachable(message) => "Unreachable(${message})",
+        BadAddress(message) => "BadAddress(${message})",
+        NetOther(message) => "NetOther(${message})",
+        _ => "another error",
+    }
+}
+
+fn kind(error: NetError) -> Str {
+    let text = error_text(error)
+    if text.contains("protocol_version") || text.contains("unsupported protocol version") || text.contains("does not support TLS 1.3") {
+        return "tls12-only"
+    }
+    if text.contains("requires key exchange group") {
+        return "other-group"
+    }
+    match error {
+        BadCertificate(_) => "certificate",
+        BadResponse(_) => "protocol",
+        Closed(_) => "closed-in-handshake",
+        _ => "network",
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io, net {
+    let kinds = ["ok", "tls12-only", "other-group", "closed-in-handshake", "certificate", "protocol", "network"]
+    let mut counts = kinds.map(fn(_) { 0 })
+    let mut agent_counts = kinds.map(fn(_) { 0 })
+    let all = targets()
+    for index in range(0, all.len()) {
+        let target = all[index]
+        let found = match connect_tls(target.host, target.port) {
+            Ok(conn) => {
+                close(conn)
+                print("${target.host}:${target.port}: ok")
+                "ok"
+            }
+            Err(error) => {
+                print("${target.host}:${target.port}: ${kind(error)}: ${error_text(error)}")
+                kind(error)
+            }
+        }
+        for k in range(0, kinds.len()) {
+            if kinds[k] == found {
+                counts[k] += 1
+                if index < agent_hosts().len() {
+                    agent_counts[k] += 1
+                }
+            }
+        }
+    }
+    let shown = range(0, kinds.len()).map(fn(k) { "${kinds[k]} ${agent_counts[k]}" }).join(", ")
+    let all_shown = range(0, kinds.len()).map(fn(k) { "${kinds[k]} ${counts[k]}" }).join(", ")
+    print("agent hosts (${agent_hosts().len()}): ${shown}")
+    print("all targets (${all.len()}): ${all_shown}")
+    Ok(())
+}

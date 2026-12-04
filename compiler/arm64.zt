@@ -1,0 +1,1743 @@
+module arm64
+
+pub const SP: Int = 31
+pub const ZR: Int = 31
+pub const FP: Int = 29
+pub const LR: Int = 30
+
+pub const EQ: Int = 0
+pub const NE: Int = 1
+pub const HS: Int = 2
+pub const LO: Int = 3
+pub const MI: Int = 4
+pub const VS: Int = 6
+pub const HI: Int = 8
+pub const LS: Int = 9
+pub const GE: Int = 10
+pub const LT: Int = 11
+pub const GT: Int = 12
+pub const LE: Int = 13
+
+const UNBOUND: Int = -1
+pub const BSS_FLAG: Int = 4_611_686_018_427_387_904
+
+pub enum Fixup {
+    Branch26(Int),
+    Branch19(Int),
+    Branch14(Int),
+    AdrpCode(Int),
+    AddLoCode(Int),
+    AdrpData(Int),
+    AddLoData(Int),
+    LoadLoData(Int),
+}
+
+pub struct FixupAt {
+    at: Int,
+    fixup: Fixup,
+}
+
+pub struct DataReloc {
+    at: Int,
+    target: Int,
+}
+
+pub struct Symbol {
+    label: Int,
+    name: Str,
+    user: Bool,
+}
+
+pub struct Import {
+    at: Int,
+    name: Str,
+}
+
+pub struct Shim {
+    symbol: Str,
+    label: Int,
+}
+
+pub struct Asm {
+    code: List[Int],
+    labels: List[Int],
+    fixups: List[FixupAt],
+    data: List[Int],
+    data_relocs: List[DataReloc],
+    bss: Int,
+    context: Int,
+    symbols: List[Symbol],
+    imports: List[Import],
+    darwin: Bool,
+    shims: List[Shim],
+    code_relocs: List[DataReloc],
+    manifest: Int,
+    shared_test: Bool,
+    threads: Bool,
+    count_stubs: List[CountStub],
+    stop_handler: Option[StopHandler],
+    signal_handler: Option[SignalHandler],
+    parallel: Bool,
+    guard_heap: Bool,
+    check_text: Bool,
+    trim_always: Bool,
+    shares: Bool,
+    waits: Bool,
+    all_shared: Bool,
+    arena: Bool,
+    signals: Bool,
+    max_memory: Int,
+    max_memory_text: Str,
+    report_charged: Bool,
+}
+
+pub struct SignalHandler {
+    label: Int,
+    pending: Int,
+}
+
+pub struct StopHandler {
+    label: Int,
+    resume: Int,
+    stop: Int,
+    critical: Int,
+    pending: Int,
+}
+
+pub enum CountSlow {
+    SlowInc { object: Int },
+    SlowDec { object: Int },
+    SlowRelease { drop: Int },
+    SlowReleaseVia { routine: Int },
+    SlowUnique { object: Int, shared: Int },
+}
+
+pub struct CountStub {
+    label: Int,
+    back: Int,
+    at: Int,
+    slow: CountSlow,
+}
+
+pub const NO_MANIFEST: Int = -1
+
+pub struct Layout {
+    text_addr: Int,
+    data_addr: Int,
+}
+
+pub fn new_asm() -> Asm {
+    Asm { code: [], labels: [], fixups: [], data: [], data_relocs: [], bss: 0, context: 0, symbols: [], imports: [], darwin: false, shims: [], code_relocs: [], manifest: NO_MANIFEST, shared_test: false, threads: false, count_stubs: [], stop_handler: None, signal_handler: None, parallel: false, guard_heap: false, trim_always: false, shares: false, waits: false, all_shared: false, arena: false, signals: false, check_text: false, max_memory: 0, max_memory_text: "", report_charged: false }
+}
+
+pub fn import_slot(asm: mut Asm, name: Str) -> Int {
+    for existing in asm.imports {
+        if existing.name == name {
+            return existing.at
+        }
+    }
+    let at = data_words(mut asm, [0])
+    asm.imports = asm.imports.push(Import { at: at, name: name })
+    at
+}
+
+pub fn shim_label(asm: mut Asm, symbol: Str) -> Int {
+    for existing in asm.shims {
+        if existing.symbol == symbol {
+            return existing.label
+        }
+    }
+    let label = new_label(mut asm)
+    asm.shims = asm.shims.push(Shim { symbol: symbol, label: label })
+    label
+}
+
+pub fn new_label(asm: mut Asm) -> Int {
+    asm.labels = asm.labels.push(UNBOUND)
+    asm.labels.len() - 1
+}
+
+pub fn bind(asm: mut Asm, label: Int) -> Unit {
+    if asm.labels[label] != UNBOUND {
+        unreachable("a label is bound once")
+    }
+    asm.labels[label] = asm.code.len()
+}
+
+pub fn name_label(asm: mut Asm, label: Int, name: Str) -> Unit {
+    asm.symbols = asm.symbols.push(Symbol { label: label, name: name, user: false })
+}
+
+pub fn name_user_function(asm: mut Asm, label: Int, name: Str) -> Unit {
+    asm.symbols = asm.symbols.push(Symbol { label: label, name: name, user: true })
+}
+
+pub fn is_bound(asm: Asm, label: Int) -> Bool {
+    asm.labels[label] != UNBOUND
+}
+
+pub fn here(asm: mut Asm) -> Int {
+    let label = new_label(mut asm)
+    bind(mut asm, label)
+    label
+}
+
+pub fn emit(asm: mut Asm, word: Int) -> Unit {
+    asm.code = asm.code.push(word)
+}
+
+pub fn align_code(asm: mut Asm, bytes: Int) -> Unit {
+    while asm.code.len() * 4 % bytes != 0 {
+        emit(mut asm, brk())
+    }
+}
+
+fn emit_fixup(asm: mut Asm, fixup: Fixup, word: Int) -> Unit {
+    asm.fixups = asm.fixups.push(FixupAt { at: asm.code.len(), fixup: fixup })
+    asm.code = asm.code.push(word)
+}
+
+pub fn push_le(bytes: mut List[Int], value: Int, size: Int) -> Unit {
+    for index in range(0, size) {
+        bytes = bytes.push(band(shr(value, 8 * index), 255))
+    }
+}
+
+pub fn data_words(asm: mut Asm, words: List[Int]) -> Int {
+    align_data(mut asm)
+    let at = asm.data.len()
+    for word in words {
+        push_le(mut asm.data, word, 8)
+    }
+    at
+}
+
+pub fn data_bytes(asm: mut Asm, bytes: List[Int]) -> Int {
+    let at = asm.data.len()
+    asm.data = asm.data + bytes
+    align_data(mut asm)
+    at
+}
+
+fn align_data(asm: mut Asm) -> Unit {
+    while asm.data.len() % 8 != 0 {
+        asm.data = asm.data.push(0)
+    }
+}
+
+pub fn next_multiple_of(value: Int, step: Int) -> Int {
+    (value + step - 1) / step * step
+}
+
+pub fn reserve_bss(asm: mut Asm, bytes: Int) -> Int {
+    let at = asm.bss
+    asm.bss = asm.bss + next_multiple_of(bytes, 16)
+    at
+}
+
+pub const CONTEXT_SPAN: Int = 1_073_741_824
+pub const CONTEXT_LIMIT: Int = 1_048_576
+const CONTEXT_PAGE: Int = 4096
+
+pub fn reserve_context(asm: mut Asm, bytes: Int) -> Int {
+    let step = if bytes >= CONTEXT_PAGE { CONTEXT_PAGE } else { 16 }
+    reserve_context_at(mut asm, bytes, step)
+}
+
+pub fn reserve_context_packed(asm: mut Asm, bytes: Int) -> Int {
+    reserve_context_at(mut asm, bytes, 16)
+}
+
+fn reserve_context_at(asm: mut Asm, bytes: Int, step: Int) -> Int {
+    let at = next_multiple_of(asm.context, step)
+    asm.context = at + next_multiple_of(bytes, 16)
+    if asm.context > CONTEXT_LIMIT {
+        unreachable("context block over ${CONTEXT_LIMIT} bytes")
+    }
+    at
+}
+
+pub fn context_base(asm: mut Asm, rd: Int) -> Unit {
+    emit(mut asm, mov_sp(rd, SP))
+    emit(mut asm, and_imm(rd, rd, logical_immediate(0 - CONTEXT_SPAN).unwrap_or(0)))
+}
+
+pub fn adr_context(asm: mut Asm, rd: Int, offset: Int) -> Unit {
+    context_base(mut asm, rd)
+    let pages = offset / CONTEXT_PAGE
+    if pages != 0 {
+        emit(mut asm, bor(add_imm(rd, rd, pages), shl(1, 22)))
+    }
+    let rest = offset % CONTEXT_PAGE
+    if rest != 0 {
+        emit(mut asm, add_imm(rd, rd, rest))
+    }
+}
+
+pub fn resolve_data(offset: Int, bss_base: Int) -> Int {
+    if band(offset, BSS_FLAG) != 0 { bss_base + band(offset, bxor(BSS_FLAG, -1)) } else { offset }
+}
+
+fn adrp_bits(pc: Int, target: Int) -> Int {
+    let pages = shr(target, 12) - shr(pc, 12)
+    bor(shl(band(pages, 3), 29), shl(band(shr(pages, 2), 524_287), 5))
+}
+
+fn text_at(layout: Layout, index: Int) -> Int {
+    layout.text_addr + 4 * index
+}
+
+fn data_at(layout: Layout, offset: Int, bss_base: Int) -> Int {
+    layout.data_addr + resolve_data(offset, bss_base)
+}
+
+fn branch_delta(asm: Asm, layout: Layout, pc: Int, label: Int, bits: Int, what: Str) -> Int {
+    let delta = (label_address(asm, layout, label) - pc) / 4
+    let limit = shl(1, bits - 1)
+    if delta < 0 - limit || delta >= limit {
+        unreachable("${what} target in range")
+    }
+    band(delta, shl(1, bits) - 1)
+}
+
+fn label_address(asm: Asm, layout: Layout, label: Int) -> Int {
+    let index = asm.labels[label]
+    if index == UNBOUND {
+        unreachable("every used label is bound")
+    }
+    text_at(layout, index)
+}
+
+fn fixup_bits(asm: Asm, layout: Layout, bss_base: Int, entry: FixupAt) -> Int {
+    let pc = text_at(layout, entry.at)
+    match entry.fixup {
+        Branch26(label) => branch_delta(asm, layout, pc, label, 26, "branch"),
+        Branch19(label) => shl(branch_delta(asm, layout, pc, label, 19, "conditional branch"), 5),
+        Branch14(label) => shl(branch_delta(asm, layout, pc, label, 14, "test-bit branch"), 5),
+        AdrpCode(label) => adrp_bits(pc, label_address(asm, layout, label)),
+        AddLoCode(label) => shl(band(label_address(asm, layout, label), 4095), 10),
+        AdrpData(offset) => adrp_bits(pc, data_at(layout, offset, bss_base)),
+        AddLoData(offset) => shl(band(data_at(layout, offset, bss_base), 4095), 10),
+        LoadLoData(offset) => shl(band(data_at(layout, offset, bss_base), 4095) / 8, 10),
+    }
+}
+
+pub fn resolve(asm: mut Asm, layout: Layout, data_size: Int) -> Unit {
+    let relocs = asm.data_relocs
+    asm.data_relocs = []
+    for reloc in relocs {
+        let address = data_at(layout, reloc.target, data_size)
+        for index in range(0, 8) {
+            asm.data[reloc.at + index] = band(shr(address, 8 * index), 255)
+        }
+    }
+    let code_relocs = asm.code_relocs
+    asm.code_relocs = []
+    for reloc in code_relocs {
+        let address = label_address(asm, layout, reloc.target)
+        for index in range(0, 8) {
+            asm.data[reloc.at + index] = band(shr(address, 8 * index), 255)
+        }
+    }
+    let fixups = asm.fixups
+    asm.fixups = []
+    for entry in fixups {
+        asm.code[entry.at] = bor(asm.code[entry.at], fixup_bits(asm, layout, data_size, entry))
+    }
+}
+
+pub fn b(asm: mut Asm, label: Int) -> Unit {
+    emit_fixup(mut asm, Branch26(label), 335_544_320)
+}
+
+pub fn bl(asm: mut Asm, label: Int) -> Unit {
+    emit_fixup(mut asm, Branch26(label), 2_483_027_968)
+}
+
+pub fn b_cond(asm: mut Asm, cond: Int, label: Int) -> Unit {
+    emit_fixup(mut asm, Branch19(label), bor(1_409_286_144, cond))
+}
+
+pub fn cbz(asm: mut Asm, rt: Int, label: Int) -> Unit {
+    emit_fixup(mut asm, Branch19(label), bor(3_019_898_880, rt))
+}
+
+pub fn cbnz(asm: mut Asm, rt: Int, label: Int) -> Unit {
+    emit_fixup(mut asm, Branch19(label), bor(3_036_676_096, rt))
+}
+
+pub fn tbz(asm: mut Asm, rt: Int, bit: Int, label: Int) -> Unit {
+    emit_fixup(mut asm, Branch14(label), test_bit_branch(false, rt, bit))
+}
+
+pub fn tbnz(asm: mut Asm, rt: Int, bit: Int, label: Int) -> Unit {
+    emit_fixup(mut asm, Branch14(label), test_bit_branch(true, rt, bit))
+}
+
+pub fn adr_code(asm: mut Asm, rd: Int, label: Int) -> Unit {
+    emit_fixup(mut asm, AdrpCode(label), bor(2_415_919_104, rd))
+    emit_fixup(mut asm, AddLoCode(label), bor(2_432_696_320, bor(shl(rd, 5), rd)))
+}
+
+pub fn adr_data(asm: mut Asm, rd: Int, offset: Int) -> Unit {
+    emit_fixup(mut asm, AdrpData(offset), bor(2_415_919_104, rd))
+    emit_fixup(mut asm, AddLoData(offset), bor(2_432_696_320, bor(shl(rd, 5), rd)))
+}
+
+pub fn ldr_d_data(asm: mut Asm, rt: Int, scratch: Int, offset: Int) -> Unit {
+    emit_fixup(mut asm, AdrpData(offset), bor(2_415_919_104, scratch))
+    emit_fixup(mut asm, LoadLoData(offset), ldr_d(rt, scratch, 0))
+}
+
+pub fn adr_bss(asm: mut Asm, rd: Int, offset: Int) -> Unit {
+    adr_data(mut asm, rd, bor(BSS_FLAG, offset))
+}
+
+pub fn mov_imm(asm: mut Asm, rd: Int, value: Int) -> Unit {
+    if value == 0 {
+        emit(mut asm, mov(rd, ZR))
+        return
+    }
+    let inverted = bxor(value, -1)
+    if inverted >= 0 && inverted < 65_536 {
+        emit(mut asm, bor(2_457_862_144, bor(shl(inverted, 5), rd)))
+        return
+    }
+    let mut first = true
+    for chunk in range(0, 4) {
+        let part = band(shr(value, 16 * chunk), 65_535)
+        if part == 0 {
+            continue
+        }
+        let base = if first { 3_531_603_968 } else { 4_068_474_880 }
+        emit(mut asm, bor(base, bor(shl(chunk, 21), bor(shl(part, 5), rd))))
+        first = false
+    }
+}
+
+fn far_address(asm: mut Asm, rn: Int, offset: Int) -> Unit {
+    mov_imm(mut asm, 16, offset)
+    emit(mut asm, add_ext(16, rn, 16))
+}
+
+pub fn ldr_off(asm: mut Asm, rt: Int, rn: Int, offset: Int) -> Unit {
+    if offset < 32768 {
+        emit(mut asm, ldr(rt, rn, offset))
+    } else {
+        far_address(mut asm, rn, offset)
+        emit(mut asm, ldr(rt, 16, 0))
+    }
+}
+
+pub fn str_off(asm: mut Asm, rt: Int, rn: Int, offset: Int) -> Unit {
+    if offset < 32768 {
+        emit(mut asm, str(rt, rn, offset))
+    } else {
+        far_address(mut asm, rn, offset)
+        emit(mut asm, str(rt, 16, 0))
+    }
+}
+
+pub fn ldr_d_off(asm: mut Asm, rt: Int, rn: Int, offset: Int) -> Unit {
+    if offset < 32768 {
+        emit(mut asm, ldr_d(rt, rn, offset))
+    } else {
+        far_address(mut asm, rn, offset)
+        emit(mut asm, ldr_d(rt, 16, 0))
+    }
+}
+
+pub fn str_d_off(asm: mut Asm, rt: Int, rn: Int, offset: Int) -> Unit {
+    if offset < 32768 {
+        emit(mut asm, str_d(rt, rn, offset))
+    } else {
+        far_address(mut asm, rn, offset)
+        emit(mut asm, str_d(rt, 16, 0))
+    }
+}
+
+pub fn ldr_q_off(asm: mut Asm, rt: Int, rn: Int, offset: Int) -> Unit {
+    if offset % 16 == 0 && offset < 65536 {
+        emit(mut asm, ldr_q(rt, rn, offset))
+    } else if offset < 256 {
+        emit(mut asm, ldur_q(rt, rn, offset))
+    } else {
+        far_address(mut asm, rn, offset)
+        emit(mut asm, ldr_q(rt, 16, 0))
+    }
+}
+
+pub fn str_q_off(asm: mut Asm, rt: Int, rn: Int, offset: Int) -> Unit {
+    if offset % 16 == 0 && offset < 65536 {
+        emit(mut asm, str_q(rt, rn, offset))
+    } else if offset < 256 {
+        emit(mut asm, stur_q(rt, rn, offset))
+    } else {
+        far_address(mut asm, rn, offset)
+        emit(mut asm, str_q(rt, 16, 0))
+    }
+}
+
+pub fn add_imm_any(asm: mut Asm, rd: Int, rn: Int, value: Int) -> Unit {
+    if value >= 0 && value < 4096 {
+        emit(mut asm, add_imm(rd, rn, value))
+    } else {
+        mov_imm(mut asm, 17, value)
+        emit(mut asm, add_ext(rd, rn, 17))
+    }
+}
+
+pub fn sub_imm_any(asm: mut Asm, rd: Int, rn: Int, value: Int) -> Unit {
+    if value >= 0 && value < 4096 {
+        emit(mut asm, sub_imm(rd, rn, value))
+    } else {
+        mov_imm(mut asm, 17, value)
+        emit(mut asm, sub_ext(rd, rn, 17))
+    }
+}
+
+fn rd_rn(base: Int, rd: Int, rn: Int) -> Int {
+    bor(base, bor(shl(rn, 5), rd))
+}
+
+fn rd_rn_rm(base: Int, rd: Int, rn: Int, rm: Int) -> Int {
+    bor(rd_rn(base, rd, rn), shl(rm, 16))
+}
+
+fn rd_rn_imm12(base: Int, rd: Int, rn: Int, imm: Int) -> Int {
+    bor(rd_rn(base, rd, rn), shl(imm, 10))
+}
+
+pub fn add_imm(rd: Int, rn: Int, imm: Int) -> Int {
+    rd_rn_imm12(2_432_696_320, rd, rn, imm)
+}
+
+pub fn sub_imm(rd: Int, rn: Int, imm: Int) -> Int {
+    rd_rn_imm12(3_506_438_144, rd, rn, imm)
+}
+
+pub fn adds_imm(rd: Int, rn: Int, imm: Int) -> Int {
+    rd_rn_imm12(2_969_567_232, rd, rn, imm)
+}
+
+pub fn subs_imm(rd: Int, rn: Int, imm: Int) -> Int {
+    rd_rn_imm12(4_043_309_056, rd, rn, imm)
+}
+
+pub fn cmp_imm(rn: Int, imm: Int) -> Int {
+    rd_rn_imm12(4_043_309_056, ZR, rn, imm)
+}
+
+pub fn cmn_imm(rn: Int, imm: Int) -> Int {
+    rd_rn_imm12(2_969_567_232, ZR, rn, imm)
+}
+
+pub fn add(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(2_332_033_024, rd, rn, rm)
+}
+
+pub fn add_lsl(rd: Int, rn: Int, rm: Int, shift: Int) -> Int {
+    bor(rd_rn_rm(2_332_033_024, rd, rn, rm), shl(shift, 10))
+}
+
+pub fn add_lsr(rd: Int, rn: Int, rm: Int, shift: Int) -> Int {
+    bor(rd_rn_rm(2_336_227_328, rd, rn, rm), shl(shift, 10))
+}
+
+pub fn add_ext(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(2_334_154_752, rd, rn, rm)
+}
+
+pub fn add_uxtw(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(2_334_146_560, rd, rn, rm)
+}
+
+pub fn sub_ext(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(3_407_896_576, rd, rn, rm)
+}
+
+pub fn sub(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(3_405_774_848, rd, rn, rm)
+}
+
+pub fn adds(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(2_868_903_936, rd, rn, rm)
+}
+
+pub fn subs(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(3_942_645_760, rd, rn, rm)
+}
+
+pub fn cmp_imm_lsl12(rn: Int, imm: Int) -> Int {
+    bor(cmp_imm(rn, imm), shl(1, 22))
+}
+
+pub fn cmp(rn: Int, rm: Int) -> Int {
+    subs(ZR, rn, rm)
+}
+
+pub fn cmp_asr(rn: Int, rm: Int, shift: Int) -> Int {
+    bor(rd_rn_rm(3_951_034_368, ZR, rn, rm), shl(shift, 10))
+}
+
+pub fn negs(rd: Int, rm: Int) -> Int {
+    subs(rd, ZR, rm)
+}
+
+pub fn mul(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(2_600_500_224, rd, rn, rm)
+}
+
+pub fn smulh(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(2_604_694_528, rd, rn, rm)
+}
+
+pub fn umulh(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(2_613_083_136, rd, rn, rm)
+}
+
+pub fn crc32x(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(0x9ac0_4c00, rd, rn, rm)
+}
+
+pub fn crc32b(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(0x1ac0_4000, rd, rn, rm)
+}
+
+pub fn msr_dit(on: Bool) -> Int {
+    if on { 3_573_760_351 } else { 3_573_760_095 }
+}
+
+pub fn mrs_dit(rt: Int) -> Int {
+    bor(3_577_430_688, rt)
+}
+
+pub fn msub(rd: Int, rn: Int, rm: Int, ra: Int) -> Int {
+    bor(rd_rn_rm(2_600_501_248, rd, rn, rm), shl(ra, 10))
+}
+
+pub fn sdiv(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(2_596_277_248, rd, rn, rm)
+}
+
+pub fn udiv(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(2_596_276_224, rd, rn, rm)
+}
+
+pub fn lslv(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(2_596_282_368, rd, rn, rm)
+}
+
+pub fn lsrv(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(2_596_283_392, rd, rn, rm)
+}
+
+pub fn asrv(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(2_596_284_416, rd, rn, rm)
+}
+
+pub fn and(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(2_315_255_808, rd, rn, rm)
+}
+
+pub fn orr(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(2_852_126_720, rd, rn, rm)
+}
+
+pub fn eor(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(3_388_997_632, rd, rn, rm)
+}
+
+pub fn mov(rd: Int, rm: Int) -> Int {
+    orr(rd, ZR, rm)
+}
+
+fn low_mask(count: Int) -> Int {
+    if count == 64 { -1 } else { bxor(shl(-1, count), -1) }
+}
+
+fn logical_shift_right(x: Int, count: Int) -> Int {
+    if count == 0 { x } else { band(shr(x, count), low_mask(64 - count)) }
+}
+
+fn trailing_bits(x: Int, bit: Int) -> Int {
+    let mut rest = x
+    let mut count = 0
+    while count < 64 && band(rest, 1) == bit {
+        rest = logical_shift_right(rest, 1)
+        count += 1
+    }
+    count
+}
+
+fn is_low_run(x: Int) -> Bool {
+    x == low_mask(trailing_bits(x, 1))
+}
+
+pub fn logical_immediate(value: Int) -> Option[Int] {
+    if value == 0 || value == -1 {
+        return None
+    }
+    let mut size = 64
+    while size > 2 {
+        let half = size / 2
+        let mask = low_mask(half)
+        if band(value, mask) != band(logical_shift_right(value, half), mask) {
+            break
+        }
+        size = half
+    }
+    let element_mask = low_mask(size)
+    let element = band(value, element_mask)
+    let mut rotation = 0
+    let mut ones = 0
+    let start = trailing_bits(element, 0)
+    if is_low_run(logical_shift_right(element, start)) {
+        rotation = start
+        ones = trailing_bits(logical_shift_right(element, start), 1)
+    } else {
+        let zeros = band(bxor(element, -1), element_mask)
+        let zeros_start = trailing_bits(zeros, 0)
+        if !is_low_run(logical_shift_right(zeros, zeros_start)) {
+            return None
+        }
+        let zeros_length = trailing_bits(logical_shift_right(zeros, zeros_start), 1)
+        rotation = zeros_start + zeros_length
+        ones = size - zeros_length
+    }
+    let immr = band(size - rotation, size - 1)
+    let n_imms = bor(shl(bxor(size - 1, -1), 1), ones - 1)
+    let n = bxor(band(shr(n_imms, 6), 1), 1)
+    Some(bor(shl(n, 12), bor(shl(immr, 6), band(n_imms, 63))))
+}
+
+fn logical_imm_word(base: Int, rd: Int, rn: Int, fields: Int) -> Int {
+    bor(rd_rn(base, rd, rn), shl(fields, 10))
+}
+
+pub fn and_imm(rd: Int, rn: Int, fields: Int) -> Int {
+    logical_imm_word(2_449_473_536, rd, rn, fields)
+}
+
+pub fn orr_imm(rd: Int, rn: Int, fields: Int) -> Int {
+    logical_imm_word(2_986_344_448, rd, rn, fields)
+}
+
+pub fn eor_imm(rd: Int, rn: Int, fields: Int) -> Int {
+    logical_imm_word(3_523_215_360, rd, rn, fields)
+}
+
+pub fn tst_imm(rn: Int, fields: Int) -> Int {
+    logical_imm_word(4_060_086_272, ZR, rn, fields)
+}
+
+pub fn logical_immediate_value(fields: Int) -> Int {
+    let imms = band(fields, 63)
+    let mut size = if band(shr(fields, 12), 1) == 1 { 64 } else { 32 }
+    while size > 2 && band(imms, size) != 0 {
+        size = size / 2
+    }
+    let rotation = band(band(shr(fields, 6), 63), size - 1)
+    let element = low_mask(band(imms, size - 1) + 1)
+    let mut value = if rotation == 0 { element } else { band(bor(logical_shift_right(element, rotation), shl(element, size - rotation)), low_mask(size)) }
+    let mut width = size
+    while width < 64 {
+        value = bor(value, shl(value, width))
+        width = width * 2
+    }
+    value
+}
+
+fn and_imm_of(rd: Int, rn: Int, value: Int) -> Int {
+    and_imm(rd, rn, logical_immediate(value).unwrap_or(-1))
+}
+
+test "logical immediate fields expand back to their values" {
+    for value in [2_251_799_813_685_247, 4_294_967_295, -8, 6_148_914_691_236_517_205, 4_611_686_018_427_387_904, 9_223_372_036_854_775_807, -4, 3, -71_777_214_294_589_696, 1_085_102_592_571_150_095, -9_223_372_036_854_775_807, -1_152_921_504_606_846_961, 67_108_863, -4_294_967_296] {
+        assert logical_immediate_value(logical_immediate(value).unwrap_or(0)) == value
+    }
+}
+
+test "logical immediates match clang" {
+    assert and_imm_of(0, 1, 2_251_799_813_685_247) == 2_453_719_072
+    assert and_imm_of(2, 3, 4_294_967_295) == 2_453_699_682
+    assert and_imm_of(4, 5, -8) == 2_457_727_140
+    assert eor_imm(6, 7, logical_immediate(6_148_914_691_236_517_205).unwrap_or(-1)) == 3_523_277_030
+    assert orr_imm(8, 9, logical_immediate(4_611_686_018_427_387_904).unwrap_or(-1)) == 2_990_670_120
+    assert and_imm_of(10, 11, 9_223_372_036_854_775_807) == 2_453_731_690
+    assert and_imm_of(12, 13, -4) == 2_457_793_964
+    assert and_imm_of(14, 15, 3) == 2_453_669_358
+    assert tst_imm(0, logical_immediate(1).unwrap_or(-1)) == 4_064_280_607
+    assert orr_imm(16, 17, logical_immediate(-71_777_214_294_589_696).unwrap_or(-1)) == 2_986_909_232
+    assert and_imm_of(19, 20, 1_085_102_592_571_150_095) == 2_449_526_419
+    assert and_imm_of(21, 22, -9_223_372_036_854_775_807) == 2_453_735_125
+    assert eor_imm(23, 24, logical_immediate(-1_152_921_504_606_846_961).unwrap_or(-1)) == 3_527_679_767
+    assert logical_immediate(0) == None
+    assert logical_immediate(-1) == None
+    assert logical_immediate(1_152_921_487_695_413_247) == None
+    assert logical_immediate(5) == None
+}
+
+pub fn mov_sp(rd: Int, rn: Int) -> Int {
+    add_imm(rd, rn, 0)
+}
+
+pub fn lsr_imm(rd: Int, rn: Int, shift: Int) -> Int {
+    bor(rd_rn(3_544_251_392, rd, rn), shl(shift, 16))
+}
+
+pub fn lsl_imm(rd: Int, rn: Int, shift: Int) -> Int {
+    bor(rd_rn(3_544_186_880, rd, rn), bor(shl((64 - shift) % 64, 16), shl(63 - shift, 10)))
+}
+
+pub fn asr_imm(rd: Int, rn: Int, shift: Int) -> Int {
+    bor(rd_rn(2_470_509_568, rd, rn), shl(shift, 16))
+}
+
+pub fn cset(rd: Int, cond: Int) -> Int {
+    bor(2_594_113_504, bor(shl(bxor(cond, 1), 12), rd))
+}
+
+pub fn csel(rd: Int, rn: Int, rm: Int, cond: Int) -> Int {
+    bor(rd_rn_rm(2_592_079_872, rd, rn, rm), shl(cond, 12))
+}
+
+pub fn csinc(rd: Int, rn: Int, rm: Int, cond: Int) -> Int {
+    bor(rd_rn_rm(2_592_080_896, rd, rn, rm), shl(cond, 12))
+}
+
+pub fn fcsel(rd: Int, rn: Int, rm: Int, cond: Int) -> Int {
+    bor(rd_rn_rm(509_611_008, rd, rn, rm), shl(cond, 12))
+}
+
+fn scaled_offset(offset: Int, scale: Int, limit: Int, what: Str) -> Int {
+    if offset % scale != 0 || offset < 0 || offset >= limit {
+        unreachable("${what} offset ${offset}")
+    }
+    shl(offset / scale, 10)
+}
+
+pub fn ldr(rt: Int, rn: Int, offset: Int) -> Int {
+    bor(rd_rn(4_181_721_088, rt, rn), scaled_offset(offset, 8, 32768, "ldr"))
+}
+
+pub fn str(rt: Int, rn: Int, offset: Int) -> Int {
+    bor(rd_rn(4_177_526_784, rt, rn), scaled_offset(offset, 8, 32768, "str"))
+}
+
+pub fn ldar(rt: Int, rn: Int) -> Int {
+    rd_rn(3_370_122_240, rt, rn)
+}
+
+pub fn stlr(rt: Int, rn: Int) -> Int {
+    rd_rn(3_365_927_936, rt, rn)
+}
+
+pub fn ldaxr(rt: Int, rn: Int) -> Int {
+    rd_rn(3_361_733_632, rt, rn)
+}
+
+pub fn stlxr(rs: Int, rt: Int, rn: Int) -> Int {
+    bor(rd_rn(3_355_507_712, rt, rn), shl(rs, 16))
+}
+
+pub fn atomic_add(asm: mut Asm, address: Int, delta: Int) -> Unit {
+    let again = here(mut asm)
+    emit(mut asm, ldaxr(10, address))
+    if delta >= 0 {
+        emit(mut asm, add_imm(11, 10, delta))
+    } else {
+        emit(mut asm, sub_imm(11, 10, 0 - delta))
+    }
+    emit(mut asm, stlxr(12, 11, address))
+    cbnz(mut asm, 12, again)
+}
+
+pub fn dmb_ish() -> Int {
+    3_573_758_911
+}
+
+pub fn read_counter(rt: Int) -> Int {
+    bor(3_577_471_040, rt)
+}
+
+pub fn read_counter_frequency(rt: Int) -> Int {
+    bor(3_577_470_976, rt)
+}
+
+pub fn yield_hint() -> Int {
+    3_573_751_871
+}
+
+pub fn ldr_idx(rt: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(4_167_071_744, rt, rn, rm)
+}
+
+pub fn str_idx(rt: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(4_162_877_440, rt, rn, rm)
+}
+
+pub fn ldrb_idx(rt: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(945_842_176, rt, rn, rm)
+}
+
+pub fn strb_idx(rt: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(941_647_872, rt, rn, rm)
+}
+
+pub fn ldrh_idx(rt: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(2_019_584_000, rt, rn, rm)
+}
+
+pub fn strh(rt: Int, rn: Int, offset: Int) -> Int {
+    bor(rd_rn(2_030_043_136, rt, rn), scaled_offset(offset, 2, 8192, "strh"))
+}
+
+pub fn ldrb(rt: Int, rn: Int, offset: Int) -> Int {
+    rd_rn_imm12(960_495_616, rt, rn, offset)
+}
+
+pub fn strb(rt: Int, rn: Int, offset: Int) -> Int {
+    rd_rn_imm12(956_301_312, rt, rn, offset)
+}
+
+fn pair(base: Int, rt: Int, rt2: Int, rn: Int, offset: Int) -> Int {
+    bor(rd_rn(base, rt, rn), bor(shl(band(offset / 8, 127), 15), shl(rt2, 10)))
+}
+
+pub fn stp_pre(rt: Int, rt2: Int, rn: Int, offset: Int) -> Int {
+    pair(2_843_738_112, rt, rt2, rn, offset)
+}
+
+pub fn ldp_post(rt: Int, rt2: Int, rn: Int, offset: Int) -> Int {
+    pair(2_831_155_200, rt, rt2, rn, offset)
+}
+
+pub fn stp(rt: Int, rt2: Int, rn: Int, offset: Int) -> Int {
+    pair(2_835_349_504, rt, rt2, rn, offset)
+}
+
+pub fn ldp(rt: Int, rt2: Int, rn: Int, offset: Int) -> Int {
+    pair(2_839_543_808, rt, rt2, rn, offset)
+}
+
+pub fn stp_d(rt: Int, rt2: Int, rn: Int, offset: Int) -> Int {
+    pair(1_828_716_544, rt, rt2, rn, offset)
+}
+
+pub fn ldp_d(rt: Int, rt2: Int, rn: Int, offset: Int) -> Int {
+    pair(1_832_910_848, rt, rt2, rn, offset)
+}
+
+pub fn blr(rn: Int) -> Int {
+    bor(3_594_452_992, shl(rn, 5))
+}
+
+pub fn br(rn: Int) -> Int {
+    bor(3_592_355_840, shl(rn, 5))
+}
+
+pub fn clz(rd: Int, rn: Int) -> Int {
+    rd_rn(3_670_020_096, rd, rn)
+}
+
+pub fn rev(rd: Int, rn: Int) -> Int {
+    rd_rn(3_670_019_072, rd, rn)
+}
+
+pub fn ret() -> Int {
+    3_596_551_104
+}
+
+pub fn svc() -> Int {
+    3_556_769_793
+}
+
+pub fn brk() -> Int {
+    3_558_866_944
+}
+
+pub fn fadd(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(509_618_176, rd, rn, rm)
+}
+
+pub fn fsub(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(509_622_272, rd, rn, rm)
+}
+
+pub fn fmul(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(509_609_984, rd, rn, rm)
+}
+
+pub fn fdiv(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(509_614_080, rd, rn, rm)
+}
+
+pub fn fsqrt(rd: Int, rn: Int) -> Int {
+    rd_rn(509_722_624, rd, rn)
+}
+
+pub fn fneg(rd: Int, rn: Int) -> Int {
+    rd_rn(509_689_856, rd, rn)
+}
+
+pub fn fabs(rd: Int, rn: Int) -> Int {
+    rd_rn(509_657_088, rd, rn)
+}
+
+pub fn frintm(rd: Int, rn: Int) -> Int {
+    rd_rn(509_952_000, rd, rn)
+}
+
+pub fn frintp(rd: Int, rn: Int) -> Int {
+    rd_rn(509_919_232, rd, rn)
+}
+
+pub fn frinta(rd: Int, rn: Int) -> Int {
+    rd_rn(510_017_536, rd, rn)
+}
+
+pub fn fcmp(rn: Int, rm: Int) -> Int {
+    rd_rn_rm(509_616_128, 0, rn, rm)
+}
+
+pub fn fmov_to_d(rd: Int, rn: Int) -> Int {
+    rd_rn(2_657_550_336, rd, rn)
+}
+
+pub fn fmov_to_x(rd: Int, rn: Int) -> Int {
+    rd_rn(2_657_484_800, rd, rn)
+}
+
+pub fn scvtf(rd: Int, rn: Int) -> Int {
+    rd_rn(2_657_222_656, rd, rn)
+}
+
+pub fn fcvtzs(rd: Int, rn: Int) -> Int {
+    rd_rn(2_658_664_448, rd, rn)
+}
+
+pub fn float_imm8(bits: Int) -> Option[Int] {
+    let replicated = band(shr(bits, 54), 255)
+    let low = band(replicated, 1)
+    let replicated_fits = replicated == (if low == 1 { 255 } else { 0 })
+    let shape_fits = band(bits, 281_474_976_710_655) == 0 && replicated_fits && band(shr(bits, 62), 1) != low
+    if !shape_fits {
+        return None
+    }
+    let sign = band(shr(bits, 63), 1)
+    Some(bor(shl(sign, 7), bor(shl(low, 6), band(shr(bits, 48), 63))))
+}
+
+pub fn fmov_d_imm(rd: Int, imm8: Int) -> Int {
+    bor(509_612_032, bor(shl(imm8, 13), rd))
+}
+
+pub fn fmov_dd(rd: Int, rn: Int) -> Int {
+    rd_rn(509_624_320, rd, rn)
+}
+
+pub fn ldr_d(rt: Int, rn: Int, offset: Int) -> Int {
+    bor(rd_rn(4_248_829_952, rt, rn), scaled_offset(offset, 8, 32768, "ldr"))
+}
+
+pub fn str_d(rt: Int, rn: Int, offset: Int) -> Int {
+    bor(rd_rn(4_244_635_648, rt, rn), scaled_offset(offset, 8, 32768, "str"))
+}
+
+pub fn ldr_d_idx(rt: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(4_234_180_608, rt, rn, rm)
+}
+
+pub fn str_d_idx(rt: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(4_229_986_304, rt, rn, rm)
+}
+
+pub fn fadd_2d(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(1_314_968_576, rd, rn, rm)
+}
+
+pub fn fsub_2d(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(1_323_357_184, rd, rn, rm)
+}
+
+pub fn fmul_2d(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(1_851_841_536, rd, rn, rm)
+}
+
+pub fn fdiv_2d(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(1_851_849_728, rd, rn, rm)
+}
+
+pub fn fsqrt_2d(rd: Int, rn: Int) -> Int {
+    rd_rn(1_860_302_848, rd, rn)
+}
+
+pub fn fmul_2d_by_lane(rd: Int, rn: Int, rm: Int, lane: Int) -> Int {
+    bor(rd_rn_rm(1_338_019_840, rd, rn, rm), shl(lane, 11))
+}
+
+pub fn faddp_d(rd: Int, rn: Int) -> Int {
+    rd_rn(2_121_324_544, rd, rn)
+}
+
+pub fn zip1_2d(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(1_321_220_096, rd, rn, rm)
+}
+
+pub fn dup_2d(rd: Int, rn: Int) -> Int {
+    rd_rn(1_309_148_160, rd, rn)
+}
+
+pub fn dup_2d_x(rd: Int, rn: Int) -> Int {
+    rd_rn(1_309_150_208, rd, rn)
+}
+
+pub fn dup_4s(rd: Int, rn: Int) -> Int {
+    rd_rn(1_308_888_064, rd, rn)
+}
+
+pub fn rbit_16b(rd: Int, rn: Int) -> Int {
+    rd_rn(1_851_807_744, rd, rn)
+}
+
+pub fn dup_d_lane(rd: Int, rn: Int, lane: Int) -> Int {
+    bor(rd_rn(1_577_583_616, rd, rn), shl(lane, 20))
+}
+
+pub fn mov_16b(rd: Int, rn: Int) -> Int {
+    rd_rn_rm(1_319_115_776, rd, rn, rn)
+}
+
+pub fn ldr_q(rt: Int, rn: Int, offset: Int) -> Int {
+    bor(rd_rn(1_035_993_088, rt, rn), scaled_offset(offset, 16, 65536, "ldr q"))
+}
+
+pub fn str_q(rt: Int, rn: Int, offset: Int) -> Int {
+    bor(rd_rn(1_031_798_784, rt, rn), scaled_offset(offset, 16, 65536, "str q"))
+}
+
+fn unscaled_offset(offset: Int, what: Str) -> Int {
+    if offset < -256 || offset >= 256 {
+        unreachable("${what} offset ${offset}")
+    }
+    shl(band(offset, 511), 12)
+}
+
+pub fn ldur_q(rt: Int, rn: Int, offset: Int) -> Int {
+    bor(rd_rn(1_019_215_872, rt, rn), unscaled_offset(offset, "ldur q"))
+}
+
+pub fn stur_q(rt: Int, rn: Int, offset: Int) -> Int {
+    bor(rd_rn(1_015_021_568, rt, rn), unscaled_offset(offset, "stur q"))
+}
+
+pub fn rev32_16b(rd: Int, rn: Int) -> Int {
+    rd_rn(1_847_592_960, rd, rn)
+}
+
+pub fn rev64_16b(rd: Int, rn: Int) -> Int {
+    rd_rn(1_310_722_048, rd, rn)
+}
+
+pub fn add_4s(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(1_319_142_400, rd, rn, rm)
+}
+
+pub fn add_2d(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(1_323_336_704, rd, rn, rm)
+}
+
+pub fn ext_16b(rd: Int, rn: Int, rm: Int, bytes: Int) -> Int {
+    bor(rd_rn_rm(1_845_493_760, rd, rn, rm), shl(bytes, 11))
+}
+
+pub fn sha1c(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(1_577_058_304, rd, rn, rm)
+}
+
+pub fn sha1p(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(1_577_062_400, rd, rn, rm)
+}
+
+pub fn sha1m(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(1_577_066_496, rd, rn, rm)
+}
+
+pub fn sha1h(rd: Int, rn: Int) -> Int {
+    rd_rn(1_579_681_792, rd, rn)
+}
+
+pub fn sha1su0(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(1_577_070_592, rd, rn, rm)
+}
+
+pub fn sha1su1(rd: Int, rn: Int) -> Int {
+    rd_rn(1_579_685_888, rd, rn)
+}
+
+pub fn sha256h(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(1_577_074_688, rd, rn, rm)
+}
+
+pub fn sha256h2(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(1_577_078_784, rd, rn, rm)
+}
+
+pub fn sha256su0(rd: Int, rn: Int) -> Int {
+    rd_rn(1_579_689_984, rd, rn)
+}
+
+pub fn sha256su1(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(1_577_082_880, rd, rn, rm)
+}
+
+pub fn sha512h(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(3_462_430_720, rd, rn, rm)
+}
+
+pub fn sha512h2(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(3_462_431_744, rd, rn, rm)
+}
+
+pub fn sha512su0(rd: Int, rn: Int) -> Int {
+    rd_rn(3_468_722_176, rd, rn)
+}
+
+pub fn sha512su1(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(3_462_432_768, rd, rn, rm)
+}
+
+pub fn ldr_s(rt: Int, rn: Int, offset: Int) -> Int {
+    bor(rd_rn(3_175_088_128, rt, rn), scaled_offset(offset, 4, 16384, "ldr s"))
+}
+
+pub fn str_s(rt: Int, rn: Int, offset: Int) -> Int {
+    bor(rd_rn(3_170_893_824, rt, rn), scaled_offset(offset, 4, 16384, "str s"))
+}
+
+pub fn ldr_w(rt: Int, rn: Int, offset: Int) -> Int {
+    bor(rd_rn(3_107_979_264, rt, rn), scaled_offset(offset, 4, 16384, "ldr w"))
+}
+
+pub fn str_w(rt: Int, rn: Int, offset: Int) -> Int {
+    bor(rd_rn(3_103_784_960, rt, rn), scaled_offset(offset, 4, 16384, "str w"))
+}
+
+pub fn add_w(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(184_549_376, rd, rn, rm)
+}
+
+pub fn eor_w(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(1_241_513_984, rd, rn, rm)
+}
+
+pub fn and_w(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(167_772_160, rd, rn, rm)
+}
+
+pub fn orr_w(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(704_643_072, rd, rn, rm)
+}
+
+pub fn bic_w(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(169_869_312, rd, rn, rm)
+}
+
+pub fn orn_w(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(706_740_224, rd, rn, rm)
+}
+
+pub fn ror_w(rd: Int, rn: Int, shift: Int) -> Int {
+    bor(rd_rn_rm(327_155_712, rd, rn, rn), shl(shift, 10))
+}
+
+pub fn sub_w(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(1_258_291_200, rd, rn, rm)
+}
+
+pub fn mul_w(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(453_016_576, rd, rn, rm)
+}
+
+pub fn extr(rd: Int, high: Int, low: Int, lsb: Int) -> Int {
+    bor(rd_rn_rm(2_478_833_664, rd, high, low), shl(lsb, 10))
+}
+
+pub fn adcs(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(3_120_562_176, rd, rn, rm)
+}
+
+pub fn sbcs(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(4_194_304_000, rd, rn, rm)
+}
+
+fn ld1_st1_opcode(count: Int) -> Int {
+    if count == 1 { 28_672 } else if count == 2 { 40_960 } else if count == 3 { 24_576 } else { 8_192 }
+}
+
+pub fn ld1_16b(rt: Int, count: Int, rn: Int) -> Int {
+    rd_rn(bor(1_279_262_720, ld1_st1_opcode(count)), rt, rn)
+}
+
+pub fn ld1_16b_post(rt: Int, count: Int, rn: Int) -> Int {
+    rd_rn(bor(1_289_682_944, ld1_st1_opcode(count)), rt, rn)
+}
+
+pub fn st1_16b(rt: Int, count: Int, rn: Int) -> Int {
+    rd_rn(bor(1_275_068_416, ld1_st1_opcode(count)), rt, rn)
+}
+
+pub fn st1_16b_post(rt: Int, count: Int, rn: Int) -> Int {
+    rd_rn(bor(1_285_488_640, ld1_st1_opcode(count)), rt, rn)
+}
+
+pub fn aese(rd: Int, rn: Int) -> Int {
+    rd_rn(1_311_262_720, rd, rn)
+}
+
+pub fn aesmc(rd: Int, rn: Int) -> Int {
+    rd_rn(1_311_270_912, rd, rn)
+}
+
+pub fn pmull_1q(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(249_618_432, rd, rn, rm)
+}
+
+pub fn pmull2_1q(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(1_323_360_256, rd, rn, rm)
+}
+
+pub fn eor_16b(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(1_847_598_080, rd, rn, rm)
+}
+
+pub fn and_16b(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(1_310_727_168, rd, rn, rm)
+}
+
+pub fn tbl_16b(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(1_308_622_848, rd, rn, rm)
+}
+
+pub fn ushr_2d(rd: Int, rn: Int, shift: Int) -> Int {
+    bor(rd_rn(1_862_272_000, rd, rn), shl(128 - shift, 16))
+}
+
+pub fn shl_2d(rd: Int, rn: Int, shift: Int) -> Int {
+    bor(rd_rn(1_325_421_568, rd, rn), shl(64 + shift, 16))
+}
+
+fn lane_imm5(size_log2: Int, index: Int) -> Int {
+    shl(bor(shl(index, size_log2 + 1), shl(1, size_log2)), 16)
+}
+
+pub fn ins_lane(rd: Int, size_log2: Int, index: Int, rn: Int) -> Int {
+    bor(rd_rn(1_308_630_016, rd, rn), lane_imm5(size_log2, index))
+}
+
+pub fn umov_lane(rd: Int, rn: Int, size_log2: Int, index: Int) -> Int {
+    let base = if size_log2 == 3 { 1_308_638_208 } else { 234_896_384 }
+    bor(rd_rn(base, rd, rn), lane_imm5(size_log2, index))
+}
+
+fn writeback_offset(offset: Int) -> Int {
+    if offset < -256 || offset >= 256 {
+        unreachable("writeback offset ${offset}")
+    }
+    shl(band(offset, 511), 12)
+}
+
+pub fn ldr_pre(rt: Int, rn: Int, offset: Int) -> Int {
+    bor(rd_rn(4_164_946_944, rt, rn), writeback_offset(offset))
+}
+
+pub fn ldrsw_pre(rt: Int, rn: Int, offset: Int) -> Int {
+    bor(rd_rn(3_095_399_424, rt, rn), writeback_offset(offset))
+}
+
+pub fn ldrsh_pre(rt: Int, rn: Int, offset: Int) -> Int {
+    bor(rd_rn(2_021_657_600, rt, rn), writeback_offset(offset))
+}
+
+pub fn ldrsb_pre(rt: Int, rn: Int, offset: Int) -> Int {
+    bor(rd_rn(947_915_776, rt, rn), writeback_offset(offset))
+}
+
+pub fn ldrsw(rt: Int, rn: Int, offset: Int) -> Int {
+    bor(rd_rn(3_112_173_568, rt, rn), scaled_offset(offset, 4, 16384, "ldrsw"))
+}
+
+pub fn ldrsb(rt: Int, rn: Int, offset: Int) -> Int {
+    bor(rd_rn(964_689_920, rt, rn), scaled_offset(offset, 1, 4096, "ldrsb"))
+}
+
+pub fn str_post(rt: Int, rn: Int, offset: Int) -> Int {
+    bor(rd_rn(4_160_750_592, rt, rn), writeback_offset(offset))
+}
+
+pub fn str_w_post(rt: Int, rn: Int, offset: Int) -> Int {
+    bor(rd_rn(3_087_008_768, rt, rn), writeback_offset(offset))
+}
+
+pub fn strh_post(rt: Int, rn: Int, offset: Int) -> Int {
+    bor(rd_rn(2_013_266_944, rt, rn), writeback_offset(offset))
+}
+
+pub fn strb_post(rt: Int, rn: Int, offset: Int) -> Int {
+    bor(rd_rn(939_525_120, rt, rn), writeback_offset(offset))
+}
+
+pub fn ldp_w(rt: Int, rt2: Int, rn: Int, offset: Int) -> Int {
+    bor(rd_rn(692_060_160, rt, rn), bor(shl(band(offset / 4, 127), 15), shl(rt2, 10)))
+}
+
+pub fn stp_w_post(rt: Int, rt2: Int, rn: Int, offset: Int) -> Int {
+    bor(rd_rn(679_477_248, rt, rn), bor(shl(band(offset / 4, 127), 15), shl(rt2, 10)))
+}
+
+pub fn lsl_w_imm(rd: Int, rn: Int, shift: Int) -> Int {
+    bor(rd_rn(1_392_508_928, rd, rn), bor(shl((32 - shift) % 32, 16), shl(31 - shift, 10)))
+}
+
+pub fn tst_w_bit(rn: Int, bit: Int) -> Int {
+    bor(rd_rn(1_912_602_624, ZR, rn), shl((32 - bit) % 32, 16))
+}
+
+pub fn csel_w(rd: Int, rn: Int, rm: Int, cond: Int) -> Int {
+    bor(rd_rn_rm(444_596_224, rd, rn, rm), shl(cond, 12))
+}
+
+pub fn test_bit_branch(nonzero: Bool, rt: Int, bit: Int) -> Int {
+    let op = if nonzero { 16_777_216 } else { 0 }
+    bor(bor(905_969_664, op), bor(shl(shr(bit, 5), 31), bor(shl(band(bit, 31), 19), rt)))
+}
+
+pub fn frintz(rd: Int, rn: Int) -> Int {
+    rd_rn(509_984_768, rd, rn)
+}
+
+pub fn mov_w(rd: Int, rm: Int) -> Int {
+    rd_rn_rm(704_643_072, rd, ZR, rm)
+}
+
+pub fn sxtw(rd: Int, rn: Int) -> Int {
+    rd_rn(2_470_476_800, rd, rn)
+}
+
+pub fn cmp_w(rn: Int, rm: Int) -> Int {
+    rd_rn_rm(1_795_162_112, ZR, rn, rm)
+}
+
+pub fn cmp_w_imm(rn: Int, imm: Int) -> Int {
+    rd_rn_imm12(1_895_825_408, ZR, rn, imm)
+}
+
+pub fn lslv_w(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(448_798_720, rd, rn, rm)
+}
+
+pub fn rorv(rd: Int, rn: Int, rm: Int) -> Int {
+    rd_rn_rm(2_596_285_440, rd, rn, rm)
+}
+
+fn unscaled(base: Int, rt: Int, rn: Int, offset: Int) -> Int {
+    if offset < -256 || offset > 255 {
+        unreachable("unscaled offset ${offset}")
+    }
+    bor(rd_rn(base, rt, rn), shl(band(offset, 511), 12))
+}
+
+pub fn ldur(rt: Int, rn: Int, offset: Int) -> Int {
+    unscaled(4_164_943_872, rt, rn, offset)
+}
+
+pub fn stur(rt: Int, rn: Int, offset: Int) -> Int {
+    unscaled(4_160_749_568, rt, rn, offset)
+}
+
+test "wasm engine encodings match clang" {
+    assert frintz(3, 17) == 509_985_315
+    assert mov_w(9, 10) == 705_299_433
+    assert sxtw(9, 10) == 2_470_477_129
+    assert cmp_w(9, 10) == 1_795_817_791
+    assert cmp_w_imm(9, 5) == 1_895_830_847
+    assert lslv_w(9, 10, 11) == 449_519_945
+    assert rorv(9, 10, 11) == 2_597_006_665
+    assert ldur(9, 27, -16) == 4_166_976_361
+    assert stur(9, 27, -8) == 4_162_814_825
+}
+
+struct Case {
+    got: Int,
+    want: Int,
+    text: Str,
+}
+
+fn float_bits_of(value: Float) -> Int {
+    float_bits(value)
+}
+
+test "float immediates outside the fmov range are rejected" {
+    for value in [0.0, 0.1, 32.0, 0.09375, 1000000000000000000000.0] {
+        assert float_imm8(float_bits_of(value)) == None
+    }
+    assert float_imm8(float_bits_of(0.125)) != None
+}
+
+test "encodings match clang" {
+    let one = match float_imm8(float_bits(1.0)) { Some(imm) => imm, None => 0 }
+    let minus_half = match float_imm8(float_bits(-0.5)) { Some(imm) => imm, None => 0 }
+    let thirty_one = match float_imm8(float_bits(31.0)) { Some(imm) => imm, None => 0 }
+    let cases = [
+        Case { got: add_imm(1, 2, 4095), want: 2_436_889_665, text: "add x1, x2, #4095" },
+        Case { got: ldaxr(1, 2), want: 3_361_733_697, text: "ldaxr x1, [x2]" },
+        Case { got: stlxr(3, 1, 2), want: 3_355_704_385, text: "stlxr w3, x1, [x2]" },
+        Case { got: dmb_ish(), want: 3_573_758_911, text: "dmb ish" },
+        Case { got: read_counter(5), want: 3_577_471_045, text: "mrs x5, cntvct_el0" },
+        Case { got: read_counter_frequency(6), want: 3_577_470_982, text: "mrs x6, cntfrq_el0" },
+        Case { got: yield_hint(), want: 3_573_751_871, text: "yield" },
+        Case { got: add_imm(SP, SP, 16), want: 2_432_713_727, text: "add sp, sp, #16" },
+        Case { got: sub_imm(3, 4, 17), want: 3_506_455_683, text: "sub x3, x4, #17" },
+        Case { got: cmp_imm(5, 7), want: 4_043_316_415, text: "cmp x5, #7" },
+        Case { got: test_bit_branch(true, 9, 63), want: 3_086_483_465, text: "tbnz x9, #63, ." },
+        Case { got: test_bit_branch(false, 0, 63), want: 3_069_706_240, text: "tbz x0, #63, ." },
+        Case { got: test_bit_branch(false, 3, 2), want: 907_018_243, text: "tbz w3, #2, ." },
+        Case { got: cmn_imm(5, 1), want: 2_969_568_447, text: "cmn x5, #1" },
+        Case { got: add(1, 2, 3), want: 2_332_229_697, text: "add x1, x2, x3" },
+        Case { got: add_lsl(1, 2, 3, 3), want: 2_332_232_769, text: "add x1, x2, x3, lsl #3" },
+        Case { got: add_ext(16, SP, 16), want: 2_335_204_336, text: "add x16, sp, x16" },
+        Case { got: sub_ext(SP, SP, 17), want: 3_409_011_711, text: "sub sp, sp, x17" },
+        Case { got: sub(1, 2, 3), want: 3_405_971_521, text: "sub x1, x2, x3" },
+        Case { got: adds(1, 2, 3), want: 2_869_100_609, text: "adds x1, x2, x3" },
+        Case { got: subs(1, 2, 3), want: 3_942_842_433, text: "subs x1, x2, x3" },
+        Case { got: cmp(9, 10), want: 3_943_301_439, text: "cmp x9, x10" },
+        Case { got: cmp_asr(9, 10, 63), want: 3_951_754_559, text: "cmp x9, x10, asr #63" },
+        Case { got: negs(9, 10), want: 3_943_302_121, text: "negs x9, x10" },
+        Case { got: mul(1, 2, 3), want: 2_600_696_897, text: "mul x1, x2, x3" },
+        Case { got: smulh(1, 2, 3), want: 2_604_891_201, text: "smulh x1, x2, x3" },
+        Case { got: umulh(1, 2, 3), want: 2_613_279_809, text: "umulh x1, x2, x3" },
+        Case { got: msr_dit(true), want: 3_573_760_351, text: "msr DIT, #1" },
+        Case { got: msr_dit(false), want: 3_573_760_095, text: "msr DIT, #0" },
+        Case { got: mrs_dit(9), want: 3_577_430_697, text: "mrs x9, DIT" },
+        Case { got: msub(1, 2, 3, 4), want: 2_600_702_017, text: "msub x1, x2, x3, x4" },
+        Case { got: sdiv(1, 2, 3), want: 2_596_473_921, text: "sdiv x1, x2, x3" },
+        Case { got: udiv(1, 2, 3), want: 2_596_472_897, text: "udiv x1, x2, x3" },
+        Case { got: lslv(1, 2, 3), want: 2_596_479_041, text: "lsl x1, x2, x3" },
+        Case { got: asrv(1, 2, 3), want: 2_596_481_089, text: "asr x1, x2, x3" },
+        Case { got: and(1, 2, 3), want: 2_315_452_481, text: "and x1, x2, x3" },
+        Case { got: orr(1, 2, 3), want: 2_852_323_393, text: "orr x1, x2, x3" },
+        Case { got: eor(1, 2, 3), want: 3_389_194_305, text: "eor x1, x2, x3" },
+        Case { got: mov(1, 2), want: 2_852_258_785, text: "mov x1, x2" },
+        Case { got: fmov_d_imm(17, one), want: 510_529_553, text: "fmov d17, #1.0" },
+        Case { got: fmov_d_imm(3, minus_half), want: 511_447_043, text: "fmov d3, #-0.5" },
+        Case { got: fmov_d_imm(0, thirty_one), want: 510_128_128, text: "fmov d0, #31.0" },
+        Case { got: fmov_to_d(5, 31), want: 2_657_551_333, text: "fmov d5, xzr" },
+        Case { got: mov_sp(FP, SP), want: 2_432_697_341, text: "mov x29, sp" },
+        Case { got: lsr_imm(1, 2, 32), want: 3_546_348_609, text: "lsr x1, x2, #32" },
+        Case { got: lsl_imm(1, 2, 3), want: 3_548_246_081, text: "lsl x1, x2, #3" },
+        Case { got: lsl_imm(1, 2, 32), want: 3_546_315_841, text: "lsl x1, x2, #32" },
+        Case { got: asr_imm(1, 2, 63), want: 2_474_638_401, text: "asr x1, x2, #63" },
+        Case { got: cset(1, EQ), want: 2_594_117_601, text: "cset x1, eq" },
+        Case { got: cset(1, LT), want: 2_594_154_465, text: "cset x1, lt" },
+        Case { got: csel(1, 2, 3, GT), want: 2_592_325_697, text: "csel x1, x2, x3, gt" },
+        Case { got: ldr(1, 2, 16), want: 4_181_723_201, text: "ldr x1, [x2, #16]" },
+        Case { got: ldr(1, SP, 32760), want: 4_185_915_361, text: "ldr x1, [sp, #32760]" },
+        Case { got: str(1, FP, 24), want: 4_177_530_785, text: "str x1, [x29, #24]" },
+        Case { got: ldr_idx(1, 2, 3), want: 4_167_268_417, text: "ldr x1, [x2, x3, lsl #3]" },
+        Case { got: str_idx(1, 2, 3), want: 4_163_074_113, text: "str x1, [x2, x3, lsl #3]" },
+        Case { got: ldrb_idx(1, 2, 3), want: 946_038_849, text: "ldrb w1, [x2, x3]" },
+        Case { got: ldar(1, SP), want: 3_370_123_233, text: "ldar x1, [sp]" },
+        Case { got: stlr(ZR, 2), want: 3_365_928_031, text: "stlr xzr, [x2]" },
+        Case { got: strb_idx(1, 2, 3), want: 941_844_545, text: "strb w1, [x2, x3]" },
+        Case { got: ldrb(1, 2, 17), want: 960_513_089, text: "ldrb w1, [x2, #17]" },
+        Case { got: strb(1, 2, 17), want: 956_318_785, text: "strb w1, [x2, #17]" },
+        Case { got: ldrh_idx(11, 13, 10), want: 2_020_239_787, text: "ldrh w11, [x13, x10]" },
+        Case { got: strh(11, 9, 16), want: 2_030_051_627, text: "strh w11, [x9, #16]" },
+        Case { got: stp_pre(FP, LR, SP, -16), want: 2_847_898_621, text: "stp x29, x30, [sp, #-16]!" },
+        Case { got: ldp_post(FP, LR, SP, 16), want: 2_831_252_477, text: "ldp x29, x30, [sp], #16" },
+        Case { got: stp(19, 20, SP, 16), want: 2_835_436_531, text: "stp x19, x20, [sp, #16]" },
+        Case { got: ldp(19, 20, SP, -32), want: 2_843_628_531, text: "ldp x19, x20, [sp, #-32]" },
+        Case { got: stp(19, 20, SP, 504), want: 2_837_435_379, text: "stp x19, x20, [sp, #504]" },
+        Case { got: stp_d(8, 9, SP, 504), want: 1_830_791_144, text: "stp d8, d9, [sp, #504]" },
+        Case { got: ldp_d(8, 9, SP, 16), want: 1_832_986_600, text: "ldp d8, d9, [sp, #16]" },
+        Case { got: blr(10), want: 3_594_453_312, text: "blr x10" },
+        Case { got: br(9), want: 3_592_356_128, text: "br x9" },
+        Case { got: clz(1, 2), want: 3_670_020_161, text: "clz x1, x2" },
+        Case { got: ret(), want: 3_596_551_104, text: "ret" },
+        Case { got: svc(), want: 3_556_769_793, text: "svc #0" },
+        Case { got: brk(), want: 3_558_866_944, text: "brk #0" },
+        Case { got: fadd(0, 1, 2), want: 509_749_280, text: "fadd d0, d1, d2" },
+        Case { got: fcsel(0, 1, 2, GT), want: 509_791_264, text: "fcsel d0, d1, d2, gt" },
+        Case { got: fsub(0, 1, 2), want: 509_753_376, text: "fsub d0, d1, d2" },
+        Case { got: fmul(0, 1, 2), want: 509_741_088, text: "fmul d0, d1, d2" },
+        Case { got: fdiv(0, 1, 2), want: 509_745_184, text: "fdiv d0, d1, d2" },
+        Case { got: fsqrt(0, 1), want: 509_722_656, text: "fsqrt d0, d1" },
+        Case { got: fneg(0, 1), want: 509_689_888, text: "fneg d0, d1" },
+        Case { got: fabs(0, 1), want: 509_657_120, text: "fabs d0, d1" },
+        Case { got: frintm(0, 1), want: 509_952_032, text: "frintm d0, d1" },
+        Case { got: frintp(0, 1), want: 509_919_264, text: "frintp d0, d1" },
+        Case { got: frinta(0, 1), want: 510_017_568, text: "frinta d0, d1" },
+        Case { got: fcmp(0, 1), want: 509_681_664, text: "fcmp d0, d1" },
+        Case { got: fmov_to_d(0, 9), want: 2_657_550_624, text: "fmov d0, x9" },
+        Case { got: fmov_to_x(9, 0), want: 2_657_484_809, text: "fmov x9, d0" },
+        Case { got: scvtf(0, 9), want: 2_657_222_944, text: "scvtf d0, x9" },
+        Case { got: fcvtzs(9, 0), want: 2_658_664_457, text: "fcvtzs x9, d0" },
+        Case { got: fmov_dd(1, 2), want: 509_624_385, text: "fmov d1, d2" },
+        Case { got: ldr_d(1, 2, 16), want: 4_248_832_065, text: "ldr d1, [x2, #16]" },
+        Case { got: ldr_d(1, SP, 32760), want: 4_253_024_225, text: "ldr d1, [sp, #32760]" },
+        Case { got: str_d(1, FP, 24), want: 4_244_639_649, text: "str d1, [x29, #24]" },
+        Case { got: ldr_d_idx(1, 2, 3), want: 4_234_377_281, text: "ldr d1, [x2, x3, lsl #3]" },
+        Case { got: str_d_idx(1, 2, 3), want: 4_230_182_977, text: "str d1, [x2, x3, lsl #3]" },
+        Case { got: fadd_2d(0, 1, 2), want: 1_315_099_680, text: "fadd v0.2d, v1.2d, v2.2d" },
+        Case { got: fsub_2d(0, 1, 2), want: 1_323_488_288, text: "fsub v0.2d, v1.2d, v2.2d" },
+        Case { got: fmul_2d(0, 1, 2), want: 1_851_972_640, text: "fmul v0.2d, v1.2d, v2.2d" },
+        Case { got: fdiv_2d(0, 1, 2), want: 1_851_980_832, text: "fdiv v0.2d, v1.2d, v2.2d" },
+        Case { got: fsqrt_2d(0, 1), want: 1_860_302_880, text: "fsqrt v0.2d, v1.2d" },
+        Case { got: fmul_2d_by_lane(0, 1, 31, 0), want: 1_340_051_488, text: "fmul v0.2d, v1.2d, v31.d[0]" },
+        Case { got: fmul_2d_by_lane(0, 1, 17, 1), want: 1_339_136_032, text: "fmul v0.2d, v1.2d, v17.d[1]" },
+        Case { got: faddp_d(0, 1), want: 2_121_324_576, text: "faddp d0, v1.2d" },
+        Case { got: zip1_2d(0, 1, 2), want: 1_321_351_200, text: "zip1 v0.2d, v1.2d, v2.2d" },
+        Case { got: dup_2d(0, 1), want: 1_309_148_192, text: "dup v0.2d, v1.d[0]" },
+        Case { got: dup_d_lane(0, 1, 1), want: 1_578_632_224, text: "mov d0, v1.d[1]" },
+        Case { got: mov_16b(0, 1), want: 1_319_181_344, text: "mov v0.16b, v1.16b" },
+        Case { got: ldr_q(1, 2, 16), want: 1_035_994_177, text: "ldr q1, [x2, #16]" },
+        Case { got: ldr_q(1, SP, 65520), want: 1_040_187_361, text: "ldr q1, [sp, #65520]" },
+        Case { got: str_q(1, FP, 32), want: 1_031_801_761, text: "str q1, [x29, #32]" },
+        Case { got: ldur_q(1, 2, 40), want: 1_019_379_777, text: "ldur q1, [x2, #40]" },
+        Case { got: stur_q(1, 2, -8), want: 1_017_086_017, text: "stur q1, [x2, #-8]" },
+        Case { got: rev32_16b(1, 2), want: 1_847_593_025, text: "rev32 v1.16b, v2.16b" },
+        Case { got: rev64_16b(1, 2), want: 1_310_722_113, text: "rev64 v1.16b, v2.16b" },
+        Case { got: add_4s(1, 2, 3), want: 1_319_339_073, text: "add v1.4s, v2.4s, v3.4s" },
+        Case { got: add_2d(1, 2, 3), want: 1_323_533_377, text: "add v1.2d, v2.2d, v3.2d" },
+        Case { got: ext_16b(1, 2, 3, 8), want: 1_845_706_817, text: "ext v1.16b, v2.16b, v3.16b, #8" },
+        Case { got: sha1c(1, 2, 3), want: 1_577_254_977, text: "sha1c q1, s2, v3.4s" },
+        Case { got: sha1p(1, 2, 3), want: 1_577_259_073, text: "sha1p q1, s2, v3.4s" },
+        Case { got: sha1m(1, 2, 3), want: 1_577_263_169, text: "sha1m q1, s2, v3.4s" },
+        Case { got: sha1h(1, 2), want: 1_579_681_857, text: "sha1h s1, s2" },
+        Case { got: sha1su0(1, 2, 3), want: 1_577_267_265, text: "sha1su0 v1.4s, v2.4s, v3.4s" },
+        Case { got: sha1su1(1, 2), want: 1_579_685_953, text: "sha1su1 v1.4s, v2.4s" },
+        Case { got: sha256h(1, 2, 3), want: 1_577_271_361, text: "sha256h q1, q2, v3.4s" },
+        Case { got: sha256h2(1, 2, 3), want: 1_577_275_457, text: "sha256h2 q1, q2, v3.4s" },
+        Case { got: sha256su0(1, 2), want: 1_579_690_049, text: "sha256su0 v1.4s, v2.4s" },
+        Case { got: sha256su1(1, 2, 3), want: 1_577_279_553, text: "sha256su1 v1.4s, v2.4s, v3.4s" },
+        Case { got: sha512h(1, 2, 3), want: 3_462_627_393, text: "sha512h q1, q2, v3.2d" },
+        Case { got: sha512h2(1, 2, 3), want: 3_462_628_417, text: "sha512h2 q1, q2, v3.2d" },
+        Case { got: sha512su0(1, 2), want: 3_468_722_241, text: "sha512su0 v1.2d, v2.2d" },
+        Case { got: sha512su1(1, 2, 3), want: 3_462_629_441, text: "sha512su1 v1.2d, v2.2d, v3.2d" },
+        Case { got: ldr_s(1, 2, 16), want: 3_175_092_289, text: "ldr s1, [x2, #16]" },
+        Case { got: str_s(1, 2, 16), want: 3_170_897_985, text: "str s1, [x2, #16]" },
+        Case { got: ldr_w(1, 2, 16), want: 3_107_983_425, text: "ldr w1, [x2, #16]" },
+        Case { got: str_w(1, 2, 16), want: 3_103_789_121, text: "str w1, [x2, #16]" },
+        Case { got: add_w(1, 2, 3), want: 184_746_049, text: "add w1, w2, w3" },
+        Case { got: eor_w(1, 2, 3), want: 1_241_710_657, text: "eor w1, w2, w3" },
+        Case { got: and_w(1, 2, 3), want: 167_968_833, text: "and w1, w2, w3" },
+        Case { got: orr_w(1, 2, 3), want: 704_839_745, text: "orr w1, w2, w3" },
+        Case { got: bic_w(1, 2, 3), want: 170_065_985, text: "bic w1, w2, w3" },
+        Case { got: orn_w(1, 2, 3), want: 706_936_897, text: "orn w1, w2, w3" },
+        Case { got: ror_w(1, 2, 25), want: 327_312_449, text: "ror w1, w2, #25" },
+        Case { got: ror_w(4, 5, 20), want: 327_504_036, text: "ror w4, w5, #20" },
+        Case { got: sub_w(3, 4, 5), want: 1_258_619_011, text: "sub w3, w4, w5" },
+        Case { got: mul_w(6, 7, 8), want: 453_541_094, text: "mul w6, w7, w8" },
+        Case { got: extr(9, 10, 11, 51), want: 2_479_607_113, text: "extr x9, x10, x11, #51" },
+        Case { got: extr(12, 13, 13, 7), want: 2_479_693_228, text: "ror x12, x13, #7" },
+        Case { got: adcs(1, 2, 3), want: 3_120_758_849, text: "adcs x1, x2, x3" },
+        Case { got: sbcs(4, 5, 6), want: 4_194_697_380, text: "sbcs x4, x5, x6" },
+        Case { got: adcs(7, 8, ZR), want: 3_122_594_055, text: "adcs x7, x8, xzr" },
+        Case { got: sbcs(9, 10, ZR), want: 4_196_335_945, text: "sbcs x9, x10, xzr" },
+        Case { got: cset(3, HS), want: 2_594_125_795, text: "cset x3, hs" },
+        Case { got: cset(4, LO), want: 2_594_121_700, text: "cset x4, lo" },
+        Case { got: negs(ZR, 5), want: 3_942_974_463, text: "cmp xzr, x5" },
+        Case { got: ld1_16b(1, 1, 2), want: 1_279_291_457, text: "ld1 {v1.16b}, [x2]" },
+        Case { got: ld1_16b(1, 3, 2), want: 1_279_287_361, text: "ld1 {v1.16b, v2.16b, v3.16b}, [x2]" },
+        Case { got: ld1_16b_post(19, 4, 9), want: 1_289_691_443, text: "ld1 {v19.16b, v20.16b, v21.16b, v22.16b}, [x9], #64" },
+        Case { got: ld1_16b_post(1, 3, 2), want: 1_289_707_585, text: "ld1 {v1.16b, v2.16b, v3.16b}, [x2], #48" },
+        Case { got: ld1_16b_post(12, 2, 0), want: 1_289_723_916, text: "ld1 {v12.16b, v13.16b}, [x0], #32" },
+        Case { got: ld1_16b_post(1, 1, 2), want: 1_289_711_681, text: "ld1 {v1.16b}, [x2], #16" },
+        Case { got: st1_16b(8, 1, 2), want: 1_275_097_160, text: "st1 {v8.16b}, [x2]" },
+        Case { got: st1_16b(0, 2, 0), want: 1_275_109_376, text: "st1 {v0.16b, v1.16b}, [x0]" },
+        Case { got: st1_16b_post(0, 2, 1), want: 1_285_529_632, text: "st1 {v0.16b, v1.16b}, [x1], #32" },
+        Case { got: st1_16b_post(0, 1, 1), want: 1_285_517_344, text: "st1 {v0.16b}, [x1], #16" },
+        Case { got: rbit_16b(1, 2), want: 1_851_807_809, text: "rbit v1.16b, v2.16b" },
+        Case { got: rbit_16b(31, 0), want: 1_851_807_775, text: "rbit v31.16b, v0.16b" },
+        Case { got: dup_4s(3, 9), want: 1_308_888_355, text: "dup v3.4s, w9" },
+        Case { got: dup_4s(30, 17), want: 1_308_888_638, text: "dup v30.4s, w17" },
+        Case { got: dup_2d_x(4, ZR), want: 1_309_151_204, text: "dup v4.2d, xzr" },
+        Case { got: dup_2d_x(5, 10), want: 1_309_150_533, text: "dup v5.2d, x10" },
+        Case { got: aese(0, 11), want: 1_311_263_072, text: "aese v0.16b, v11.16b" },
+        Case { got: aesmc(0, 1), want: 1_311_270_944, text: "aesmc v0.16b, v1.16b" },
+        Case { got: pmull_1q(9, 12, 0), want: 249_618_825, text: "pmull v9.1q, v12.1d, v0.1d" },
+        Case { got: pmull2_1q(8, 12, 0), want: 1_323_360_648, text: "pmull2 v8.1q, v12.2d, v0.2d" },
+        Case { got: eor_16b(10, 11, 8), want: 1_848_122_730, text: "eor v10.16b, v11.16b, v8.16b" },
+        Case { got: and_16b(12, 13, 15), want: 1_311_710_636, text: "and v12.16b, v13.16b, v15.16b" },
+        Case { got: tbl_16b(2, 4, 3), want: 1_308_819_586, text: "tbl v2.16b, {v4.16b}, v3.16b" },
+        Case { got: ushr_2d(13, 0, 63), want: 1_866_531_853, text: "ushr v13.2d, v0.2d, #63" },
+        Case { got: shl_2d(0, 1, 1), want: 1_329_681_440, text: "shl v0.2d, v1.2d, #1" },
+        Case { got: ins_lane(15, 3, 0, 1), want: 1_309_154_351, text: "mov v15.d[0], x1" },
+        Case { got: ins_lane(15, 3, 1, 0), want: 1_310_202_895, text: "mov v15.d[1], x0" },
+        Case { got: ins_lane(2, 2, 0, 7), want: 1_308_892_386, text: "mov v2.s[0], w7" },
+        Case { got: ins_lane(17, 2, 3, 11), want: 1_310_465_393, text: "mov v17.s[3], w11" },
+        Case { got: ins_lane(0, 1, 0, 11), want: 1_308_761_440, text: "mov v0.h[0], w11" },
+        Case { got: ins_lane(0, 0, 12, 4), want: 1_310_268_544, text: "mov v0.b[12], w4" },
+        Case { got: umov_lane(3, 0, 3, 0), want: 1_309_162_499, text: "mov x3, v0.d[0]" },
+        Case { got: umov_lane(0, 2, 2, 0), want: 235_158_592, text: "mov w0, v2.s[0]" },
+        Case { got: umov_lane(11, 0, 1, 0), want: 235_027_467, text: "umov w11, v0.h[0]" },
+        Case { got: umov_lane(11, 0, 0, 0), want: 234_961_931, text: "umov w11, v0.b[0]" },
+        Case { got: ldr_pre(11, 3, -8), want: 4_167_011_435, text: "ldr x11, [x3, #-8]!" },
+        Case { got: ldrsw_pre(11, 3, -4), want: 3_097_480_299, text: "ldrsw x11, [x3, #-4]!" },
+        Case { got: ldrsh_pre(11, 3, -2), want: 2_023_746_667, text: "ldrsh x11, [x3, #-2]!" },
+        Case { got: ldrsb_pre(4, 1, -1), want: 950_008_868, text: "ldrsb x4, [x1, #-1]!" },
+        Case { got: ldrsw(4, 1, 8), want: 3_112_175_652, text: "ldrsw x4, [x1, #8]" },
+        Case { got: ldrsb(4, 1, 12), want: 964_702_244, text: "ldrsb x4, [x1, #12]" },
+        Case { got: str_post(11, 1, 8), want: 4_160_783_403, text: "str x11, [x1], #8" },
+        Case { got: str_w_post(11, 1, 4), want: 3_087_025_195, text: "str w11, [x1], #4" },
+        Case { got: strh_post(11, 1, 2), want: 2_013_275_179, text: "strh w11, [x1], #2" },
+        Case { got: strb_post(11, 1, 1), want: 939_529_259, text: "strb w11, [x1], #1" },
+        Case { got: ldp_w(4, 5, 9, 0), want: 692_065_572, text: "ldp w4, w5, [x9]" },
+        Case { got: ldp_w(6, 7, 9, 8), want: 692_133_158, text: "ldp w6, w7, [x9, #8]" },
+        Case { got: stp_w_post(4, 5, 10, 8), want: 679_548_228, text: "stp w4, w5, [x10], #8" },
+        Case { got: lsl_w_imm(13, 13, 1), want: 1_394_571_693, text: "lsl w13, w13, #1" },
+        Case { got: tst_w_bit(13, 8), want: 1_914_175_935, text: "tst w13, #256" },
+        Case { got: csel_w(13, 14, 13, NE), want: 445_452_749, text: "csel w13, w14, w13, ne" },
+    ]
+    for case in cases {
+        assert "${case.text}: ${case.got}" == "${case.text}: ${case.want}"
+    }
+}
+
+test "mov_imm picks movn, movz and movk" {
+    let mut asm = new_asm()
+    mov_imm(mut asm, 1, 0)
+    mov_imm(mut asm, 2, -1)
+    mov_imm(mut asm, 3, 4_295_032_831)
+    mov_imm(mut asm, 4, 4_611_686_018_427_387_904)
+    assert asm.code == [2_854_159_329, 2_457_862_146, 3_533_701_091, 4_072_669_219, 3_538_419_716]
+}
+
+test "fixups resolve branches and page addresses" {
+    let mut asm = new_asm()
+    let top = here(mut asm)
+    let skip = new_label(mut asm)
+    b_cond(mut asm, NE, skip)
+    b(mut asm, top)
+    bind(mut asm, skip)
+    adr_data(mut asm, 0, 8)
+    resolve(mut asm, Layout { text_addr: 4_194_480, data_addr: 4_259_840 }, 16)
+    assert asm.code == [1_409_286_209, 402_653_183, 2_415_919_232, 2_432_704_512]
+}
+
+test "context addresses mask sp and add the offset in at most two adds" {
+    let mut asm = new_asm()
+    assert reserve_context(mut asm, 24) == 0
+    assert reserve_context(mut asm, 8) == 32
+    assert reserve_context(mut asm, 65_536) == 4096
+    assert reserve_context(mut asm, 8) == 69_632
+    assert reserve_context_packed(mut asm, 65_536) == 69_648
+    adr_context(mut asm, 9, 0)
+    adr_context(mut asm, 9, 32)
+    adr_context(mut asm, 9, 4096)
+    adr_context(mut asm, 9, 69_632 + 40)
+    let base = [mov_sp(9, SP), and_imm(9, 9, logical_immediate(0 - CONTEXT_SPAN).unwrap_or(0))]
+    assert asm.code == base + base + [add_imm(9, 9, 32)] + base + [bor(add_imm(9, 9, 1), shl(1, 22))] + base + [bor(add_imm(9, 9, 17), shl(1, 22)), add_imm(9, 9, 40)]
+    assert logical_immediate(0 - CONTEXT_SPAN).is_some()
+}

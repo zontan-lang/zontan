@@ -1,0 +1,929 @@
+module resources
+
+import std.io (print, eprint)
+import std.env (args, getenv)
+import std.fs (read_file, write_file, remove_file, FsError)
+import std.process (run, command)
+import std.json (Json, parse_json, field, as_float, as_int, as_str, ordered_keys)
+
+const IMAGE: Str = "zontan-resources"
+const DEFAULT_SCENARIOS: Str = "fanout,server,kv_server,hub,parallel,wordcount,copy,burst,burst_mid,spawn_heap,run_loop,run_capture,encode,hash,tls,tls_handshake,https,tls_conns,stat_rename,time_format,download"
+const ALL_CORES: Str = "zt_all_cores"
+
+fn key_order() -> List[Str] {
+    ["zt", "zt_plain", "rs", "gnu", "c", "cs", "go", "cn", "rn"]
+}
+
+fn langs() -> List[Str] {
+    ["zt", "rs", "gnu", "c", "cs", "go", "cn", "rn"]
+}
+
+fn baselines() -> List[Str] {
+    ["c", "cs", "rs", "gnu", "go"]
+}
+
+fn ceilings() -> List[Str] {
+    ["cn", "rn"]
+}
+
+fn micro() -> List[Str] {
+    ["hello", "spawn"]
+}
+
+struct Options {
+    programs: List[Str],
+    runs: Int,
+    sizes: List[Str],
+    scenarios: Str,
+    langs: Str,
+    skip_selfbuild: Bool,
+    report_path: Str,
+}
+
+fn column_name(lang: Str) -> Str {
+    match lang {
+        "zt" => "zontan",
+        "c" => "c",
+        "cs" => "c static",
+        "rs" => "rust",
+        "gnu" => "rust gnu",
+        "go" => "go",
+        "cn" => "c -O3 m4",
+        _ => "rust m4",
+    }
+}
+
+fn keys_of(value: Json) -> List[Str] {
+    ordered_keys(value, key_order())
+}
+
+fn at(value: Json, key: Str) -> Json {
+    field(value, key).unwrap_or(JsonNull)
+}
+
+fn has(value: Json, key: Str) -> Bool {
+    field(value, key).is_some()
+}
+
+fn flag(value: Json, key: Str) -> Option[Bool] {
+    match at(value, key) {
+        JsonBool(b) => Some(b),
+        _ => None,
+    }
+}
+
+fn succeeded(value: Json) -> Bool {
+    flag(value, "ok").unwrap_or(false)
+}
+
+fn number(value: Json, key: Str) -> Option[Float] {
+    as_float(at(value, key))
+}
+
+fn value_of(entry: Json, lang: Str, key: Str) -> Option[Float] {
+    let found = at(entry, lang)
+    if !succeeded(found) {
+        return None
+    }
+    number(found, key)
+}
+
+fn geomean(values: List[Option[Float]]) -> Option[Float] {
+    let kept = values.filter(fn(v) { v.is_some() && v.unwrap_or(0.0) > 0.0 }).map(fn(v) { v.unwrap_or(0.0) })
+    if kept.len() == 0 {
+        return None
+    }
+    let total = kept.fold(0.0, fn(acc, v) { acc + log(v) })
+    Some(exp(total / to_float(kept.len())))
+}
+
+fn ratio(a: Option[Float], b: Option[Float]) -> Option[Float] {
+    match a {
+        Some(x) => match b {
+            Some(y) => if y != 0.0 { Some(x / y) } else { None },
+            None => None,
+        },
+        None => None,
+    }
+}
+
+struct Best {
+    value: Option[Float],
+    lang: Str,
+}
+
+fn fastest(entry: Json, key: Str, langs: List[Str]) -> Best {
+    let mut best = Best { value: None, lang: "" }
+    for lang in langs {
+        match value_of(entry, lang, key) {
+            Some(v) => {
+                let better = match best.value {
+                    Some(current) => v < current || (v == current && lang < best.lang),
+                    None => true,
+                }
+                if better {
+                    best = Best { value: Some(v), lang: lang }
+                }
+            },
+            None => {},
+        }
+    }
+    best
+}
+
+fn fixed(value: Float, digits: Int) -> Str {
+    to_fixed(value, digits)
+}
+
+fn cell(value: Option[Float], digits: Int, suffix: Str) -> Str {
+    match value {
+        Some(v) => "${fixed(v, digits)}${suffix}",
+        None => "fail",
+    }
+}
+
+fn ratio_cell(value: Option[Float]) -> Str {
+    match value {
+        Some(v) => "${fixed(v, 2)}x",
+        None => "n/a",
+    }
+}
+
+fn geomean_cell(values: List[Option[Float]]) -> Str {
+    match geomean(values) {
+        Some(v) => "${fixed(v, 2)}x",
+        None => "nanx",
+    }
+}
+
+fn repeat(text: Str, times: Int) -> Str {
+    join(range(0, times).map(fn(i) { text }), "")
+}
+
+fn table_head(title: Str, header: List[Str], separators: Int) -> List[Str] {
+    ["### ${title}", "", "| ${join(header, " | ")} |", "|${repeat("---|", separators)}"]
+}
+
+fn num(value: Json, key: Str) -> Float {
+    number(value, key).unwrap_or(0.0)
+}
+
+fn text_of(value: Json, key: Str) -> Str {
+    as_str(at(value, key)).unwrap_or("")
+}
+
+fn failure_of(value: Json) -> Str {
+    as_str(at(value, "failure")).unwrap_or("fail")
+}
+
+fn failed_or(entry: Json, shown: fn(Json) -> Str) -> Str {
+    if !succeeded(entry) {
+        return failure_of(entry)
+    }
+    shown(entry)
+}
+
+fn failed_row(lang: Str, entry: Json) -> Str {
+    "| ${lang} | ${failure_of(entry)} |"
+}
+
+fn is_failed(entry: Json) -> Bool {
+    flag(entry, "ok") == Some(false)
+}
+
+fn timing_cell(entry: Json) -> Str {
+    failed_or(entry, fn(e) { "${fixed(num(e, "wall"), 2)}s / ${fixed(num(e, "cpu"), 2)}s cpu / ${fixed(num(e, "peak"), 0)} MB" })
+}
+
+fn rss_cell(entry: Json) -> Str {
+    failed_or(entry, fn(e) { "${fixed(num(e, "wall"), 2)}s / ${fixed(num(e, "cpu"), 2)}s / ${fixed(num(e, "maxrss"), 0)} MB" })
+}
+
+fn plain(value: Json) -> Str {
+    match value {
+        JsonNull => "None",
+        JsonStr(text) => text,
+        _ => match as_float(value) {
+            Some(x) => if as_int(value).is_some() { to_str(to_int(x)) } else { to_str(x) },
+            None => "",
+        },
+    }
+}
+
+fn best_cell(best: Best, digits: Int, suffix: Str) -> Str {
+    if best.lang == "" {
+        return "fail"
+    }
+    "${cell(best.value, digits, suffix)} (${column_name(best.lang)})"
+}
+
+fn float_cells(value: Json, keys: List[Str], digits: Int) -> List[Str] {
+    keys.map(fn(key) { fixed(num(value, key), digits) })
+}
+
+fn program_table(results: Json, title: Str, key: Str, digits: Int, suffix: Str, minimum: Float) -> Str {
+    let groups = [baselines(), ["c", "cs"], ["rs", "gnu"], ["go"]]
+    let header = concat(concat(["program", "zontan"], baselines().map(column_name)), ["best", "zt/best", "zt/c", "zt/rust", "zt/go"])
+    let mut rows = table_head(title, header, header.len())
+    let mut columns: List[List[Option[Float]]] = [[], [], [], []]
+    let programs = at(results, "programs")
+    for name in keys_of(programs) {
+        let entry = at(programs, name)
+        let zt = value_of(entry, "zt", key)
+        let disagree = keys_of(entry).filter(fn(lang) {
+            succeeded(at(entry, lang)) && flag(at(entry, lang), "same_output") == Some(false)
+        })
+        let marks = if disagree.len() > 0 { " (OUTPUT DIFFERS: ${join(disagree, ",")})" } else { "" }
+        let best = fastest(entry, key, baselines())
+        let ratios = groups.map(fn(group) { ratio(zt, fastest(entry, key, group).value) })
+        let mut cells = [cell(zt, digits, suffix)]
+        cells = concat(cells, baselines().map(fn(lang) { cell(value_of(entry, lang, key), digits, suffix) }))
+        cells = cells.push(best_cell(best, digits, suffix))
+        rows = rows.push("| ${name}${marks} | ${join(concat(cells, ratios.map(ratio_cell)), " | ")} |")
+        if !micro().contains(name) && value_of(entry, "rs", key).unwrap_or(0.0) >= minimum {
+            columns = columns.enumerate().map(fn(c) { c.item.push(ratios[c.index]) })
+        }
+    }
+    rows = rows.push("| **geomean** |${repeat(" |", baselines().len() + 2)} ${join(columns.map(geomean_cell), " | ")} |")
+    join(rows, "\n")
+}
+fn row(cells: List[Str]) -> Str {
+    "| ${join(cells, " | ")} |"
+}
+
+fn fx(value: Json, key: Str, digits: Int) -> Str {
+    fixed(num(value, key), digits)
+}
+
+fn seconds(value: Json, key: Str) -> Str {
+    "${fx(value, key, 3)}s"
+}
+
+fn whole(value: Json, key: Str) -> Str {
+    to_str(to_int(num(value, key)))
+}
+
+fn found_cell(found: Json, key: Str, digits: Int) -> Str {
+    cell(number(found, key), digits, "")
+}
+
+fn present_cell(found: Json, key: Str, digits: Int) -> Str {
+    if has(found, key) {
+        return found_cell(found, key, digits)
+    }
+    "-"
+}
+
+fn ceiling_table(results: Json) -> Str {
+    let header = concat(concat(["program", "zontan", "best"], ceilings().map(column_name)), ["ceiling/best", "zt/ceiling"])
+    let mut rows = table_head("Ceiling columns (time, never gated): clang -O3 -mcpu=apple-m4, rustc target-cpu=apple-m4 (glibc); native resolves to generic in the VM", header, header.len())
+    let mut against_ceiling: List[Option[Float]] = []
+    let programs = at(results, "programs")
+    for name in keys_of(programs) {
+        let entry = at(programs, name)
+        let zt = value_of(entry, "zt", "wall")
+        let best = fastest(entry, "wall", baselines())
+        let ceiling = fastest(entry, "wall", ceilings()).value
+        if !micro().contains(name) {
+            against_ceiling = against_ceiling.push(ratio(zt, ceiling))
+        }
+        let ceiling_cells = ceilings().map(fn(lang) { cell(value_of(entry, lang, "wall"), 3, "s") })
+        let tail = [ratio_cell(ratio(ceiling, best.value)), ratio_cell(ratio(zt, ceiling))]
+        rows = rows.push(row(concat([name, cell(zt, 3, "s"), best_cell(best, 3, "s")], concat(ceiling_cells, tail))))
+    }
+    rows = rows.push("| **geomean** |${repeat(" |", ceilings().len() + 3)} ${geomean_cell(against_ceiling)} |")
+    join(rows, "\n")
+}
+
+fn all_cores_table(results: Json) -> Str {
+    let header = ["program", "1 core wall", "cpu", "peak MB", "all cores wall", "cpu", "peak MB", "wall speedup", "cpu cost"]
+    let mut rows = table_head("Zontan with `ZONTAN_CPUS=1` (the tables above) and on every core of the container (D2 on)", header, header.len())
+    let mut speedups: List[Option[Float]] = []
+    let programs = at(results, "programs")
+    for name in keys_of(programs) {
+        let entry = at(programs, name)
+        let one = at(entry, "zt")
+        let every = at(entry, ALL_CORES)
+        if !(succeeded(one) && succeeded(every)) {
+            continue
+        }
+        let differs = if flag(every, "same_output") == Some(false) { " (OUTPUT DIFFERS)" } else { "" }
+        let cells = [seconds(one, "wall"), seconds(one, "cpu"), fx(one, "peak", 1), seconds(every, "wall"), seconds(every, "cpu"), fx(every, "peak", 1),
+            ratio_cell(ratio(number(one, "wall"), number(every, "wall"))), ratio_cell(ratio(number(every, "cpu"), number(one, "cpu")))]
+        rows = rows.push("| ${name}${differs} | ${join(cells, " | ")} |")
+        if !micro().contains(name) {
+            speedups = speedups.push(ratio(number(one, "wall"), number(every, "wall")))
+        }
+    }
+    if speedups.len() == 0 {
+        return ""
+    }
+    rows = rows.push("| **geomean** |${repeat(" |", 6)} ${geomean_cell(speedups)} | |")
+    join(rows, "\n")
+}
+
+fn size_cell(entry: Json, lang: Str) -> Str {
+    let build = at(at(entry, lang), "build")
+    if !succeeded(build) {
+        return "-"
+    }
+    "${fx(build, "size", 0)} (${fx(build, "stripped", 0)})"
+}
+
+fn compile_cell(entry: Json, lang: Str) -> Str {
+    let build = at(at(entry, lang), "build")
+    if !succeeded(build) {
+        return "-"
+    }
+    "${fx(build, "wall", 2)}s, ${fx(build, "peak", 0)}"
+}
+
+fn build_table(results: Json) -> Str {
+    let sized = ["zt", "c", "cs", "rs", "gnu", "go"]
+    let built = ["zt", "c", "rs", "go"]
+    let header = concat(concat(["program"], sized.map(column_name)), built.map(fn(lang) { "${column_name(lang)} build" }))
+    let mut rows = table_head("Binary size (KB, stripped in parentheses) and compile (wall, compiler peak MB)", header, header.len())
+    let programs = at(results, "programs")
+    for name in keys_of(programs) {
+        let entry = at(programs, name)
+        rows = rows.push(row(concat([name], concat(sized.map(fn(lang) { size_cell(entry, lang) }), built.map(fn(lang) { compile_cell(entry, lang) })))))
+    }
+    join(rows, "\n")
+}
+
+fn startup_line(lang: Str, data: Json) -> Str {
+    "startup ${lang}: ${fx(data, "wall_ms", 3)} ms wall, ${fx(data, "cpu_ms", 3)} ms cpu per hello run"
+}
+
+fn misc_lines(results: Json) -> List[Str] {
+    let startup = at(results, "startup")
+    let mut lines = keys_of(startup).map(fn(lang) { startup_line(lang, at(startup, lang)) })
+    let selfbuild = at(results, "selfbuild")
+    if succeeded(selfbuild) {
+        lines = lines.push("self-build: ${fx(selfbuild, "wall", 2)}s, ${fx(selfbuild, "peak", 0)} MB peak, binary ${fx(selfbuild, "size", 0)} KB")
+    }
+    lines
+}
+
+fn languages(data: Json) -> List[Str] {
+    keys_of(data).filter(fn(lang) { lang != "failure" })
+}
+
+fn fanout_table(data: Json) -> Str {
+    let mut rows = table_head("fanout: 1000 concurrent GETs, backend answers after 50 ms (wall / cpu / total peak)", ["language", "result", "output"], 3)
+    for lang in languages(data) {
+        let entry = at(data, lang)
+        rows = rows.push(row([lang, timing_cell(entry), text_of(entry, "output")]))
+    }
+    join(rows, "\n")
+}
+
+fn server_table(title: Str, data: Json) -> Str {
+    let header = ["language", "requests/s", "p50 ms", "p99 ms", "socket errors", "cpu us/request", "idle MB", "1000 idle conns MB", "peak MB"]
+    let mut rows = table_head(title, header, 9)
+    for lang in keys_of(data) {
+        let entry = at(data, lang)
+        if !succeeded(entry) {
+            rows = rows.push(failed_row(lang, entry))
+            continue
+        }
+        rows = rows.push(row([lang, fx(entry, "rps", 0), plain(at(entry, "p50_ms")), plain(at(entry, "p99_ms")), whole(entry, "socket_errors"),
+            fx(entry, "cpu_us_per_request", 1), fx(entry, "idle_mb", 1), fx(entry, "connections_mb", 1), fx(entry, "peak", 0)]))
+    }
+    join(rows, "\n")
+}
+
+fn hub_table(data: Json) -> Str {
+    let header = ["language", "delivered / expected", "p50 ms", "p99 ms", "cpu us/delivery", "peak MB"]
+    let mut rows = table_head("hub: 1000 clients, one line per millisecond to all others, 10 s, server on 2 cores", header, 6)
+    for lang in keys_of(data) {
+        let entry = at(data, lang)
+        if !succeeded(entry) {
+            rows = rows.push(failed_row(lang, entry))
+            continue
+        }
+        rows = rows.push(row([lang, "${whole(entry, "delivered")} / ${whole(entry, "expected")}", fx(entry, "p50_ms", 2), fx(entry, "p99_ms", 2),
+            fx(entry, "cpu_us_per_delivery", 2), fx(entry, "peak", 0)]))
+    }
+    join(rows, "\n")
+}
+
+fn wall_of(entry: Json, key: Str) -> Option[Float] {
+    value_of(entry, key, "wall")
+}
+
+fn speedup_cell(entry: Json, slow: Str, fast: Str) -> Str {
+    ratio_cell(ratio(wall_of(entry, slow), wall_of(entry, fast)))
+}
+
+fn list_minus_sum(entry: Json) -> Str {
+    match wall_of(entry, "list_4") {
+        Some(list) => match wall_of(entry, "sum_4") {
+            Some(sum) => if list != 0.0 && sum != 0.0 { "${fixed(list - sum, 2)}s" } else { "-" },
+            None => "-",
+        },
+        None => "-",
+    }
+}
+
+fn natural_cells(entry: Json, first: Str, second: Str) -> List[Str] {
+    [timing_cell(at(entry, first)), timing_cell(at(entry, second)), speedup_cell(entry, first, second)]
+}
+
+fn parallel_table(data: Json) -> Str {
+    let header = ["language", "sum 1", "sum 4", "speedup", "list 1", "list 4", "speedup", "list - sum at 4"]
+    let mut rows = table_head("parallel: Collatz steps over 1..n in chunks (wall / cpu / peak)", header, 8)
+    for lang in keys_of(data) {
+        let entry = at(data, lang)
+        if is_failed(entry) {
+            rows = rows.push(failed_row(lang, entry))
+            continue
+        }
+        let cells = concat(concat(natural_cells(entry, "sum_1", "sum_4"), natural_cells(entry, "list_1", "list_4")), [list_minus_sum(entry)])
+        rows = rows.push(row(concat([lang], cells)))
+        if has(entry, "natural_1") {
+            rows = rows.push("| ${lang} natural (`ZONTAN_CPUS` 1 / 4) | - | - | - | ${join(natural_cells(entry, "natural_1", "natural_4"), " | ")} | - |")
+        }
+        if has(entry, "natural_sum_1") {
+            rows = rows.push("| ${lang} natural sum (`ZONTAN_CPUS` 1 / 4) | ${join(natural_cells(entry, "natural_sum_1", "natural_sum_4"), " | ")} | - | - | - | - |")
+        }
+    }
+    join(rows, "\n")
+}
+
+fn growth_cell(entry: Json) -> Str {
+    let small = at(entry, "200mb")
+    let large = at(entry, "2gb")
+    if !(succeeded(small) && succeeded(large)) {
+        return ratio_cell(None)
+    }
+    ratio_cell(ratio(number(large, "maxrss"), number(small, "maxrss")))
+}
+
+fn wordcount_table(data: Json) -> Str {
+    let mut rows = table_head("wordcount: stdin line by line; zt_file: `read_lines(path)`; zt_read_file, zt_read_bytes: `read_file`, `read_bytes` alone (wall / cpu / max RSS)", ["language", "200 MB", "2 GB", "RSS 2GB / RSS 200MB"], 4)
+    for lang in languages(data) {
+        let entry = at(data, lang)
+        rows = rows.push(row([lang, rss_cell(at(entry, "200mb")), rss_cell(at(entry, "2gb")), growth_cell(entry)]))
+    }
+    join(rows, "\n")
+}
+
+fn same_size(entry: Json) -> Bool {
+    flag(at(entry, "200mb"), "same_size") == Some(true) && flag(at(entry, "2gb"), "same_size") == Some(true)
+}
+
+fn copy_table(data: Json) -> Str {
+    let mut rows = table_head("copy: line-by-line file copy, `read_lines` + `write` / BufWriter / bufio.Writer (wall / cpu / max RSS)", ["language", "200 MB", "2 GB", "same size"], 4)
+    for lang in languages(data) {
+        let entry = at(data, lang)
+        rows = rows.push(row([lang, rss_cell(at(entry, "200mb")), rss_cell(at(entry, "2gb")), if same_size(entry) { "yes" } else { "NO" }]))
+    }
+    join(rows, "\n")
+}
+
+fn burst_table(data: Json) -> Str {
+    let mut rows = table_head("burst: 5 rounds of 1M strings + map, then idle (RSS in MB)", ["language", "peak (VmHWM)", "RSS after rounds", "RSS 1 s later", "output"], 5)
+    for lang in keys_of(data) {
+        let entry = at(data, lang)
+        if !succeeded(entry) {
+            rows = rows.push(failed_row(lang, entry))
+            continue
+        }
+        rows = rows.push(row([lang, fx(entry, "peak", 0), fx(entry, "rss_after", 0), fx(entry, "rss_after_1s", 0), text_of(entry, "output")]))
+    }
+    join(rows, "\n")
+}
+
+fn burst_mid_table(data: Json) -> Str {
+    let title = "burst_mid: 5 rounds of mid-size strings (60,000 x 1.5 KB, 6,000 x 16 KB, 800 x 128 KB), then idle (RSS in MB); _keep64 keeps 1 piece in 64 alive"
+    let mut rows = table_head(title, ["shape", "language", "peak (VmHWM)", "RSS after rounds", "RSS 1 s later", "output"], 6)
+    for shape in ["1.5k", "16k", "128k", "1.5k_keep64", "16k_keep64", "128k_keep64"] {
+        let langs_of_shape = at(data, shape)
+        for lang in keys_of(langs_of_shape) {
+            let entry = at(langs_of_shape, lang)
+            if !succeeded(entry) {
+                rows = rows.push("| ${shape} ${failed_row(lang, entry)}")
+                continue
+            }
+            rows = rows.push(row([shape, lang, fx(entry, "peak", 0), fx(entry, "rss_after", 0), fx(entry, "rss_after_1s", 0), text_of(entry, "output")]))
+        }
+    }
+    join(rows, "\n")
+}
+
+fn per_unit_cell(entry: Json, megabytes: Int, count: Int) -> Str {
+    let with_units = at(entry, "${megabytes}_${count}")
+    let without = at(entry, "${megabytes}_0")
+    if !(succeeded(with_units) && succeeded(without)) {
+        return "fail"
+    }
+    let wall = (num(with_units, "wall") - num(without, "wall")) * 1000000.0 / to_float(count)
+    let cpu = (num(with_units, "cpu") - num(without, "cpu")) * 1000000.0 / to_float(count)
+    "${fixed(wall, 0)} / ${fixed(cpu, 0)}"
+}
+
+fn heap_table(data: Json, title: Str, unit: Str, count: Int, counted: Str) -> Str {
+    let header = ["language", "us per ${unit}, 0 MB heap (wall / cpu)", "us per ${unit}, 200 MB heap (wall / cpu)", "peak MB at 200 MB, ${count} ${counted}"]
+    let mut rows = table_head(title, header, 4)
+    for lang in keys_of(data) {
+        let entry = at(data, lang)
+        if is_failed(entry) {
+            rows = rows.push(failed_row(lang, entry))
+            continue
+        }
+        rows = rows.push(row([lang, per_unit_cell(entry, 0, count), per_unit_cell(entry, 200, count), cell(value_of(entry, "200_${count}", "peak"), 0, "")]))
+    }
+    join(rows, "\n")
+}
+
+fn spawn_heap_table(data: Json) -> Str {
+    heap_table(data, "spawn_heap: spawn + wait of a trivial task with a live heap", "spawn", 2000, "spawns")
+}
+
+fn run_loop_table(data: Json) -> Str {
+    heap_table(data, "run_loop: run(\"true\") with a live heap", "run", 1000, "runs")
+}
+
+fn run_capture_table(data: Json) -> Str {
+    let mut rows = table_head("run_capture: capture `cat` of a 100 MB file (wall / cpu / max RSS)", ["language", "result", "output"], 3)
+    for lang in languages(data) {
+        let entry = at(data, lang)
+        rows = rows.push(row([lang, rss_cell(entry), text_of(entry, "output")]))
+    }
+    join(rows, "\n")
+}
+
+fn encode_table(data: Json) -> Str {
+    let operations = ["hex", "from_hex", "base64", "from_base64"]
+    let header = concat(concat(["language"], operations), ["peak MB", "output"])
+    let mut rows = table_head("encode: 256 MB of random bytes, best of the runs (seconds, measured inside the program)", header, 7)
+    for lang in keys_of(data) {
+        let entry = at(data, lang)
+        if is_failed(entry) {
+            rows = rows.push(failed_row(lang, entry))
+            continue
+        }
+        let found = at(entry, "operations")
+        let cells = operations.map(fn(op) { found_cell(found, op, 3) })
+        rows = rows.push(row(concat(concat([lang], cells), [found_cell(entry, "peak", 0), text_of(entry, "output")])))
+    }
+    join(rows, "\n")
+}
+
+fn hash_columns() -> List[Str] {
+    ["md5", "sha1", "sha256", "sha512", "sha256 streamed", "hmac_sha256", "sha256 of 64 bytes ns", "hmac_sha256 of 64 bytes ns"]
+}
+
+fn hash_table(data: Json) -> Str {
+    let header = concat(concat(["language"], hash_columns()), ["peak MB", "streamed peak MB"])
+    let mut rows = table_head("hash: 256 MB of random bytes (seconds measured inside the program; ns per call for the 64-byte rows)", header, 12)
+    for lang in keys_of(data) {
+        let entry = at(data, lang)
+        if is_failed(entry) {
+            rows = rows.push(failed_row(lang, entry))
+            continue
+        }
+        let found = at(entry, "operations")
+        let cells = hash_columns().map(fn(op) { found_cell(found, op, if op.ends_with("ns") { 0 } else { 3 }) })
+        rows = rows.push(row(concat(concat([lang], cells), [found_cell(entry, "peak", 0), found_cell(entry, "stream_peak", 0)])))
+    }
+    join(rows, "\n")
+}
+
+fn aead_columns() -> List[Str] {
+    ["aes-128-gcm seal", "aes-128-gcm open", "aes-128-gcm open in place", "chacha20-poly1305 seal", "chacha20-poly1305 open", "x25519 us"]
+}
+
+fn signature_columns() -> List[Str] {
+    ["rsa-2048 pkcs1v15 verify us", "rsa-4096 pkcs1v15 verify us", "rsa-2048 pss verify us", "ecdsa p-256 verify us", "ecdsa p-384 verify us",
+        "ecdsa p-521 verify us", "ecdsa p-256 first call us", "ecdsa p-384 first call us", "ecdsa p-521 first call us"]
+}
+
+fn tls_table(data: Json) -> Str {
+    let header = concat(concat(["language"], aead_columns()), ["peak MB"])
+    let mut rows = table_head("tls: AEADs over 256 MB (ms measured inside the program, fresh outputs), X25519 us per call", header, 8)
+    for lang in keys_of(data) {
+        let entry = at(data, lang)
+        if is_failed(entry) {
+            rows = rows.push(failed_row(lang, entry))
+            continue
+        }
+        let found = at(entry, "operations")
+        let cells = aead_columns().map(fn(name) { present_cell(found, name, if name.ends_with("us") { 0 } else { 1 }) })
+        rows = rows.push(row(concat(concat([lang], cells), [found_cell(entry, "peak", 0)])))
+    }
+    let signature_header = concat(["language"], signature_columns().map(fn(name) { name.slice(0, name.byte_len() - 3) }))
+    rows = concat(rows, concat([""], table_head("tls signatures: us per verify on Wycheproof samples, ECDSA first call in a fresh process", signature_header, 10)))
+    for lang in keys_of(data) {
+        let entry = at(data, lang)
+        if is_failed(entry) {
+            continue
+        }
+        let found = at(entry, "operations")
+        rows = rows.push(row(concat([lang], signature_columns().map(fn(name) { present_cell(found, name, 0) }))))
+    }
+    join(rows, "\n")
+}
+
+fn against_go(data: Json, case: Str, key: Str) -> Str {
+    let zt = at(at(data, "zt"), case)
+    let go = at(at(data, "go"), case)
+    if !(succeeded(zt) && succeeded(go)) {
+        return ratio_cell(None)
+    }
+    ratio_cell(ratio(number(zt, key), number(go, key)))
+}
+
+fn handshake_cell(run: Json) -> Str {
+    failed_or(run, fn(e) {
+        let count = num(e, "count")
+        "${fixed(num(e, "wall") * 1000.0 / count, 3)} | ${fixed(num(e, "cpu") * 1000.0 / count, 3)} | ${fx(e, "peak", 0)}"
+    })
+}
+
+fn tls_handshake_table(data: Json) -> Str {
+    let mut rows = table_head("tls_handshake: sequential connect_tls + close to the Go fixture, ms per handshake (wall / client cpu)", ["language", "site", "wall ms", "cpu ms", "peak MB", "output"], 6)
+    for lang in keys_of(data) {
+        let entry = at(data, lang)
+        if is_failed(entry) {
+            rows = rows.push(failed_row(lang, entry))
+            continue
+        }
+        for site in keys_of(entry) {
+            let run = at(entry, site)
+            rows = rows.push(row([lang, site, handshake_cell(run), text_of(run, "output")]))
+        }
+    }
+    for site in keys_of(at(data, "zt")) {
+        rows = rows.push("| zt/go | ${site} | ${against_go(data, site, "wall")} | ${against_go(data, site, "cpu")} | | |")
+    }
+    join(rows, "\n")
+}
+
+fn https_table(data: Json) -> Str {
+    cases_table("https: 1 KB gets on new connections, downloads (`read_bytes` loop), 64 KiB `write_bytes` uploads (wall / cpu / peak MB)", data)
+}
+
+fn download_table(data: Json) -> Str {
+    cases_table("download: `http_get_bytes` vs Go `http.Get` + `io.ReadAll` of a 64 MiB body from a Go server on loopback, 10 GETs in one process and 1 GET per process (wall / cpu / peak MB)", data)
+}
+
+fn cases_table(title: Str, data: Json) -> Str {
+    let mut rows = table_head(title, ["language", "case", "result", "output"], 4)
+    for lang in keys_of(data) {
+        let entry = at(data, lang)
+        if is_failed(entry) {
+            rows = rows.push(failed_row(lang, entry))
+            continue
+        }
+        for case in keys_of(entry) {
+            let run = at(entry, case)
+            rows = rows.push(row([lang, case, timing_cell(run), text_of(run, "output")]))
+        }
+    }
+    for case in keys_of(at(data, "zt")) {
+        rows = rows.push("| zt/go | ${case} | ${against_go(data, case, "wall")} wall, ${against_go(data, case, "cpu")} cpu, ${against_go(data, case, "peak")} peak | |")
+    }
+    join(rows, "\n")
+}
+
+fn tls_conns_table(data: Json) -> Str {
+    let mut rows = table_head("tls_conns: RSS with open TLS connections to the fixture (MB)", ["language", "0 connections", "100 connections", "added"], 4)
+    for lang in keys_of(data) {
+        let entry = at(data, lang)
+        if !succeeded(entry) {
+            rows = rows.push(failed_row(lang, entry))
+            continue
+        }
+        rows = rows.push(row([lang, fx(entry, "rss_0", 1), fx(entry, "rss_100", 1), fixed(num(entry, "rss_100") - num(entry, "rss_0"), 1)]))
+    }
+    join(rows, "\n")
+}
+
+fn stat_rename_operations() -> List[Str] {
+    ["stat", "lstat", "rename"]
+}
+
+fn time_format_operations() -> List[Str] {
+    ["format", "parse", "utc"]
+}
+
+fn stat_rename_table(data: Json) -> Str {
+    per_call_table("stat_rename: 1,000,000 calls on one file, ns per call measured inside the program (best run)", stat_rename_operations(), data)
+}
+
+fn time_format_table(data: Json) -> Str {
+    per_call_table("time_format: 1,000,000 calls of RFC 3339 format (nanosecond fraction), parse and UTC fields, ns per call measured inside the program (best run)", time_format_operations(), data)
+}
+
+fn per_call_table(title: Str, operations: List[Str], data: Json) -> Str {
+    let header = concat(concat(["language"], operations), ["cpu s"])
+    let mut rows = table_head(title, header, 5)
+    for lang in keys_of(data) {
+        let entry = at(data, lang)
+        if is_failed(entry) {
+            rows = rows.push(failed_row(lang, entry))
+            continue
+        }
+        let found = at(entry, "operations")
+        let cells = operations.map(fn(op) { found_cell(found, op, 0) })
+        rows = rows.push(row(concat(concat([lang], cells), [found_cell(entry, "cpu", 3)])))
+    }
+    let zt = at(data, "zt")
+    let go = at(data, "go")
+    if succeeded(zt) && succeeded(go) {
+        let ratios = operations.map(fn(op) { ratio_cell(ratio(number(at(zt, "operations"), op), number(at(go, "operations"), op))) })
+        rows = rows.push(row(concat(concat(["zt/go"], ratios), [ratio_cell(ratio(number(zt, "cpu"), number(go, "cpu")))])))
+    }
+    join(rows, "\n")
+}
+
+fn scenario_table(name: Str, data: Json) -> Option[Str] {
+    match name {
+        "fanout" => Some(fanout_table(data)),
+        "server" => Some(server_table("server: 1000 keep-alive connections, wrk 10 s, server on 2 cores", data)),
+        "kv_server" => Some(server_table("kv_server: 1000 keep-alive connections, /get and /inc on 100 keys of a shared map, wrk 10 s, server on 2 cores", data)),
+        "hub" => Some(hub_table(data)),
+        "parallel" => Some(parallel_table(data)),
+        "wordcount" => Some(wordcount_table(data)),
+        "copy" => Some(copy_table(data)),
+        "burst" => Some(burst_table(data)),
+        "burst_mid" => Some(burst_mid_table(data)),
+        "spawn_heap" => Some(spawn_heap_table(data)),
+        "run_loop" => Some(run_loop_table(data)),
+        "run_capture" => Some(run_capture_table(data)),
+        "encode" => Some(encode_table(data)),
+        "hash" => Some(hash_table(data)),
+        "tls" => Some(tls_table(data)),
+        "tls_handshake" => Some(tls_handshake_table(data)),
+        "https" => Some(https_table(data)),
+        "tls_conns" => Some(tls_conns_table(data)),
+        "stat_rename" => Some(stat_rename_table(data)),
+        "time_format" => Some(time_format_table(data)),
+        "download" => Some(download_table(data)),
+        _ => None,
+    }
+}
+
+fn report(results: Json) -> Result[Str, Str] {
+    let mut parts: List[Str] = []
+    if keys_of(at(results, "programs")).len() > 0 {
+        parts = [program_table(results, "Time (best wall)", "wall", 3, "s", 0.0),
+            program_table(results, "CPU time (cgroup, best)", "cpu", 3, "s", 0.0),
+            program_table(results, "Peak memory (cgroup memory.peak, MB; geomean over benches > 5 MB)", "peak", 1, "", 5.0),
+            ceiling_table(results), all_cores_table(results), build_table(results)]
+    }
+    parts = parts.push(join(misc_lines(results), "\n"))
+    let scenarios = at(results, "scenarios")
+    for name in keys_of(scenarios) {
+        match scenario_table(name, at(scenarios, name)) {
+            Some(table) => parts = parts.push(table),
+            None => return Err("no table for scenario ${name}"),
+        }
+    }
+    Ok(join(parts.filter(fn(part) { part != "" }), "\n\n"))
+}
+
+fn describe(e: FsError) -> Str {
+    match e {
+        NotFound(path) => "${path}: not found",
+        PermissionDenied(path) => "${path}: permission denied",
+        Other(reason) => reason,
+    }
+}
+
+fn value_after(argv: List[Str], index: Int) -> Result[Str, Str] {
+    argv.get(index + 1).ok_or("${argv[index]} needs a value")
+}
+
+fn parse_options(argv: List[Str]) -> Result[Options, Str] {
+    let mut options = Options { programs: [], runs: 3, sizes: [], scenarios: DEFAULT_SCENARIOS, langs: join(langs(), ","), skip_selfbuild: false, report_path: "" }
+    let mut index = 0
+    while index < argv.len() {
+        let arg = argv[index]
+        if arg == "--skip-selfbuild" {
+            options.skip_selfbuild = true
+            index = index + 1
+        } else if arg == "--runs" {
+            options.runs = to_int(value_after(argv, index)?).ok_or("--runs needs a number")?
+            index = index + 2
+        } else if arg == "--size" {
+            options.sizes = options.sizes.push(value_after(argv, index)?)
+            index = index + 2
+        } else if arg == "--scenarios" {
+            options.scenarios = value_after(argv, index)?
+            index = index + 2
+        } else if arg == "--langs" {
+            options.langs = value_after(argv, index)?
+            index = index + 2
+        } else if arg == "--report" {
+            options.report_path = value_after(argv, index)?
+            index = index + 2
+        } else if arg.starts_with("--") {
+            return Err("unknown option ${arg}")
+        } else {
+            options.programs = options.programs.push(arg)
+            index = index + 1
+        }
+    }
+    Ok(options)
+}
+
+fn inside_args(options: Options) -> List[Str] {
+    let base = concat(options.programs, ["--runs", to_str(options.runs), "--scenarios", options.scenarios, "--langs", options.langs])
+    let sized = options.sizes.fold(base, fn(acc, item) { concat(acc, ["--size", item]) })
+    if options.skip_selfbuild {
+        return sized.push("--skip-selfbuild")
+    }
+    sized
+}
+
+fn work_dir() -> Str uses env {
+    "${getenv("HOME").unwrap_or("")}/.cache/zontan-native/resources"
+}
+
+fn step(program: Str, argv: List[Str]) -> Result[Unit, Str] uses process {
+    let out = run(program, argv)?
+    if out.status != 0 {
+        return Err("${program} ${join(argv, " ")} failed: ${out.stderr}")
+    }
+    Ok(())
+}
+
+fn step_shown(program: Str, argv: List[Str]) -> Result[Unit, Str] uses process {
+    let mut cmd = command(program, argv)
+    cmd.show_output = true
+    let out = run(cmd)?
+    if out.status != 0 {
+        return Err("${program} failed with status ${out.status}")
+    }
+    Ok(())
+}
+
+fn build_linux_compiler(root: Str, work: Str) -> Result[Unit, Str] uses process {
+    step("mkdir", ["-p", work])?
+    step_shown("${root}/bin/zontan", ["build", "${root}/compiler/zontan.zt", "--target", "linux-arm64", "-o", "${work}/zontan"])
+}
+
+fn copy_sources(root: Str, work: Str) -> Result[Unit, Str] uses process {
+    let source = "${work}/src"
+    step("rm", ["-rf", source])?
+    step("mkdir", ["-p", source])?
+    step("cp", ["-R", "${root}/compiler", "${source}/compiler"])?
+    step("cp", ["-R", "${root}/bench/perf", "${source}/bench"])?
+    step("cp", ["-R", "${root}/tests/tls/fixture", "${source}/fixture"])
+}
+
+fn ensure_image(root: Str) -> Result[Unit, Str] uses process {
+    let found = run("docker", ["image", "inspect", IMAGE])?
+    if found.status == 0 {
+        return Ok(())
+    }
+    step_shown("docker", ["build", "--platform", "linux/arm64", "-t", IMAGE, "-f", "${root}/bench/perf/Dockerfile", "${root}/bench/perf"])
+}
+
+fn run_container(root: Str, work: Str, options: Options) -> Result[Json, Str] uses fs, process {
+    ensure_image(root)?
+    copy_sources(root, work)?
+    let _ = remove_file("${work}/results.json")
+    let docker = concat(["run", "--rm", "--platform", "linux/arm64", "--privileged", "--ulimit", "nofile=65536:65536", "-v", "${work}:/w", IMAGE, "nice", "-n", "10",
+        "python3", "/w/src/bench/inside.py"], inside_args(options))
+    step_shown("docker", docker)?
+    parse_json(read_file("${work}/results.json").map_err(describe)?)
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs, process {
+    let options = parse_options(args())?
+    if options.report_path != "" {
+        let results = parse_json(read_file(options.report_path).map_err(describe)?)?
+        print(report(results)?)
+        return Ok(())
+    }
+    let root = run("pwd", [])?.stdout.trim()
+    let work = work_dir()
+    build_linux_compiler(root, work)?
+    let results = run_container(root, work, options)?
+    print(report(results)?)
+    Ok(())
+}
+
+test "geomean is the geometric mean and ignores missing values" {
+    let value = geomean([Some(1.0), Some(4.0), None]).unwrap_or(0.0)
+    assert value > 1.999999 && value < 2.000001
+    assert geomean([None]) == None
+}
+
+test "fastest keeps the smallest value among the listed languages and breaks ties by name" {
+    let entry = parse_json("{\"rs\": {\"ok\": true, \"wall\": 0.3}, \"gnu\": {\"ok\": true, \"wall\": 0.2}, \"go\": {\"ok\": true, \"wall\": 0.1}, \"c\": {\"ok\": true, \"wall\": 0.2}}").unwrap_or(JsonNull)
+    assert fastest(entry, "wall", ["rs", "gnu"]).lang == "gnu"
+    assert fastest(entry, "wall", ["c", "rs", "gnu"]).lang == "c"
+    assert fastest(entry, "wall", ["cs", "cn"]).value == None
+}
+
+test "the all cores table reports speedup and cpu cost and is empty for old results" {
+    let with_cores = parse_json("{\"programs\": {\"stats\": {\"zt\": {\"ok\": true, \"wall\": 0.4, \"cpu\": 0.4, \"peak\": 30.0}, \"zt_all_cores\": {\"ok\": true, \"wall\": 0.2, \"cpu\": 0.5, \"peak\": 31.0, \"same_output\": true}}}}").unwrap_or(JsonNull)
+    assert all_cores_table(with_cores).contains("| stats | 0.400s | 0.400s | 30.0 | 0.200s | 0.500s | 31.0 | 2.00x | 1.25x |")
+    let without = parse_json("{\"programs\": {\"stats\": {\"zt\": {\"ok\": true, \"wall\": 0.4, \"cpu\": 0.4, \"peak\": 30.0}}}}").unwrap_or(JsonNull)
+    assert all_cores_table(without) == ""
+}

@@ -1,0 +1,349 @@
+module tls_keys
+
+import std.crypto (sha256, sha384, hmac_sha256, hmac_sha384, hex, from_hex)
+import std.native (put_range, fail)
+import std.env (getenv)
+import std.fs (read_file)
+import std.tls_x25519 (x25519, x25519_base)
+
+pub enum SuiteHash {
+    SuiteSha256,
+    SuiteSha384,
+}
+
+pub struct TrafficKeys {
+    key: Bytes,
+    iv: Bytes,
+}
+
+pub struct KeyBlock {
+    client: TrafficKeys,
+    server: TrafficKeys,
+}
+
+const HKDF_MAX_BLOCKS: Int = 255
+const INLINE_BYTES: Int = 7
+const TLS13_IV_SIZE: Int = 12
+const TLS12_MASTER_SIZE: Int = 48
+const TLS12_FINISHED_SIZE: Int = 12
+
+const DERIVED_EARLY_SHA256: Bytes = b"\x6f\x26\x15\xa1\x08\xc7\x02\xc5\x67\x8f\x54\xfc\x9d\xba\xb6\x97\x16\xc0\x76\x18\x9c\x48\x25\x0c\xeb\xea\xc3\x57\x6c\x36\x11\xba"
+const DERIVED_EARLY_SHA384: Bytes = b"\x15\x91\xda\xc5\xcb\xbf\x03\x30\xa4\xa8\x4d\xe9\xc7\x53\x33\x0e\x92\xd0\x1f\x0a\x88\x21\x4b\x44\x64\x97\x2f\xd6\x68\x04\x9e\x93\xe5\x2f\x2b\x16\xfa\xd9\x22\xfd\xc0\x58\x44\x78\x42\x8f\x28\x2b"
+
+pub fn hash_size(hash: SuiteHash) -> Int {
+    match hash {
+        SuiteSha256 => 32,
+        SuiteSha384 => 48,
+    }
+}
+
+pub fn digest(hash: SuiteHash, data: Bytes) -> Bytes {
+    match hash {
+        SuiteSha256 => sha256(data),
+        SuiteSha384 => sha384(data),
+    }
+}
+
+pub fn hmac(hash: SuiteHash, key: Bytes, message: Bytes) -> Bytes {
+    match hash {
+        SuiteSha256 => hmac_sha256(key, message),
+        SuiteSha384 => hmac_sha384(key, message),
+    }
+}
+
+fn zeros(n: Int) -> Bytes {
+    let mut out = b""
+    for _ in range(0, n) {
+        out = out.push(0)
+    }
+    out
+}
+
+pub fn hkdf_extract(hash: SuiteHash, salt: Bytes, ikm: Bytes) -> Bytes {
+    hmac(hash, salt, ikm)
+}
+
+pub fn hkdf_expand(hash: SuiteHash, prk: Bytes, info: Bytes, length: Int) -> Bytes {
+    let size = hash_size(hash)
+    if length < 0 || length > HKDF_MAX_BLOCKS * size {
+        return fail("hkdf_expand makes at most 255 x ${size} bytes, asked for ${length}")
+    }
+    let mut out = b""
+    let mut block = b""
+    let mut counter = 1
+    while out.len() < length {
+        block = hmac(hash, prk, (block + info).push(counter))
+        out = out + block
+        counter += 1
+    }
+    out.slice(0, length)
+}
+
+pub fn expand_label(hash: SuiteHash, secret: Bytes, label: Bytes, context: Bytes, length: Int) -> Bytes {
+    let full_label = b"tls13 " + label
+    let info = (b"" + be16(length)).push(full_label.len()) + full_label
+    hkdf_expand(hash, secret, info.push(context.len()) + context, length)
+}
+
+pub fn derive_secret(hash: SuiteHash, secret: Bytes, label: Bytes, transcript_hash: Bytes) -> Bytes {
+    expand_label(hash, secret, label, transcript_hash, hash_size(hash))
+}
+
+fn derived_early(hash: SuiteHash) -> Bytes {
+    match hash {
+        SuiteSha256 => DERIVED_EARLY_SHA256,
+        SuiteSha384 => DERIVED_EARLY_SHA384,
+    }
+}
+
+pub fn handshake_secret(hash: SuiteHash, shared: Bytes) -> Bytes {
+    hkdf_extract(hash, derived_early(hash), shared)
+}
+
+pub fn master_secret(hash: SuiteHash, handshake: Bytes) -> Bytes {
+    let salt = derive_secret(hash, handshake, b"derived", digest(hash, b""))
+    let secret = hkdf_extract(hash, salt, zeros(hash_size(hash)))
+    erase(salt)
+    secret
+}
+
+pub fn traffic_keys(hash: SuiteHash, secret: Bytes, key_size: Int) -> TrafficKeys {
+    TrafficKeys { key: expand_label(hash, secret, b"key", b"", key_size), iv: expand_label(hash, secret, b"iv", b"", TLS13_IV_SIZE) }
+}
+
+pub fn finished_mac(hash: SuiteHash, secret: Bytes, transcript_hash: Bytes) -> Bytes {
+    let finished_key = expand_label(hash, secret, b"finished", b"", hash_size(hash))
+    let mac = hmac(hash, finished_key, transcript_hash)
+    erase(finished_key)
+    mac
+}
+
+pub fn updated_secret(hash: SuiteHash, secret: Bytes) -> Bytes {
+    expand_label(hash, secret, b"traffic upd", b"", hash_size(hash))
+}
+
+pub fn message_hash(hash: SuiteHash, client_hello: Bytes) -> Bytes {
+    b"\xfe\x00\x00".push(hash_size(hash)) + digest(hash, client_hello)
+}
+
+pub fn prf(hash: SuiteHash, secret: Bytes, label: Bytes, seed: Bytes, length: Int) -> Bytes {
+    let labelled = label + seed
+    let mut out = b""
+    let mut chain = labelled
+    while out.len() < length {
+        chain = hmac(hash, secret, chain)
+        out = out + hmac(hash, secret, chain + labelled)
+    }
+    out.slice(0, length)
+}
+
+pub fn extended_master_secret(hash: SuiteHash, premaster: Bytes, session_hash: Bytes) -> Bytes {
+    prf(hash, premaster, b"extended master secret", session_hash, TLS12_MASTER_SIZE)
+}
+
+pub fn key_block(hash: SuiteHash, master: Bytes, client_random: Bytes, server_random: Bytes, key_size: Int, iv_size: Int) -> KeyBlock {
+    let block = prf(hash, master, b"key expansion", server_random + client_random, 2 * (key_size + iv_size))
+    let client_key = block.slice(0, key_size)
+    let server_key = block.slice(key_size, 2 * key_size)
+    let client_iv = block.slice(2 * key_size, 2 * key_size + iv_size)
+    let server_iv = block.slice(2 * key_size + iv_size, 2 * (key_size + iv_size))
+    erase(block)
+    KeyBlock { client: TrafficKeys { key: client_key, iv: client_iv }, server: TrafficKeys { key: server_key, iv: server_iv } }
+}
+
+pub fn finished_data(hash: SuiteHash, master: Bytes, label: Bytes, transcript_hash: Bytes) -> Bytes {
+    prf(hash, master, label, transcript_hash, TLS12_FINISHED_SIZE)
+}
+
+pub fn erase(secret: Bytes) -> Unit {
+    let n = secret.len()
+    if n > INLINE_BYTES {
+        put_range(secret, 0, zeros(n), 0, n)
+    }
+}
+
+pub fn erase_keys(keys: TrafficKeys) -> Unit {
+    erase(keys.key)
+    erase(keys.iv)
+}
+
+fn h(text: Str) -> Bytes {
+    match from_hex(text) {
+        Ok(data) => data,
+        Err(reason) => fail("test hex: ${reason}"),
+    }
+}
+
+fn rfc8448(section: Str) -> Map[Str, Bytes] uses fs, env {
+    let mut values: Map[Str, Bytes] = empty_map()
+    match getenv("ZONTAN_TLS_VECTORS") {
+        None => values,
+        Some(dir) => match read_file("${dir}/rfc8448.txt") {
+            Ok(text) => {
+                for row in text.split("\n") {
+                    let parts = row.split(" ")
+                    if parts.len() == 3 && parts[0] == section {
+                        values = values.insert(parts[1], h(parts[2]))
+                    }
+                }
+                values
+            },
+            Err(_) => fail("cannot read ${dir}/rfc8448.txt"),
+        },
+    }
+}
+
+fn value(values: Map[Str, Bytes], name: Str) -> Bytes {
+    match values.get(name) {
+        Some(data) => data,
+        None => fail("RFC 8448 vector ${name} is missing"),
+    }
+}
+
+test "RFC 5869 appendix A: HKDF-SHA256 test cases 1-3" {
+    let ikm = h("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")
+    let prk1 = hkdf_extract(SuiteSha256, h("000102030405060708090a0b0c"), ikm)
+    assert hex(prk1) == "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
+    assert hex(hkdf_expand(SuiteSha256, prk1, h("f0f1f2f3f4f5f6f7f8f9"), 42)) == "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+    let mut long_ikm = b""
+    let mut long_salt = b""
+    let mut long_info = b""
+    for i in range(0, 80) {
+        long_ikm = long_ikm.push(i)
+        long_salt = long_salt.push(0x60 + i)
+        long_info = long_info.push(0xb0 + i)
+    }
+    let prk2 = hkdf_extract(SuiteSha256, long_salt, long_ikm)
+    assert hex(prk2) == "06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244"
+    assert hex(hkdf_expand(SuiteSha256, prk2, long_info, 82)) == "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87"
+    let prk3 = hkdf_extract(SuiteSha256, b"", ikm)
+    assert hex(prk3) == "19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04"
+    assert hex(hkdf_expand(SuiteSha256, prk3, b"", 42)) == "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"
+}
+
+test "HKDF-Expand makes 0 to 255 blocks and nothing past" {
+    let prk = hkdf_extract(SuiteSha384, b"salt", b"ikm")
+    assert hkdf_expand(SuiteSha384, prk, b"x", 0) == b""
+    let longest = hkdf_expand(SuiteSha384, prk, b"x", 255 * 48)
+    assert longest.len() == 255 * 48
+    assert longest.slice(0, 100) == hkdf_expand(SuiteSha384, prk, b"x", 100)
+}
+
+test "the derived-early constants are Derive-Secret(Extract(0, 0), \"derived\", \"\") of each hash" {
+    for hash in [SuiteSha256, SuiteSha384] {
+        let size = hash_size(hash)
+        let early = hkdf_extract(hash, zeros(size), zeros(size))
+        assert derive_secret(hash, early, b"derived", digest(hash, b"")) == derived_early(hash)
+    }
+    assert hex(hkdf_extract(SuiteSha256, zeros(32), zeros(32))) == "33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a"
+}
+
+fn check_schedule(section: Str, hello_messages: Bytes, server_messages: Bytes, client_finished_message: Bytes, failures: mut List[Str]) -> Unit uses fs, env {
+    let v = rfc8448(section)
+    let hash = SuiteSha256
+    let shared = value(v, "server_extract_secret_handshake/ikm")
+    let handshake = handshake_secret(hash, shared)
+    let hello_hash = digest(hash, hello_messages)
+    let c_hs = derive_secret(hash, handshake, b"c hs traffic", hello_hash)
+    let s_hs = derive_secret(hash, handshake, b"s hs traffic", hello_hash)
+    let master = master_secret(hash, handshake)
+    let server_done = hello_messages + server_messages
+    let server_finished_hash = digest(hash, server_done.slice(0, server_done.len() - 36))
+    let c_ap = derive_secret(hash, master, b"c ap traffic", digest(hash, server_done))
+    let s_ap = derive_secret(hash, master, b"s ap traffic", digest(hash, server_done))
+    let checks = [
+        ["server_extract_secret_handshake/secret", hex(handshake)],
+        ["server_derive_secret_tls13_c_hs_traffic/expanded", hex(c_hs)],
+        ["server_derive_secret_tls13_s_hs_traffic/expanded", hex(s_hs)],
+        ["server_extract_secret_master/secret", hex(master)],
+        ["server_derive_secret_for_master_tls13_derived/expanded", hex(derive_secret(hash, handshake, b"derived", digest(hash, b"")))],
+        ["server_derive_secret_tls13_c_ap_traffic/expanded", hex(c_ap)],
+        ["server_derive_secret_tls13_s_ap_traffic/expanded", hex(s_ap)],
+        ["server_derive_secret_tls13_exp_master/expanded", hex(derive_secret(hash, master, b"exp master", digest(hash, server_done)))],
+        ["client_derive_secret_tls13_res_master/expanded", hex(derive_secret(hash, master, b"res master", digest(hash, server_done + client_finished_message)))],
+        ["server_derive_write_traffic_keys_for_handshake_data/key_expanded", hex(traffic_keys(hash, s_hs, 16).key)],
+        ["server_derive_write_traffic_keys_for_handshake_data/iv_expanded", hex(traffic_keys(hash, s_hs, 16).iv)],
+        ["server_derive_read_traffic_keys_for_handshake_data/key_expanded", hex(traffic_keys(hash, c_hs, 16).key)],
+        ["server_derive_read_traffic_keys_for_handshake_data/iv_expanded", hex(traffic_keys(hash, c_hs, 16).iv)],
+        ["server_derive_write_traffic_keys_for_application_data/key_expanded", hex(traffic_keys(hash, s_ap, 16).key)],
+        ["server_derive_write_traffic_keys_for_application_data/iv_expanded", hex(traffic_keys(hash, s_ap, 16).iv)],
+        ["client_derive_write_traffic_keys_for_application_data/key_expanded", hex(traffic_keys(hash, c_ap, 16).key)],
+        ["client_derive_write_traffic_keys_for_application_data/iv_expanded", hex(traffic_keys(hash, c_ap, 16).iv)],
+        ["server_calculate_finished_tls13_finished/finished", hex(finished_mac(hash, s_hs, server_finished_hash))],
+        ["client_calculate_finished_tls13_finished/finished", hex(finished_mac(hash, c_hs, digest(hash, server_done)))],
+    ]
+    for check in checks {
+        if hex(value(v, check[0])) != check[1] {
+            failures = failures.push("${section} ${check[0]}")
+        }
+    }
+}
+
+test "RFC 8448 sections 3 and 7: every secret, key, IV and Finished value (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env {
+    let mut failures: List[Str] = []
+    for section in ["3", "7"] {
+        let v = rfc8448(section)
+        if v.len() > 0 {
+            assert x25519(value(v, "client_create_an_ephemeral_x25519_key_pair/private_key"), value(v, "server_create_an_ephemeral_x25519_key_pair/public_key")) == value(v, "server_extract_secret_handshake/ikm")
+            assert x25519_base(value(v, "client_create_an_ephemeral_x25519_key_pair/private_key")) == value(v, "client_create_an_ephemeral_x25519_key_pair/public_key")
+            let hello = value(v, "client_construct_a_clienthello_handshake_message/clienthello") + value(v, "server_construct_a_serverhello_handshake_message/serverhello")
+            let server = value(v, "server_construct_an_encryptedextensions_handshake_message/encryptedextensions") + value(v, "server_construct_a_certificate_handshake_message/certificate") + value(v, "server_construct_a_certificateverify_handshake_message/certificateverify") + value(v, "server_construct_a_finished_handshake_message/finished")
+            check_schedule(section, hello, server, value(v, "client_construct_a_finished_handshake_message/finished"), mut failures)
+        }
+    }
+    assert failures == []
+}
+
+test "RFC 8448 section 5: handshake traffic secrets through message_hash after a HelloRetryRequest (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env {
+    let v = rfc8448("5")
+    if v.len() > 0 {
+        let hash = SuiteSha256
+        let first_hello = value(v, "client_construct_a_clienthello_handshake_message/clienthello")
+        let transcript = message_hash(hash, first_hello) + value(v, "server_construct_a_serverhello_handshake_message/serverhello") + value(v, "client_construct_a_clienthello_handshake_message/clienthello/2") + value(v, "server_construct_a_serverhello_handshake_message/serverhello/2")
+        assert message_hash(hash, first_hello).len() == 36
+        let handshake = handshake_secret(hash, value(v, "server_extract_secret_handshake/ikm"))
+        assert handshake == value(v, "server_extract_secret_handshake/secret")
+        assert derive_secret(hash, handshake, b"c hs traffic", digest(hash, transcript)) == value(v, "server_derive_secret_tls13_c_hs_traffic/expanded")
+        assert derive_secret(hash, handshake, b"s hs traffic", digest(hash, transcript)) == value(v, "server_derive_secret_tls13_s_hs_traffic/expanded")
+        let server = value(v, "server_construct_an_encryptedextensions_handshake_message/encryptedextensions") + value(v, "server_construct_a_certificate_handshake_message/certificate") + value(v, "server_construct_a_certificateverify_handshake_message/certificateverify") + value(v, "server_construct_a_finished_handshake_message/finished")
+        let master = master_secret(hash, handshake)
+        assert derive_secret(hash, master, b"c ap traffic", digest(hash, transcript + server)) == value(v, "server_derive_secret_tls13_c_ap_traffic/expanded")
+        assert finished_mac(hash, derive_secret(hash, handshake, b"c hs traffic", digest(hash, transcript)), digest(hash, transcript + server)) == value(v, "client_calculate_finished_tls13_finished/finished")
+    }
+}
+
+test "a KeyUpdate secret is Expand-Label(secret, \"traffic upd\", \"\", Hash.length) and keys follow it" {
+    let secret = hkdf_extract(SuiteSha384, b"a", b"b")
+    let next = updated_secret(SuiteSha384, secret)
+    assert next == hkdf_expand(SuiteSha384, secret, h("003011746c73313320747261666669632075706400"), 48)
+    assert next != secret
+    let keys = traffic_keys(SuiteSha384, next, 32)
+    assert keys.key.len() == 32 && keys.iv.len() == 12
+}
+
+test "the TLS 1.2 PRF is P_hash over label + seed, cut to length, and the key block splits client, server, IVs in order" {
+    let secret = b"secret key"
+    let seed = b"seed"
+    let a1 = hmac_sha256(secret, b"label" + seed)
+    let a2 = hmac_sha256(secret, a1)
+    let expected = (hmac_sha256(secret, a1 + b"label" + seed) + hmac_sha256(secret, a2 + b"label" + seed)).slice(0, 40)
+    assert prf(SuiteSha256, secret, b"label", seed, 40) == expected
+    assert prf(SuiteSha384, secret, b"label", seed, 48) == hmac_sha384(secret, hmac_sha384(secret, b"label" + seed) + b"label" + seed)
+    let block = key_block(SuiteSha256, secret, b"C", b"S", 16, 4)
+    let whole = prf(SuiteSha256, secret, b"key expansion", b"SC", 40)
+    assert block.client.key == whole.slice(0, 16) && block.server.key == whole.slice(16, 32)
+    assert block.client.iv == whole.slice(32, 36) && block.server.iv == whole.slice(36, 40)
+    assert finished_data(SuiteSha384, secret, b"client finished", b"h").len() == 12
+    assert extended_master_secret(SuiteSha384, secret, b"h") == prf(SuiteSha384, secret, b"extended master secret", b"h", 48)
+}
+
+test "erase zeroes a secret's bytes in place, for every holder of the value" {
+    let secret = h("0102030405060708090a0b0c0d0e0f10")
+    let held = TrafficKeys { key: secret, iv: h("aabbccddeeff00112233445566") }
+    erase_keys(held)
+    assert secret == zeros(16)
+    assert held.iv == zeros(13)
+    let short = h("01020304")
+    erase(short)
+    assert short == h("01020304")
+}

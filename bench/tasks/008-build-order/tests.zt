@@ -1,0 +1,56 @@
+module build_test
+
+import build (BuildError, build_order, affected)
+
+const PROJECT: Str = "app: lib\nlib: core\ncli: core\ncore:\ndocs:"
+
+test "dependencies come first" {
+    assert build_order("app: lib utils\nlib: utils\nutils:\n") == Ok(["utils", "lib", "app"])
+    assert build_order("") == Ok([])
+}
+
+test "smallest ready target is built next" {
+    assert build_order("z:\ny: z\na: y\nb:") == Ok(["b", "z", "y", "a"])
+    assert build_order(PROJECT) == Ok(["core", "cli", "docs", "lib", "app"])
+}
+
+test "comments, spacing and repeated dependencies" {
+    assert build_order("# build\n\n  web :  api   api db \napi: db\ndb:\n") == Ok(["db", "api", "web"])
+    assert build_order("my-lib_2:\nx: my-lib_2") == Ok(["my-lib_2", "x"])
+}
+
+test "bad lines" {
+    assert build_order("a: b\nno colon here") == Err(BadLine(2))
+    assert build_order("A: b") == Err(BadLine(1))
+    assert build_order(": x") == Err(BadLine(1))
+    assert build_order("a: b:c") == Err(BadLine(1))
+    assert build_order("a: B") == Err(BadLine(1))
+    assert build_order("a: x\n!!") == Err(BadLine(2))
+}
+
+test "duplicate targets" {
+    assert build_order("a:\nb:\n\na: b") == Err(DuplicateTarget { name: "a", line: 4 })
+    assert build_order("a:\na:\nbad") == Err(DuplicateTarget { name: "a", line: 2 })
+}
+
+test "unknown dependencies" {
+    assert build_order("a: b c\nb:") == Err(UnknownDependency { target: "a", dependency: "c" })
+    assert build_order("a: x\nb: y") == Err(UnknownDependency { target: "a", dependency: "x" })
+}
+
+test "cycles report every unbuilt target" {
+    assert build_order("a: b\nb: a\nc:\nd: a") == Err(Cycle(["a", "b", "d"]))
+    assert build_order("a: a") == Err(Cycle(["a"]))
+}
+
+test "affected targets in build order" {
+    assert affected(PROJECT, ["lib"]) == Ok(["lib", "app"])
+    assert affected(PROJECT, ["core"]) == Ok(["core", "cli", "lib", "app"])
+    assert affected(PROJECT, []) == Ok([])
+    assert affected(PROJECT, ["lib", "docs"]) == Ok(["docs", "lib", "app"])
+}
+
+test "affected errors" {
+    assert affected(PROJECT, ["lib", "nope", "zzz"]) == Err(UnknownTarget("nope"))
+    assert affected("a: a", ["zzz"]) == Err(Cycle(["a"]))
+}

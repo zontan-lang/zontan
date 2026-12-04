@@ -1,0 +1,1091 @@
+module crypto
+
+import std.native (new_str, hex_encode, hex_decode, base64_encode, base64_decode, equal_constant_time, sys_getrandom, fail, crypto_kernels, md5_blocks, sha1_blocks, sha256_blocks, sha512_blocks, md5_final, sha1_final, sha256_final, sha512_final)
+import std.tls_cipher (aes_gcm_seal_framed, aes_gcm_open_framed, chacha20_poly1305_seal_framed, chacha20_poly1305_open_framed, NONCE_SIZE)
+
+const RANDOM_CHUNK: Int = 256
+const MD5: Int = 0
+const SHA1: Int = 1
+const SHA256: Int = 2
+const SHA384: Int = 3
+const SHA512: Int = 4
+const WORD: Int = 0xffff_ffff
+const KERNEL_MD5: Int = 1
+const KERNEL_SHA1: Int = 32
+const KERNEL_SHA256: Int = 64
+const KERNEL_SHA512: Int = 0x20_0000
+const INNER_PAD: Int = 0x36
+const OUTER_PAD: Int = 0x5c
+const TAB: Int = 9
+const NEWLINE: Int = 10
+const RETURN: Int = 13
+const SPACE: Int = 32
+const PLUS: Int = 43
+const MINUS: Int = 45
+const SLASH: Int = 47
+const ZERO: Int = 48
+const NINE: Int = 57
+const EQUALS: Int = 61
+const UPPER_A: Int = 65
+const UPPER_F: Int = 70
+const UPPER_Z: Int = 90
+const UNDERSCORE: Int = 95
+const LOWER_A: Int = 97
+const LOWER_F: Int = 102
+const LOWER_Z: Int = 122
+const ENOSYS: Int = 38
+const EPERM: Int = 1
+const HEX_DIGITS: Str = "0123456789abcdef"
+const BASE64_DIGITS: Str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+const BASE64_URL_DIGITS: Str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+pub fn hex(data: Bytes) -> Str {
+    let out = new_str(2 * data.len())
+    hex_encode(out, data)
+    out
+}
+
+pub fn hex(text: Str) -> Str {
+    hex(to_bytes(text))
+}
+
+pub fn from_hex(text: Str) -> Result[Bytes, Str] {
+    let size = byte_len(text)
+    if size % 2 == 0 {
+        let out = to_bytes(new_str(size / 2))
+        if hex_decode(out, text) < 0 {
+            return Ok(out)
+        }
+    }
+    from_hex_slowly(text)
+}
+
+pub fn base64(data: Bytes) -> Str {
+    let out = new_str((data.len() + 2) / 3 * 4)
+    base64_encode(out, data, false)
+    out
+}
+
+pub fn base64(text: Str) -> Str {
+    base64(to_bytes(text))
+}
+
+pub fn base64_url(data: Bytes) -> Str {
+    let out = new_str(unpadded_size(data.len()))
+    base64_encode(out, data, true)
+    out
+}
+
+pub fn base64_url(text: Str) -> Str {
+    base64_url(to_bytes(text))
+}
+
+pub fn from_base64(text: Str) -> Result[Bytes, Str] {
+    let mut end = byte_len(text)
+    if end > 0 && byte_at(text, end - 1) == EQUALS {
+        end -= 1
+    }
+    if end > 0 && byte_at(text, end - 1) == EQUALS {
+        end -= 1
+    }
+    if end % 4 != 1 {
+        let out = to_bytes(new_str(decoded_size(end)))
+        if base64_decode(out, text, end) < 0 {
+            return Ok(out)
+        }
+    }
+    from_base64_slowly(text)
+}
+
+pub fn constant_time_equal(a: Bytes, b: Bytes) -> Bool {
+    a.len() == b.len() && equal_constant_time(a, b)
+}
+
+pub fn constant_time_equal(a: Str, b: Str) -> Bool {
+    constant_time_equal(to_bytes(a), to_bytes(b))
+}
+
+pub fn random_bytes(n: Int) -> Bytes uses rand {
+    if n < 0 {
+        return fail("random_bytes(${n}) needs n >= 0")
+    }
+    let out = to_bytes(new_str(n))
+    let mut at = 0
+    while at < n {
+        let count = min(n - at, RANDOM_CHUNK)
+        let got = sys_getrandom(out, at, count)
+        if got < 0 {
+            return fail("random_bytes: the system's random generator failed: ${os_reason(0 - got)}")
+        }
+        at += count
+    }
+    out
+}
+
+pub fn md5(data: Bytes) -> Bytes {
+    digest(MD5, data)
+}
+
+pub fn md5(text: Str) -> Bytes {
+    digest(MD5, to_bytes(text))
+}
+
+pub fn md5(stream: Chunks) -> Bytes {
+    digest_stream(MD5, stream)
+}
+
+pub fn sha1(data: Bytes) -> Bytes {
+    digest(SHA1, data)
+}
+
+pub fn sha1(text: Str) -> Bytes {
+    digest(SHA1, to_bytes(text))
+}
+
+pub fn sha1(stream: Chunks) -> Bytes {
+    digest_stream(SHA1, stream)
+}
+
+pub fn sha256(data: Bytes) -> Bytes {
+    digest(SHA256, data)
+}
+
+pub fn sha256(text: Str) -> Bytes {
+    digest(SHA256, to_bytes(text))
+}
+
+pub fn sha256(stream: Chunks) -> Bytes {
+    digest_stream(SHA256, stream)
+}
+
+pub fn sha384(data: Bytes) -> Bytes {
+    digest(SHA384, data)
+}
+
+pub fn sha384(text: Str) -> Bytes {
+    digest(SHA384, to_bytes(text))
+}
+
+pub fn sha384(stream: Chunks) -> Bytes {
+    digest_stream(SHA384, stream)
+}
+
+pub fn sha512(data: Bytes) -> Bytes {
+    digest(SHA512, data)
+}
+
+pub fn sha512(text: Str) -> Bytes {
+    digest(SHA512, to_bytes(text))
+}
+
+pub fn sha512(stream: Chunks) -> Bytes {
+    digest_stream(SHA512, stream)
+}
+
+pub fn hmac_sha1(key: Bytes, message: Bytes) -> Bytes {
+    hmac(SHA1, key, message)
+}
+
+pub fn hmac_sha1(key: Str, message: Str) -> Bytes {
+    hmac(SHA1, to_bytes(key), to_bytes(message))
+}
+
+pub fn hmac_sha256(key: Bytes, message: Bytes) -> Bytes {
+    hmac(SHA256, key, message)
+}
+
+pub fn hmac_sha256(key: Str, message: Str) -> Bytes {
+    hmac(SHA256, to_bytes(key), to_bytes(message))
+}
+
+pub fn hmac_sha384(key: Bytes, message: Bytes) -> Bytes {
+    hmac(SHA384, key, message)
+}
+
+pub fn hmac_sha384(key: Str, message: Str) -> Bytes {
+    hmac(SHA384, to_bytes(key), to_bytes(message))
+}
+
+pub fn hmac_sha512(key: Bytes, message: Bytes) -> Bytes {
+    hmac(SHA512, key, message)
+}
+
+pub fn hmac_sha512(key: Str, message: Str) -> Bytes {
+    hmac(SHA512, to_bytes(key), to_bytes(message))
+}
+
+pub fn pbkdf2_sha256(password: Bytes, salt: Bytes, iterations: Int, length: Int) -> Bytes {
+    if iterations < 1 || length < 1 {
+        return fail("pbkdf2_sha256 needs iterations >= 1 and length >= 1, found ${iterations} and ${length}")
+    }
+    let key = padded_key(SHA256, password)
+    let inner = keyed_state(SHA256, key, INNER_PAD)
+    let outer = keyed_state(SHA256, key, OUTER_PAD)
+    let mut out = b""
+    let mut index = 1
+    while out.len() < length {
+        let mut u = digest_after(SHA256, outer, digest_after(SHA256, inner, salt + be32(index), 64), 64)
+        let mut sum = range(0, 8).map(fn(j) { be32(u, 4 * j) })
+        for _ in range(1, iterations) {
+            u = digest_after(SHA256, outer, digest_after(SHA256, inner, u, 64), 64)
+            for j in range(0, 8) {
+                sum[j] = bxor(sum[j], be32(u, 4 * j))
+            }
+        }
+        out = out + words32(sum)
+        index += 1
+    }
+    out.slice(0, length)
+}
+
+pub fn pbkdf2_sha256(password: Str, salt: Bytes, iterations: Int, length: Int) -> Bytes {
+    pbkdf2_sha256(to_bytes(password), salt, iterations, length)
+}
+
+pub fn aes_gcm_seal(key: Bytes, plaintext: Bytes, aad: Bytes) -> Bytes uses rand {
+    aes_gcm_seal_framed("aes_gcm_seal", key, random_bytes(NONCE_SIZE), plaintext, aad)
+}
+
+pub fn aes_gcm_seal_with_nonce(key: Bytes, nonce: Bytes, plaintext: Bytes, aad: Bytes) -> Bytes {
+    aes_gcm_seal_framed("aes_gcm_seal_with_nonce", key, nonce, plaintext, aad)
+}
+
+pub fn aes_gcm_open(key: Bytes, sealed: Bytes, aad: Bytes) -> Option[Bytes] {
+    aes_gcm_open_framed(key, sealed, aad)
+}
+
+pub fn chacha20_poly1305_seal(key: Bytes, plaintext: Bytes, aad: Bytes) -> Bytes uses rand {
+    chacha20_poly1305_seal_framed("chacha20_poly1305_seal", key, random_bytes(NONCE_SIZE), plaintext, aad)
+}
+
+pub fn chacha20_poly1305_seal_with_nonce(key: Bytes, nonce: Bytes, plaintext: Bytes, aad: Bytes) -> Bytes {
+    chacha20_poly1305_seal_framed("chacha20_poly1305_seal_with_nonce", key, nonce, plaintext, aad)
+}
+
+pub fn chacha20_poly1305_open(key: Bytes, sealed: Bytes, aad: Bytes) -> Option[Bytes] {
+    chacha20_poly1305_open_framed(key, sealed, aad)
+}
+
+fn block_size(algorithm: Int) -> Int {
+    if algorithm >= SHA384 { 128 } else { 64 }
+}
+
+fn initial_state(algorithm: Int) -> Bytes {
+    if algorithm == MD5 {
+        b"\x01\x23\x45\x67\x89\xab\xcd\xef\xfe\xdc\xba\x98\x76\x54\x32\x10"
+    } else if algorithm == SHA1 {
+        b"\x67\x45\x23\x01\xef\xcd\xab\x89\x98\xba\xdc\xfe\x10\x32\x54\x76\xc3\xd2\xe1\xf0"
+    } else if algorithm == SHA256 {
+        b"\x6a\x09\xe6\x67\xbb\x67\xae\x85\x3c\x6e\xf3\x72\xa5\x4f\xf5\x3a\x51\x0e\x52\x7f\x9b\x05\x68\x8c\x1f\x83\xd9\xab\x5b\xe0\xcd\x19"
+    } else if algorithm == SHA384 {
+        b"\xcb\xbb\x9d\x5d\xc1\x05\x9e\xd8\x62\x9a\x29\x2a\x36\x7c\xd5\x07\x91\x59\x01\x5a\x30\x70\xdd\x17\x15\x2f\xec\xd8\xf7\x0e\x59\x39\x67\x33\x26\x67\xff\xc0\x0b\x31\x8e\xb4\x4a\x87\x68\x58\x15\x11\xdb\x0c\x2e\x0d\x64\xf9\x8f\xa7\x47\xb5\x48\x1d\xbe\xfa\x4f\xa4"
+    } else {
+        b"\x6a\x09\xe6\x67\xf3\xbc\xc9\x08\xbb\x67\xae\x85\x84\xca\xa7\x3b\x3c\x6e\xf3\x72\xfe\x94\xf8\x2b\xa5\x4f\xf5\x3a\x5f\x1d\x36\xf1\x51\x0e\x52\x7f\xad\xe6\x82\xd1\x9b\x05\x68\x8c\x2b\x3e\x6c\x1f\x1f\x83\xd9\xab\xfb\x41\xbd\x6b\x5b\xe0\xcd\x19\x13\x7e\x21\x79"
+    }
+}
+
+fn words32(words: List[Int]) -> Bytes {
+    let mut out = b""
+    for word in words {
+        out = out + be32(word)
+    }
+    out
+}
+
+fn words32_le(words: List[Int]) -> Bytes {
+    let mut out = b""
+    for word in words {
+        out = out + le32(word)
+    }
+    out
+}
+
+fn words64(words: List[Int]) -> Bytes {
+    let mut out = b""
+    for word in words {
+        out = out + be64(word)
+    }
+    out
+}
+
+fn zeros(n: Int) -> List[Int] {
+    let mut out: List[Int] = []
+    for _ in range(0, n) {
+        out = out.push(0)
+    }
+    out
+}
+
+fn kernel_bit(algorithm: Int) -> Int {
+    if algorithm == MD5 {
+        KERNEL_MD5
+    } else if algorithm == SHA1 {
+        KERNEL_SHA1
+    } else if algorithm == SHA256 {
+        KERNEL_SHA256
+    } else {
+        KERNEL_SHA512
+    }
+}
+
+fn compress(algorithm: Int, state: Bytes, data: Bytes, at: Int, count: Int) -> Bytes {
+    if count == 0 {
+        return state
+    }
+    if band(crypto_kernels(), kernel_bit(algorithm)) == 0 {
+        return compress_reference(algorithm, state, data, at, count)
+    }
+    let out = to_bytes(new_str(state.len()))
+    if algorithm == MD5 {
+        md5_blocks(out, state, data, at, count)
+    } else if algorithm == SHA1 {
+        sha1_blocks(out, state, data, at, count)
+    } else if algorithm == SHA256 {
+        sha256_blocks(out, state, data, at, count)
+    } else {
+        sha512_blocks(out, state, data, at, count)
+    }
+    out
+}
+
+fn compress_reference(algorithm: Int, state: Bytes, data: Bytes, at: Int, count: Int) -> Bytes {
+    if algorithm == MD5 {
+        md5_reference(state, data, at, count)
+    } else if algorithm == SHA1 {
+        sha1_reference(state, data, at, count)
+    } else if algorithm == SHA256 {
+        sha256_reference(state, data, at, count)
+    } else {
+        sha512_reference(state, data, at, count)
+    }
+}
+
+fn digest_rest(algorithm: Int, state: Bytes, data: Bytes, total: Int) -> Bytes {
+    if band(crypto_kernels(), kernel_bit(algorithm)) == 0 {
+        let block = block_size(algorithm)
+        let whole = data.len() / block
+        return finish_reference(algorithm, compress_reference(algorithm, state, data, 0, whole), data.slice(whole * block, data.len()), total)
+    }
+    let out = to_bytes(new_str(state.len()))
+    if algorithm == MD5 {
+        md5_final(out, state, data, total)
+    } else if algorithm == SHA1 {
+        sha1_final(out, state, data, total)
+    } else if algorithm == SHA256 {
+        sha256_final(out, state, data, total)
+    } else {
+        sha512_final(out, state, data, total)
+    }
+    if algorithm == SHA384 { out.slice(0, 48) } else { out }
+}
+
+fn finish_reference(algorithm: Int, state: Bytes, tail: Bytes, total: Int) -> Bytes {
+    let block = block_size(algorithm)
+    let length_size = block / 8
+    let size = if tail.len() + 1 + length_size <= block { block } else { 2 * block }
+    let length = if algorithm == MD5 {
+        le64(total * 8)
+    } else if block == 128 {
+        be64(ushr(total, 61)) + be64(total * 8)
+    } else {
+        be64(total * 8)
+    }
+    let last = tail + padding().slice(0, size - tail.len() - length_size) + length
+    let state_after = compress_reference(algorithm, state, last, 0, size / block)
+    if algorithm == SHA384 { state_after.slice(0, 48) } else { state_after }
+}
+
+fn padding() -> Bytes {
+    b"\x80\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+}
+
+fn digest_after(algorithm: Int, state: Bytes, data: Bytes, prefix: Int) -> Bytes {
+    digest_rest(algorithm, state, data, prefix + data.len())
+}
+
+fn digest(algorithm: Int, data: Bytes) -> Bytes {
+    digest_rest(algorithm, initial_state(algorithm), data, data.len())
+}
+
+fn digest_stream(algorithm: Int, stream: Chunks) -> Bytes {
+    let block = block_size(algorithm)
+    let mut state = initial_state(algorithm)
+    let mut tail = b""
+    let mut total = 0
+    for chunk in stream {
+        total += chunk.len()
+        let mut start = 0
+        if tail.len() > 0 {
+            start = min(block - tail.len(), chunk.len())
+            tail = tail + chunk.slice(0, start)
+            if tail.len() < block {
+                continue
+            }
+            state = compress(algorithm, state, tail, 0, 1)
+        }
+        let whole = (chunk.len() - start) / block
+        state = compress(algorithm, state, chunk, start, whole)
+        tail = chunk.slice(start + whole * block, chunk.len())
+    }
+    digest_rest(algorithm, state, tail, total)
+}
+
+fn padded_key(algorithm: Int, key: Bytes) -> Bytes {
+    let block = block_size(algorithm)
+    let short = if key.len() > block { digest(algorithm, key) } else { key }
+    short + padding().slice(1, 1 + block - short.len())
+}
+
+fn keyed_state(algorithm: Int, key: Bytes, pad: Int) -> Bytes {
+    let mut masked = key
+    for i in range(0, key.len()) {
+        masked[i] = bxor(key[i], pad)
+    }
+    compress(algorithm, initial_state(algorithm), masked, 0, 1)
+}
+
+fn hmac(algorithm: Int, key: Bytes, message: Bytes) -> Bytes {
+    let block = block_size(algorithm)
+    let padded = padded_key(algorithm, key)
+    let inner = digest_after(algorithm, keyed_state(algorithm, padded, INNER_PAD), message, block)
+    digest_after(algorithm, keyed_state(algorithm, padded, OUTER_PAD), inner, block)
+}
+
+fn rotr32(x: Int, n: Int) -> Int {
+    bor(ushr(x, n), band(shl(x, 32 - n), WORD))
+}
+
+fn rotl32(x: Int, n: Int) -> Int {
+    bor(band(shl(x, n), WORD), ushr(x, 32 - n))
+}
+
+fn rotr64(x: Int, n: Int) -> Int {
+    bor(ushr(x, n), shl(x, 64 - n))
+}
+
+fn md5_constants() -> List[Int] {
+    [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+    ]
+}
+
+fn md5_shifts() -> List[Int] {
+    [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21]
+}
+
+fn md5_reference(state: Bytes, data: Bytes, at: Int, count: Int) -> Bytes {
+    let k = md5_constants()
+    let shifts = md5_shifts()
+    let mut h = range(0, 4).map(fn(i) { le32(state, 4 * i) })
+    let mut m = zeros(16)
+    for block in range(0, count) {
+        let base = at + 64 * block
+        for i in range(0, 16) {
+            m[i] = le32(data, base + 4 * i)
+        }
+        let mut a = h[0]
+        let mut b = h[1]
+        let mut c = h[2]
+        let mut d = h[3]
+        for i in range(0, 64) {
+            let round = i / 16
+            let mixed = if round == 0 {
+                bxor(d, band(b, bxor(c, d)))
+            } else if round == 1 {
+                bxor(c, band(d, bxor(b, c)))
+            } else if round == 2 {
+                bxor(bxor(b, c), d)
+            } else {
+                bxor(c, bor(b, band(bnot(d), WORD)))
+            }
+            let word = if round == 0 { i } else if round == 1 { (5 * i + 1) % 16 } else if round == 2 { (3 * i + 5) % 16 } else { 7 * i % 16 }
+            let rotated = rotl32(band(a + mixed + k[i] + m[word], WORD), shifts[4 * round + i % 4])
+            a = d
+            d = c
+            c = b
+            b = band(b + rotated, WORD)
+        }
+        h[0] = band(h[0] + a, WORD)
+        h[1] = band(h[1] + b, WORD)
+        h[2] = band(h[2] + c, WORD)
+        h[3] = band(h[3] + d, WORD)
+    }
+    words32_le(h)
+}
+
+fn sha1_reference(state: Bytes, data: Bytes, at: Int, count: Int) -> Bytes {
+    let mut h = range(0, 5).map(fn(i) { be32(state, 4 * i) })
+    let mut w = zeros(80)
+    for block in range(0, count) {
+        let base = at + 64 * block
+        for i in range(0, 16) {
+            w[i] = be32(data, base + 4 * i)
+        }
+        for i in range(16, 80) {
+            w[i] = rotl32(bxor(bxor(w[i - 3], w[i - 8]), bxor(w[i - 14], w[i - 16])), 1)
+        }
+        let mut a = h[0]
+        let mut b = h[1]
+        let mut c = h[2]
+        let mut d = h[3]
+        let mut e = h[4]
+        for i in range(0, 80) {
+            let mixed = if i < 20 {
+                bxor(d, band(b, bxor(c, d))) + 0x5a827999
+            } else if i < 40 {
+                bxor(bxor(b, c), d) + 0x6ed9eba1
+            } else if i < 60 {
+                bor(band(b, c), band(d, bor(b, c))) + 0x8f1bbcdc
+            } else {
+                bxor(bxor(b, c), d) + 0xca62c1d6
+            }
+            let next = band(rotl32(a, 5) + mixed + e + w[i], WORD)
+            e = d
+            d = c
+            c = rotl32(b, 30)
+            b = a
+            a = next
+        }
+        h[0] = band(h[0] + a, WORD)
+        h[1] = band(h[1] + b, WORD)
+        h[2] = band(h[2] + c, WORD)
+        h[3] = band(h[3] + d, WORD)
+        h[4] = band(h[4] + e, WORD)
+    }
+    words32(h)
+}
+
+fn sha256_constants() -> List[Int] {
+    [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ]
+}
+
+fn sha256_reference(state: Bytes, data: Bytes, at: Int, count: Int) -> Bytes {
+    let k = sha256_constants()
+    let mut h = range(0, 8).map(fn(i) { be32(state, 4 * i) })
+    let mut w = zeros(64)
+    for block in range(0, count) {
+        let base = at + 64 * block
+        for i in range(0, 16) {
+            w[i] = be32(data, base + 4 * i)
+        }
+        for i in range(16, 64) {
+            let x = w[i - 15]
+            let y = w[i - 2]
+            let s0 = bxor(bxor(rotr32(x, 7), rotr32(x, 18)), ushr(x, 3))
+            let s1 = bxor(bxor(rotr32(y, 17), rotr32(y, 19)), ushr(y, 10))
+            w[i] = band(w[i - 16] + s0 + w[i - 7] + s1, WORD)
+        }
+        let mut a = h[0]
+        let mut b = h[1]
+        let mut c = h[2]
+        let mut d = h[3]
+        let mut e = h[4]
+        let mut f = h[5]
+        let mut g = h[6]
+        let mut hh = h[7]
+        for i in range(0, 64) {
+            let s1 = bxor(bxor(rotr32(e, 6), rotr32(e, 11)), rotr32(e, 25))
+            let choice = bxor(g, band(e, bxor(f, g)))
+            let t1 = hh + s1 + choice + k[i] + w[i]
+            let s0 = bxor(bxor(rotr32(a, 2), rotr32(a, 13)), rotr32(a, 22))
+            let majority = bor(band(a, b), band(c, bor(a, b)))
+            hh = g
+            g = f
+            f = e
+            e = band(d + t1, WORD)
+            d = c
+            c = b
+            b = a
+            a = band(t1 + s0 + majority, WORD)
+        }
+        h[0] = band(h[0] + a, WORD)
+        h[1] = band(h[1] + b, WORD)
+        h[2] = band(h[2] + c, WORD)
+        h[3] = band(h[3] + d, WORD)
+        h[4] = band(h[4] + e, WORD)
+        h[5] = band(h[5] + f, WORD)
+        h[6] = band(h[6] + g, WORD)
+        h[7] = band(h[7] + hh, WORD)
+    }
+    words32(h)
+}
+
+fn sha512_constants() -> List[Int] {
+    [
+        0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
+        0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
+        0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
+        0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
+        0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
+        0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
+        0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
+        0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
+        0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
+        0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
+        0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
+        0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
+        0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
+        0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
+        0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
+        0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
+        0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
+        0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
+        0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
+        0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
+    ]
+}
+
+fn sha512_reference(state: Bytes, data: Bytes, at: Int, count: Int) -> Bytes {
+    let k = sha512_constants()
+    let mut h = range(0, 8).map(fn(i) { be64(state, 8 * i) })
+    let mut w = zeros(80)
+    for block in range(0, count) {
+        let base = at + 128 * block
+        for i in range(0, 16) {
+            w[i] = be64(data, base + 8 * i)
+        }
+        for i in range(16, 80) {
+            let x = w[i - 15]
+            let y = w[i - 2]
+            let s0 = bxor(bxor(rotr64(x, 1), rotr64(x, 8)), ushr(x, 7))
+            let s1 = bxor(bxor(rotr64(y, 19), rotr64(y, 61)), ushr(y, 6))
+            w[i] = wrapping_add(wrapping_add(w[i - 16], s0), wrapping_add(w[i - 7], s1))
+        }
+        let mut a = h[0]
+        let mut b = h[1]
+        let mut c = h[2]
+        let mut d = h[3]
+        let mut e = h[4]
+        let mut f = h[5]
+        let mut g = h[6]
+        let mut hh = h[7]
+        for i in range(0, 80) {
+            let s1 = bxor(bxor(rotr64(e, 14), rotr64(e, 18)), rotr64(e, 41))
+            let choice = bxor(g, band(e, bxor(f, g)))
+            let t1 = wrapping_add(wrapping_add(hh, s1), wrapping_add(wrapping_add(choice, k[i]), w[i]))
+            let s0 = bxor(bxor(rotr64(a, 28), rotr64(a, 34)), rotr64(a, 39))
+            let majority = bor(band(a, b), band(c, bor(a, b)))
+            hh = g
+            g = f
+            f = e
+            e = wrapping_add(d, t1)
+            d = c
+            c = b
+            b = a
+            a = wrapping_add(t1, wrapping_add(s0, majority))
+        }
+        h[0] = wrapping_add(h[0], a)
+        h[1] = wrapping_add(h[1], b)
+        h[2] = wrapping_add(h[2], c)
+        h[3] = wrapping_add(h[3], d)
+        h[4] = wrapping_add(h[4], e)
+        h[5] = wrapping_add(h[5], f)
+        h[6] = wrapping_add(h[6], g)
+        h[7] = wrapping_add(h[7], hh)
+    }
+    words64(h)
+}
+
+fn os_reason(errno: Int) -> Str {
+    if errno == ENOSYS {
+        "Function not implemented (getrandom needs Linux 3.17 or later)"
+    } else if errno == EPERM {
+        "Operation not permitted"
+    } else {
+        "error ${errno}"
+    }
+}
+
+fn unpadded_size(n: Int) -> Int {
+    n / 3 * 4 + [0, 2, 3][n % 3]
+}
+
+fn decoded_size(chars: Int) -> Int {
+    chars / 4 * 3 + [0, 0, 1, 2][chars % 4]
+}
+
+fn is_layout_space(c: Str) -> Bool {
+    c == " " || c == "\t" || c == "\n" || c == "\r"
+}
+
+fn is_hex_digit(byte: Int) -> Bool {
+    (byte >= ZERO && byte <= NINE) || (byte >= LOWER_A && byte <= LOWER_F) || (byte >= UPPER_A && byte <= UPPER_F)
+}
+
+fn is_base64_digit(byte: Int) -> Bool {
+    (byte >= UPPER_A && byte <= UPPER_Z) || (byte >= LOWER_A && byte <= LOWER_Z) || (byte >= ZERO && byte <= NINE) ||
+        byte == PLUS || byte == SLASH || byte == MINUS || byte == UNDERSCORE
+}
+
+fn is_ascii_char(c: Str, wanted: fn(Int) -> Bool) -> Bool {
+    byte_len(c) == 1 && wanted(byte_at(c, 0))
+}
+
+fn from_hex_slowly(text: Str) -> Result[Bytes, Str] {
+    let chars = text.chars()
+    let mut kept: List[Str] = []
+    for index in range(0, chars.len()) {
+        let c = chars[index]
+        if is_layout_space(c) {
+            continue
+        }
+        if !is_ascii_char(c, is_hex_digit) {
+            let hint = if (c == "x" || c == "X") && kept == ["0"] { " (drop the 0x prefix)" } else { "" }
+            return Err("`${c}` at ${index} is not a hex digit${hint}")
+        }
+        kept = kept.push(c)
+    }
+    if kept.len() % 2 != 0 {
+        return Err("hex text has an odd number of digits (${kept.len()})")
+    }
+    let out = to_bytes(new_str(kept.len() / 2))
+    if hex_decode(out, kept.join("")) >= 0 {
+        return unreachable("a text of hex digits decodes")
+    }
+    Ok(out)
+}
+
+fn final_padding(chars: List[Str]) -> List[Int] {
+    let mut at = chars.len()
+    let mut padding: List[Int] = []
+    while at > 0 && (is_layout_space(chars[at - 1]) || chars[at - 1] == "=") {
+        if chars[at - 1] == "=" && padding.len() < 2 {
+            padding = padding.push(at - 1)
+        }
+        at -= 1
+    }
+    padding
+}
+
+fn from_base64_slowly(text: Str) -> Result[Bytes, Str] {
+    let chars = text.chars()
+    let padding = final_padding(chars)
+    let mut kept: List[Str] = []
+    for index in range(0, chars.len()) {
+        let c = chars[index]
+        if is_layout_space(c) || padding.contains(index) {
+            continue
+        }
+        if c == "=" {
+            return Err("`=` at ${index} is not where padding can be")
+        }
+        if !is_ascii_char(c, is_base64_digit) {
+            return Err("`${c}` at ${index} is not a base64 character")
+        }
+        kept = kept.push(c)
+    }
+    if kept.len() % 4 == 1 {
+        return Err("base64 text cannot end with a single character in its last group")
+    }
+    let out = to_bytes(new_str(decoded_size(kept.len())))
+    if base64_decode(out, kept.join(""), kept.len()) >= 0 {
+        return unreachable("a text of base64 characters decodes")
+    }
+    Ok(out)
+}
+
+fn reference_hex(data: Bytes) -> Str {
+    let mut digits: List[Str] = []
+    for i in range(0, data.len()) {
+        digits = digits.push(byte_slice(HEX_DIGITS, data[i] / 16, data[i] / 16 + 1))
+        digits = digits.push(byte_slice(HEX_DIGITS, data[i] % 16, data[i] % 16 + 1))
+    }
+    digits.join("")
+}
+
+fn digit_value(digits: Str, c: Str) -> Int {
+    for i in range(0, byte_len(digits)) {
+        if byte_slice(digits, i, i + 1) == c {
+            return i
+        }
+    }
+    -1
+}
+
+fn reference_from_hex(text: Str) -> Option[Bytes] {
+    let chars = text.chars().filter(fn(c) { !is_layout_space(c) }).map(fn(c) { c.lower() })
+    if chars.len() % 2 != 0 {
+        return None
+    }
+    let mut bytes: List[Int] = []
+    for i in range(0, chars.len() / 2) {
+        let high = digit_value(HEX_DIGITS, chars[2 * i])
+        let low = digit_value(HEX_DIGITS, chars[2 * i + 1])
+        if high < 0 || low < 0 {
+            return None
+        }
+        bytes = bytes.push(16 * high + low)
+    }
+    Some(to_bytes(bytes))
+}
+
+fn reference_base64(data: Bytes, digits: Str, padded: Bool) -> Str {
+    let mut out: List[Str] = []
+    let mut i = 0
+    while i < data.len() {
+        let left = min(3, data.len() - i)
+        let mut group = 0
+        for k in range(0, 3) {
+            group = group * 256 + (if k < left { data[i + k] } else { 0 })
+        }
+        for k in range(0, 4) {
+            if k <= left {
+                let index = band(shr(group, 18 - 6 * k), 63)
+                out = out.push(byte_slice(digits, index, index + 1))
+            } else if padded {
+                out = out.push("=")
+            }
+        }
+        i += 3
+    }
+    out.join("")
+}
+
+fn reference_from_base64(text: Str) -> Option[Bytes] {
+    let chars = text.chars().filter(fn(c) { !is_layout_space(c) })
+    let mut end = chars.len()
+    while end > 0 && chars.len() - end < 2 && chars[end - 1] == "=" {
+        end -= 1
+    }
+    if end % 4 == 1 {
+        return None
+    }
+    let mut bits = 0
+    let mut count = 0
+    let mut bytes: List[Int] = []
+    for i in range(0, end) {
+        let standard = digit_value(BASE64_DIGITS, chars[i])
+        let value = if standard >= 0 { standard } else { digit_value(BASE64_URL_DIGITS, chars[i]) }
+        if value < 0 {
+            return None
+        }
+        bits = band(bits * 64 + value, 16_777_215)
+        count += 6
+        if count >= 8 {
+            count -= 8
+            bytes = bytes.push(band(shr(bits, count), 255))
+        }
+    }
+    Some(to_bytes(bytes))
+}
+
+fn generated_bytes(seed: Int, n: Int) -> Bytes {
+    let mut state = seed
+    let mut bytes: List[Int] = []
+    for _ in range(0, n) {
+        state = band(state * 1_103_515_245 + 12_345, 2_147_483_647)
+        bytes = bytes.push(band(shr(state, 16), 255))
+    }
+    to_bytes(bytes)
+}
+
+fn sample_lengths() -> List[Int] {
+    range(0, 70).concat([127, 128, 129, 255, 256, 1_000, 4_097])
+}
+
+test "hex kernel matches the reference" {
+    for n in sample_lengths() {
+        let data = generated_bytes(n + 1, n)
+        assert hex(data) == reference_hex(data)
+        assert from_hex(hex(data)) == Ok(data)
+        assert from_hex(hex(data).upper()) == Ok(data)
+    }
+}
+
+test "hex decoding finds the first bad digit" {
+    for n in [2, 8, 16, 18, 34, 100] {
+        let text = hex(generated_bytes(n, n / 2))
+        for at in range(0, byte_len(text)) {
+            let bad = byte_slice(text, 0, at) + "g" + byte_slice(text, at + 1, byte_len(text))
+            assert from_hex(bad) == Err("`g` at ${at} is not a hex digit")
+        }
+    }
+}
+
+test "every byte value decodes as hex or fails like the reference" {
+    for byte in range(0, 128) {
+        let c = to_text(to_bytes([byte])).unwrap_or("?")
+        let text = "a" + c + "0b1c2d3e4f5a6b7c8d9e0f"
+        assert from_hex(text).is_ok() == reference_from_hex(text).is_some()
+    }
+}
+
+test "base64 kernels match the reference" {
+    for n in sample_lengths() {
+        let data = generated_bytes(n + 7, n)
+        assert base64(data) == reference_base64(data, BASE64_DIGITS, true)
+        assert base64_url(data) == reference_base64(data, BASE64_URL_DIGITS, false)
+        assert from_base64(base64(data)) == Ok(data)
+        assert from_base64(base64_url(data)) == Ok(data)
+        assert Some(data) == reference_from_base64(base64(data))
+    }
+}
+
+test "base64 decoding finds the first bad character" {
+    for n in [3, 6, 12, 24, 30, 60] {
+        let text = base64(generated_bytes(n, n))
+        for at in range(0, byte_len(text)) {
+            let bad = byte_slice(text, 0, at) + "*" + byte_slice(text, at + 1, byte_len(text))
+            assert from_base64(bad) == Err("`*` at ${at} is not a base64 character")
+        }
+    }
+}
+
+test "every byte value decodes as base64 or fails like the reference" {
+    for byte in range(0, 128) {
+        let c = to_text(to_bytes([byte])).unwrap_or("?")
+        let text = "QUJD" + c + "RUZHSElKS0xNTk9QUVJTVFVWV1hZWg"
+        assert from_base64(text).is_ok() == reference_from_base64(text).is_some()
+    }
+}
+
+test "constant time comparison" {
+    for n in sample_lengths() {
+        let data = generated_bytes(n + 3, n)
+        assert constant_time_equal(data, generated_bytes(n + 3, n))
+        for at in [0, n / 2, n - 1] {
+            if at >= 0 && at < n {
+                let changed = data.slice(0, at).push(band(data[at] + 1, 255)) + data.slice(at + 1, n)
+                assert !constant_time_equal(data, changed)
+            }
+        }
+        assert !constant_time_equal(data, data.push(0))
+    }
+}
+
+fn reference_digest_rest(algorithm: Int, state: Bytes, data: Bytes, total: Int) -> Bytes {
+    let whole = data.len() / block_size(algorithm)
+    let end = whole * block_size(algorithm)
+    finish_reference(algorithm, compress_reference(algorithm, state, data, 0, whole), data.slice(end, data.len()), total)
+}
+
+test "block kernels match the reference code, chained and at odd offsets" {
+    let data = generated_bytes(5, 1_000)
+    for algorithm in [MD5, SHA1, SHA256, SHA512] {
+        let block = block_size(algorithm)
+        let mut state = initial_state(algorithm)
+        for at in [0, 3, 13, 64] {
+            let count = (data.len() - at) / block
+            let kernel = compress(algorithm, state, data, at, count)
+            assert kernel == compress_reference(algorithm, state, data, at, count)
+            state = kernel
+        }
+    }
+}
+
+test "final kernels pad every boundary like the reference code" {
+    for algorithm in [MD5, SHA1, SHA256, SHA384, SHA512] {
+        for n in [0, 1, 7, 8, 9, 55, 56, 63, 64, 65, 111, 112, 119, 120, 127, 128, 129, 300] {
+            let data = generated_bytes(n + 11, n)
+            let state = initial_state(algorithm)
+            assert digest(algorithm, data) == reference_digest_rest(algorithm, state, data, n)
+            assert digest_after(algorithm, state, data, 128) == reference_digest_rest(algorithm, state, data, n + 128)
+        }
+    }
+}
+
+fn hex_bytes(text: Str) -> Bytes {
+    match from_hex(text) {
+        Ok(bytes) => bytes,
+        Err(reason) => fail(reason),
+    }
+}
+
+fn sunscreen() -> Bytes {
+    to_bytes("Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.")
+}
+
+fn flipped(sealed: Bytes, at: Int, bit: Int) -> Bytes {
+    let mut changed = sealed
+    changed[at] = bxor(changed[at], bit)
+    changed
+}
+
+test "ChaCha20-Poly1305 RFC 8439 section 2.8.2 through the public functions" {
+    let key = hex_bytes("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+    let nonce = hex_bytes("070000004041424344454647")
+    let aad = hex_bytes("50515253c0c1c2c3c4c5c6c7")
+    let sealed = nonce + hex_bytes("d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116" + "1ae10b594f09e26a7e902ecbd0600691")
+    assert chacha20_poly1305_seal_with_nonce(key, nonce, sunscreen(), aad) == sealed
+    assert chacha20_poly1305_open(key, sealed, aad) == Some(sunscreen())
+}
+
+test "AES-GCM specification test cases 2, 4 and 16 through the public functions" {
+    let zero16 = hex_bytes("00000000000000000000000000000000")
+    let zero_nonce = hex_bytes("000000000000000000000000")
+    let k1 = hex_bytes("feffe9928665731c6d6a8f9467308308")
+    let nonce = hex_bytes("cafebabefacedbaddecaf888")
+    let text = hex_bytes("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39")
+    let aad = hex_bytes("feedfacedeadbeeffeedfacedeadbeefabaddad2")
+    let case2 = zero_nonce + hex_bytes("0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf")
+    let case4 = nonce + hex_bytes("42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47")
+    let case16 = nonce + hex_bytes("522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f66276fc6ece0f4e1768cddf8853bb2d551b")
+    assert aes_gcm_seal_with_nonce(zero16, zero_nonce, zero16, b"") == case2
+    assert aes_gcm_seal_with_nonce(k1, nonce, text, aad) == case4
+    assert aes_gcm_seal_with_nonce(k1 + k1, nonce, text, aad) == case16
+    assert aes_gcm_open(zero16, case2, b"") == Some(zero16)
+    assert aes_gcm_open(k1, case4, aad) == Some(text)
+    assert aes_gcm_open(k1 + k1, case16, aad) == Some(text)
+}
+
+fn seal_open_holds(seal: fn(Bytes, Bytes, Bytes) -> Bytes, open: fn(Bytes, Bytes, Bytes) -> Option[Bytes], key: Bytes, other_key: Bytes) -> Bool {
+    let aad = to_bytes("header v1")
+    let mut holds = true
+    for n in [0, 1, 15, 16, 17, 63, 64, 65, 255, 1_000] {
+        let message = generated_bytes(n + 5, n)
+        let sealed = seal(key, message, aad)
+        let again = seal(key, message, aad)
+        holds = holds && sealed.len() == n + 28 && open(key, sealed, aad) == Some(message)
+        holds = holds && sealed.slice(0, 12) != again.slice(0, 12) && open(key, again, aad) == Some(message)
+        holds = holds && open(other_key, sealed, aad) == None && open(key, sealed, aad.push(0)) == None
+        holds = holds && open(key, sealed, b"") == None
+        for at in range(0, sealed.len()) {
+            holds = holds && open(key, flipped(sealed, at, shl(1, at % 8)), aad) == None
+        }
+    }
+    let short = seal(key, b"", b"")
+    for n in range(0, 28) {
+        holds = holds && open(key, short.slice(0, n), b"") == None
+    }
+    holds
+}
+
+test "AES-GCM seal and open: round trip, fresh nonces, any change refused" uses rand {
+    for size in [16, 32] {
+        let key = generated_bytes(size, size)
+        assert seal_open_holds(aes_gcm_seal, aes_gcm_open, key, flipped(key, size - 1, 1))
+    }
+}
+
+test "ChaCha20-Poly1305 seal and open: round trip, fresh nonces, any change refused" uses rand {
+    let key = generated_bytes(9, 32)
+    assert seal_open_holds(chacha20_poly1305_seal, chacha20_poly1305_open, key, flipped(key, 0, 128))
+}
+
+test "seal_with_nonce puts its nonce first and opens with the plain open" {
+    let key = generated_bytes(3, 32)
+    let nonce = generated_bytes(4, 12)
+    let message = generated_bytes(5, 100)
+    let aes = aes_gcm_seal_with_nonce(key, nonce, message, b"a")
+    let chacha = chacha20_poly1305_seal_with_nonce(key, nonce, message, b"a")
+    assert aes.slice(0, 12) == nonce && aes.len() == 128 && aes_gcm_open(key, aes, b"a") == Some(message)
+    assert chacha.slice(0, 12) == nonce && chacha.len() == 128 && chacha20_poly1305_open(key, chacha, b"a") == Some(message)
+    assert aes_gcm_seal_with_nonce(key, nonce, message, b"a") == aes
+    assert aes.slice(12, 128) != chacha.slice(12, 128)
+}

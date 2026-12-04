@@ -1,0 +1,72 @@
+module tls12
+
+import std.io (print)
+import std.fs (read_file)
+import std.env (getenv)
+import std.crypto (sha256, hex)
+import std.net (http_get, http_post, connect_tls, set_ca_certs, write_request, read_response, close, HttpResponse, NetError)
+
+fn error_text(error: NetError) -> Str {
+    match error {
+        BadCertificate(message) => "BadCertificate(${message})",
+        BadResponse(message) => "BadResponse(${message})",
+        BadRequest(message) => "BadRequest(${message})",
+        Closed(message) => "Closed(${message})",
+        Timeout(message) => "Timeout(${message})",
+        NetOther(message) => "NetOther(${message})",
+        Refused(message) => "Refused(${message})",
+        _ => "another error",
+    }
+}
+
+fn masked(text: Str, port: Int) -> Str {
+    text.replace(":${port}", ":PORT")
+}
+
+fn summary(result: Result[HttpResponse, NetError], port: Int) -> Str {
+    match result {
+        Ok(response) => "${response.status} ${response.body.trim()}",
+        Err(error) => masked(error_text(error), port),
+    }
+}
+
+fn digest(result: Result[HttpResponse, NetError], port: Int) -> Str {
+    match result {
+        Ok(response) => "${response.status} ${byte_len(response.body)} bytes, sha256 ${hex(sha256(response.body))}",
+        Err(error) => masked(error_text(error), port),
+    }
+}
+
+fn echoed_post(url: Str, body: Str, port: Int) -> Str uses net {
+    match http_post(url, "text/plain", body) {
+        Ok(response) => "${response.status} ${byte_len(response.body)} bytes back, same: ${response.body == body}",
+        Err(error) => masked(error_text(error), port),
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io, fs, env, net {
+    let port = getenv("FIXTURE_PORT").unwrap_or("").to_int().unwrap_or(0)
+    let ca_path = getenv("FIXTURE_CA").unwrap_or("")
+    if port == 0 || ca_path == "" {
+        return Err("set FIXTURE_PORT and FIXTURE_CA (tests/tls/run.sh does)")
+    }
+    set_ca_certs(read_file(ca_path).map_err(fn(e) { "cannot read ${ca_path}" })?).map_err(fn(e) { error_text(e) })?
+    let mut body = "TLS 1.2 records ✓ "
+    while byte_len(body) < 100000 {
+        body = body + body
+    }
+    for site in ["tls12", "tls12-rsa", "tls12-p256", "tls12-aes256", "tls12-chacha", "p256"] {
+        let base = "https://${site}.localhost:${port}"
+        print("${site} get: ${summary(http_get("${base}/x"), port)}")
+        print("${site} download: ${digest(http_get("${base}/bytes/1000000"), port)}")
+        print("${site} upload: ${echoed_post("${base}/echo", body, port)}")
+    }
+    print("tls11: ${summary(http_get("https://tls11.localhost:${port}/x"), port)}")
+    let conn = connect_tls("tls12.localhost", port).map_err(fn(e) { error_text(e) })?
+    for path in ["/one", "/two"] {
+        write_request(conn, "GET", "https://tls12.localhost:${port}${path}", [], "").map_err(fn(e) { error_text(e) })?
+        print("tls12 keep-alive ${path}: ${summary(read_response(conn, "GET"), port)}")
+    }
+    close(conn)
+    Ok(())
+}

@@ -1,0 +1,86 @@
+module main
+
+import std.io (print, eprint)
+import std.env (args, exit)
+import std.fs (read_file)
+import std.csv (parse_csv, csv_text, column_index)
+
+struct Total {
+    region: Str,
+    product: Str,
+    orders: Int,
+    quantity: Int,
+    cents: Int,
+}
+
+fn digits(text: Str) -> Bool {
+    text != "" && text.chars().all(fn(c) { c.is_digit() })
+}
+
+fn cents_of(price: Str) -> Option[Int] {
+    let parts = price.split(".")
+    if parts.len() != 2 || !digits(parts[0]) || !digits(parts[1]) || parts[1].len() != 2 {
+        return None
+    }
+    Some(to_int(parts[0]).unwrap_or(0) * 100 + to_int(parts[1]).unwrap_or(0))
+}
+
+fn money(cents: Int) -> Str {
+    "${cents / 100}.${to_str(cents % 100).pad_left(2, "0")}"
+}
+
+fn column(header: List[Str], name: Str) -> Result[Int, Str] {
+    column_index(header, name).ok_or("missing column ${name}")
+}
+
+fn rollup(text: Str) -> Result[Str, Str] {
+    let rows = parse_csv(text)?
+    let header = rows.get(0).ok_or("no records")?
+    let region_at = column(header, "region")?
+    let product_at = column(header, "product")?
+    let qty_at = column(header, "qty")?
+    let price_at = column(header, "price")?
+    let mut totals: Map[Str, Total] = empty_map()
+    for entry in rows.drop(1).enumerate() {
+        let row = entry.item
+        if row.len() != header.len() {
+            return Err("record ${entry.index + 2}: expected ${header.len()} fields, got ${row.len()}")
+        }
+        if !digits(row[qty_at]) {
+            return Err("record ${entry.index + 2}: bad qty `${row[qty_at]}`")
+        }
+        let price = cents_of(row[price_at]).ok_or("record ${entry.index + 2}: bad price `${row[price_at]}`")?
+        let qty = to_int(row[qty_at]).unwrap_or(0)
+        let key = csv_text([[row[region_at], row[product_at]]])
+        let before = totals.get(key).unwrap_or(Total { region: row[region_at], product: row[product_at], orders: 0, quantity: 0, cents: 0 })
+        totals[key] = Total { region: before.region, product: before.product, orders: before.orders + 1, quantity: before.quantity + qty, cents: before.cents + qty * price }
+    }
+    let ordered = totals.entries().map(fn(e) { e.value }).sort_by(fn(a, b) {
+        a.cents > b.cents || a.cents == b.cents && (a.region < b.region || a.region == b.region && a.product < b.product)
+    })
+    let lines = ordered.map(fn(t) { [t.region, t.product, to_str(t.orders), to_str(t.quantity), money(t.cents)] })
+    Ok(csv_text([["region", "product", "orders", "quantity", "revenue"]].concat(lines)))
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs {
+    let argv = args()
+    if argv.len() != 1 {
+        eprint("error: usage: rollup <file>")
+        exit(2)
+    }
+    let text = match read_file(argv[0]) {
+        Ok(found) => found,
+        Err(e) => {
+            eprint("error: cannot read ${argv[0]}: ${e}")
+            exit(1)
+        },
+    }
+    match rollup(text) {
+        Ok(report) => print(report),
+        Err(reason) => {
+            eprint("error: ${reason}")
+            exit(1)
+        },
+    }
+    Ok(())
+}

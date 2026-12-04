@@ -1,0 +1,131 @@
+module min_chain
+
+import types (Ty)
+import ir (Op, Inst, Func, term_edges, op_operands, new_value, value_use_counts)
+import unroll (predecessors)
+import version (SimpleLoop, Scope, simple_loops, scope_of, edge_arg, loop_contains)
+
+struct Tree {
+    name: Str,
+    inner: List[Int],
+    leaves: List[Int],
+}
+
+pub fn carry_last_min_max(start: Func) -> Func {
+    let mut func = start
+    for lp in simple_loops(func, predecessors(func)) {
+        let params = func.blocks[lp.header].params
+        for at in range(0, params.len()) {
+            if func.value_types[params[at]] != TyInt {
+                continue
+            }
+            let scope = scope_of(func)
+            match min_max_tree(scope, edge_arg(func, lp.latch, at)) {
+                Some(tree) => func = carry_last(scope, tree, depends_on(func, lp, params[at])),
+                None => {}
+            }
+        }
+    }
+    func
+}
+
+fn int_min_max(scope: Scope, value: Int, wanted: Str) -> Option[List[Int]] {
+    let types = scope.func.value_types
+    match scope.defs.get(value) {
+        Some(OBuiltin { name, args, .. }) if name == wanted && args.len() == 2 && types[value] == TyInt && args.all(fn(arg) { types[arg] == TyInt }) => Some(args),
+        _ => None,
+    }
+}
+
+fn min_max_tree(scope: Scope, root: Int) -> Option[Tree] {
+    let name = match scope.defs.get(root) {
+        Some(OBuiltin { name, .. }) if name == "min" || name == "max" => name,
+        _ => return None,
+    }
+    let counts = value_use_counts(scope.func)
+    let mut tree = Tree { name: name, inner: [root], leaves: [] }
+    let mut next = 0
+    while next < tree.inner.len() {
+        let node = tree.inner[next]
+        next += 1
+        for arg in int_min_max(scope, node, name)? {
+            if counts[arg] == 1 && int_min_max(scope, arg, name) != None {
+                tree.inner = tree.inner.push(arg)
+            } else {
+                tree.leaves = tree.leaves.push(arg)
+            }
+        }
+    }
+    if tree.leaves.len() >= 3 { Some(tree) } else { None }
+}
+
+fn depends_on(func: Func, lp: SimpleLoop, param: Int) -> List[Bool] {
+    let mut dependent = func.value_types.map(fn(_) { false })
+    dependent[param] = true
+    let mut changed = true
+    while changed {
+        changed = false
+        for block in lp.blocks {
+            for inst in func.blocks[block].insts {
+                if !op_operands(inst.op).any(fn(value) { dependent[value] }) {
+                    continue
+                }
+                for result in inst.results {
+                    if !dependent[result] {
+                        dependent[result] = true
+                        changed = true
+                    }
+                }
+            }
+            for edge in term_edges(func.blocks[block].term) {
+                if edge.target == lp.header || !loop_contains(lp, edge.target) {
+                    continue
+                }
+                let params = func.blocks[edge.target].params
+                for at in range(0, edge.args.len()) {
+                    if dependent[edge.args[at]] && !dependent[params[at]] {
+                        dependent[params[at]] = true
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    dependent
+}
+
+fn carry_last(scope: Scope, tree: Tree, dependent: List[Bool]) -> Func {
+    let carried = tree.leaves.filter(fn(leaf) { dependent[leaf] })
+    let fresh = tree.leaves.filter(fn(leaf) { !dependent[leaf] })
+    let mut func = scope.func
+    if carried.len() == 0 || fresh.len() == 0 {
+        return func
+    }
+    let ordered = fresh + carried
+    let inner = tree.inner
+    let root = inner[0]
+    let site = match scope.defs.get(root) {
+        Some(OBuiltin { site, .. }) => site,
+        _ => return func,
+    }
+    for b in range(0, func.blocks.len()) {
+        func.blocks[b].insts = func.blocks[b].insts.filter(fn(inst) { inst.results.len() != 1 || inst.results[0] == root || !inner.contains(inst.results[0]) })
+    }
+    let home = scope.home[root]
+    let mut rebuilt: List[Inst] = []
+    for inst in func.blocks[home].insts {
+        if inst.results != [root] {
+            rebuilt = rebuilt.push(inst)
+            continue
+        }
+        let mut folded = ordered[0]
+        for at in range(1, ordered.len() - 1) {
+            let partial = new_value(mut func, TyInt)
+            rebuilt = rebuilt.push(Inst { results: [partial], op: OBuiltin { name: tree.name, args: [folded, ordered[at]], site: site } })
+            folded = partial
+        }
+        rebuilt = rebuilt.push(Inst { results: [root], op: OBuiltin { name: tree.name, args: [folded, ordered[ordered.len() - 1]], site: site } })
+    }
+    func.blocks[home].insts = rebuilt
+    func
+}

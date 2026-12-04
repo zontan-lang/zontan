@@ -1,0 +1,136 @@
+module rows
+
+import std.io (print)
+import std.env (args, exit)
+import std.fs (exists)
+import std.process (run, command)
+
+const LINES: Int = 200000
+const END: Str = "reached the end"
+const BAD_FD: Str = "error: stdout: Bad file descriptor (os error 9)\n"
+const NO_SPACE: Str = "error: stdout: No space left on device (os error 28)\n"
+
+const CLOSED_STDOUT_SCRIPT: Str = "\"$@\" >&-"
+const CLOSED_STDERR_SCRIPT: Str = "\"$@\" 2>&-"
+const FULL_DEVICE_SCRIPT: Str = "\"$@\" > /dev/full"
+const GONE_READER_SCRIPT: Str = "d=\"$ROWS_WORK\"; rm -f \"$d\"/s \"$d\"/e \"$d\"/n \"$d\"/p; if [ \"$1\" = ignore ]; then trap '' PIPE; fi; shift; ( \"$@\"; echo $? > \"$d/s\" ) 2> \"$d/e\" | head -n 1 > /dev/null; cat \"$d/s\"; cat \"$d/e\""
+const SLOW_READER_SCRIPT: Str = "d=\"$ROWS_WORK\"; rm -f \"$d\"/s \"$d\"/e \"$d\"/n \"$d\"/p; if [ \"$1\" = poke ]; then ( sleep 0.2; while p=$(cat \"$d/p\" 2>/dev/null) && kill -USR1 \"$p\" 2>/dev/null; do sleep 0.005; done ) & fi; shift; ( \"$@\" 2> \"$d/e\" & p=$!; echo $p > \"$d/p\"; wait $p; echo $? > \"$d/s\" ) | { sleep 1; wc -l > \"$d/n\"; }; wait; echo $(cat \"$d/s\") $(cat \"$d/n\"); cat \"$d/e\""
+
+struct Result2 {
+    status: Int,
+    stdout: Str,
+    stderr: Str,
+}
+
+fn shell(script: Str, rest: List[Str]) -> Result2 uses process, env {
+    let mut words = ["-c", script, "sh"]
+    for word in rest {
+        words = words.push(word)
+    }
+    let mut cmd = command("sh", words)
+    cmd.env = ["ROWS_WORK=" + args().get(0).unwrap_or("")]
+    return match run(cmd) {
+        Ok(out) => Result2 { status: out.status, stdout: out.stdout, stderr: out.stderr },
+        Err(message) => {
+            print("FAIL rows: sh did not start: ${message}")
+            exit(1)
+        },
+    }
+}
+
+fn failure(built: Str, row: Str, detail: Str) -> Str {
+    return "FAIL tests/stdout (${built.split("/").last().unwrap_or(built)}) ${row}: ${detail}"
+}
+
+fn tail(text: Str) -> Str {
+    if text.len() <= 300 {
+        return text
+    }
+    return text.slice(text.len() - 300, text.len())
+}
+
+fn check(built: Str, row: Str, ok: Bool, detail: Str) -> List[Str] {
+    if ok {
+        return []
+    }
+    return [failure(built, row, detail)]
+}
+
+fn closed_stdout(built: Str, row: Str, program: Str, program_args: List[Str], code: Int) -> List[Str] uses process, env {
+    let done = shell(CLOSED_STDOUT_SCRIPT, [built + "/" + program] + program_args)
+    let mut found = check(built, row, done.status == code, "exit ${done.status}, expected ${code}; stderr ${tail(done.stderr)}")
+    found = found + check(built, row, !done.stderr.contains(END), "ran to the end")
+    return found
+}
+
+fn closed_stdout_exact(built: Str, row: Str, program: Str, program_args: List[Str]) -> List[Str] uses process, env {
+    let done = shell(CLOSED_STDOUT_SCRIPT, [built + "/" + program] + program_args)
+    let mut found = check(built, row, done.status == 1, "exit ${done.status}, expected 1; stderr ${tail(done.stderr)}")
+    found = found + check(built, row, done.stderr == BAD_FD, "stderr ${tail(done.stderr)}, expected ${BAD_FD}")
+    found = found + check(built, row, !done.stderr.contains(END), "ran to the end")
+    return found
+}
+
+fn reader_goes_away(built: Str, row: Str, mode: Str) -> List[Str] uses process, env {
+    let done = shell(GONE_READER_SCRIPT, [mode, built + "/many_lines"])
+    let lines = done.stdout.split("\n")
+    let status = lines.get(0).and_then(to_int).unwrap_or(-1)
+    let mut found = check(built, row, status == 141, "status ${status}, expected 141; output ${tail(done.stdout)}")
+    found = found + check(built, row, lines.len() <= 2, "stderr ${tail(done.stdout)}, expected none")
+    return found
+}
+
+fn slow_reader(built: Str, row: Str, mode: Str, program: Str) -> List[Str] uses process, env {
+    let done = shell(SLOW_READER_SCRIPT, [mode, built + "/" + program])
+    let expected = "0 ${LINES}\n${END}\n"
+    return check(built, row, done.stdout == expected, "got ${tail(done.stdout)}, expected ${expected}")
+}
+
+fn rows(built: Str, is_linux: Bool, is_wasm_engine: Bool) -> List[Str] uses process, fs, env {
+    let mut found: List[Str] = []
+    found = found + closed_stdout_exact(built, "closed stdout, 200,000 lines", "many_lines", [])
+    found = found + closed_stdout_exact(built, "closed stdout, one line", "many_lines", ["1"])
+    found = found + reader_goes_away(built, "closed pipe, SIGPIPE default", "default")
+    found = found + reader_goes_away(built, "closed pipe, SIGPIPE ignored", "ignore")
+    if is_linux {
+        let full = shell(FULL_DEVICE_SCRIPT, [built + "/many_lines"])
+        found = found + check(built, "/dev/full", full.status == 1 && full.stderr == NO_SPACE, "exit ${full.status}, stderr ${tail(full.stderr)}")
+    }
+    if exists(built + "/claimed_signal") {
+        found = found + slow_reader(built, "claimed signal during a slow write", "poke", "claimed_signal")
+    }
+    if exists(built + "/large_bytes") {
+        found = found + closed_stdout_exact(built, "print_bytes of 1 MiB", "large_bytes", [])
+    }
+    if exists(built + "/in_task") {
+        found = found + closed_stdout_exact(built, "failing print in a task", "in_task", [])
+    }
+    found = found + closed_stdout_exact(built, "exit(3)", "exit_three", [])
+    if is_wasm_engine {
+        found = found + closed_stdout_exact(built, "abort (the engine cannot tell the abort's flush from a print's)", "aborts", [])
+    } else {
+        let aborted = shell(CLOSED_STDOUT_SCRIPT, [built + "/aborts"])
+        found = found + check(built, "abort", aborted.status == 1, "exit ${aborted.status}, expected 1; stderr ${tail(aborted.stderr)}")
+        found = found + check(built, "abort", aborted.stderr.split("planned abort").len() == 2 && !aborted.stderr.contains("error: stdout"), "stderr ${tail(aborted.stderr)}")
+    }
+    let quiet = shell(CLOSED_STDERR_SCRIPT, [built + "/eprint_only"])
+    found = found + check(built, "closed stderr", quiet.status == 0, "exit ${quiet.status}")
+    return found
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs, process {
+    let uname = shell("uname -s", [])
+    let is_linux = uname.stdout.trim() == "Linux"
+    let mut failures: List[Str] = []
+    for built in args().drop(1) {
+        let is_wasm_engine = built.ends_with("/wasm-engine")
+        failures = failures + rows(built, is_linux, is_wasm_engine)
+    }
+    for line in failures {
+        print(line)
+    }
+    if failures.len() > 0 {
+        exit(1)
+    }
+    return Ok(())
+}

@@ -1,0 +1,203 @@
+module oracle
+
+import std.io (print, eprint)
+import std.env (args, exit)
+import std.fs (read_file, list_dir, exists)
+import std.process (run, command, Output)
+
+const USAGE: Str = "usage: oracle cases <dir> [--show N] -- <program> [args...]\n       oracle diff <dir> [--show N] -- <program-a> [args...] -- <program-b> [args...]"
+const CASE_TIMEOUT_MILLIS: Int = 20000
+const SHOWN_TEXT_LIMIT: Int = 1500
+
+struct Program {
+    name: Str,
+    args: List[Str],
+}
+
+struct Request {
+    mode: Str,
+    dir: Str,
+    show: Int,
+    programs: List[Program],
+}
+
+struct Verdict {
+    name: Str,
+    passed: Bool,
+    report: Str,
+}
+
+fn split_programs(words: List[Str]) -> List[Program] {
+    let mut programs: List[Program] = []
+    let mut current: List[Str] = []
+    for word in words {
+        if word == "--" {
+            programs = programs.push(Program { name: current[0], args: current.drop(1) })
+            current = []
+        } else {
+            current = current.push(word)
+        }
+    }
+    programs.push(Program { name: current[0], args: current.drop(1) })
+}
+
+fn parse_request(argv: List[Str]) -> Option[Request] {
+    let mode = argv.get(0)?
+    let dir = argv.get(1)?
+    let mut show = 5
+    let mut i = 2
+    if argv.get(i) == Some("--show") {
+        show = to_int(argv.get(i + 1)?)?
+        i += 2
+    }
+    if argv.get(i) != Some("--") {
+        return None
+    }
+    let rest = argv.drop(i + 1)
+    if rest.len() == 0 || rest[0] == "--" || rest.last() == Some("--") {
+        return None
+    }
+    let programs = split_programs(rest)
+    let wanted = if mode == "cases" { 1 } else if mode == "diff" { 2 } else { 0 }
+    if programs.len() != wanted {
+        return None
+    }
+    Some(Request { mode: mode, dir: dir, show: show, programs: programs })
+}
+
+fn clip(text: Str) -> Str {
+    if text.len() <= SHOWN_TEXT_LIMIT {
+        text
+    } else {
+        "${text.slice(0, SHOWN_TEXT_LIMIT)}... (${text.len()} characters)"
+    }
+}
+
+fn first_difference(a: Str, b: Str) -> Str {
+    let a_lines = a.split("\n")
+    let b_lines = b.split("\n")
+    let mut i = 0
+    while i < a_lines.len() && i < b_lines.len() && a_lines[i] == b_lines[i] {
+        i += 1
+    }
+    let left = a_lines.get(i).unwrap_or("<end>")
+    let right = b_lines.get(i).unwrap_or("<end>")
+    "line ${i + 1}:\n  a: ${clip(left)}\n  b: ${clip(right)}"
+}
+
+fn require_cases(dir: Str, names: List[Str]) -> Result[List[Str], Str] {
+    if names.len() == 0 {
+        return Err("no cases in ${dir}")
+    }
+    Ok(names)
+}
+
+fn run_on(program: Program, input: Str) -> Result[Output, Str] uses process {
+    let mut cmd = command(program.name, program.args)
+    cmd.stdin = input
+    cmd.timeout_millis = CASE_TIMEOUT_MILLIS
+    run(cmd)
+}
+
+fn failure_of(out: Output) -> Option[Str] {
+    if out.timed_out {
+        Some("timed out after ${CASE_TIMEOUT_MILLIS} ms")
+    } else if out.status != 0 {
+        Some("exit ${out.status}: ${clip(out.stderr.trim())}")
+    } else {
+        None
+    }
+}
+
+fn case_names(dir: Str) -> Result[List[Str], Str] uses fs {
+    let names = list_dir(dir).map_err(fn(e) { "cannot list ${dir}: ${e}" })?
+    Ok(names.filter(fn(n) { n.ends_with(".in") }).map(fn(n) { n.slice(0, n.len() - 3) }))
+}
+
+fn check_case(dir: Str, name: Str, program: Program) -> Result[Verdict, Str] uses fs, process {
+    let input = read_file("${dir}/${name}.in").map_err(fn(e) { to_str(e) })?
+    let expected = read_file("${dir}/${name}.out").map_err(fn(e) { to_str(e) })?
+    let out = run_on(program, input)?
+    let report = match failure_of(out) {
+        Some(problem) => problem,
+        None => "=== input\n${clip(input)}=== expected\n${clip(expected)}=== got\n${clip(out.stdout)}",
+    }
+    Ok(Verdict { name: name, passed: failure_of(out).is_none() && out.stdout == expected, report: report })
+}
+
+fn compare_programs(dir: Str, name: Str, a: Program, b: Program) -> Result[Verdict, Str] uses fs, process {
+    let input = read_file("${dir}/${name}").map_err(fn(e) { to_str(e) })?
+    let out_a = run_on(a, input)?
+    let out_b = run_on(b, input)?
+    let report = match failure_of(out_a) {
+        Some(problem) => "a: ${problem}",
+        None => match failure_of(out_b) {
+            Some(problem) => "b: ${problem}",
+            None => first_difference(out_a.stdout, out_b.stdout),
+        },
+    }
+    let passed = failure_of(out_a).is_none() && failure_of(out_b).is_none() && out_a.stdout == out_b.stdout
+    Ok(Verdict { name: name, passed: passed, report: report })
+}
+
+fn summarize(verdicts: List[Verdict], show: Int) -> Int uses io {
+    let failed = verdicts.filter(fn(v) { !v.passed })
+    for v in failed.take(show) {
+        print("--- FAIL ${v.name}\n${v.report}")
+    }
+    if failed.len() > show {
+        print("--- failing: ${failed.map(fn(v) { v.name }).join(" ")}")
+    }
+    print("pass ${verdicts.len() - failed.len()}/${verdicts.len()}")
+    failed.len()
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs, process {
+    let request = match parse_request(args()) {
+        Some(r) => r,
+        None => {
+            eprint(USAGE)
+            exit(2)
+        }
+    }
+    if !exists(request.dir) {
+        return Err("no such directory: ${request.dir}")
+    }
+    let mut verdicts: List[Verdict] = []
+    if request.mode == "cases" {
+        for name in require_cases(request.dir, case_names(request.dir)?)? {
+            verdicts = verdicts.push(check_case(request.dir, name, request.programs[0])?)
+        }
+    } else {
+        let names = list_dir(request.dir).map_err(fn(e) { "cannot list ${request.dir}: ${e}" })?
+        for name in require_cases(request.dir, names)? {
+            verdicts = verdicts.push(compare_programs(request.dir, name, request.programs[0], request.programs[1])?)
+        }
+    }
+    if summarize(verdicts, request.show) > 0 {
+        exit(1)
+    }
+    Ok(())
+}
+
+test "splits programs at --" {
+    assert split_programs(["a", "-x", "--", "b"]) == [Program { name: "a", args: ["-x"] }, Program { name: "b", args: [] }]
+}
+
+test "parses requests" {
+    assert parse_request(["cases", "d", "--", "p", "--smart"]) == Some(Request { mode: "cases", dir: "d", show: 5, programs: [Program { name: "p", args: ["--smart"] }] })
+    assert parse_request(["diff", "d", "--show", "2", "--", "a", "--", "b"]).map(fn(r) { r.show }) == Some(2)
+    assert parse_request(["cases", "d", "--", "a", "--", "b"]) == None
+    assert parse_request(["diff", "d", "--", "a"]) == None
+    assert parse_request(["cases", "d", "p"]) == None
+}
+
+test "reports the first differing line" {
+    assert first_difference("a\nb\nc", "a\nx\nc") == "line 2:\n  a: b\n  b: x"
+    assert first_difference("a", "a\nb") == "line 2:\n  a: <end>\n  b: b"
+}
+
+test "refuses an empty case folder" {
+    assert require_cases("d", []) == Err("no cases in d")
+    assert require_cases("d", ["a"]) == Ok(["a"])
+}

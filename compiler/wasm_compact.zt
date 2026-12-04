@@ -1,0 +1,108 @@
+module wasm_compact
+
+import wasm_encode (Body, CallSite, uleb)
+import wasm_load (Instr, body_instrs)
+
+const LOCAL_GET: Int = 32
+const LOCAL_SET: Int = 33
+const LOCAL_TEE: Int = 34
+
+const KEEP: Int = 0
+const DROP_INSTR: Int = 1
+const MAKE_TEE: Int = 2
+
+pub fn compact_body(body: Body) -> Body {
+    let instrs = match body_instrs(body.code) {
+        Ok(found) => found,
+        Err(_) => return body,
+    }
+    let params = body.params.len()
+    let total = params + body.locals.len()
+    let actions = fused_pairs(instrs, params, total)
+    let use_counts = remaining_uses(instrs, actions, total)
+    let order = range(params, total).filter(fn(local) { use_counts[local] > 0 }).sort_by(fn(a, b) { use_counts[a] > use_counts[b] })
+    let mut renamed: List[Int] = range(0, total)
+    for k in range(0, order.len()) {
+        renamed[order[k]] = params + k
+    }
+    let mut code: List[Int] = []
+    let mut moved: List[Int] = []
+    let mut starts: Map[Int, Int] = empty_map()
+    for k in range(0, instrs.len()) {
+        let instr = instrs[k]
+        starts[instr.at] = k
+        moved = moved.push(code.len())
+        if actions[k] == DROP_INSTR {
+            continue
+        }
+        if is_local_op(instr.op) {
+            code = code.push(if actions[k] == MAKE_TEE { LOCAL_TEE } else { instr.op }) + uleb(renamed[instr.a])
+        } else {
+            let end = if k + 1 < instrs.len() { instrs[k + 1].at } else { body.code.len() }
+            code = code + body.code.slice(instr.at, end)
+        }
+    }
+    let mut sites: List[CallSite] = []
+    for site in body.call_sites {
+        match starts.get(site.at) {
+            Some(k) => sites = sites.push(CallSite { at: moved[k], site: site.site }),
+            None => return body,
+        }
+    }
+    Body { params: body.params, locals: order.map(fn(local) { body.locals[local - params] }), code: code, call_sites: sites }
+}
+
+fn is_local_op(op: Int) -> Bool {
+    op == LOCAL_GET || op == LOCAL_SET || op == LOCAL_TEE
+}
+
+fn fused_pairs(instrs: List[Instr], params: Int, total: Int) -> List[Int] {
+    let mut gets: List[Int] = range(0, total).map(fn(_) { 0 })
+    let mut tees: List[Int] = range(0, total).map(fn(_) { 0 })
+    for instr in instrs {
+        if instr.op == LOCAL_GET {
+            gets[instr.a] += 1
+        } else if instr.op == LOCAL_TEE {
+            tees[instr.a] += 1
+        }
+    }
+    let mut actions: List[Int] = instrs.map(fn(_) { KEEP })
+    let mut k = 0
+    while k + 1 < instrs.len() {
+        let set = instrs[k]
+        let get = instrs[k + 1]
+        if set.op == LOCAL_SET && get.op == LOCAL_GET && set.a == get.a && set.a >= params {
+            actions[k + 1] = DROP_INSTR
+            actions[k] = if gets[set.a] == 1 && tees[set.a] == 0 { DROP_INSTR } else { MAKE_TEE }
+            k += 2
+        } else {
+            k += 1
+        }
+    }
+    actions
+}
+
+fn remaining_uses(instrs: List[Instr], actions: List[Int], total: Int) -> List[Int] {
+    let mut use_counts: List[Int] = range(0, total).map(fn(_) { 0 })
+    for k in range(0, instrs.len()) {
+        if is_local_op(instrs[k].op) && actions[k] != DROP_INSTR {
+            use_counts[instrs[k].a] += 1
+        }
+    }
+    use_counts
+}
+
+test "a set followed by the only get of a local leaves the value on the stack" {
+    let body = Body { params: [126], locals: [126, 126], code: [32, 0, 33, 2, 32, 2, 33, 1, 32, 1, 32, 1, 106, 26], call_sites: [] }
+    let compact = compact_body(body)
+    assert compact.code == [32, 0, 34, 1, 32, 1, 106, 26]
+    assert compact.locals == [126]
+}
+
+test "busier locals take the lower indexes and call sites follow their calls" {
+    let body = Body { params: [], locals: [126, 127], code: [32, 0, 26, 32, 1, 32, 1, 32, 1, 26, 26, 26, 16, 7], call_sites: [CallSite { at: 12, site: 3 }] }
+    let compact = compact_body(body)
+    assert compact.locals == [127, 126]
+    assert compact.code == [32, 1, 26, 32, 0, 32, 0, 32, 0, 26, 26, 26, 16, 7]
+    assert compact.call_sites == [CallSite { at: 12, site: 3 }]
+}

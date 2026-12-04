@@ -1,0 +1,623 @@
+# Operating-system primitives: the core removes the ceiling
+
+Status: APPROVED by the user 2026-11-30 (the ten points of §10 and the stage order of §9), on branch `core-ceiling`
+(from main 296aa4c). Stage 1 (signals) is built and merged (5edfe6f); stages 2 to 6 follow the pilot library of
+[direction](../direction.md) §8, gate 3 (order changed 2026-11-30). §11 is a separate proposal and is not approved.
+
+Why: four shapes of the [catalog](../shapes.md) are tagged `none`: no program can write them, because the
+operating-system capability is not reachable from std and there is no FFI (S32 signals, S34 UDP and unix sockets,
+S38 raw terminal, S40 child pipes). A fifth capability, reading and writing a file at an offset with sync and
+locks, is what a `sqlite` library outside the repository needs before its first line. A library has no `std.native`
+([subdir-import](subdir-import.md) §6), so these five are things only the core can give. This is step 1 of the order
+in [goals](../goals.md#general-purpose-coverage).
+
+What it does not do: step 1 takes "writable" from 85.7% to 90.5% (95 of 105), not to 100%. The `beyond` rows remain:
+S33 `tls server`, S41 `image codecs`, S42 `archives`, S43 `sqlite`.
+
+Every design point was decided for agents; the reason follows the pick. §10 lists what is expensive to reverse.
+
+## Decisions at a glance
+
+| Question | Decision |
+|---|---|
+| Signals, model | a signal is a value a task waits for; no callback, no Zontan code ever runs in a handler |
+| Signals, surface | `std.env`: `enum Signal`, `wait_signal(signals) -> Signal`, `wait_signal_within(signals, millis) -> Option[Signal]`, effect `env` |
+| Signals, default action | unchanged until the first wait that names a signal; from then on that signal no longer ends the program |
+| Child pipes, surface | `std.process`: `start(cmd) -> Result[Child, Str]`, `next_event(child) -> ChildEvent` (a line of stdout, a line of stderr, or the exit), `write`, `close_input`, `wait`, `stop`, `send_signal` |
+| Child pipes, two streams | one runtime poll loop behind `next_event`: the program never chooses which pipe to read, so it cannot deadlock on the other |
+| UDP | `std.net`: `udp_bind`, `udp_connect`, `send`, `send_to`, `receive_from`, with `UdpSocket` and `Datagram` |
+| Unix sockets | `connect_unix(path)` and `listen_unix(path)` return the existing `Conn` and `Listener`, so `read`, `write`, `serve` and the HTTP functions work on them unchanged |
+| Unix sockets, policy | a grant of its own, `--allow-net=unix:<path>`; a bare `--allow-net` and file grants never open one |
+| Raw terminal | `std.io`: `raw_mode(on)`, `read_key() -> Key`, `read_key_within(millis)`, `terminal_size()`; a resize arrives as a `Key`; the runtime restores the terminal on every exit path |
+| File offsets | `std.fs`: `open(path)`, `read_at`, `write_at`, `size`, `truncate`, `sync`, `sync_dir`, `try_lock`, `try_lock_shared`, `unlock` on the existing `File` |
+| Locks | byte ranges, never blocking, bound to the open file (not to the process), so two tasks exclude each other and a `sqlite` library meets the `sqlite3` program on the same bytes |
+| Effects | no new effect: `env`, `process`, `net`, `io`, `fs` |
+| wasm, web | every new function is a build error, as `std.net` and `std.task` are |
+| Bars | time and resources against the best of C/C++, Rust and Go, not Go alone (§7) |
+| Memory safety | new intrinsics are total from the start (they check their own buffer bounds); a stage is done only under `--guard-heap`, `--rc-check`, a fuzz shape and a re-run of the `std.native` audit (§8) |
+| Order | signals, child pipes, UDP and unix sockets, raw terminal, file offsets, then numbers and documents (§9) |
+
+## 1. Signals (S32)
+
+### 1.1 Surface
+
+```
+module env
+
+pub enum Signal { Interrupt, Terminate, Hangup, User1, User2 }
+
+pub fn wait_signal(signals: List[Signal]) -> Signal uses env {}
+pub fn wait_signal_within(signals: List[Signal], millis: Int) -> Option[Signal] uses env {}
+```
+
+`Interrupt` is SIGINT (Ctrl-C), `Terminate` SIGTERM, `Hangup` SIGHUP, `User1` and `User2` SIGUSR1 and SIGUSR2.
+
+```
+fn main() -> Result[Unit, Str] uses net, task, env, io {
+    let listener = listen("0.0.0.0", 8080).map_err(net_text)?
+    let mut config = load_config()?
+    let mut server = spawn(fn() { serve(listener, 64, fn(conn) { handle(conn, config) }) })
+    while true {
+        match wait_signal([Hangup, Interrupt, Terminate]) {
+            Hangup => {
+                config = load_config()?
+                stop(server)
+                server = spawn(fn() { serve(listener, 64, fn(conn) { handle(conn, config) }) })
+            },
+            _ => break,
+        }
+    }
+    stop(server)
+    print("stopped")
+    Ok(())
+}
+```
+
+A job loop uses the timed form as its sleep, so a signal cuts the pause and never the job:
+
+```
+while true {
+    run_job()?
+    match wait_signal_within([Interrupt, Terminate], 60000) {
+        Some(_) => break,
+        None => {},
+    }
+}
+```
+
+### 1.2 Decisions
+
+1. **A value a task waits for, not a callback.** A callback would run Zontan code at an arbitrary instruction of an
+   arbitrary task: reference counts are not atomic, each task allocates from its own heap, and the context block is
+   found by masking `sp`. Nothing in the language could make such code safe, and a callback could not change the
+   program's state anyway (values, no references). Waiting keeps every rule of [concurrency](../concurrency.md) as it
+   is. It is also what a model writes in Go (`<-sigs`).
+2. **Module `std.env`, effect `env`.** `std.env` holds what the outside hands the program and how the program ends
+   (`args`, `getenv`, `exit`); a signal is the outside asking it to stop or reload. `env` never trips the static gate
+   and `args()` and `exit()` are always allowed under a run policy; receiving a signal joins them, since it reaches
+   nothing outside the process. Rejected: a ninth effect `signal` (a new word in SPEC §7, in every manifest and in
+   every `uses` list of a service, to say something no run policy would ever deny); `process` (its gate wants
+   `--allow-run`, so a sandboxed server could not shut down cleanly); `task` (a single-task job loop would declare
+   `task`). A model's first guess is `import std.signal` or `std.process`: the E0204 text and the unknown-name hint
+   name `std.env`, and `SIGTERM`, `SIGINT`, `SIGHUP` get a hint to the variant.
+3. **An enum, not numbers.** `wait_signal([9])` cannot be written; a `match` on the result is checked; numbers
+   differ between Linux and macOS (SIGUSR1 is 10 and 30) and the program never sees them.
+4. **The claim is the first wait.** Until a task first waits for a signal, that signal does what it does today
+   (SPEC: a signal from outside ends the whole program). The first `wait_signal` or `wait_signal_within` naming it
+   claims it for the rest of the run: arrivals are remembered (one pending mark per signal, as the kernel itself
+   coalesces them) and handed to a waiter. No third function to "register": a model forgets it, and then the
+   first wait would race the first signal. The cost is the window between program start and the first wait, in which
+   SIGTERM still ends the program; `wait_signal_within(signals, 0)` at the top of `main` claims early when that
+   matters (documented with the pattern).
+5. **One waiter gets each arrival.** With several pending, the wait returns the first in its own list's order. Two
+   tasks waiting for the same signal: one of them gets it, unspecified which.
+6. **Wrong calls abort at the call site**, as wrong `serve` and `wait` calls do: an empty list, a negative `millis`.
+7. **No `Resize`, no `Child`, no `Pipe`.** A terminal resize arrives through `read_key` (§4), because a program
+   blocked on a key could not also wait for a signal; children are waited for by handle (§2); a write to a closed
+   pipe or socket stays an error value. SIGQUIT keeps its default, so Ctrl-\ still ends a program that claimed
+   Ctrl-C and then hung.
+8. **`stop` of a waiting task works** as for any blocked task. In tests, `run("sh", ["-c", "kill -TERM $PPID"])`
+   sends the signal; no `raise` and no `kill(pid)` is added (other processes are protected,
+   [capabilities](../capabilities.md) §1).
+
+### 1.3 Runtime
+
+As built in stage 1 (the first draft of this section planned Mach semaphores and a "mutual" mask; both changed, see
+below).
+
+- **Code**: `compiler/signals.zt` emits four routines, only when the program calls `wait_signal` or
+  `wait_signal_within` (`asm.signals`, set from the called builtins): the handler, `signal_claim`, `signal_take` and
+  `signal_sleep`, called by `bl` from the `std.native` intrinsics `sys_signal_claim`, `signal_take` and
+  `signal_sleep`. The wait loop is Zontan, at the end of `lib/runtime.zt` (`signal_before`). A program that claims
+  nothing is byte-identical to one built before stage 1 (checked on macOS, Linux arm64 and x86-64), except that
+  macOS thread programs carry the new stop-signal number.
+- **One word**: the pending word in `.bss` holds bit `1 << signo`. Every signal used (HUP 1, INT 2, TERM 15, USR1
+  10 or 30, USR2 12 or 31, and WINCH 28 for §4) is below 32, so one 32-bit futex word holds them all. The runtime maps
+  the enum to the number of the target OS; the program never sees a number.
+- **Handler**: an atomic OR of the signal's bit into the word, then a wake of every waiter on it. Linux arm64: `futex`
+  wake (`FUTEX_WAKE_PRIVATE`, all waiters). x86-64: the handler is native code emitted by the translator at the
+  handler's word (`lock cmpxchg` loop, `futex` wake), because translated arm64 would use the interrupted thread's
+  spill area. macOS: `__ulock_wake(UL_COMPARE_AND_WAIT | ULF_WAKE_ALL)` through a shim that saves and restores
+  `errno`. It touches no heap, no count and no context block.
+- **macOS uses `__ulock_wait` / `__ulock_wake`, not Mach semaphores.** A semaphore cannot wake every waiter without
+  losing a wakeup: a `signal_all` before the waiter blocks is lost, and a counted signal wakes the wrong waiter and
+  then ping-pongs. The ulock calls have futex semantics (compare the word, then sleep); libc++'s atomic wait uses the
+  same exports of libsystem_kernel.
+- **Claim**: `signal_claim(signo)` returns at once when the signal is installed; otherwise it ORs the bit into
+  `claimed` (read by the spawn path), calls `sigaction` with `SA_RESTART` and the runtime's stop signal in the mask,
+  and ORs the bit into `installed`.
+- **Waiter**: for each signal in the list's order, take its bit out of the word (`signal_take` clears the bits asked
+  for and returns the old word); the first one found is the result, and the bits of the others stay pending (item 5
+  of §1.2). If a wanted bit arrived between two takes, take again; otherwise sleep on the word with the old value
+  (`futex` wait, `__ulock_wait` in microseconds) in chunks of at most 3,600,000 ms, and loop. No thread, no pipe and
+  no descriptor is added to the program.
+- **A waiter stopped between `signal_take` and its return loses that signal.** `signal_take` clears the bit before
+  the result reaches the caller, and `stop` can land in that window. Decision: accepted and not guarded. A critical
+  section around the take would add a runtime cost to every wait for a window of a few instructions, and the lost
+  signal only matters when the stopped task was the one waiting for it; a program that stops its signal waiter
+  (the reload pattern in `lib/doc/signals.md` stops the server task, not the waiter) re-claims on the next wait.
+  Revisit if D1b safepoints make the section free.
+- **macOS stop signal moved from SIGUSR1 to SIGURG.** `stop` signalled a task's thread with SIGUSR1, which would
+  swallow `User1`. SIGURG is ignored by default and has no other use here (Go made the same choice for its preemption
+  signal). Linux keeps 33.
+- **Masks**: this handler has the stop signal in its mask, so a `stop` that redirects the saved `pc`
+  ([d1-threads](d1-threads.md)) never lands inside it. The stop handler's own mask is left as it was: this handler
+  running inside the stop handler touches one word and is harmless. Under D1b (stops at safepoints, memory
+  `project-d1b-safepoint-stop`) the handler is a section without polls and nothing else changes.
+- **Interrupted system calls.** The handler runs on whichever thread the kernel picks. `SA_RESTART` restarts `read`,
+  `write`, `accept`, `connect` and `wait4`, but not `poll`, a `futex` or ulock wait, a Mach wait, nor `recv` and
+  `send` on a socket with `SO_RCVTIMEO` / `SO_SNDTIMEO` on Linux. Audit of every blocking call site of
+  `lib/runtime.zt`, `lib/std/tls.zt` and the assembly runtime: the `poll` callers (`serve_threads`, `pipe_through`,
+  `reaped_before`, `sleep_for_millis`, TLS `wait_readable`), every futex and Mach semaphore wait of
+  `compiler/threads.zt` and `compiler/regions.zt` sit in loops that re-check their state, so an `EINTR` costs one turn
+  of the loop. The one leak was `recv` and `send` on a socket with a timeout: `NetOther("...: Unknown error 4")`
+  reached the program (`tests/net/signals_interrupt.zt` failed 3 of 3 runs on Linux arm64). Fix: `sys_read`,
+  `sys_write` and `sys_send` retry on `EINTR` when `asm.signals` is set (the retry label sits before the argument
+  loads, because the macOS libc call clobbers `x0`-`x3`). `accept` is not retried: it has no socket timeout and
+  `SA_RESTART` restarts it. `connect` is not restarted on macOS (the storm test found `Unknown error 4` from
+  `connect` in 133 of 150 rounds): the handshake goes on in the kernel, so the runtime waits for the descriptor to
+  become writable with `poll` and asks `connect` again; `EISCONN` counts as done only after `poll` reported the
+  descriptor ready, because on macOS a connecting socket also answers `EISCONN`, and `poll` itself is cut short
+  by the storm (`connect_through_signals` in `lib/runtime.zt`).
+  Known trade-off: a retried `recv` restarts its timeout, so a continuous storm of signals can stretch a
+  `set_timeout` read beyond its time; macOS `SA_RESTART` behaves the same way. Test: a signal storm (10,000 signals
+  while the net, task and process suites' programs run) must change no output.
+- **`sys_spawn`** ([process](../process.md) §8) said "no signal mask: the runtime installs no handler that runs
+  code". That is no longer true when a signal is claimed, and the vfork child must not run this handler (memory is
+  shared, so it would set the parent's pending bit). On Linux, when `claimed != 0`, the parent blocks all signals
+  around the `CLONE_VM | CLONE_VFORK` start (`rt_sigprocmask`, 135; x86-64 14); the child sets `SIG_DFL` for each
+  claimed signal only (an unclaimed signal keeps what it inherited, such as `nohup`'s `SIG_IGN`) and restores the old
+  mask before `execve`, since the mask survives `execve`; the parent restores it after the clone. A program that
+  claims nothing pays one load and branch. macOS `posix_spawn` needs nothing: `execve` resets caught signals.
+- **Run policy and sandbox**: always allowed; no flag. `rt_sigaction` and `futex` pass the seccomp filter today;
+  Landlock's signal scope restricts sending, not receiving.
+- **Targets**: Linux arm64 `rt_sigaction` 134, `futex` 98; x86-64 13 and 202 through the translator, with the
+  `sa_restorer` the x86-64 kernel requires (as the stop handler has); macOS `_sigaction`, `___ulock_wait`,
+  `___ulock_wake`. wasm: `wasm_binary` refuses `wait_signal`; web: `wait_signal` and `wait_signal_within` join the
+  blocking list of E0304.
+
+## 2. Child pipes (S40)
+
+### 2.1 Surface
+
+```
+module process
+
+pub struct Child { pid: Int, state: List[Int] }
+pub enum ChildEvent { Stdout(Str), Stderr(Str), Exited(Int) }
+
+pub fn start(cmd: Command) -> Result[Child, Str] uses process {}
+pub fn start_with_input(cmd: Command) -> Result[Child, Str] uses process {}
+pub fn next_event(child: Child) -> ChildEvent uses process {}
+pub fn next_event_within(child: Child, millis: Int) -> Option[ChildEvent] uses process {}
+pub fn write(child: Child, text: Str) -> Result[Unit, Str] uses process {}
+pub fn close_input(child: Child) -> Unit uses process {}
+pub fn wait(child: Child) -> Output uses process {}
+pub fn stop(child: Child) -> Unit uses process {}
+pub fn send_signal(child: Child, signal: Signal) -> Unit uses process {}
+```
+
+```
+fn supervise(name: Str, cmd: Command) -> Unit uses process, io, time {
+    while true {
+        match start(cmd) {
+            Err(why) => eprint("${name}: ${why}"),
+            Ok(child) => while true {
+                match next_event(child) {
+                    Stdout(line) => print("[${name}] ${line}"),
+                    Stderr(line) => eprint("[${name}] ${line}"),
+                    Exited(status) => {
+                        eprint("${name} exited ${status}")
+                        break
+                    },
+                }
+            },
+        }
+        sleep_millis(1000)
+    }
+}
+```
+
+### 2.2 Decisions
+
+1. **Events, not two streams.** [process](../process.md) §8 planned `read_lines(child)` over stdout. A child has two
+   output pipes and Zontan has no `select` ([shared-state](shared-state.md) §9): a program reading one pipe blocks
+   while the other fills, and the line a task waits for ("listening on ...") is as often on stderr as on stdout.
+   One function returns the next thing that happened, a line of either stream or the exit, from one poll loop in the
+   runtime. The program cannot deadlock, cannot forget to reap, and sees the streams apart (a child speaking a
+   protocol on stdout and logging on stderr stays readable). `serve` is built in for the same reason: a correct loop
+   needs what a program cannot express.
+2. **Lines.** `Stdout(line)` and `Stderr(line)` carry one line without its ending, under the rules of `Lines`
+   ([bytes](../bytes.md) §1): a last line without a newline is delivered at the end of the stream; invalid UTF-8
+   becomes U+FFFD as in `run`. Binary or prompt-shaped output (no newline) is "Later" (§2.4).
+3. **Memory is bounded.** The runtime reads a pipe (64 KiB at a time) only when that stream has no complete line
+   queued, so a `Child` holds at most one read plus its longest line per stream, however long the child runs.
+   Nothing is read between calls: a program that stops calling `next_event` lets the child block on a full pipe, as
+   in every language; the documents say to drain in a task.
+4. **`Exited(status)`** comes when the child has exited and what its pipes held is delivered. The status is `run`'s
+   (128 + the signal number when killed). Output a grandchild writes after the child's exit is dropped and the pipes
+   are closed, so `sh -c 'sleep 100 &'` cannot hold the program. After `Exited`, `next_event` returns it again.
+5. **`show_output: true`** gives the child this program's stdout and stderr; the only event is `Exited`.
+6. **Standard input.** `start` keeps `run`'s rule: the child reads `Command.stdin`, then end of input (at once by
+   default), so a child that reads its input never hangs the program. `start_with_input` keeps the input open after
+   that text: `write` sends more, `close_input` ends it. `write` on a child from plain `start` is an `Err` that names
+   `start_with_input`: the mistake fails loudly instead of hanging. Two functions and not a `Command` field: a new
+   field breaks every `Command { .. }` literal.
+7. **`write` never deadlocks**: while the child's input pipe is full the runtime keeps draining its output into the
+   event queue (this is the one place the bound of item 3 grows, by what the child writes during that call).
+8. **`wait(child) -> Output`** blocks until the exit and returns the status with every line not yet taken, so
+   `start` then `wait` equals `run`. **`stop(child)`** kills (SIGKILL), reaps and returns; calling it twice is fine.
+   The names are std.task's because the meaning is the same; std functions are picked by the first argument's type
+   (SPEC §9). A gentle stop is `send_signal(child, Terminate)`, then `next_event_within`, then `stop`.
+9. **`timeout_millis` with `start` is an `Err`** that names `next_event_within` and `stop`: a deadline needs
+   someone waiting, and a silent one would kill only when the program next looks.
+10. **Lifetime, as for tasks.** A child belongs to the task that started it; using it from another task aborts at
+    the call site. A task or `main` that ends in any way stops the children it started and did not wait for. No
+    child outlives the program's normal end or its abort. (Killed by SIGKILL itself, the program leaves them, as on
+    every system; Linux's parent-death signal is not used because macOS has no equal.)
+11. **`send_signal`** reaches only this program's own children; a child that has exited is not an error. Process
+    groups stay "Later": S40 does not need them.
+
+### 2.3 Runtime
+
+- `start` is `run`'s start: the same checks, lookup, pipes, `sys_spawn` and messages. Under a run policy it passes
+  the same wrapper as `run` (`--allow-run` match without `PATH` search, environment filter, `dir` check), and the
+  child is bound by the kernel layer ([sandbox](../sandbox.md)). Nothing new is granted.
+- **Exit without polling the clock.** `run` with a deadline sleeps 1 to 50 ms between `wait4(WNOHANG)` calls. A
+  `Child` instead holds a descriptor that becomes readable at exit and sits in the same poll as the pipes: Linux
+  `pidfd_open` (434 on both architectures; `ENOSYS` before 5.3 falls back to `run`'s backoff), macOS a `kqueue` with
+  `EVFILT_PROC` and `NOTE_EXIT`. Stage 2 first probes that macOS `poll` accepts a kqueue descriptor; if not, the
+  pipes join the kqueue. `run` with a deadline moves onto the same mechanism (its 50 ms worst case goes away).
+- **State**: per-task child table in the context block, as the open-file table; the `Child` value holds an index
+  and a generation, so a stale copy is detected, not misdirected. Descriptors are close-on-exec.
+- **Tasks**: the exit path of a task (return, abort, `exit`, `stop`) already closes the descriptors it owns; it now
+  also kills and reaps its children.
+- New system calls: Linux `pidfd_open`; macOS `_kqueue`, `_kevent`. `send_signal` is the existing `sys_kill`.
+- **`FROM scratch`**: unchanged cost. S40 is tagged `process` like S36 (a program that starts other programs needs
+  them in its image); it raises "std and `std.process`" and "writable", not the std number.
+
+### 2.4 Later, each with its trigger
+
+- Bytes from a child (`Chunks`-like events, exact-count reads for framed protocols such as LSP): a task that pipes
+  binary data through a program. Newline-delimited protocols (MCP over stdio) work in step 1.
+- A process group per child and killing its tree: a supervisor whose children start their own.
+- Merged stderr, an empty environment, a pseudo-terminal for the child: a concrete task.
+
+## 3. UDP and unix sockets (S34)
+
+### 3.1 Surface
+
+```
+module net
+
+pub struct UdpSocket { fd: Int, port: Int }
+pub struct Datagram { data: Bytes, host: Str, port: Int }
+
+pub fn udp_bind(host: Str, port: Int) -> Result[UdpSocket, NetError] uses net {}
+pub fn udp_connect(host: Str, port: Int) -> Result[UdpSocket, NetError] uses net {}
+pub fn send(socket: UdpSocket, data: Bytes) -> Result[Unit, NetError] uses net {}
+pub fn send_to(socket: UdpSocket, host: Str, port: Int, data: Bytes) -> Result[Unit, NetError] uses net {}
+pub fn receive_from(socket: UdpSocket) -> Result[Datagram, NetError] uses net {}
+pub fn set_timeout(socket: UdpSocket, millis: Int) -> Result[Unit, NetError] uses net {}
+pub fn close(socket: UdpSocket) -> Unit uses net {}
+
+pub fn connect_unix(path: Str) -> Result[Conn, NetError] uses net {}
+pub fn listen_unix(path: Str) -> Result[Listener, NetError] uses net {}
+```
+
+### 3.2 Decisions
+
+1. **UDP: one socket type, two ways to make it.** `udp_bind(host, port)` is the service and the general client
+   (`udp_bind("0.0.0.0", 0)`, then `send_to` and `receive_from`). `udp_connect(host, port)` fixes the peer: the name
+   is resolved once and the policy is checked once, so a metrics client pays one `send` per datagram (StatsD's hot
+   path). `send` on a socket without a peer and `send_to` on one with a peer are `Err(BadAddress)`. `receive_from`
+   on a connected socket returns only the peer's datagrams (the kernel filters).
+2. **Datagrams are `Bytes`.** A datagram longer than 65,507 bytes is `Err(BadRequest)` before any system call;
+   `receive_from` uses a 65,536-byte buffer, so nothing is ever cut. `Datagram.host` is the sender's address as
+   text, never a name (no reverse lookup).
+3. **Not now**: broadcast, multicast, socket options; unix datagram sockets (`/dev/log`): syslog over UDP covers
+   the shape. Trigger: a task that names one of them.
+4. **Unix sockets return `Conn` and `Listener`.** Everything a program knows about a connection then works:
+   `read`, `write`, `read_bytes`, `set_timeout`, `accept`, `serve`, and `write_request` and `read_response` (the
+   Docker and containerd APIs are HTTP over a unix socket). `Listener.port` is 0 and `Conn.peer` is the path.
+5. **`listen_unix`** on a path that exists is `Err(AddressInUse)`, as in Go; the program removes a stale socket
+   with `remove_file`. `close_listener` removes the path it made. A path longer than the system's limit (103 bytes
+   on macOS, 107 on Linux; the rule is the smaller, on both) and Linux abstract names are `Err(BadAddress)`.
+6. **TLS over a unix socket** is not offered (`start_tls` works on any `Conn` already, for the rare case).
+
+### 3.3 Run policy and sandbox
+
+- **UDP** uses the grants TCP uses: `udp_connect` and every `send_to` are checked on the host as written, before
+  any DNS query, against `--allow-net=<host[:port]>`; `udp_bind` is checked as `listen`. A grant does not say TCP or
+  UDP (nor does Deno's). `receive_from` acts on a handle the program holds.
+- **Unix sockets get their own grant: `--allow-net=unix:<path>`.** One effect keeps one flag, so the static gate
+  E0302 is unchanged. A bare `--allow-net` does not grant them, and no `--allow-read` or `--allow-write` does:
+  [sandbox](../sandbox.md) §3.5 already refuses to let a network grant open `docker.sock`. The path is compared as
+  text after dropping `.` and empty components, like a path grant of `--allow-run`; a unix grant beneath a
+  `--allow-write` grant is a usage error for the same reason as there (the program could put a link to another
+  socket in its place).
+- **Linux kernel layer.** seccomp refuses `socket(AF_UNIX)` today; it is allowed only when the policy holds a unix
+  grant. Landlock up to ABI 6 does not mediate `connect` on a pathname socket (to re-check against the kernel
+  documents when stage 3 starts, and to use the right if a later ABI reports one). Until then a policy with both a
+  unix grant and `--allow-run` does not start granted programs (the "unavailable" behaviour of sandbox §5): a child
+  is bound by the kernel layer alone and would reach every socket the file modes allow. UDP adds no hole: the
+  filter already lets `AF_INET` datagram sockets through under any net grant (the resolver needs them).
+- **macOS**: per unix grant `(allow network-outbound (remote unix-socket (path-literal "P")))` and
+  `(allow network-bind network-inbound (local unix-socket (path-literal "P")))`; per net grant the UDP twins of the
+  TCP rules (`remote udp "H:p"`, `local udp "H:p"`).
+- The verdict matrix (`tests/capabilities/matrix`) gains the UDP and unix operations.
+
+### 3.4 Runtime
+
+`sys_socket` takes the kind already; new intrinsics `sys_sendto(fd, data, at, count, address, length)` and
+`sys_recvfrom(fd, buffer, address_buffer)`: Linux arm64 206 and 207, x86-64 44 and 45, macOS `_sendto` and
+`_recvfrom`. Unix addresses are built in `lib/runtime.zt` (family 1, the path, a NUL); `connect`, `bind`, `listen`
+and `accept` exist. The 16-bit family and the length byte of macOS's `sockaddr` go through the shim that already
+converts `sockaddr_in`. wasm: build error.
+
+## 4. Raw terminal (S38)
+
+### 4.1 Surface
+
+```
+module io
+
+pub enum Key {
+    Char(Str), Enter, Tab, Backspace, Escape, Delete, Insert,
+    Up, Down, Left, Right, Home, End, PageUp, PageDown,
+    Function(Int), Ctrl(Str), Alt(Str),
+    Resized, EndOfInput, Unknown(Bytes),
+}
+pub struct TerminalSize { columns: Int, rows: Int }
+
+pub fn raw_mode(on: Bool) -> Result[Unit, Str] uses io {}
+pub fn read_key() -> Key uses io {}
+pub fn read_key_within(millis: Int) -> Option[Key] uses io {}
+pub fn terminal_size() -> Option[TerminalSize] uses io {}
+```
+
+### 4.2 Decisions
+
+1. **`std.io`, effect `io`**: it is standard input and output. No new module: four functions.
+2. **`raw_mode(on)`, no state value.** Go and Python hand the old settings to the program, which must restore them
+   on every path; a model forgets one. The runtime saves the settings at the first `raw_mode(true)` and restores
+   them at `raw_mode(false)` and on every way out: `main` returning, `exit`, an abort, and a death by `Interrupt`,
+   `Terminate` or `Hangup` (while raw mode is on the runtime holds those three with a handler that only makes the
+   `ioctl`, resets the default action and raises the signal again; a program that claimed them with `wait_signal`
+   gets them as usual). `Err` when standard input is not a terminal.
+3. **Raw means input.** Echo, line editing and signal keys are off, so Ctrl-C arrives as `Ctrl("c")`. Output
+   translation stays on: `print` still ends a line at the left margin. Go's `MakeRaw` turns that off and every
+   first program draws a staircase.
+4. **`read_key` decodes.** The byte sequences of the keys above are those of xterm and the VT family, which every
+   terminal in use sends; they are a fixed table in the runtime. No terminfo: that is a data file outside the
+   program (memory `feedback-self-contained-no-download`). A sequence the table does not know is `Unknown(bytes)`,
+   so a library outside the repository can add mouse or paste handling on top. `Char` holds one whole character
+   (UTF-8 is assembled). A lone ESC is told from a sequence by a 50 ms wait. `read_key` flushes this task's stdout
+   first, so what the program drew is visible before it waits.
+5. **`Resized` is a key.** A program waiting for a key cannot also wait for a signal, so the window-change signal
+   ends the wait and `read_key` returns `Resized`; the program then asks `terminal_size()`. This is why `Signal` has
+   no such variant.
+6. **`EndOfInput`** is a variant so that `read_key_within` can keep `None` for "no key in time".
+7. **Drawing** (cursor moves, colours, the alternate screen) is text the program prints: an outside library, not
+   std. `terminal_size()` is `None` when standard output is not a terminal.
+8. One task reads keys; raw mode belongs to the process. Calling `read_key` outside raw mode works on a terminal's
+   cooked input (keys arrive after Enter) and on a pipe, which is how tests feed it.
+
+### 4.3 Runtime
+
+`sys_terminal(fd, request, buffer)`: Linux `ioctl` 29 (x86-64 16) with `TCGETS`, `TCSETS`, `TIOCGWINSZ`; macOS
+`_ioctl` with `TIOCGETA`, `TIOCSETA`, `TIOCGWINSZ`. The two `termios` layouts differ (flag words are 32-bit on
+Linux, 64-bit on macOS); the runtime edits flags by offset per target and never interprets the rest. The window
+signal (28 on both) uses §1's handler and word; `read_key` waits in `sys_poll` on descriptor 0 and wakes on `EINTR`.
+The seccomp filter refuses only `TIOCSTI` and `TIOCLINUX`, so nothing changes there; stage 4 first probes that
+macOS's `sandbox_init` profile lets these `ioctl`s through on an inherited terminal and adds the rule if not. wasm
+and web: build error. Tests run the program under the host's `script` command (a pseudo-terminal from util-linux
+and from macOS, a dev-only dependency) and check the settings before, during and after, on each way out.
+
+## 5. Files at an offset, sync, locks
+
+### 5.1 Surface
+
+```
+module fs
+
+pub fn open(path: Str) -> Result[File, FsError] uses fs {}
+pub fn read_at(file: File, offset: Int, count: Int) -> Result[Bytes, FsError] uses fs {}
+pub fn write_at(file: File, offset: Int, data: Bytes) -> Result[Unit, FsError] uses fs {}
+pub fn size(file: File) -> Result[Int, FsError] uses fs {}
+pub fn truncate(file: File, size: Int) -> Result[Unit, FsError] uses fs {}
+pub fn sync(file: File) -> Result[Unit, FsError] uses fs {}
+pub fn sync_dir(path: Str) -> Result[Unit, FsError] uses fs {}
+pub fn try_lock(file: File) -> Result[Bool, FsError] uses fs {}
+pub fn try_lock(file: File, offset: Int, length: Int) -> Result[Bool, FsError] uses fs {}
+pub fn try_lock_shared(file: File) -> Result[Bool, FsError] uses fs {}
+pub fn try_lock_shared(file: File, offset: Int, length: Int) -> Result[Bool, FsError] uses fs {}
+pub fn unlock(file: File) -> Result[Unit, FsError] uses fs {}
+pub fn unlock(file: File, offset: Int, length: Int) -> Result[Unit, FsError] uses fs {}
+```
+
+### 5.2 Decisions
+
+1. **`open(path)` opens an existing file for reading and writing**, and for reading only when the file or the run
+   policy does not allow writing (a later `write_at` is then `PermissionDenied`). No mode argument: a model has to
+   look one up, and falling back to read-only is what a database does anyway. A missing file is `NotFound`;
+   `create(path)` still makes or empties one, and a `File` from `create` now takes every function here as well.
+2. **Offsets do not move anything.** `read_at` and `write_at` are `pread` and `pwrite`. The sequential `write(file,
+   text)` keeps its own position, which after `open` is the end of the file, so it appends and never overwrites.
+   Every function here first flushes what sequential writes buffered.
+3. **`read_at` returns `count` bytes or fewer only at the end of the file**; at or past the end it returns empty
+   `Bytes`. `write_at` writes all of `data` or fails; past the end it extends the file. A negative offset, count or
+   length aborts at the call site (a wrong call, not a state of the world).
+4. **`sync` means on the disk.** Linux `fsync`; macOS `fcntl(F_FULLFSYNC)`, falling back to `fsync` where the file
+   system refuses it (what Go's `Sync` does), because plain `fsync` on macOS leaves data in the drive's cache.
+   `sync_dir(path)` syncs a directory, which makes a created or renamed name survive a crash.
+5. **Locks are tries.** `try_lock` (exclusive) and `try_lock_shared` return `Ok(false)` when someone else holds a
+   conflicting lock; a program that wants to wait sleeps and tries again, as SQLite does. A blocking lock is left
+   out: it deadlocks silently and would need a story for `stop`. Trigger: a program that must queue fairly.
+6. **Byte ranges, bound to the open file.** The one-argument forms lock the whole file. The range forms exist
+   because SQLite's protocol is ranges at fixed offsets, and a library that speaks it shares a database with the
+   `sqlite3` program. The lock belongs to the `File` (Linux `F_OFD_SETLK`), not to the process: two tasks that each
+   `open` the file exclude each other, and closing one `File` drops only its own locks. Classic POSIX locks fail
+   both (tasks are threads of one process) and are the best-known trap of the interface. They share one lock space
+   with `F_OFD_SETLK`, so other programs see the locks. Closing the `File`, or the end of the task that owns it,
+   releases them.
+7. **A `File` captured by a task** keeps today's rule for sequential writes; `read_at` and `write_at` are safe from
+   several tasks, since no position is shared.
+8. **Not now**: memory-mapped files (a mapping is a reference into mutable shared memory, which the language does
+   not have); `fdatasync`; preallocation. Trigger for the last two: the `sqlite` library's numbers.
+
+### 5.3 Runtime
+
+| Intrinsic | Linux arm64 | x86-64 | macOS |
+|---|---|---|---|
+| `sys_pread(fd, buffer, at, count, offset)` | 67 | 17 | `_pread` |
+| `sys_pwrite(fd, data, at, count, offset)` | 68 | 18 | `_pwrite` |
+| `sys_ftruncate(fd, size)` | 46 | 77 | `_ftruncate` |
+| `sys_fsync(fd)` | 82 | 74 | `_fcntl(F_FULLFSYNC = 51)`, then `_fsync` |
+| `sys_file_lock(fd, kind, offset, length)` | `fcntl` 25 with `F_OFD_SETLK` 37 | 72 | `_fcntl` with `F_OFD_SETLK` 90 |
+
+The size is the existing `sys_stat_at` on the descriptor; `sync_dir` opens the directory and calls `sys_fsync`.
+macOS's open-file locks are to be confirmed on macOS 11 (the binaries' floor) before stage 5 builds on them; if they
+are missing there, macOS falls back to classic locks plus a per-process table of locked inodes (conflicts between
+tasks are settled in the table, and a descriptor on a locked inode is closed only when its last lock goes).
+`read_at` allocates `min(count, size - offset)` bytes, so a hostile `count` cannot ask the allocator for more than
+the file holds ([native-audit](native-audit.md) F1). Policy: `open` passes the read wrapper, and the write wrapper
+too when it opens for writing; the other functions act on a handle the program holds. `sync_dir` passes the read
+wrapper. wasm: build error.
+
+## 6. Proofs: probes, oracles, eval
+
+| Item | Probe under `bench/shapes/` | Oracle | Row after the stage |
+|---|---|---|---|
+| signals | `s32-service`: a server task, `Hangup` reloads, `Terminate` ends with a flushed file; the signals come from `sh -c 'kill ... $PPID'` | a C program with the same waits, compared on scripted signal sequences (coalescing, order, during a blocked read in another task); the signal storm of §1.3 | S32 `std` |
+| child pipes | `s40-supervisor`: starts two programs, prefixes their lines, restarts one that exits, stops both | Go's `os/exec` with a scanner per pipe on generated children (line lengths to 1 MiB, stderr and stdout interleaved, exit before end of output, a grandchild holding the pipe) | S40 `process` |
+| udp unix | `s34-datagram`: a UDP echo service and client in two tasks, and an HTTP request over a unix socket to its own `serve` | Go's `net` as the other end, both directions, every datagram size to 65,507 | S34 `std` |
+| raw terminal | `s38-keys`: fed through `script`, prints the keys it read and the size, exits on `q` | a C program with the same settings and key table over a corpus of sequences; `stty -a` before and after | S38 `std` |
+| file offsets | none (no row closes alone); `tests/fs/pages.zt`, a page file with a write-ahead journal that survives a kill at every step | C `pread`/`pwrite`/`fcntl` on the same files; the `sqlite3` program holding a transaction while Zontan tries its lock bytes, and the reverse | S43 stays `gap`, `beyond` until the library exists |
+
+Eval: one task for the heaviest shape, S32 (weight 2): a service that drains and writes its state on `Terminate` and
+reloads on `Hangup`, with a Go reference and hidden cases that send the signals. Built in stage 1; its agent runs
+wait for the user's word, like 039 and 040. Documents: a `signals` topic and a `supervisor` topic for `zontan doc`,
+and the tables of `std.env`, `std.process`, `std.net`, `std.io` and `std.fs`. SPEC grows by the names only (§9's
+module table); it is 13.0k tokens against a budget of 11.5k already, so the stage that adds names reports the new
+size and trims nothing else silently.
+
+## 7. Bars
+
+Speed, resources and memory safety are deliverables of the core (the user, 2026-11-30), so each primitive has bars
+against the best of C/C++, Rust and Go, measured in the resources container on one core
+([goal 4](../goals.md#goal-4-faster-than-cc-rust-and-go)). These calls are bound by the kernel, so the time bar is
+`<= 1.0x` the best, not goal 4's 1.25x. A missed bar is recorded in the Missed bars table with its cause; it does
+not hold the stage back, but a miss caused by generated code is compiler work, not something to accept.
+
+| Item | Time, `<= 1.0x` the best | Resources |
+|---|---|---|
+| signals | from `kill` to the waiter running, median and p99 over 100,000 signals | no thread, no descriptor and no page beyond one `.bss` word; idle CPU 0 while waiting |
+| child pipes | 10 million lines through `next_event`; time from `start` to the first line | peak memory flat however much the child writes (item 3 of §2.2); no thread per child; at most 4 descriptors per child |
+| udp | round trip of a 64-byte datagram; 1 million sends on a connected socket | peak memory flat over 1 million `receive_from` calls |
+| unix | round trip of a 64-byte message; the `http_server` scenario over a unix socket | as TCP |
+| raw terminal | none (a person types); `read_key` must not wake while idle | idle CPU 0 |
+| file offsets | 4 KiB `read_at` and `write_at` at random offsets of a 1 GiB file; a `try_lock` and `unlock` pair; `sync` of one page | peak memory flat over 1 million `read_at` calls (the page buffer must be reused; if it is not, that is a compiler gap) |
+| all | | stripped size a program gains by importing the item `<= 0.5x` what the smallest static baseline gains; a program that imports none of it is byte-identical to today's (hello stays 128 KB, startup 0.093 ms); A/B geomean of the goal-4 programs `<= 1.005x` |
+
+The one bar expected to be hard is `read_at`: C reads into a buffer it reuses, and Zontan returns a fresh `Bytes`
+per call. The bar is kept at 1.0x on purpose; the lever is the allocator handing back the block the previous page
+just freed (the take-as-pop path), not a second API with a `mut` buffer.
+
+## 8. Memory safety
+
+Step 1 adds raw descriptors, signal delivery, file locks and offset I/O to `compiler/rt.zt`, `compiler/threads.zt`
+and `std.native`: the only place unsafe code can enter a language without `unsafe`. Rules for every stage:
+
+1. **New intrinsics are total.** Each `sys_*` added here checks `at`, `count` and the address buffer against the
+   object it was given before the system call, and returns an error number otherwise. This is the form
+   [memory-safety](memory-safety.md) §5.1 asks of every primitive in its stage 3 ("syscall buffers"), applied now so
+   that stage has nothing to redo here. It settles §9.4 of that note for the new entries only; the existing ones
+   still wait for their stage.
+2. **Done means**: the item's suites pass under `--guard-heap` and under `build --rc-check`; `tools/fuzz.sh` has a
+   shape for it (events of generated children; datagrams; `read_at` and `write_at` against a model file; signals
+   during generated task programs); [native-audit](native-audit.md)'s contract table has a row per new intrinsic
+   with its call sites, and its mutation run catches a mutant of each bound.
+3. **Signals**: the handler is 20 to 30 instructions that touch one word. It is reviewed as part of the assembly
+   runtime (memory-safety §8 item 5) and has the storm test. No stage of the memory-safety plan is a prerequisite:
+   stage 2 (`--guard-heap`) is done and used; stages 3 to 8 neither block step 1 nor are blocked by it. The task
+   record's type identity word (§9.5 there) is not needed: no `Child`, `UdpSocket` or `Signal` crosses a task as a
+   result (H4 extends to `Child` and `UdpSocket`: a task's result cannot hold one).
+4. **Hostile peers**: a child, a datagram sender and a file are outside the program. Lengths they supply are never
+   trusted: a line is bounded by `Lines`' rule, a datagram by its buffer, `read_at` by the file's size.
+5. **Libraries outside the repository** gain nothing unsafe: they call these functions, declare their effects, and
+   the run policy binds them ([subdir-import](subdir-import.md) §6).
+
+## 9. Stages
+
+One compiler branch at a time ([direction](../direction.md) §7 item 5); `archives`, `database` and the latency
+thread are open in other worktrees, so each stage starts from main after checking what merged. Each stage: tests
+first, then the build on Linux arm64, macOS and x86-64 (golden only), `verify.sh` Docker and `--mac`, the meter and
+goals.md numbers, and the documents of its functions.
+
+| Stage | Content | Closes | Model |
+|---|---|---|---|
+| 1 | signals: handler, waits, the macOS stop-signal move, the `EINTR` audit and storm test, the `sys_spawn` mask, probe, eval task (not run) | S32 | large high |
+| 2 | child pipes: `start` to `send_signal`, exit descriptors, task exit path, `run`'s deadline on the same mechanism, probe | S40 | large high |
+| 3 | UDP and unix sockets: functions, `unix:` grants, seccomp and SBPL rules, matrix rows, probe | S34 | large high |
+| 4 | raw terminal: settings, key table, restore paths, `script` tests, probe | S38 | large high |
+| 5 | file offsets, sync and locks; the page-file test; the `sqlite3` lock oracle | (enables S43 outside std) | large high |
+| 6 | numbers against the three baselines, Missed bars rows, native-audit re-run, memory-safety and capabilities text | | mid medium |
+
+Signals go first: the heaviest row, and stages 2 and 4 use its handler and its `sys_spawn` mask. File offsets go
+last among the five only because nothing in the catalog closes on them alone; if the `sqlite` library of step 2 is
+to start early, stage 5 can swap with stage 3 (it shares nothing with the others).
+
+Order changed 2026-11-30, approved by the user: after stage 1 the pilot library goes first
+([direction](../direction.md) §8, gate 3). Stages 2 to 6 only add functions, so none of them gates release 0.1.
+
+## 10. Expensive to reverse: approved 2026-11-30
+
+1. **Signals are values a task waits for**; the claim is the first wait; they live in `std.env` under `env`.
+2. **`Signal` has five variants**; a resize is a `Key`.
+3. **A child is read as events** (`ChildEvent`), line by line, both streams through one function; `start` closes
+   the child's input, `start_with_input` keeps it open.
+4. **`stop(child)` kills at once**, as `stop(task)` does; a task's end stops its children.
+5. **Unix sockets are `Conn` and `Listener`**, granted only by `--allow-net=unix:<path>`.
+6. **Raw mode is restored by the runtime**, keeps output translation, and `read_key` decodes a fixed table.
+7. **`open` picks read-write or read-only itself**; locks are tries on byte ranges bound to the `File`.
+8. **No new effect and no new module.**
+9. **The macOS stop signal becomes SIGURG** (invisible to programs, but it changes D1's runtime).
+10. **Bars are against the best of C/C++, Rust and Go at 1.0x**, with resource bars beside them (§7), and the
+    done-rule of §8.
+
+## 11. Beside step 1: proposed, not part of this approval
+
+The user's two additions of 2026-11-30 (speed and performance, then resources and memory safety, as deliverables of
+the core) also reach code that exists. Proposed as a second track, one branch at a time and never beside a stage of
+§9 that touches the compiler:
+
+- the compiler and runtime rows of [Missed bars](../goals.md#missed-bars): server p99 (1.54x C), memory kept after
+  a burst (102 MB against 10 MB), http (1.30x), stats (1.26x), `http_server` binary size (0.62x against 0.5x), and
+  the code-size misses the std stages recorded (gzip, archives, the web page). Fanout peak (1.78x Go) is recorded
+  there as accepted with a kernel cause; it would be reopened only with a new idea;
+- the vectorizer, whose trigger is met ([direction](../direction.md) §7 item 8), moved from step 4 into this track;
+- the approved plan [asm-speed](asm-speed.md) (stage A done, §10 there) is the vehicle: it resumes, no new plan.
+
+This lifts, for core code only, the freeze on speed threads of the focus order of 2026-11-28. Step 3 (the parity
+check) is how the same demand reaches libraries: they get speed from the compiler alone.

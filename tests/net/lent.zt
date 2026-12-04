@@ -1,0 +1,64 @@
+module lent
+
+import std.io (print)
+import std.net (listen, accept, connect, read, write, close, close_listener, Conn, Listener, NetError)
+import std.task (spawn, wait, Task)
+
+const LOCALHOST: Str = "127.0.0.1"
+
+fn described(error: NetError) -> Str {
+    "${error}"
+}
+
+struct Pair {
+    near: Conn,
+    far: Conn,
+}
+
+fn connected(listener: Listener) -> Result[Pair, Str] uses net {
+    let near = connect(LOCALHOST, listener.port).map_err(described)?
+    let far = accept(listener).map_err(described)?
+    Ok(Pair { near: near, far: far })
+}
+
+fn first_line(report: Str) -> Str {
+    report.split("\n")[0]
+}
+
+fn outcome[T](task: Task[T]) -> Str uses task {
+    match wait(task) {
+        Ok(_) => "finished",
+        Err(report) => first_line(report),
+    }
+}
+
+fn shared_rules() -> Result[Unit, Str] uses io, net, task {
+    let listener = listen(LOCALHOST, 0).map_err(described)?
+    let first = connected(listener)?
+    let closer = spawn(fn() { close(first.near) })
+    print("a task closing a captured connection: ${outcome(closer)}")
+    write(first.near, "still open").map_err(described)?
+    print("the parent still writes after the task closed it: ${read(first.far).map_err(described)?}")
+    let second = connected(listener)?
+    let gate = connected(listener)?
+    let writer = spawn(fn() {
+        let go = read(gate.far)
+        let sent = write(second.near, "written after the parent closed it")
+    })
+    close(second.near)
+    write(gate.near, "go").map_err(described)?
+    print("the task writing after the parent closed it: ${outcome(writer)}")
+    print("the far side reads: ${read(second.far).map_err(described)?}")
+    print("and then sees the end once the task ended: ${read(second.far).map_err(described)?.len() == 0}")
+    close(first.near)
+    close(first.far)
+    close(second.far)
+    close(gate.near)
+    close(gate.far)
+    close_listener(listener)
+    Ok(())
+}
+
+fn main() -> Result[Unit, Str] uses io, net, task {
+    shared_rules()
+}

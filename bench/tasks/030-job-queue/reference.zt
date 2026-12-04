@@ -1,0 +1,197 @@
+module main
+
+import std.io (eprint)
+import std.env (args, exit)
+import std.time (sleep_millis)
+import std.net (listen, serve, read_request, write_response, Conn, HttpRequest, NetError)
+import std.task (Task, Shared, Change, share, change, inspect, wait_within, wait_until, spawn)
+
+const MAX_WORKERS: Int = 1024
+const QUEUED: Int = 0
+const RUNNING: Int = 1
+const DONE: Int = 2
+const MAX_DURATION: Int = 2000
+const MAX_WAIT: Int = 10000
+
+struct Job {
+    duration: Int,
+    state: Int,
+}
+
+struct Queue {
+    jobs: Map[Int, Job],
+    waiting: List[Int],
+}
+
+struct Work {
+    id: Int,
+    duration: Int,
+}
+
+struct Reply {
+    status: Int,
+    content_type: Str,
+    body: Str,
+}
+
+fn text_reply(status: Int, body: Str) -> Reply {
+    Reply { status: status, content_type: "text/plain; charset=utf-8", body: body }
+}
+
+fn json_reply(status: Int, body: Str) -> Reply {
+    Reply { status: status, content_type: "application/json", body: body }
+}
+
+fn all_digits(text: Str) -> Bool {
+    text.len() > 0 && text.chars().all(fn(c) { c >= "0" && c <= "9" })
+}
+
+fn parse_int(text: Str, low: Int, high: Int) -> Option[Int] {
+    if !all_digits(text) || text.len() > 18 {
+        return None
+    }
+    let value = text.to_int().unwrap_or(-1)
+    if value < low || value > high { None } else { Some(value) }
+}
+
+fn submit(queue: Queue, duration: Int) -> Change[Queue, Int] {
+    let mut next = queue
+    let id = queue.jobs.len() + 1
+    next.jobs[id] = Job { duration: duration, state: QUEUED }
+    next.waiting = queue.waiting.push(id)
+    Change { state: next, reply: id }
+}
+
+fn take_next(queue: Queue) -> Option[Change[Queue, Work]] {
+    if queue.waiting.len() == 0 {
+        return None
+    }
+    let id = queue.waiting[0]
+    let mut next = queue
+    next.waiting = queue.waiting.drop(1)
+    let job = queue.jobs[id]
+    next.jobs[id] = Job { duration: job.duration, state: RUNNING }
+    Some(Change { state: next, reply: Work { id: id, duration: job.duration } })
+}
+
+fn finish(queue: Queue, id: Int) -> Change[Queue, Unit] {
+    let mut next = queue
+    let job = queue.jobs[id]
+    next.jobs[id] = Job { duration: job.duration, state: DONE }
+    Change { state: next, reply: () }
+}
+
+fn state_name(state: Int) -> Str {
+    if state == QUEUED { "queued" } else if state == RUNNING { "running" } else { "done" }
+}
+
+fn view(queue: Queue, id: Int) -> Str {
+    let job = queue.jobs[id]
+    let result = if job.state == DONE { "${job.duration * job.duration}" } else { "null" }
+    "{\"id\":${id},\"state\":\"${state_name(job.state)}\",\"result\":${result}}"
+}
+
+fn when_done(queue: Queue, id: Int) -> Option[Change[Queue, Str]] {
+    if queue.jobs[id].state == DONE { Some(Change { state: queue, reply: view(queue, id) }) } else { None }
+}
+
+fn work_forever(queue: Shared[Queue]) -> Unit uses task, time {
+    while true {
+        let work = queue.wait_until(take_next)
+        sleep_millis(work.duration)
+        queue.change(fn(q) { finish(q, work.id) })
+    }
+}
+
+fn wait_value(query: Str) -> Option[Str] {
+    for pair in query.split("&") {
+        if pair.starts_with("wait=") {
+            return Some(pair.slice(5, pair.len()))
+        }
+    }
+    None
+}
+
+fn show(queue: Shared[Queue], request: HttpRequest, id_text: Str) -> Reply uses task {
+    let wait_text = wait_value(request.query)
+    let wait = match wait_text {
+        Some(text) => parse_int(text, 0, MAX_WAIT),
+        None => Some(0),
+    }
+    if wait.is_none() {
+        return text_reply(400, "bad wait")
+    }
+    let id = parse_int(id_text, 1, 1000000000000)
+    if id.is_none() || !queue.inspect(fn(q) { q.jobs.has_key(id.unwrap_or(0)) }) {
+        return text_reply(404, "no such job")
+    }
+    let wanted = id.unwrap_or(0)
+    let held = queue.wait_within(wait.unwrap_or(0), fn(q) { when_done(q, wanted) })
+    match held {
+        Some(body) => json_reply(200, body),
+        None => json_reply(200, queue.inspect(fn(q) { view(q, wanted) })),
+    }
+}
+
+fn route(queue: Shared[Queue], request: HttpRequest) -> Reply uses task {
+    if request.path == "/health" {
+        return text_reply(200, "ok")
+    }
+    if request.path == "/jobs" {
+        if request.method != "POST" {
+            return text_reply(405, "method not allowed")
+        }
+        return match parse_int(request.body, 1, MAX_DURATION) {
+            Some(duration) => json_reply(202, "{\"id\":${queue.change(fn(q) { submit(q, duration) })}}"),
+            None => text_reply(400, "bad duration"),
+        }
+    }
+    if request.path.starts_with("/jobs/") {
+        if request.method != "GET" {
+            return text_reply(405, "method not allowed")
+        }
+        return show(queue, request, request.path.slice(6, request.path.len()))
+    }
+    text_reply(404, "not found")
+}
+
+fn answer(conn: Conn, queue: Shared[Queue]) -> Result[Bool, NetError] uses net, task {
+    let request = read_request(conn)?
+    let reply = route(queue, request)
+    write_response(conn, reply.status, ["Content-Type: ${reply.content_type}"], reply.body)?
+    Ok(request.keep_alive)
+}
+
+fn handle(conn: Conn, queue: Shared[Queue]) -> Unit uses net, task {
+    while answer(conn, queue).unwrap_or(false) {}
+}
+
+fn usage() -> Unit uses io, env {
+    eprint("usage: jobs <port> <workers>")
+    exit(2)
+}
+
+fn arguments(texts: List[Str]) -> List[Int] uses io, env {
+    if texts.len() != 2 {
+        usage()
+    }
+    let port = parse_int(texts[0], 1, 65535)
+    let workers = parse_int(texts[1], 1, 64)
+    if port.is_none() || workers.is_none() {
+        usage()
+    }
+    [port.unwrap_or(0), workers.unwrap_or(0)]
+}
+
+fn main() -> Result[Unit, Str] uses io, env, net, task, time {
+    let numbers = arguments(args())
+    let listener = listen("127.0.0.1", numbers[0]).map_err(fn(e) { "cannot listen on port ${numbers[0]}: ${e}" })?
+    let empty: Map[Int, Job] = empty_map()
+    let queue = share(Queue { jobs: empty, waiting: [] })
+    let mut workers: List[Task[Unit]] = []
+    for _ in range(0, numbers[1]) {
+        workers = workers.push(spawn(fn() { work_forever(queue) }))
+    }
+    serve(listener, MAX_WORKERS, fn(conn) { handle(conn, queue) })
+    Ok(())
+}

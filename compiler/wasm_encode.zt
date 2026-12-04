@@ -1,0 +1,574 @@
+module wasm_encode
+
+pub const I32: Int = 127
+pub const I64: Int = 126
+pub const F64: Int = 124
+
+pub const UNREACHABLE: Int = 0
+pub const ELSE: Int = 5
+pub const END: Int = 11
+pub const RETURN: Int = 15
+pub const DROP: Int = 26
+pub const SELECT: Int = 27
+pub const I32_EQZ: Int = 69
+pub const I32_EQ: Int = 70
+pub const I32_LE_S: Int = 76
+pub const I32_GE_U: Int = 79
+pub const I32_ADD: Int = 106
+pub const I32_AND: Int = 113
+pub const I32_OR: Int = 114
+pub const I32_SHL: Int = 116
+pub const I64_EQZ: Int = 80
+pub const I64_EQ: Int = 81
+pub const I64_NE: Int = 82
+pub const I64_LT_S: Int = 83
+pub const I64_LT_U: Int = 84
+pub const I64_GT_S: Int = 85
+pub const I64_GT_U: Int = 86
+pub const I64_LE_S: Int = 87
+pub const I64_LE_U: Int = 88
+pub const I64_GE_S: Int = 89
+pub const I64_GE_U: Int = 90
+pub const F64_EQ: Int = 97
+pub const F64_NE: Int = 98
+pub const F64_LT: Int = 99
+pub const F64_GT: Int = 100
+pub const F64_LE: Int = 101
+pub const F64_GE: Int = 102
+pub const I64_CLZ: Int = 121
+pub const I64_CTZ: Int = 122
+pub const I64_POPCNT: Int = 123
+pub const I64_ADD: Int = 124
+pub const I64_SUB: Int = 125
+pub const I64_MUL: Int = 126
+pub const I64_DIV_S: Int = 127
+pub const I64_REM_S: Int = 129
+pub const I64_AND: Int = 131
+pub const I64_OR: Int = 132
+pub const I64_XOR: Int = 133
+pub const I64_SHL: Int = 134
+pub const I64_SHR_S: Int = 135
+pub const I64_SHR_U: Int = 136
+pub const I64_ROTL: Int = 137
+pub const F64_ABS: Int = 153
+pub const F64_NEG: Int = 154
+pub const F64_CEIL: Int = 155
+pub const F64_FLOOR: Int = 156
+pub const F64_TRUNC: Int = 157
+pub const F64_SQRT: Int = 159
+pub const F64_ADD: Int = 160
+pub const F64_SUB: Int = 161
+pub const F64_MUL: Int = 162
+pub const F64_DIV: Int = 163
+pub const F64_COPYSIGN: Int = 166
+pub const I32_WRAP_I64: Int = 167
+pub const I64_EXTEND_I32_S: Int = 172
+pub const I64_EXTEND_I32_U: Int = 173
+pub const I64_TRUNC_F64_S: Int = 176
+pub const F64_CONVERT_I64_S: Int = 185
+pub const I64_REINTERPRET_F64: Int = 189
+pub const F64_REINTERPRET_I64: Int = 191
+
+const VOID_BLOCK: Int = 64
+const FUNC_KIND: Int = 0
+const MEMORY_KIND: Int = 2
+
+pub struct FuncType {
+    params: List[Int],
+    results: List[Int],
+}
+
+pub struct CallSite {
+    at: Int,
+    site: Int,
+}
+
+pub struct Body {
+    params: List[Int],
+    locals: List[Int],
+    code: List[Int],
+    call_sites: List[CallSite],
+}
+
+struct Import {
+    from: Str,
+    field: Str,
+    ty: Int,
+}
+
+struct Defined {
+    ty: Int,
+    body: Body,
+}
+
+pub struct Global {
+    ty: Int,
+    init: Int,
+}
+
+struct Export {
+    name: Str,
+    kind: Int,
+    index: Int,
+}
+
+pub struct Segment {
+    offset: Int,
+    bytes: List[Int],
+}
+
+pub struct FuncName {
+    index: Int,
+    name: Str,
+}
+
+pub struct WasmModule {
+    types: List[FuncType],
+    type_index: Map[Str, Int],
+    imports: List[Import],
+    funcs: List[Option[Defined]],
+    table: List[Int],
+    globals: List[Global],
+    exports: List[Export],
+    memory_pages: Int,
+    data: List[Segment],
+    names: List[FuncName],
+}
+
+struct LocalGroup {
+    count: Int,
+    ty: Int,
+}
+
+pub fn uleb(start: Int) -> List[Int] {
+    let mut out: List[Int] = []
+    let mut value = start
+    while value >= 128 {
+        out = out.push(bor(band(value, 127), 128))
+        value = shr(value, 7)
+    }
+    out.push(value)
+}
+
+pub fn sleb(start: Int) -> List[Int] {
+    let mut out: List[Int] = []
+    let mut value = start
+    let mut done = false
+    while !done {
+        let byte = band(value, 127)
+        value = shr(value, 7)
+        done = (value == 0 && band(byte, 64) == 0) || (value == -1 && band(byte, 64) != 0)
+        out = out.push(if done { byte } else { bor(byte, 128) })
+    }
+    out
+}
+
+pub fn le_bytes(value: Int, size: Int) -> List[Int] {
+    range(0, size).map(fn(index) { band(shr(value, 8 * index), 255) })
+}
+
+pub fn text_bytes(text: Str) -> List[Int] {
+    range(0, byte_len(text)).map(fn(at) { byte_at(text, at) })
+}
+
+fn name_bytes(text: Str) -> List[Int] {
+    uleb(byte_len(text)) + text_bytes(text)
+}
+
+pub fn func_type(params: List[Int], results: List[Int]) -> FuncType {
+    FuncType { params: params, results: results }
+}
+
+pub fn local_get(local: Int) -> List[Int] {
+    [32] + uleb(local)
+}
+
+pub fn local_set(local: Int) -> List[Int] {
+    [33] + uleb(local)
+}
+
+pub fn local_tee(local: Int) -> List[Int] {
+    [34] + uleb(local)
+}
+
+pub fn global_get(global: Int) -> List[Int] {
+    [35] + uleb(global)
+}
+
+pub fn global_set(global: Int) -> List[Int] {
+    [36] + uleb(global)
+}
+
+pub fn call(func: Int) -> List[Int] {
+    [16] + uleb(func)
+}
+
+pub fn call_indirect(ty: Int) -> List[Int] {
+    [17] + uleb(ty) + [0]
+}
+
+pub fn i32_const(value: Int) -> List[Int] {
+    [65] + sleb(value)
+}
+
+pub fn i64_const(value: Int) -> List[Int] {
+    [66] + sleb(value)
+}
+
+pub fn f64_const(value: Float) -> List[Int] {
+    [68] + le_bytes(float_bits(value), 8)
+}
+
+fn memarg(byte: Int, align: Int, offset: Int) -> List[Int] {
+    [byte] + uleb(align) + uleb(offset)
+}
+
+pub fn load(offset: Int) -> List[Int] {
+    memarg(41, 3, offset)
+}
+
+pub fn store(offset: Int) -> List[Int] {
+    memarg(55, 3, offset)
+}
+
+pub fn load8(offset: Int) -> List[Int] {
+    memarg(49, 0, offset)
+}
+
+pub fn store8(offset: Int) -> List[Int] {
+    memarg(60, 0, offset)
+}
+
+pub fn load_as(ty: Int, offset: Int) -> List[Int] {
+    if ty == F64 { memarg(43, 3, offset) } else { load(offset) }
+}
+
+pub fn store_as(ty: Int, offset: Int) -> List[Int] {
+    if ty == F64 { memarg(57, 3, offset) } else { store(offset) }
+}
+
+pub fn addr(local: Int) -> List[Int] {
+    local_get(local).push(I32_WRAP_I64)
+}
+
+pub fn memory_grow() -> List[Int] {
+    [64, 0]
+}
+
+pub fn memory_copy() -> List[Int] {
+    [252, 10, 0, 0]
+}
+
+pub fn memory_fill() -> List[Int] {
+    [252, 11, 0]
+}
+
+pub fn begin_block() -> List[Int] {
+    [2, VOID_BLOCK]
+}
+
+pub fn begin_loop() -> List[Int] {
+    [3, VOID_BLOCK]
+}
+
+pub fn begin_if() -> List[Int] {
+    [4, VOID_BLOCK]
+}
+
+pub fn begin_if_result(ty: Int) -> List[Int] {
+    [4, ty]
+}
+
+pub fn br(depth: Int) -> List[Int] {
+    [12] + uleb(depth)
+}
+
+pub fn br_if(depth: Int) -> List[Int] {
+    [13] + uleb(depth)
+}
+
+pub fn new_body(params: List[Int]) -> Body {
+    Body { params: params, locals: [], code: [], call_sites: [] }
+}
+
+pub fn new_local(b: mut Body, ty: Int) -> Int {
+    b.locals = b.locals.push(ty)
+    b.params.len() + b.locals.len() - 1
+}
+
+pub fn emit(b: mut Body, bytes: List[Int]) -> Unit {
+    b.code = b.code + bytes
+}
+
+pub fn next_call_at(b: mut Body, site: Int) -> Unit {
+    b.call_sites = b.call_sites.push(CallSite { at: b.code.len(), site: site })
+}
+
+pub fn new_module() -> WasmModule {
+    WasmModule {
+        types: [],
+        type_index: empty_map(),
+        imports: [],
+        funcs: [],
+        table: [],
+        globals: [],
+        exports: [],
+        memory_pages: 1,
+        data: [],
+        names: [],
+    }
+}
+
+fn signature_key(ty: FuncType) -> Str {
+    "${ty.params.map(to_str).join(",")}>${ty.results.map(to_str).join(",")}"
+}
+
+pub fn type_of(m: mut WasmModule, ty: FuncType) -> Int {
+    let key = signature_key(ty)
+    match m.type_index.get(key) {
+        Some(index) => return index,
+        None => {}
+    }
+    m.types = m.types.push(ty)
+    m.type_index = m.type_index.insert(key, m.types.len() - 1)
+    m.types.len() - 1
+}
+
+pub fn import_func(m: mut WasmModule, from: Str, field: Str, ty: FuncType) -> Int {
+    if m.funcs.len() > 0 {
+        unreachable("imports come before defined functions")
+    }
+    let index = type_of(mut m, ty)
+    m.imports = m.imports.push(Import { from: from, field: field, ty: index })
+    m.imports.len() - 1
+}
+
+pub fn reserve(m: mut WasmModule) -> Int {
+    m.funcs = m.funcs.push(None)
+    m.imports.len() + m.funcs.len() - 1
+}
+
+pub fn define(m: mut WasmModule, index: Int, ty: FuncType, body: Body) -> Unit {
+    let type_index = type_of(mut m, ty)
+    m.funcs[index - m.imports.len()] = Some(Defined { ty: type_index, body: body })
+}
+
+pub fn map_bodies(m: mut WasmModule, change: fn(Body) -> Body) -> Unit {
+    for k in range(0, m.funcs.len()) {
+        match m.funcs[k] {
+            Some(func) => m.funcs[k] = Some(Defined { ty: func.ty, body: change(func.body) }),
+            None => {},
+        }
+    }
+}
+
+pub fn export_func(m: mut WasmModule, name: Str, index: Int) -> Unit {
+    m.exports = m.exports.push(Export { name: name, kind: FUNC_KIND, index: index })
+}
+
+pub fn export_memory(m: mut WasmModule, name: Str) -> Unit {
+    m.exports = m.exports.push(Export { name: name, kind: MEMORY_KIND, index: 0 })
+}
+
+fn defined(func: Option[Defined]) -> Defined {
+    match func {
+        Some(found) => found,
+        None => unreachable("every reserved function is defined"),
+    }
+}
+
+fn local_groups(locals: List[Int]) -> List[LocalGroup] {
+    let mut groups: List[LocalGroup] = []
+    for ty in locals {
+        let last = groups.len() - 1
+        if groups.len() > 0 && groups[last].ty == ty {
+            groups[last].count = groups[last].count + 1
+        } else {
+            groups = groups.push(LocalGroup { count: 1, ty: ty })
+        }
+    }
+    groups
+}
+
+fn section(out: mut List[Int], id: Int, count: Int, content: List[Int]) -> Unit {
+    let bytes = uleb(count) + content
+    out = out.push(id) + uleb(bytes.len()) + bytes
+}
+
+pub fn custom_section(out: mut List[Int], title: Str, content: List[Int]) -> Unit {
+    let bytes = name_bytes(title) + content
+    out = out.push(0) + uleb(bytes.len()) + bytes
+}
+
+fn type_section(m: WasmModule) -> List[Int] {
+    let mut bytes: List[Int] = []
+    for ty in m.types {
+        bytes = bytes.push(96) + uleb(ty.params.len()) + ty.params + uleb(ty.results.len()) + ty.results
+    }
+    bytes
+}
+
+fn import_section(m: WasmModule) -> List[Int] {
+    let mut bytes: List[Int] = []
+    for entry in m.imports {
+        bytes = bytes + name_bytes(entry.from) + name_bytes(entry.field) + [0] + uleb(entry.ty)
+    }
+    bytes
+}
+
+fn global_section(m: WasmModule) -> List[Int] {
+    let mut bytes: List[Int] = []
+    for global in m.globals {
+        bytes = bytes + [global.ty, 1, if global.ty == I32 { 65 } else { 66 }] + sleb(global.init) + [END]
+    }
+    bytes
+}
+
+fn export_section(m: WasmModule) -> List[Int] {
+    let mut bytes: List[Int] = []
+    for entry in m.exports {
+        bytes = bytes + name_bytes(entry.name) + [entry.kind] + uleb(entry.index)
+    }
+    bytes
+}
+
+fn element_section(m: WasmModule) -> List[Int] {
+    let mut bytes = [0, 65, 0, END] + uleb(m.table.len())
+    for func in m.table {
+        bytes = bytes + uleb(func)
+    }
+    bytes
+}
+
+fn data_section(m: WasmModule) -> List[Int] {
+    let mut bytes: List[Int] = []
+    for segment in m.data {
+        bytes = bytes + [0, 65] + sleb(segment.offset) + [END] + uleb(segment.bytes.len()) + segment.bytes
+    }
+    bytes
+}
+
+fn name_section(m: WasmModule) -> List[Int] {
+    let mut function_names = uleb(m.names.len())
+    for entry in m.names {
+        function_names = function_names + uleb(entry.index) + name_bytes(entry.name)
+    }
+    [1] + uleb(function_names.len()) + function_names
+}
+
+pub fn finish(m: WasmModule) -> List[Int] {
+    let mut out = wasm_header()
+    section(mut out, 1, m.types.len(), type_section(m))
+    section(mut out, 2, m.imports.len(), import_section(m))
+    section(mut out, 3, m.funcs.len(), m.funcs.map(fn(func) { defined(func).ty }).fold([], fn(bytes, ty) { bytes + uleb(ty) }))
+    section(mut out, 4, 1, [112, 0] + uleb(m.table.len()))
+    section(mut out, 5, 1, [0] + uleb(m.memory_pages))
+    section(mut out, 6, m.globals.len(), global_section(m))
+    section(mut out, 7, m.exports.len(), export_section(m))
+    section(mut out, 9, 1, element_section(m))
+    let prefix = uleb(m.funcs.len()).len()
+    let mut code: List[Int] = []
+    let mut sites: List[CallSite] = []
+    for func in m.funcs {
+        let body = defined(func).body
+        let mut entry: List[Int] = []
+        let groups = local_groups(body.locals)
+        entry = entry + uleb(groups.len())
+        for group in groups {
+            entry = entry + uleb(group.count) + [group.ty]
+        }
+        let code_offset = entry.len()
+        entry = entry + body.code + [END]
+        code = code + uleb(entry.len())
+        let body_offset = prefix + code.len() + code_offset
+        for site in body.call_sites {
+            sites = sites.push(CallSite { at: body_offset + site.at, site: site.site })
+        }
+        code = code + entry
+    }
+    let code_content = uleb(m.funcs.len()) + code
+    section(mut out, 10, m.funcs.len(), code)
+    let code_start = out.len() - code_content.len()
+    section(mut out, 11, m.data.len(), data_section(m))
+    custom_section(mut out, "name", name_section(m))
+    let mut table: List[Int] = []
+    for site in sites {
+        table = table + le_bytes(code_start + site.at, 4) + le_bytes(site.site, 4)
+    }
+    custom_section(mut out, "zontan.call_sites", table)
+    out
+}
+
+fn wasm_header() -> List[Int] {
+    [0, 97, 115, 109, 1, 0, 0, 0]
+}
+const LEB_LIMIT: Int = 4_294_967_296
+
+struct Leb {
+    value: Int,
+    next: Int,
+}
+
+fn uleb_at(bytes: List[Int], start: Int) -> Option[Leb] {
+    let mut value = 0
+    let mut scale = 1
+    let mut at = start
+    while at < bytes.len() && scale < LEB_LIMIT {
+        let byte = bytes[at]
+        value += band(byte, 127) * scale
+        at += 1
+        if byte < 128 {
+            return Some(Leb { value: value, next: at })
+        }
+        scale = scale * 128
+    }
+    None
+}
+
+pub fn custom_section_content(bytes: List[Int], wanted: Str) -> Option[List[Int]] {
+    if bytes.take(wasm_header().len()) != wasm_header() {
+        return None
+    }
+    let title = text_bytes(wanted)
+    let mut at = wasm_header().len()
+    while at < bytes.len() {
+        let id = bytes[at]
+        let size = uleb_at(bytes, at + 1)?
+        let end = size.next + size.value
+        if end > bytes.len() {
+            return None
+        }
+        if id == 0 {
+            let name = uleb_at(bytes, size.next)?
+            let content = name.next + name.value
+            if content <= end && bytes.drop(name.next).take(name.value) == title {
+                return Some(bytes.drop(content).take(end - content))
+            }
+        }
+        at = end
+    }
+    None
+}
+
+test "a custom section is found by name after the standard sections" {
+    let mut out = wasm_header()
+    section(mut out, 1, 0, [])
+    custom_section(mut out, "name", [1, 2])
+    custom_section(mut out, "zontan.manifest", [104, 105])
+    assert custom_section_content(out, "zontan.manifest") == Some([104, 105])
+    assert custom_section_content(out, "name") == Some([1, 2])
+    assert custom_section_content(out, "zontan") == None
+    assert custom_section_content(out.take(out.len() - 1), "zontan.manifest") == None
+    assert custom_section_content([1, 2, 3], "name") == None
+}
+
+test "leb128 matches known encodings" {
+    assert sleb(0) == [0]
+    assert sleb(-1) == [127]
+    assert sleb(63) == [63]
+    assert sleb(64) == [192, 0]
+    assert sleb(-64) == [64]
+    assert sleb(-65) == [191, 127]
+    assert sleb(-9_223_372_036_854_775_807 - 1).len() == 10
+    assert uleb(624_485) == [229, 142, 38]
+}

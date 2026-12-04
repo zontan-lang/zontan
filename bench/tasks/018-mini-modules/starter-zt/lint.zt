@@ -1,0 +1,106 @@
+module lint
+
+import nodes (Expr, Problem, Program, Stmt, functions, top_level)
+import walk (all_blocks, program_exprs, statement_pos)
+
+fn is_return(statement: Stmt) -> Bool {
+    match statement {
+        Return { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn unreachable_code(program: Program) -> List[Problem] {
+    let mut blocks = all_blocks(program.top_level())
+    for function in program.functions() {
+        blocks = blocks + all_blocks(function.body)
+    }
+    let mut warnings: List[Problem] = []
+    for block in blocks {
+        let mut i = 0
+        while i + 1 < block.len() {
+            if is_return(block[i]) {
+                warnings = warnings.push(Problem { pos: statement_pos(block[i + 1]), message: "unreachable code" })
+                i = block.len()
+            }
+            i += 1
+        }
+    }
+    warnings
+}
+
+fn same_exprs(a: List[Expr], b: List[Expr]) -> Bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in range(0, a.len()) {
+        if !same_expr(a[i], b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn same_expr(a: Expr, b: Expr) -> Bool {
+    match a {
+        Num(value) => b == Num(value),
+        Var { name, .. } => {
+            match b {
+                Var { name: other, .. } => name == other,
+                _ => false,
+            }
+        }
+        Unary { op, operand } => {
+            match b {
+                Unary { op: other_op, operand: other } => op == other_op && same_expr(operand, other),
+                _ => false,
+            }
+        }
+        Binary { op, left, right, .. } => {
+            match b {
+                Binary { op: other_op, left: other_left, right: other_right, .. } => {
+                    op == other_op && same_expr(left, other_left) && same_expr(right, other_right)
+                }
+                _ => false,
+            }
+        }
+        Call { name, args, .. } => {
+            match b {
+                Call { name: other_name, args: other_args, .. } => name == other_name && same_exprs(args, other_args),
+                _ => false,
+            }
+        }
+    }
+}
+
+fn is_same_operand_op(op: Str) -> Bool {
+    ["-", "/", "%", "==", "!=", "<", "<=", ">", ">=", "&&", "||"].contains(op)
+}
+
+fn lint_expr(expr: Expr, warnings: mut List[Problem]) -> Unit {
+    match expr {
+        Num(_) => {}
+        Var { .. } => {}
+        Binary { op, left, right, pos } => {
+            if is_same_operand_op(op) && same_expr(left, right) {
+                warnings = warnings.push(Problem { pos: pos, message: "same operands" })
+            }
+            lint_expr(left, mut warnings)
+            lint_expr(right, mut warnings)
+        }
+        Unary { operand, .. } => lint_expr(operand, mut warnings),
+        Call { args, .. } => {
+            for arg in args {
+                lint_expr(arg, mut warnings)
+            }
+        }
+    }
+}
+
+pub fn lint_program(program: Program) -> List[Problem] {
+    let mut warnings: List[Problem] = []
+    for expr in program_exprs(program) {
+        lint_expr(expr, mut warnings)
+    }
+    warnings
+}

@@ -1,0 +1,663 @@
+module flags
+
+import std.io (print, eprint)
+import std.env (args, exit)
+import std.native (fail)
+
+enum FlagKind {
+    TextValue(Str),
+    IntValue(Int),
+    Switch,
+    Repeated,
+    Positional,
+    Positionals,
+    Command(List[Flag]),
+}
+
+pub struct Flag {
+    name: Str,
+    letter: Str,
+    help: Str,
+    kind: FlagKind,
+}
+
+pub struct Flags {
+    command: Str,
+    strs: Map[Str, Str],
+    ints: Map[Str, Int],
+    bools: Map[Str, Bool],
+    lists: Map[Str, List[Str]],
+    usage: Str,
+    help: Str,
+}
+
+struct Parser {
+    program: Str,
+    argv: List[Str],
+    at: Int,
+    words: List[Str],
+    options: List[Flag],
+    positionals: List[Flag],
+    commands: List[Flag],
+    filled: Int,
+    flags: Flags,
+}
+
+struct Row {
+    left: Str,
+    right: Str,
+}
+
+pub fn str_flag(name: Str, default: Str, help: Str) -> Flag {
+    Flag { name: name, letter: "", help: help, kind: TextValue(default) }
+}
+
+pub fn int_flag(name: Str, default: Int, help: Str) -> Flag {
+    Flag { name: name, letter: "", help: help, kind: IntValue(default) }
+}
+
+pub fn bool_flag(name: Str, help: Str) -> Flag {
+    Flag { name: name, letter: "", help: help, kind: Switch }
+}
+
+pub fn list_flag(name: Str, help: Str) -> Flag {
+    Flag { name: name, letter: "", help: help, kind: Repeated }
+}
+
+pub fn arg(name: Str, help: Str) -> Flag {
+    Flag { name: name, letter: "", help: help, kind: Positional }
+}
+
+pub fn arg_list(name: Str, help: Str) -> Flag {
+    Flag { name: name, letter: "", help: help, kind: Positionals }
+}
+
+pub fn subcommand(name: Str, help: Str, spec: List[Flag]) -> Flag {
+    Flag { name: name, letter: "", help: help, kind: Command(spec) }
+}
+
+pub fn short(flag: Flag, letter: Str) -> Flag {
+    if !is_option(flag) {
+        return spec_mistake("short(\"${letter}\") on `${flag.name}`, which is not an option")
+    }
+    if flag.name.len() == 1 {
+        return spec_mistake("short(\"${letter}\") on the one-letter name `${flag.name}`, which is already its short form `-${flag.name}`")
+    }
+    if letter.len() != 1 || !(letter.is_alpha() || letter.is_digit()) {
+        return spec_mistake("short needs one letter or digit, got \"${letter}\" for `--${flag.name}`")
+    }
+    Flag { name: flag.name, letter: letter, help: flag.help, kind: flag.kind }
+}
+
+pub fn parse_flags(program: Str, spec: List[Flag]) -> Flags uses io, env {
+    let mut p = start(program, spec, args())
+    match run(mut p) {
+        Ok(_) => {}
+        Err(reason) => usage_error(p.flags, reason),
+    }
+    if p.flags.help != "" {
+        print(p.flags.help)
+        exit(0)
+    }
+    p.flags
+}
+
+pub fn parse_flags_from(program: Str, spec: List[Flag], argv: List[Str]) -> Result[Flags, Str] {
+    let mut p = start(program, spec, argv)
+    run(mut p)?
+    Ok(p.flags)
+}
+
+pub fn usage_error[T](flags: Flags, reason: Str) -> T uses io, env {
+    eprint("error: ${reason}")
+    eprint(flags.usage)
+    exit(2)
+}
+
+fn spec_mistake[T](reason: Str) -> T {
+    fail("std.flags spec: ${reason}")
+}
+
+fn is_option(f: Flag) -> Bool {
+    match f.kind {
+        TextValue(_) => true,
+        IntValue(_) => true,
+        Switch => true,
+        Repeated => true,
+        _ => false,
+    }
+}
+
+fn is_command(f: Flag) -> Bool {
+    match f.kind {
+        Command(_) => true,
+        _ => false,
+    }
+}
+
+fn is_positional(f: Flag) -> Bool {
+    match f.kind {
+        Positional => true,
+        Positionals => true,
+        _ => false,
+    }
+}
+
+fn is_positional_list(f: Flag) -> Bool {
+    match f.kind {
+        Positionals => true,
+        _ => false,
+    }
+}
+
+fn letter_of(f: Flag) -> Str {
+    if is_option(f) && f.name.len() == 1 { f.name } else { f.letter }
+}
+
+fn has_long_form(f: Flag) -> Bool {
+    is_option(f) && f.name.len() > 1
+}
+
+fn is_name_char(c: Str) -> Bool {
+    c.is_alpha() || c.is_digit() || c == "-"
+}
+
+fn check_name(name: Str) -> Unit {
+    if name == "" || name.starts_with("-") || !name.chars().all(is_name_char) {
+        spec_mistake("\"${name}\" is not a name: use letters, digits and `-`, not first")
+    }
+    if name == "help" {
+        spec_mistake("the name `help` is taken by the help option")
+    }
+}
+
+fn check_level(spec: List[Flag], names_above: List[Str], letters_above: List[Str]) -> Unit {
+    let mut names = names_above
+    let mut letters = letters_above
+    let mut command_names: List[Str] = []
+    let mut list_name = ""
+    for f in spec {
+        check_name(f.name)
+        if is_command(f) {
+            if command_names.contains(f.name) {
+                spec_mistake("the command `${f.name}` is in the spec twice")
+            }
+            command_names = command_names.push(f.name)
+        } else {
+            if names.contains(f.name) {
+                spec_mistake("the name `${f.name}` is used twice on one command path")
+            }
+            names = names.push(f.name)
+        }
+        let letter = letter_of(f)
+        if letter != "" {
+            if letters.contains(letter) {
+                spec_mistake("the short form `-${letter}` is used twice on one command path")
+            }
+            letters = letters.push(letter)
+        }
+        if is_positional(f) && list_name != "" {
+            spec_mistake("`${f.name}` comes after the arg_list `${list_name}`: an arg_list takes every argument left")
+        }
+        if is_positional_list(f) {
+            list_name = f.name
+        }
+    }
+    if command_names.len() > 0 && spec.any(is_positional) {
+        spec_mistake("an arg or arg_list beside the subcommands ${command_names.join(", ")}: give the arguments to each subcommand")
+    }
+    for f in spec {
+        match f.kind {
+            Command(sub) => check_level(sub, names, letters),
+            _ => {}
+        }
+    }
+}
+
+fn start(program: Str, spec: List[Flag], argv: List[Str]) -> Parser {
+    check_level(spec, [], [])
+    let flags = Flags { command: "", strs: empty_map(), ints: empty_map(), bools: empty_map(), lists: empty_map(), usage: "", help: "" }
+    let mut p = Parser { program: program, argv: argv, at: 0, words: [], options: [], positionals: [], commands: [], filled: 0, flags: flags }
+    enter(mut p, spec)
+    p
+}
+
+fn enter(p: mut Parser, spec: List[Flag]) -> Unit {
+    p.positionals = spec.filter(is_positional)
+    p.commands = spec.filter(is_command)
+    p.filled = 0
+    for f in spec {
+        match f.kind {
+            TextValue(d) => p.flags.strs[f.name] = d,
+            IntValue(d) => p.flags.ints[f.name] = d,
+            Switch => p.flags.bools[f.name] = false,
+            Repeated => p.flags.lists[f.name] = [],
+            Positionals => p.flags.lists[f.name] = [],
+            _ => {}
+        }
+    }
+    p.options = p.options + spec.filter(is_option)
+    p.flags.command = p.words.join(" ")
+    p.flags.usage = usage_line(p)
+}
+
+fn run(p: mut Parser) -> Result[Unit, Str] {
+    let mut options_ended = false
+    while p.at < p.argv.len() && p.flags.help == "" {
+        let a = p.argv[p.at]
+        p.at += 1
+        if options_ended || a == "-" || !a.starts_with("-") {
+            take_positional(mut p, a)?
+        } else if a == "--" {
+            options_ended = true
+        } else if a.starts_with("--") {
+            take_long(mut p, a.slice(2, a.len()))?
+        } else {
+            take_cluster(mut p, a)?
+        }
+    }
+    if p.flags.help != "" {
+        return Ok(())
+    }
+    finish(p)
+}
+
+fn take_long(p: mut Parser, body: Str) -> Result[Unit, Str] {
+    let cut = body.index_of("=")
+    let name = match cut {
+        Some(k) => body.slice(0, k),
+        None => body,
+    }
+    let value = match cut {
+        Some(k) => Some(body.slice(k + 1, body.len())),
+        None => None,
+    }
+    if name == "help" {
+        if value.is_some() {
+            return Err("`--help` takes no value")
+        }
+        p.flags.help = help_text(p)
+        return Ok(())
+    }
+    match p.options.find(fn(o) { has_long_form(o) && o.name == name }) {
+        Some(o) => set_option(mut p, o, "--${name}", value),
+        None => Err("unknown option `--${name}`"),
+    }
+}
+
+fn take_cluster(p: mut Parser, a: Str) -> Result[Unit, Str] {
+    let letters = a.chars()
+    let mut j = 1
+    while j < letters.len() {
+        let c = letters[j]
+        j += 1
+        let found = p.options.find(fn(o) { letter_of(o) == c })
+        if c == "h" && found.is_none() {
+            p.flags.help = help_text(p)
+            return Ok(())
+        }
+        let o = match found {
+            Some(o) => o,
+            None => return Err(unknown_short(p, a, c)),
+        }
+        match o.kind {
+            Switch => p.flags.bools[o.name] = true,
+            _ => {
+                let rest = letters.drop(j).join("")
+                let value = if rest == "" { None } else { Some(rest) }
+                return set_option(mut p, o, "-${c}", value)
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unknown_short(p: Parser, a: Str, c: Str) -> Str {
+    let word = a.slice(1, a.len()).split("=")[0]
+    if word.len() > 1 && p.options.any(fn(o) { has_long_form(o) && o.name == word }) {
+        "unknown option `-${word}`; long options take two dashes: `--${word}`"
+    } else {
+        "unknown option `-${c}`"
+    }
+}
+
+fn set_option(p: mut Parser, o: Flag, spelled: Str, given: Option[Str]) -> Result[Unit, Str] {
+    match o.kind {
+        Switch => {
+            if given.is_some() {
+                return Err("`${spelled}` takes no value")
+            }
+            p.flags.bools[o.name] = true
+            return Ok(())
+        }
+        _ => {}
+    }
+    let text = match given {
+        Some(v) => v,
+        None => next_value(mut p, spelled)?,
+    }
+    match o.kind {
+        TextValue(_) => p.flags.strs[o.name] = text,
+        IntValue(_) => {
+            let n = to_int(text).ok_or("`${spelled}` needs an integer, got `${text}`")?
+            p.flags.ints[o.name] = n
+        }
+        Repeated => p.flags.lists[o.name] = p.flags.lists[o.name].push(text),
+        _ => {}
+    }
+    Ok(())
+}
+
+fn next_value(p: mut Parser, spelled: Str) -> Result[Str, Str] {
+    if p.at >= p.argv.len() {
+        return Err("`${spelled}` needs a value")
+    }
+    let value = p.argv[p.at]
+    p.at += 1
+    Ok(value)
+}
+
+fn take_positional(p: mut Parser, a: Str) -> Result[Unit, Str] {
+    if p.filled < p.positionals.len() {
+        let f = p.positionals[p.filled]
+        if is_positional_list(f) {
+            p.flags.lists[f.name] = p.flags.lists[f.name].push(a)
+        } else {
+            p.flags.strs[f.name] = a
+            p.filled += 1
+        }
+        return Ok(())
+    }
+    if p.commands.len() == 0 {
+        return Err("unexpected argument `${a}`")
+    }
+    match p.commands.find(fn(c) { c.name == a }) {
+        Some(Flag { kind: Command(sub), .. }) => {
+            p.words = p.words.push(a)
+            enter(mut p, sub)
+            Ok(())
+        }
+        _ => Err("unknown command `${a}`: ${one_of(p.commands)}"),
+    }
+}
+
+fn one_of(commands: List[Flag]) -> Str {
+    "one of ${commands.map(fn(c) { c.name }).join(", ")}"
+}
+
+fn finish(p: Parser) -> Result[Unit, Str] {
+    if p.commands.len() > 0 {
+        return Err("missing <command>: ${one_of(p.commands)}")
+    }
+    if p.filled < p.positionals.len() && !is_positional_list(p.positionals[p.filled]) {
+        return Err("missing <${p.positionals[p.filled].name}>")
+    }
+    Ok(())
+}
+
+fn usage_line(p: Parser) -> Str {
+    let head = (["usage:", p.program] + p.words + ["[options]"]).join(" ")
+    if p.commands.len() > 0 {
+        return "${head} <command>"
+    }
+    head + p.positionals.map(fn(f) { " ${usage_word(f)}" }).join("")
+}
+
+fn usage_word(f: Flag) -> Str {
+    if is_positional_list(f) { "[<${f.name}>...]" } else { "<${f.name}>" }
+}
+
+fn argument_left(f: Flag) -> Str {
+    if is_positional_list(f) { "<${f.name}>..." } else { "<${f.name}>" }
+}
+
+fn option_left(f: Flag) -> Str {
+    let value = match f.kind {
+        IntValue(_) => " N",
+        Switch => "",
+        _ => " TEXT",
+    }
+    if f.name.len() == 1 {
+        "-${f.name}${value}"
+    } else if f.letter != "" {
+        "-${f.letter}, --${f.name}${value}"
+    } else {
+        "--${f.name}${value}"
+    }
+}
+
+fn option_right(f: Flag) -> Str {
+    match f.kind {
+        TextValue(d) if d != "" => "${f.help} (default \"${d}\")",
+        IntValue(d) if d != 0 => "${f.help} (default ${d})",
+        Repeated => "${f.help} (repeatable)",
+        _ => f.help,
+    }
+}
+
+fn help_row(p: Parser) -> Row {
+    let left = if p.options.any(fn(o) { letter_of(o) == "h" }) { "--help" } else { "-h, --help" }
+    Row { left: left, right: "show this help" }
+}
+
+fn section(title: Str, rows: List[Row], width: Int) -> List[Str] {
+    if rows.len() == 0 {
+        return []
+    }
+    ["", title] + rows.map(fn(r) { if r.right == "" { "  ${r.left}" } else { "  ${r.left.pad_right(width, " ")}  ${r.right}" } })
+}
+
+fn help_text(p: Parser) -> Str {
+    let arguments = p.positionals.map(fn(f) { Row { left: argument_left(f), right: f.help } })
+    let commands = p.commands.map(fn(f) { Row { left: f.name, right: f.help } })
+    let options = p.options.map(fn(f) { Row { left: option_left(f), right: option_right(f) } }).push(help_row(p))
+    let width = (arguments + commands + options).fold(0, fn(w, r) { max(w, r.left.len()) })
+    let mut lines = [p.flags.usage] + section("arguments:", arguments, width) + section("commands:", commands, width) + section("options:", options, width)
+    if commands.len() > 0 {
+        let path = ([p.program] + p.words).join(" ")
+        lines = lines + ["", "run `${path} <command> --help` for the options of a command"]
+    }
+    lines.join("\n")
+}
+
+fn wordcount() -> List[Flag] {
+    [
+        arg("dir", "folder to scan"),
+        arg_list("file", "more files to count"),
+        str_flag("ext", ".txt", "suffix of the files to count"),
+        int_flag("top", 3, "how many words to print").short("n"),
+        bool_flag("verbose", "print each file").short("v"),
+        list_flag("skip", "a name to leave out"),
+    ]
+}
+
+fn todo() -> List[Flag] {
+    [
+        str_flag("file", "todo.txt", "the list to use"),
+        bool_flag("v", "say what changed"),
+        subcommand("add", "add an item", [arg("text", "what to do"), list_flag("tag", "a tag for the item").short("t")]),
+        subcommand("list", "print the items", [bool_flag("all", "include done items").short("a")]),
+        subcommand("done", "mark an item done", [int_flag("id", 0, "the item number")]),
+        subcommand("remote", "share the list", [
+            subcommand("push", "send the list", [arg("url", "where to send it")]),
+            subcommand("pull", "fetch the list", []),
+        ]),
+    ]
+}
+
+fn parse(argv: List[Str]) -> Result[Flags, Str] {
+    parse_flags_from("wordcount", wordcount(), argv)
+}
+
+fn parse_todo(argv: List[Str]) -> Result[Flags, Str] {
+    parse_flags_from("todo", todo(), argv)
+}
+
+test "defaults fill every option" {
+    let f = parse(["notes"])?
+    assert f.command == ""
+    assert f.strs == empty_map().insert("dir", "notes").insert("ext", ".txt")
+    assert f.ints == empty_map().insert("top", 3)
+    assert f.bools == empty_map().insert("verbose", false)
+    assert f.lists == empty_map().insert("file", []).insert("skip", [])
+    assert f.usage == "usage: wordcount [options] <dir> [<file>...]"
+    assert f.help == ""
+}
+
+test "options and arguments in any order" {
+    let f = parse(["-n", "5", "notes", "--ext=.md", "a", "--verbose", "b"])?
+    assert f.strs["dir"] == "notes" && f.strs["ext"] == ".md" && f.ints["top"] == 5 && f.bools["verbose"]
+    assert f.lists["file"] == ["a", "b"]
+}
+
+test "long and short values in each spelling" {
+    assert parse(["d", "--top", "7"])?.ints["top"] == 7
+    assert parse(["d", "--top=7"])?.ints["top"] == 7
+    assert parse(["d", "-n", "7"])?.ints["top"] == 7
+    assert parse(["d", "-n7"])?.ints["top"] == 7
+    assert parse(["d", "--top=-7"])?.ints["top"] == -7
+    assert parse(["d", "--ext", "-x"])?.strs["ext"] == "-x"
+    assert parse(["d", "--ext="])?.strs["ext"] == ""
+    assert parse(["d", "--ext=a=b"])?.strs["ext"] == "a=b"
+}
+
+test "a cluster sets switches until an option with a value" {
+    let f = parse(["d", "-vn5"])?
+    assert f.bools["verbose"] && f.ints["top"] == 5
+    assert parse(["d", "-vn", "6"])?.ints["top"] == 6
+    assert parse(["d", "-v"])?.bools["verbose"]
+}
+
+test "the last scalar wins and a list repeats" {
+    let f = parse(["d", "--top", "1", "-n", "2", "--skip", "a", "--skip=b"])?
+    assert f.ints["top"] == 2
+    assert f.lists["skip"] == ["a", "b"]
+}
+
+test "double dash ends the options and a lone dash is an argument" {
+    let f = parse(["--", "-n", "--top", "-"])?
+    assert f.strs["dir"] == "-n"
+    assert f.lists["file"] == ["--top", "-"]
+    assert f.ints["top"] == 3
+    assert parse(["-", ""])?.lists["file"] == [""]
+}
+
+test "every usage error has its reason" {
+    assert parse(["d", "--tpo"]) == Err("unknown option `--tpo`")
+    assert parse(["d", "-x"]) == Err("unknown option `-x`")
+    assert parse(["d", "-vx"]) == Err("unknown option `-x`")
+    assert parse(["d", "-top", "5"]) == Err("unknown option `-top`; long options take two dashes: `--top`")
+    assert parse(["d", "-ext=.md"]) == Err("unknown option `-ext`; long options take two dashes: `--ext`")
+    assert parse(["d", "--ext"]) == Err("`--ext` needs a value")
+    assert parse(["d", "-n"]) == Err("`-n` needs a value")
+    assert parse(["d", "--top", "x"]) == Err("`--top` needs an integer, got `x`")
+    assert parse(["d", "-n", "1.5"]) == Err("`-n` needs an integer, got `1.5`")
+    assert parse(["d", "--verbose=yes"]) == Err("`--verbose` takes no value")
+    assert parse(["d", "--help=x"]) == Err("`--help` takes no value")
+    assert parse([]) == Err("missing <dir>")
+    assert parse(["-v"]) == Err("missing <dir>")
+    assert parse_flags_from("one", [arg("a", "")], ["x", "b"]) == Err("unexpected argument `b`")
+    assert parse_todo([]) == Err("missing <command>: one of add, list, done, remote")
+    assert parse_todo(["x"]) == Err("unknown command `x`: one of add, list, done, remote")
+    assert parse_todo(["remote"]) == Err("missing <command>: one of push, pull")
+}
+
+test "parsing stops at the first error or at help" {
+    assert parse(["--tpo", "--help"]) == Err("unknown option `--tpo`")
+    assert parse(["--help", "--tpo"])?.help != ""
+    assert parse(["-h"])?.help != ""
+    assert parse(["-vh"])?.help != ""
+}
+
+test "help lists arguments and options in spec order" {
+    let want = [
+        "usage: wordcount [options] <dir> [<file>...]",
+        "",
+        "arguments:",
+        "  <dir>          folder to scan",
+        "  <file>...      more files to count",
+        "",
+        "options:",
+        "  --ext TEXT     suffix of the files to count (default \".txt\")",
+        "  -n, --top N    how many words to print (default 3)",
+        "  -v, --verbose  print each file",
+        "  --skip TEXT    a name to leave out (repeatable)",
+        "  -h, --help     show this help",
+    ]
+    assert parse(["--help"])?.help == want.join("\n")
+}
+
+test "a spec that defines h keeps only --help" {
+    let spec = [str_flag("host", "", "server to call").short("h")]
+    let f = parse_flags_from("call", spec, ["-h", "example.org"])?
+    assert f.strs["host"] == "example.org" && f.help == ""
+    let help = parse_flags_from("call", spec, ["--help"])?.help
+    assert help == ["usage: call [options]", "", "options:", "  -h, --host TEXT  server to call", "  --help           show this help"].join("\n")
+}
+
+test "a subcommand keeps the options above it" {
+    let f = parse_todo(["-v", "add", "buy milk", "-t", "home", "--file=x.txt", "--tag", "shop"])?
+    assert f.command == "add"
+    assert f.strs["text"] == "buy milk" && f.strs["file"] == "x.txt" && f.bools["v"]
+    assert f.lists["tag"] == ["home", "shop"]
+    assert parse_todo(["add", "x", "-v"])?.bools["v"]
+    assert parse_todo(["list", "-av"])?.bools["all"]
+    assert parse_todo(["done", "--id", "4"])?.ints["id"] == 4
+    assert parse_todo(["add", "x", "--all"]) == Err("unknown option `--all`")
+    assert parse_todo(["add"]) == Err("missing <text>")
+    assert parse_todo(["list", "x"]) == Err("unexpected argument `x`")
+}
+
+test "subcommands nest" {
+    let f = parse_todo(["remote", "push", "-v", "http://h/x"])?
+    assert f.command == "remote push"
+    assert f.strs["url"] == "http://h/x" && f.bools["v"]
+    assert f.usage == "usage: todo remote push [options] <url>"
+    assert parse_todo(["remote", "pull"])?.command == "remote pull"
+}
+
+test "help of a program with subcommands and of one command" {
+    let top = [
+        "usage: todo [options] <command>",
+        "",
+        "commands:",
+        "  add          add an item",
+        "  list         print the items",
+        "  done         mark an item done",
+        "  remote       share the list",
+        "",
+        "options:",
+        "  --file TEXT  the list to use (default \"todo.txt\")",
+        "  -v           say what changed",
+        "  -h, --help   show this help",
+        "",
+        "run `todo <command> --help` for the options of a command",
+    ]
+    assert parse_todo(["--help"])?.help == top.join("\n")
+    let add = [
+        "usage: todo add [options] <text>",
+        "",
+        "arguments:",
+        "  <text>          what to do",
+        "",
+        "options:",
+        "  --file TEXT     the list to use (default \"todo.txt\")",
+        "  -v              say what changed",
+        "  -t, --tag TEXT  a tag for the item (repeatable)",
+        "  -h, --help      show this help",
+    ]
+    assert parse_todo(["add", "--help"])?.help == add.join("\n")
+    assert parse_todo(["remote", "-h"])?.help.ends_with("run `todo remote <command> --help` for the options of a command")
+}
+
+test "a usage error names the usage of the command reached" {
+    let mut p = start("todo", todo(), ["remote", "push"])
+    assert run(mut p) == Err("missing <url>")
+    assert p.flags.usage == "usage: todo remote push [options] <url>"
+}
+
+test "a spec without options still has help" {
+    let f = parse_flags_from("hello", [], [])?
+    assert f.usage == "usage: hello [options]"
+    assert parse_flags_from("hello", [], ["--help"])?.help == "usage: hello [options]\n\noptions:\n  -h, --help  show this help"
+}

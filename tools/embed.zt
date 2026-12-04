@@ -1,0 +1,88 @@
+module embed
+
+import std.io (print)
+import std.fs (read_file, write_file, FsError)
+
+const OUT: Str = "compiler/stdlib.zt"
+
+fn describe(error: FsError) -> Str {
+    match error {
+        NotFound(path) => "${path}: not found",
+        PermissionDenied(path) => "${path}: permission denied",
+        Other(reason) => reason,
+    }
+}
+
+fn read(path: Str) -> Result[Str, Str] uses fs {
+    read_file(path).map_err(describe)
+}
+
+fn string_literal(line: Str) -> Str {
+    let escaped = line.replace("\\", "\\\\").replace("\"", "\\\"").replace("$", "\\$")
+    "\"${escaped}\""
+}
+
+fn spaces(count: Int) -> Str {
+    range(0, count).map(fn(_) { " " }).join("")
+}
+
+fn joined_lines(source: Str, indent: Int) -> Str {
+    let pad = spaces(indent)
+    let rows = source.split("\n").map(fn(line) { "${pad}    ${string_literal(line)},\n" }).join("")
+    "[\n${rows}${pad}].join(\"\\n\")"
+}
+
+fn std_entry(name: Str, source: Str) -> Str {
+    "        StdSource { path: \"std.${name}\", source: ${joined_lines(source, 8)} },\n"
+}
+
+fn function(signature: Str, body: Str) -> Str {
+    "pub fn ${signature} {\n    ${body}\n}\n"
+}
+
+fn topic_entry(line: Str) -> Result[Str, Str] uses fs {
+    let words = line.split(" ")
+    let name = words[0]
+    let summary = words.drop(1).join(" ").trim()
+    let path = if name == "spec" { "SPEC.md" } else { "lib/doc/${name}.md" }
+    let text = joined_lines(read(path)?, 8)
+    Ok("        DocTopic { name: ${string_literal(name)}, summary: ${string_literal(summary)}, text: ${text} },\n")
+}
+
+fn doc_entries() -> Result[Str, Str] uses fs {
+    let mut entries = ""
+    for line in read("lib/doc/topics")?.split("\n") {
+        if line != "" {
+            entries += topic_entry(line)?
+        }
+    }
+    Ok(entries)
+}
+
+fn stdlib_module() -> Result[Str, Str] uses fs {
+    let mut std_entries = ""
+    for name in ["io", "fs", "env", "time", "rand", "net", "task", "process"] {
+        std_entries += std_entry(name, read("lib/std/${name}.zt")?)
+    }
+    let roots = read("lib/runtime_roots")?.split("\n").filter(fn(name) { name != "" }).map(fn(name) { "        \"${name}\",\n" }).join("")
+    let parts = [
+        "module stdlib\n\npub struct StdSource {\n    path: Str,\n    source: Str,\n}\n\npub struct DocTopic {\n    name: Str,\n    summary: Str,\n    text: Str,\n}\n",
+        function("prelude_source() -> Str", joined_lines(read("lib/prelude.zt")?, 4)),
+        function("std_sources() -> List[StdSource]", "[\n${std_entries}    ]"),
+        function("std_bodies() -> List[StdSource]", "[\n${std_entry("json", read("lib/std/json.zt")?)}${std_entry("unicode", read("lib/std/unicode.zt")?)}${std_entry("text", read("lib/std/text.zt")?)}${std_entry("regex", read("lib/std/regex.zt")?)}${std_entry("flags", read("lib/std/flags.zt")?)}${std_entry("csv", read("lib/std/csv.zt")?)}${std_entry("calendar", read("lib/std/calendar.zt")?)}${std_entry("tls_cipher", read("lib/std/tls_cipher.zt")?)}${std_entry("tls_f25519", read("lib/std/tls_f25519.zt")?)}${std_entry("tls_x25519", read("lib/std/tls_x25519.zt")?)}${std_entry("crypto", read("lib/std/crypto.zt")?)}${std_entry("compress", read("lib/std/compress.zt")?)}${std_entry("archive", read("lib/std/archive.zt")?)}${std_entry("postgres", read("lib/std/postgres.zt")?)}${std_entry("tls_rsa", read("lib/std/tls_rsa.zt")?)}${std_entry("tls_ec_curves", read("lib/std/tls_ec_curves.zt")?)}${std_entry("tls_ec", read("lib/std/tls_ec.zt")?)}${std_entry("tls_wire", read("lib/std/tls_wire.zt")?)}${std_entry("tls_cert", read("lib/std/tls_cert.zt")?)}${std_entry("tls_keys", read("lib/std/tls_keys.zt")?)}${std_entry("tls_record", read("lib/std/tls_record.zt")?)}${std_entry("tls_client", read("lib/std/tls_client.zt")?)}${std_entry("tls", read("lib/std/tls.zt")?)}${std_entry("sandbox", read("lib/std/sandbox.zt")?)}${std_entry("web_dom", read("lib/std/web_dom.zt")?)}${std_entry("web", read("lib/std/web.zt")?)}    ]"),
+        function("native_std() -> StdSource", "StdSource { path: \"std.native\", source: ${joined_lines(read("lib/native.zt")?, 4)} }"),
+        function("runtime_source() -> Str", joined_lines("${read("lib/runtime.zt")?}\n${read("lib/runtime_math.zt")?}", 4)),
+        function("runtime_roots() -> List[Str]", "[\n${roots}    ]"),
+        function("wasm_engine_host() -> Str", joined_lines(read("lib/wasm_host.zt")?, 4)),
+        function("web_host_script() -> Str", joined_lines(read("lib/web_host.js")?, 4)),
+        function("doc_topics() -> List[DocTopic]", "[\n${doc_entries()?}    ]"),
+    ]
+    Ok(parts.join("\n"))
+}
+
+fn main() -> Result[Unit, Str] uses io, fs {
+    let text = stdlib_module()?
+    write_file(OUT, text).map_err(describe)?
+    print("wrote ${OUT}")
+    Ok(())
+}

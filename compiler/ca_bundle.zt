@@ -1,0 +1,605 @@
+module ca_bundle
+
+import std.fs (read_file, is_dir, FsError)
+
+pub const HOST_ROOTS_MODULE: Str = "std.tls_roots"
+const CERT_FILE_VARIABLE: Str = "SSL_CERT_FILE"
+
+const TAG_BOOLEAN: Int = 0x01
+const TAG_INTEGER: Int = 0x02
+const TAG_BIT_STRING: Int = 0x03
+const TAG_OCTET_STRING: Int = 0x04
+const TAG_NULL: Int = 0x05
+const TAG_OID: Int = 0x06
+const TAG_SEQUENCE: Int = 0x30
+const TAG_VERSION: Int = 0xa0
+const TAG_ISSUER_UNIQUE_ID: Int = 0x81
+const TAG_SUBJECT_UNIQUE_ID: Int = 0x82
+const TAG_EXTENSIONS: Int = 0xa3
+const HIGH_TAG_NUMBER: Int = 0x1f
+const LONG_LENGTH: Int = 0x80
+const MAX_LENGTH_BYTES: Int = 4
+const VERSION_3: Int = 2
+const UNCOMPRESSED_POINT: Int = 0x04
+const MIN_RSA_BITS: Int = 2048
+const MAX_RSA_BITS: Int = 8192
+const MAX_EXPONENT_BYTES: Int = 8
+const MAX_STORE_FIELD: Int = 0xffff
+
+const PEM_BEGIN_CERTIFICATE: Str = "-----BEGIN CERTIFICATE-----"
+const PEM_END_CERTIFICATE: Str = "-----END CERTIFICATE-----"
+const PEM_BOUNDARY: Str = "-----"
+const EQUALS: Int = 61
+const MAX_PADDING: Int = 2
+const HEX_DIGITS: Str = "0123456789abcdef"
+
+fn oid_rsa_encryption() -> List[Int] {
+    [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]
+}
+
+fn oid_ec_public_key() -> List[Int] {
+    [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]
+}
+
+fn oid_p256() -> List[Int] {
+    [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]
+}
+
+fn oid_p384() -> List[Int] {
+    [0x2b, 0x81, 0x04, 0x00, 0x22]
+}
+
+fn oid_p521() -> List[Int] {
+    [0x2b, 0x81, 0x04, 0x00, 0x23]
+}
+
+fn oid_name_constraints() -> List[Int] {
+    [0x55, 0x1d, 0x1e]
+}
+
+pub fn system_bundle_paths() -> List[Str] {
+    ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/cert.pem"]
+}
+
+pub fn host_roots_store(cert_file: Option[Str]) -> Result[List[Int], Str] uses fs {
+    match cert_file {
+        Some(path) if byte_len(path) > 0 => named_bundle_store(path),
+        _ => Ok(system_bundle_store()),
+    }
+}
+
+pub fn roots_module_source(store: List[Int]) -> Str {
+    let escaped = store.map(fn(byte) { "\\x${byte_slice(HEX_DIGITS, byte / 16, byte / 16 + 1)}${byte_slice(HEX_DIGITS, byte % 16, byte % 16 + 1)}" })
+    "module tls_roots\n\npub const ROOTS: Bytes = b\"${escaped.join("")}\"\n"
+}
+
+fn named_bundle_store(path: Str) -> Result[List[Int], Str] uses fs {
+    let setting = "${CERT_FILE_VARIABLE}=${path}"
+    if is_dir(path) {
+        return Err("${setting}: is a directory; set ${CERT_FILE_VARIABLE} to a PEM bundle file for the build, or unset it to embed the system CA bundle")
+    }
+    match read_file(path) {
+        Ok(text) => Ok(bundle_store(text)),
+        Err(error) => Err("${setting}: ${read_problem(error)}; set ${CERT_FILE_VARIABLE} to a PEM bundle file for the build, or unset it to embed the system CA bundle"),
+    }
+}
+
+fn read_problem(error: FsError) -> Str {
+    match error {
+        NotFound(_) => "no such file",
+        PermissionDenied(_) => "permission denied",
+        Other(text) => text,
+    }
+}
+
+fn system_bundle_store() -> List[Int] uses fs {
+    for path in system_bundle_paths() {
+        if is_dir(path) {
+            continue
+        }
+        match read_file(path) {
+            Ok(text) => return bundle_store(text),
+            Err(_) => {}
+        }
+    }
+    []
+}
+
+pub fn bundle_store(text: Str) -> List[Int] {
+    let mut store: List[Int] = []
+    let mut seen: List[List[Int]] = []
+    for der in pem_certificates(text) {
+        if seen.contains(der) {
+            continue
+        }
+        match root_entry(der) {
+            Some(entry) => {
+                seen = seen.push(der)
+                store = store + entry
+            }
+            None => {}
+        }
+    }
+    store
+}
+
+pub fn pem_certificates(text: Str) -> List[List[Int]] {
+    let mut found: List[List[Int]] = []
+    let mut body: List[Str] = []
+    let mut inside = false
+    for raw_line in text.split("\n") {
+        let line = without_trailing_blanks(raw_line)
+        if line == PEM_BEGIN_CERTIFICATE {
+            inside = true
+            body = []
+            continue
+        }
+        if !inside {
+            continue
+        }
+        if line.starts_with(PEM_BOUNDARY) {
+            inside = false
+            if line == PEM_END_CERTIFICATE {
+                match base64_der(body.join("")) {
+                    Some(der) => found = found.push(der),
+                    None => {}
+                }
+            }
+            continue
+        }
+        body = body.push(line)
+    }
+    found
+}
+
+fn is_blank(byte: Int) -> Bool {
+    byte == 32 || byte == 9 || byte == 13 || byte == 10
+}
+
+fn without_trailing_blanks(line: Str) -> Str {
+    let mut end = byte_len(line)
+    while end > 0 && is_blank(byte_at(line, end - 1)) {
+        end -= 1
+    }
+    byte_slice(line, 0, end)
+}
+
+fn sextet(byte: Int) -> Int {
+    if byte >= 65 && byte <= 90 {
+        byte - 65
+    } else if byte >= 97 && byte <= 122 {
+        byte - 71
+    } else if byte >= 48 && byte <= 57 {
+        byte + 4
+    } else if byte == 43 || byte == 45 {
+        62
+    } else if byte == 47 || byte == 95 {
+        63
+    } else {
+        -1
+    }
+}
+
+fn base64_der(text: Str) -> Option[List[Int]] {
+    let mut end = byte_len(text)
+    let mut padding = 0
+    while end > 0 && (is_blank(byte_at(text, end - 1)) || byte_at(text, end - 1) == EQUALS) {
+        if byte_at(text, end - 1) == EQUALS {
+            padding += 1
+        }
+        end -= 1
+    }
+    if padding > MAX_PADDING {
+        return None
+    }
+    let mut out: List[Int] = []
+    let mut group = 0
+    let mut count = 0
+    for at in range(0, end) {
+        let byte = byte_at(text, at)
+        if is_blank(byte) {
+            continue
+        }
+        let value = sextet(byte)
+        if value < 0 {
+            return None
+        }
+        group = group * 64 + value
+        count += 1
+        if count == 4 {
+            out = out.push(group / 65536).push(group / 256 % 256).push(group % 256)
+            group = 0
+            count = 0
+        }
+    }
+    if count == 1 {
+        return None
+    }
+    if count == 2 {
+        out = out.push(group / 16)
+    }
+    if count == 3 {
+        out = out.push(group / 1024).push(group / 4 % 256)
+    }
+    if out.len() == 0 { None } else { Some(out) }
+}
+
+struct Element {
+    tag: Int,
+    start: Int,
+    content: Int,
+    end: Int,
+}
+
+fn element_at(der: List[Int], at: Int, limit: Int) -> Option[Element] {
+    if at + 2 > limit {
+        return None
+    }
+    let tag = der[at]
+    if band(tag, HIGH_TAG_NUMBER) == HIGH_TAG_NUMBER {
+        return None
+    }
+    let first = der[at + 1]
+    if first < LONG_LENGTH {
+        return bounded_element(tag, at, at + 2, first, limit)
+    }
+    let count = first - LONG_LENGTH
+    if count == 0 || count > MAX_LENGTH_BYTES || at + 2 + count > limit || der[at + 2] == 0 {
+        return None
+    }
+    let mut length = 0
+    for index in range(0, count) {
+        length = length * 256 + der[at + 2 + index]
+    }
+    if length < LONG_LENGTH {
+        return None
+    }
+    bounded_element(tag, at, at + 2 + count, length, limit)
+}
+
+fn bounded_element(tag: Int, start: Int, content: Int, length: Int, limit: Int) -> Option[Element] {
+    if content + length > limit {
+        return None
+    }
+    Some(Element { tag: tag, start: start, content: content, end: content + length })
+}
+
+fn expect(der: List[Int], at: Int, limit: Int, tag: Int) -> Option[Element] {
+    let found = element_at(der, at, limit)?
+    if found.tag != tag {
+        return None
+    }
+    Some(found)
+}
+
+fn part(items: List[Int], start: Int, end: Int) -> List[Int] {
+    items.drop(start).take(end - start)
+}
+
+fn content_of(der: List[Int], element: Element) -> List[Int] {
+    part(der, element.content, element.end)
+}
+
+fn whole(der: List[Int], element: Element) -> List[Int] {
+    part(der, element.start, element.end)
+}
+
+pub fn root_entry(der: List[Int]) -> Option[List[Int]] {
+    let certificate = expect(der, 0, der.len(), TAG_SEQUENCE)?
+    if certificate.end != der.len() {
+        return None
+    }
+    let tbs = expect(der, certificate.content, certificate.end, TAG_SEQUENCE)?
+    let outer_algorithm = expect(der, tbs.end, certificate.end, TAG_SEQUENCE)?
+    let signature = expect(der, outer_algorithm.end, certificate.end, TAG_BIT_STRING)?
+    if signature.end != certificate.end {
+        return None
+    }
+    let fields = tbs_fields(der, tbs)?
+    if whole(der, fields.algorithm) != whole(der, outer_algorithm) || !key_usable(der, fields.spki).unwrap_or(false) {
+        return None
+    }
+    let name_constraints = name_constraints_of(der, fields)?
+    let subject = length_prefixed(whole(der, fields.subject))?
+    let spki = length_prefixed(whole(der, fields.spki))?
+    let constraints = length_prefixed(name_constraints)?
+    Some(subject + spki + constraints)
+}
+
+fn length_prefixed(field: List[Int]) -> Option[List[Int]] {
+    if field.len() > MAX_STORE_FIELD {
+        return None
+    }
+    Some([field.len() / 256, field.len() % 256] + field)
+}
+
+struct TbsFields {
+    algorithm: Element,
+    subject: Element,
+    spki: Element,
+    extensions: Option[Element],
+}
+
+fn tbs_fields(der: List[Int], tbs: Element) -> Option[TbsFields] {
+    let mut at = tbs.content
+    let mut version = 0
+    let first = element_at(der, at, tbs.end)?
+    if first.tag == TAG_VERSION {
+        let number = expect(der, first.content, first.end, TAG_INTEGER)?
+        if number.end != first.end || number.end - number.content != 1 || der[number.content] > VERSION_3 {
+            return None
+        }
+        version = der[number.content]
+        at = first.end
+    }
+    let serial = expect(der, at, tbs.end, TAG_INTEGER)?
+    if serial.end == serial.content || der[serial.content] >= 0x80 {
+        return None
+    }
+    let algorithm = expect(der, serial.end, tbs.end, TAG_SEQUENCE)?
+    let issuer = expect(der, algorithm.end, tbs.end, TAG_SEQUENCE)?
+    let validity = expect(der, issuer.end, tbs.end, TAG_SEQUENCE)?
+    let subject = expect(der, validity.end, tbs.end, TAG_SEQUENCE)?
+    let spki = expect(der, subject.end, tbs.end, TAG_SEQUENCE)?
+    at = spki.end
+    at = skip_optional(der, at, tbs.end, TAG_ISSUER_UNIQUE_ID)?
+    at = skip_optional(der, at, tbs.end, TAG_SUBJECT_UNIQUE_ID)?
+    let mut extensions: Option[Element] = None
+    if at < tbs.end {
+        let found = expect(der, at, tbs.end, TAG_EXTENSIONS)?
+        if version != VERSION_3 {
+            return None
+        }
+        extensions = Some(found)
+        at = found.end
+    }
+    if at != tbs.end {
+        return None
+    }
+    Some(TbsFields { algorithm: algorithm, subject: subject, spki: spki, extensions: extensions })
+}
+
+fn skip_optional(der: List[Int], at: Int, limit: Int, tag: Int) -> Option[Int] {
+    if at >= limit || der[at] != tag {
+        return Some(at)
+    }
+    let found = element_at(der, at, limit)?
+    Some(found.end)
+}
+
+fn name_constraints_of(der: List[Int], fields: TbsFields) -> Option[List[Int]] {
+    let outer = match fields.extensions {
+        Some(found) => found,
+        None => return Some([]),
+    }
+    let list = expect(der, outer.content, outer.end, TAG_SEQUENCE)?
+    if list.end != outer.end {
+        return None
+    }
+    let mut seen: List[List[Int]] = []
+    let mut constraints: List[Int] = []
+    let mut at = list.content
+    while at < list.end {
+        let extension = expect(der, at, list.end, TAG_SEQUENCE)?
+        let id = expect(der, extension.content, extension.end, TAG_OID)?
+        let mut value_at = id.end
+        if value_at < extension.end && der[value_at] == TAG_BOOLEAN {
+            let critical = expect(der, value_at, extension.end, TAG_BOOLEAN)?
+            value_at = critical.end
+        }
+        let value = expect(der, value_at, extension.end, TAG_OCTET_STRING)?
+        let oid = content_of(der, id)
+        if value.end != extension.end || seen.contains(oid) {
+            return None
+        }
+        seen = seen.push(oid)
+        if oid == oid_name_constraints() {
+            let inner = expect(der, value.content, value.end, TAG_SEQUENCE)?
+            if inner.end != value.end {
+                return None
+            }
+            constraints = content_of(der, value)
+        }
+        at = extension.end
+    }
+    Some(constraints)
+}
+
+fn key_usable(der: List[Int], spki: Element) -> Option[Bool] {
+    let algorithm = expect(der, spki.content, spki.end, TAG_SEQUENCE)?
+    let key = expect(der, algorithm.end, spki.end, TAG_BIT_STRING)?
+    let id = expect(der, algorithm.content, algorithm.end, TAG_OID)?
+    if key.end != spki.end || key.end == key.content || der[key.content] != 0 {
+        return Some(false)
+    }
+    let bits = part(der, key.content + 1, key.end)
+    let oid = content_of(der, id)
+    if oid == oid_rsa_encryption() {
+        let parameters = expect(der, id.end, algorithm.end, TAG_NULL)?
+        return Some(parameters.end == algorithm.end && parameters.content == parameters.end && usable_rsa_key(bits))
+    }
+    if oid == oid_ec_public_key() {
+        let curve = expect(der, id.end, algorithm.end, TAG_OID)?
+        return Some(curve.end == algorithm.end && usable_ec_point(content_of(der, curve), bits))
+    }
+    Some(false)
+}
+
+fn usable_rsa_key(key: List[Int]) -> Bool {
+    rsa_modulus_bits(key).map(fn(bits) { bits >= MIN_RSA_BITS && bits <= MAX_RSA_BITS }).unwrap_or(false)
+}
+
+fn rsa_modulus_bits(key: List[Int]) -> Option[Int] {
+    let sequence = expect(key, 0, key.len(), TAG_SEQUENCE)?
+    if sequence.end != key.len() {
+        return None
+    }
+    let modulus = expect(key, sequence.content, sequence.end, TAG_INTEGER)?
+    let exponent = expect(key, modulus.end, sequence.end, TAG_INTEGER)?
+    if exponent.end != sequence.end || !positive_integer(key, modulus) || !positive_integer(key, exponent) || exponent.end - exponent.content > MAX_EXPONENT_BYTES {
+        return None
+    }
+    let mut first = modulus.content
+    if key[first] == 0 {
+        first += 1
+    }
+    Some(8 * (modulus.end - first - 1) + bit_length(key[first]))
+}
+
+fn positive_integer(der: List[Int], integer: Element) -> Bool {
+    let length = integer.end - integer.content
+    if length == 0 || der[integer.content] >= 0x80 {
+        return false
+    }
+    if length == 1 {
+        return der[integer.content] != 0
+    }
+    der[integer.content] != 0 || der[integer.content + 1] >= 0x80
+}
+
+fn bit_length(byte: Int) -> Int {
+    64 - leading_zeros(byte)
+}
+
+fn usable_ec_point(curve: List[Int], point: List[Int]) -> Bool {
+    let length = if curve == oid_p256() { 65 } else if curve == oid_p384() { 97 } else if curve == oid_p521() { 133 } else { 0 }
+    length > 0 && point.len() == length && point[0] == UNCOMPRESSED_POINT
+}
+
+const JUNK_BUNDLE: Str = "../tests/tls/bundle/junk.pem"
+const CERTS: Str = "../tests/tls/certs"
+
+fn store_fields(store: List[Int]) -> List[List[Int]] {
+    let mut fields: List[List[Int]] = []
+    let mut at = 0
+    while at + 2 <= store.len() {
+        let length = store[at] * 256 + store[at + 1]
+        fields = fields.push(part(store, at + 2, at + 2 + length))
+        at += 2 + length
+    }
+    assert at == store.len()
+    fields
+}
+
+fn subjects_with_constraints(store: List[Int]) -> List[Bool] {
+    let fields = store_fields(store)
+    assert fields.len() % 3 == 0
+    range(0, fields.len() / 3).map(fn(index) { fields[3 * index + 2].len() > 0 })
+}
+
+fn required_text(path: Str) -> Str uses fs {
+    match read_file(path) {
+        Ok(text) => text,
+        Err(_) => unreachable("${path} is committed"),
+    }
+}
+
+fn cert_pem(name: Str) -> Str uses fs {
+    required_text("${CERTS}/${name}.pem")
+}
+
+fn cert_der(name: Str) -> List[Int] uses fs {
+    pem_certificates(cert_pem(name))[0]
+}
+
+test "the junk bundle keeps the seven usable roots once each, in bundle order" uses fs {
+    let junk = required_text(JUNK_BUNDLE)
+    assert pem_certificates(junk).len() == 12
+    assert subjects_with_constraints(bundle_store(junk)) == [false, false, false, false, false, true, false]
+}
+
+test "empty bundles and bundles without certificate blocks embed an empty store" {
+    assert bundle_store("") == []
+    assert bundle_store("no PEM here\n-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n") == []
+    assert bundle_store("-----BEGIN CERTIFICATE-----\nAAAA\n") == []
+}
+
+test "a block is read with Windows line endings and blanks inside its base64 lines" uses fs {
+    let pem = cert_pem("ec_root")
+    let spaced = pem.replace("\n", " \t\r\n").replace("-----BEGIN CERTIFICATE----- \t", "-----BEGIN CERTIFICATE-----").replace("\nM", "\n M")
+    assert pem_certificates(spaced) == [cert_der("ec_root")]
+}
+
+test "boundaries start a line and a later BEGIN restarts the block" uses fs {
+    let block = cert_pem("ec_root")
+    assert pem_certificates(" ${block}") == []
+    assert pem_certificates(block.replace("\n-----END", "\n -----END")) == []
+    assert pem_certificates("-----BEGIN CERTIFICATE-----\nAAAA\n${block}") == [cert_der("ec_root")]
+}
+
+test "a block that is not base64 or ends at another boundary is skipped" {
+    assert pem_certificates("-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n") == []
+    assert pem_certificates("-----BEGIN CERTIFICATE-----\nAAAA\n-----END X509 CRL-----\n") == []
+    assert pem_certificates("-----BEGIN CERTIFICATE-----\n\n-----END CERTIFICATE-----\n") == []
+}
+
+test "base64 takes both alphabets, at most two padding characters and no lone last character" {
+    assert base64_der("+/-_") == Some([0xfb, 0xff, 0xbf])
+    assert base64_der("AAE=") == Some([0, 1])
+    assert base64_der("AA==\r\n") == Some([0])
+    assert base64_der("AA===") == None
+    assert base64_der("A=A=") == None
+    assert base64_der("AAAAA") == None
+}
+
+test "a root entry holds the subject, the key and the name constraints value" uses fs {
+    let fields = store_fields(root_entry(cert_der("inter_permitted")).unwrap_or([]))
+    assert fields.len() == 3
+    assert fields[0][0] == TAG_SEQUENCE && fields[1][0] == TAG_SEQUENCE && fields[2][0] == TAG_SEQUENCE
+    assert store_fields(root_entry(cert_der("rsa_root")).unwrap_or([]))[2] == []
+}
+
+test "certificates with trailing bytes, truncated DER or unsupported keys give no entry" uses fs {
+    let der = cert_der("ec_root")
+    assert root_entry(der) != None
+    assert root_entry(der + [5, 0]) == None
+    assert root_entry(der.take(der.len() - 1)) == None
+    assert root_entry(cert_der("inter_rsa1024")) == None
+    assert root_entry(cert_der("leaf_ed25519")) == None
+}
+
+test "a negative serial number gives no entry" uses fs {
+    let der = cert_der("ec_root")
+    let serial_at = 15
+    assert der[serial_at - 2] == TAG_INTEGER && der[serial_at] < 0x80
+    assert root_entry(der.take(serial_at) + [0x80 + der[serial_at]] + der.drop(serial_at + 1)) == None
+}
+
+fn repeated(byte: Int, count: Int) -> List[Int] {
+    range(0, count).map(fn(_) { byte })
+}
+
+test "an RSA key counts its modulus bits without the sign byte" {
+    let key = [0x30, 0x82, 0x01, 0x0a, 0x02, 0x82, 0x01, 0x01, 0x00, 0x80] + repeated(0, 255) + [0x02, 0x03, 0x01, 0x00, 0x01]
+    assert rsa_modulus_bits(key) == Some(2048)
+    assert usable_rsa_key(key)
+    assert rsa_modulus_bits([0x30, 0x06, 0x02, 0x01, 0x00, 0x02, 0x01, 0x03]) == None
+    assert rsa_modulus_bits([0x30, 0x07, 0x02, 0x02, 0x00, 0x7f, 0x02, 0x01, 0x03]) == None
+}
+
+test "an EC key needs an uncompressed point of the curve's length" {
+    assert usable_ec_point(oid_p256(), [4] + repeated(1, 64))
+    assert !usable_ec_point(oid_p256(), [2] + repeated(1, 64))
+    assert !usable_ec_point(oid_p384(), [4] + repeated(1, 64))
+    assert usable_ec_point(oid_p521(), [4] + repeated(1, 132))
+}
+
+test "DER lengths must be minimal and fit inside the parent" {
+    assert element_at([4, 0x81, 5, 97, 98, 99, 100, 101], 0, 8) == None
+    assert element_at([4, 0x82, 0, 1, 97], 0, 5) == None
+    assert element_at([4, 3, 97, 98], 0, 4) == None
+    assert element_at([0x1f, 1, 97], 0, 3) == None
+    assert element_at([4, 2, 97, 98], 0, 4) == Some(Element { tag: 4, start: 0, content: 2, end: 4 })
+}
+
+test "an unusable SSL_CERT_FILE fails the build and an empty one means unset" uses fs {
+    assert host_roots_store(Some("../tests/tls/bundle")) == Err("SSL_CERT_FILE=../tests/tls/bundle: is a directory; set SSL_CERT_FILE to a PEM bundle file for the build, or unset it to embed the system CA bundle")
+    assert host_roots_store(Some("../tests/tls/bundle/missing.pem")) == Err("SSL_CERT_FILE=../tests/tls/bundle/missing.pem: no such file; set SSL_CERT_FILE to a PEM bundle file for the build, or unset it to embed the system CA bundle")
+    assert host_roots_store(Some(JUNK_BUNDLE)) == Ok(bundle_store(required_text(JUNK_BUNDLE)))
+    assert host_roots_store(Some("")) == host_roots_store(None)
+    assert host_roots_store(None) == Ok(system_bundle_store())
+}
+
+test "the roots module is the store as one Bytes literal of hex escapes" {
+    assert roots_module_source([0, 1, 0xab, 0x24]) == "module tls_roots\n\npub const ROOTS: Bytes = b\"\\x00\\x01\\xab\\x24\"\n"
+}

@@ -1,0 +1,758 @@
+module json
+
+import std.native (str_from_bytes, new_str, put_str, set_byte_len, scan_escape, raw_byte_slice, scan_byte, ascii_range)
+
+pub enum Json {
+    JsonNull,
+    JsonBool(Bool),
+    JsonInt(Int),
+    JsonFloat(Float),
+    JsonStr(Str),
+    JsonList(List[Json]),
+    JsonMap(Map[Str, Json]),
+}
+
+struct Reader {
+    text: Str,
+    at: Int,
+    depth: Int,
+}
+
+struct Writer {
+    buffer: Str,
+    at: Int,
+}
+
+struct Failure {
+    at: Int,
+    reason: Str,
+}
+
+const MAX_DEPTH: Int = 500
+const END: Int = -1
+const TAB: Int = 9
+const NEWLINE: Int = 10
+const RETURN: Int = 13
+const SPACE: Int = 32
+const QUOTE: Int = 34
+const PLUS: Int = 43
+const COMMA: Int = 44
+const MINUS: Int = 45
+const DOT: Int = 46
+const ZERO: Int = 48
+const NINE: Int = 57
+const COLON: Int = 58
+const UPPER_E: Int = 69
+const BACKSLASH: Int = 92
+const CLOSE_BRACKET: Int = 93
+const LOWER_E: Int = 101
+const CLOSE_BRACE: Int = 125
+const FLOAT_EXPONENT_MASK: Int = 2047
+const FIRST_WRITER_BYTES: Int = 256
+
+pub fn parse_json(text: Str) -> Result[Json, Str] {
+    let mut r = Reader { text: text, at: 0, depth: 0 }
+    match read_document(mut r) {
+        Ok(value) => Ok(value),
+        Err(failure) => Err(describe_failure(text, failure)),
+    }
+}
+
+pub fn json_text(value: Json) -> Str {
+    written(value, false)
+}
+
+pub fn json_pretty(value: Json) -> Str {
+    written(value, true)
+}
+
+pub fn json_text_ordered(value: Json, keys: List[Str]) -> Str {
+    written_in_order(value, false, ranks_of(keys))
+}
+
+pub fn json_pretty_ordered(value: Json, keys: List[Str]) -> Str {
+    written_in_order(value, true, ranks_of(keys))
+}
+
+pub fn ordered_keys(value: Json, keys: List[Str]) -> List[Str] {
+    match value {
+        JsonMap(fields) => ordered_entries(fields, ranks_of(keys)).map(fn(entry) { entry.key }),
+        _ => [],
+    }
+}
+
+fn ranks_of(keys: List[Str]) -> Map[Str, Int] {
+    let mut ranks: Map[Str, Int] = empty_map()
+    for entry in keys.enumerate() {
+        if !ranks.has_key(entry.item) {
+            ranks[entry.item] = entry.index
+        }
+    }
+    ranks
+}
+
+fn ordered_entries(fields: Map[Str, Json], ranks: Map[Str, Int]) -> List[MapEntry[Str, Json]] {
+    let entries = fields.entries()
+    if ranks.len() == 0 {
+        return entries
+    }
+    let listed = entries.filter(fn(entry) { ranks.has_key(entry.key) })
+    let unlisted = entries.filter(fn(entry) { !ranks.has_key(entry.key) })
+    listed.sort_by(fn(a, b) { ranks[a.key] < ranks[b.key] }).concat(unlisted)
+}
+
+fn written(value: Json, pretty: Bool) -> Str {
+    let mut out = Writer { buffer: new_str(FIRST_WRITER_BYTES), at: 0 }
+    write_value(mut out, value, pretty, 0)
+    set_byte_len(out.buffer, out.at)
+    out.buffer
+}
+
+fn written_in_order(value: Json, pretty: Bool, ranks: Map[Str, Int]) -> Str {
+    let mut out = Writer { buffer: new_str(FIRST_WRITER_BYTES), at: 0 }
+    write_in_order(mut out, value, pretty, 0, ranks)
+    set_byte_len(out.buffer, out.at)
+    out.buffer
+}
+
+fn put(out: mut Writer, text: Str) -> Unit {
+    let end = out.at + byte_len(text)
+    if end > byte_len(out.buffer) {
+        let bigger = new_str(max(end, 2 * byte_len(out.buffer)))
+        let copied = put_str(bigger, 0, out.buffer)
+        out.buffer = bigger
+    }
+    out.at = put_str(out.buffer, out.at, text)
+}
+
+pub fn field(value: Json, key: Str) -> Option[Json] {
+    match value {
+        JsonMap(fields) => fields.get(key),
+        _ => None,
+    }
+}
+
+pub fn item(value: Json, index: Int) -> Option[Json] {
+    match value {
+        JsonList(items) => items.get(index),
+        _ => None,
+    }
+}
+
+pub fn as_bool(value: Json) -> Option[Bool] {
+    match value {
+        JsonBool(flag) => Some(flag),
+        _ => None,
+    }
+}
+
+pub fn as_int(value: Json) -> Option[Int] {
+    match value {
+        JsonInt(n) => Some(n),
+        _ => None,
+    }
+}
+
+pub fn as_float(value: Json) -> Option[Float] {
+    match value {
+        JsonFloat(x) => Some(x),
+        JsonInt(n) => Some(to_float(n)),
+        _ => None,
+    }
+}
+
+pub fn as_str(value: Json) -> Option[Str] {
+    match value {
+        JsonStr(text) => Some(text),
+        _ => None,
+    }
+}
+
+pub fn as_list(value: Json) -> Option[List[Json]] {
+    match value {
+        JsonList(items) => Some(items),
+        _ => None,
+    }
+}
+
+pub fn as_map(value: Json) -> Option[Map[Str, Json]] {
+    match value {
+        JsonMap(fields) => Some(fields),
+        _ => None,
+    }
+}
+
+pub fn is_null(value: Json) -> Bool {
+    match value {
+        JsonNull => true,
+        _ => false,
+    }
+}
+
+fn read_document(r: mut Reader) -> Result[Json, Failure] {
+    skip_space(mut r)
+    let value = read_value(mut r)?
+    skip_space(mut r)
+    if peek(r) != END {
+        return Err(expected(r, "the end of input after the value"))
+    }
+    Ok(value)
+}
+
+fn peek(r: Reader) -> Int {
+    if r.at < byte_len(r.text) { byte_at(r.text, r.at) } else { END }
+}
+
+fn skip_space(r: mut Reader) -> Unit {
+    let end = byte_len(r.text)
+    while r.at < end {
+        let b = byte_at(r.text, r.at)
+        if b != SPACE && b != NEWLINE && b != RETURN && b != TAB {
+            return
+        }
+        r.at += 1
+    }
+}
+
+fn read_value(r: mut Reader) -> Result[Json, Failure] {
+    match peek(r) {
+        123 => read_map(mut r),
+        91 => read_list(mut r),
+        34 => Ok(JsonStr(read_str(mut r)?)),
+        116 => read_word(mut r, "true", JsonBool(true)),
+        102 => read_word(mut r, "false", JsonBool(false)),
+        110 => read_word(mut r, "null", JsonNull),
+        _ => read_number(mut r),
+    }
+}
+
+fn read_word(r: mut Reader, word: Str, value: Json) -> Result[Json, Failure] {
+    let end = r.at + byte_len(word)
+    if end > byte_len(r.text) || !word_at(r.text, r.at, word) {
+        return Err(expected(r, "a value"))
+    }
+    r.at = end
+    Ok(value)
+}
+
+fn word_at(text: Str, at: Int, word: Str) -> Bool {
+    for i in range(0, byte_len(word)) {
+        if byte_at(text, at + i) != byte_at(word, i) {
+            return false
+        }
+    }
+    true
+}
+
+fn enter(r: mut Reader) -> Result[Unit, Failure] {
+    if r.depth == MAX_DEPTH {
+        return Err(Failure { at: r.at, reason: "lists and maps nest more than ${MAX_DEPTH} deep" })
+    }
+    r.depth += 1
+    r.at += 1
+    skip_space(mut r)
+    Ok(())
+}
+
+fn leave(r: mut Reader) -> Unit {
+    r.depth -= 1
+    r.at += 1
+}
+
+fn read_list(r: mut Reader) -> Result[Json, Failure] {
+    enter(mut r)?
+    let mut items: List[Json] = []
+    if peek(r) == CLOSE_BRACKET {
+        leave(mut r)
+        return Ok(JsonList(items))
+    }
+    while true {
+        skip_space(mut r)
+        items = items.push(read_value(mut r)?)
+        skip_space(mut r)
+        let b = peek(r)
+        if b == CLOSE_BRACKET {
+            leave(mut r)
+            return Ok(JsonList(items))
+        }
+        if b != COMMA {
+            return Err(expected(r, "`,` or `]` after a list item"))
+        }
+        r.at += 1
+    }
+    unreachable("the list loop returns")
+}
+
+fn read_map(r: mut Reader) -> Result[Json, Failure] {
+    enter(mut r)?
+    let mut fields: Map[Str, Json] = empty_map()
+    if peek(r) == CLOSE_BRACE {
+        leave(mut r)
+        return Ok(JsonMap(fields))
+    }
+    while true {
+        skip_space(mut r)
+        if peek(r) != QUOTE {
+            return Err(expected(r, "a string key"))
+        }
+        let key = read_str(mut r)?
+        skip_space(mut r)
+        if peek(r) != COLON {
+            return Err(expected(r, "`:` after a key"))
+        }
+        r.at += 1
+        skip_space(mut r)
+        fields[key] = read_value(mut r)?
+        skip_space(mut r)
+        let b = peek(r)
+        if b == CLOSE_BRACE {
+            leave(mut r)
+            return Ok(JsonMap(fields))
+        }
+        if b != COMMA {
+            return Err(expected(r, "`,` or `}` after a field"))
+        }
+        r.at += 1
+    }
+    unreachable("the map loop returns")
+}
+
+fn is_digit_byte(b: Int) -> Bool {
+    b >= ZERO && b <= NINE
+}
+
+fn skip_digits(r: mut Reader) -> Unit {
+    while is_digit_byte(peek(r)) {
+        r.at += 1
+    }
+}
+
+fn expect_digits(r: mut Reader, after: Str) -> Result[Unit, Failure] {
+    if !is_digit_byte(peek(r)) {
+        return Err(expected(r, "a digit after ${after}"))
+    }
+    skip_digits(mut r)
+    Ok(())
+}
+
+fn read_number(r: mut Reader) -> Result[Json, Failure] {
+    let start = r.at
+    let negative = peek(r) == MINUS
+    if negative {
+        r.at += 1
+    }
+    if !is_digit_byte(peek(r)) {
+        return Err(expected(r, if negative { "a digit after `-`" } else { "a value" }))
+    }
+    if peek(r) == ZERO {
+        r.at += 1
+        if is_digit_byte(peek(r)) {
+            return Err(Failure { at: r.at - 1, reason: "a number cannot have a leading zero" })
+        }
+    } else {
+        skip_digits(mut r)
+    }
+    let mut integral = true
+    if peek(r) == DOT {
+        integral = false
+        r.at += 1
+        expect_digits(mut r, "`.`")?
+    }
+    if peek(r) == LOWER_E || peek(r) == UPPER_E {
+        integral = false
+        r.at += 1
+        if peek(r) == PLUS || peek(r) == MINUS {
+            r.at += 1
+        }
+        expect_digits(mut r, "the exponent")?
+    }
+    let text = byte_slice(r.text, start, r.at)
+    if integral {
+        match to_int(text) {
+            Some(n) => return Ok(JsonInt(n)),
+            None => {}
+        }
+    }
+    match to_float(text) {
+        Some(x) => Ok(JsonFloat(x)),
+        None => Err(Failure { at: start, reason: "the number `${text}` is too large for a Float" }),
+    }
+}
+
+fn read_str(r: mut Reader) -> Result[Str, Failure] {
+    let start = r.at + 1
+    let end = byte_len(r.text)
+    r.at = scan_escape(r.text, start, end)
+    if r.at == end {
+        return Err(expected(r, "`\"` to end the string"))
+    }
+    let b = byte_at(r.text, r.at)
+    if b == QUOTE {
+        r.at += 1
+        return Ok(byte_slice(r.text, start, r.at - 1))
+    }
+    if b == BACKSLASH {
+        return read_escaped_str(mut r, start)
+    }
+    Err(unescaped_control(r))
+}
+
+fn read_escaped_str(r: mut Reader, start: Int) -> Result[Str, Failure] {
+    let mut pieces: List[Str] = []
+    let mut segment = start
+    let end = byte_len(r.text)
+    while r.at < end {
+        let b = byte_at(r.text, r.at)
+        if b == QUOTE {
+            pieces = pieces.push(byte_slice(r.text, segment, r.at))
+            r.at += 1
+            return Ok(pieces.join(""))
+        }
+        if b == BACKSLASH {
+            pieces = pieces.push(byte_slice(r.text, segment, r.at))
+            r.at += 1
+            pieces = pieces.push(read_escape(mut r)?)
+            segment = r.at
+        } else if b < SPACE {
+            return Err(unescaped_control(r))
+        } else {
+            r.at += 1
+        }
+    }
+    Err(expected(r, "`\"` to end the string"))
+}
+
+fn unescaped_control(r: Reader) -> Failure {
+    Failure { at: r.at, reason: "${found(r)} must be escaped inside a string" }
+}
+
+fn read_escape(r: mut Reader) -> Result[Str, Failure] {
+    let text = match peek(r) {
+        34 => "\"",
+        92 => "\\",
+        47 => "/",
+        98 => byte_text(8),
+        102 => byte_text(12),
+        110 => "\n",
+        114 => "\r",
+        116 => "\t",
+        117 => return read_unicode_escape(mut r),
+        _ => return Err(expected(r, "one of `\"\\/bfnrtu` after `\\`")),
+    }
+    r.at += 1
+    Ok(text)
+}
+
+fn byte_text(b: Int) -> Str {
+    str_from_bytes([b], 0, 1)
+}
+
+fn read_unicode_escape(r: mut Reader) -> Result[Str, Failure] {
+    let escape_start = r.at - 1
+    let code = read_hex4(mut r)?
+    if code >= 56320 && code <= 57343 {
+        return Err(Failure { at: escape_start, reason: "`\\u` escape ${hex4(code)} is a lone low surrogate" })
+    }
+    if code < 55296 || code > 56319 {
+        return Ok(utf8_text(code))
+    }
+    let low_start = r.at
+    if r.at + 1 >= byte_len(r.text) || byte_at(r.text, r.at) != BACKSLASH || byte_at(r.text, r.at + 1) != 117 {
+        return Err(Failure { at: escape_start, reason: "`\\u` escape ${hex4(code)} is a high surrogate without a low surrogate after it" })
+    }
+    r.at += 1
+    let low = read_hex4(mut r)?
+    if low < 56320 || low > 57343 {
+        return Err(Failure { at: low_start, reason: "`\\u` escape ${hex4(low)} after the high surrogate ${hex4(code)} is not a low surrogate" })
+    }
+    Ok(utf8_text(65536 + shl(code - 55296, 10) + (low - 56320)))
+}
+
+fn read_hex4(r: mut Reader) -> Result[Int, Failure] {
+    r.at += 1
+    let mut code = 0
+    for _ in range(0, 4) {
+        let digit = hex_value(peek(r))
+        if digit < 0 {
+            return Err(expected(r, "four hex digits after `\\u`"))
+        }
+        code = code * 16 + digit
+        r.at += 1
+    }
+    Ok(code)
+}
+
+fn hex_value(b: Int) -> Int {
+    if is_digit_byte(b) {
+        b - ZERO
+    } else if b >= 97 && b <= 102 {
+        b - 87
+    } else if b >= 65 && b <= 70 {
+        b - 55
+    } else {
+        -1
+    }
+}
+
+fn utf8_text(code: Int) -> Str {
+    let bytes = if code < 128 {
+        [code]
+    } else if code < 2048 {
+        [bor(192, shr(code, 6)), continuation(code, 0)]
+    } else if code < 65536 {
+        [bor(224, shr(code, 12)), continuation(code, 6), continuation(code, 0)]
+    } else {
+        [bor(240, shr(code, 18)), continuation(code, 12), continuation(code, 6), continuation(code, 0)]
+    }
+    str_from_bytes(bytes, 0, bytes.len())
+}
+
+fn continuation(code: Int, shift: Int) -> Int {
+    bor(128, band(shr(code, shift), 63))
+}
+
+fn hex_digit(value: Int) -> Str {
+    "0123456789abcdef".byte_slice(value, value + 1)
+}
+
+fn hex4(code: Int) -> Str {
+    "`\\u${hex_digit(band(shr(code, 12), 15))}${hex_digit(band(shr(code, 8), 15))}${hex_digit(band(shr(code, 4), 15))}${hex_digit(band(code, 15))}`"
+}
+
+fn expected(r: Reader, what: Str) -> Failure {
+    Failure { at: r.at, reason: "expected ${what}, found ${found(r)}" }
+}
+
+fn found(r: Reader) -> Str {
+    let b = peek(r)
+    if b == END {
+        return "end of input"
+    }
+    if b < SPACE {
+        return "control character U+00${hex_digit(shr(b, 4))}${hex_digit(band(b, 15))}"
+    }
+    let end = min(r.at + utf8_width(b), byte_len(r.text))
+    "`${byte_slice(r.text, r.at, end)}`"
+}
+
+fn utf8_width(lead: Int) -> Int {
+    if lead < 192 {
+        1
+    } else if lead < 224 {
+        2
+    } else if lead < 240 {
+        3
+    } else {
+        4
+    }
+}
+
+fn describe_failure(text: Str, failure: Failure) -> Str {
+    let mut line = 1
+    let mut line_start = 0
+    for i in range(0, failure.at) {
+        if byte_at(text, i) == NEWLINE {
+            line += 1
+            line_start = i + 1
+        }
+    }
+    let mut column = 1
+    for i in range(line_start, failure.at) {
+        if band(byte_at(text, i), 192) != 128 {
+            column += 1
+        }
+    }
+    "invalid JSON at line ${line}, column ${column}: ${failure.reason}"
+}
+
+fn write_value(out: mut Writer, value: Json, pretty: Bool, indent: Int) -> Unit {
+    match value {
+        JsonNull => put(mut out, "null"),
+        JsonBool(flag) => put(mut out, if flag { "true" } else { "false" }),
+        JsonInt(n) => put(mut out, to_str(n)),
+        JsonFloat(x) => put(mut out, float_text(x)),
+        JsonStr(text) => write_quoted(mut out, text),
+        JsonList(items) => write_list(mut out, items, pretty, indent),
+        JsonMap(fields) => write_map(mut out, fields, pretty, indent),
+    }
+}
+
+fn write_list(out: mut Writer, items: List[Json], pretty: Bool, indent: Int) -> Unit {
+    if items.len() == 0 {
+        put(mut out, "[]")
+        return
+    }
+    put(mut out, "[")
+    for index in range(0, items.len()) {
+        start_entry(mut out, index, pretty, indent + 1)
+        write_value(mut out, items[index], pretty, indent + 1)
+    }
+    end_entries(mut out, pretty, indent)
+    put(mut out, "]")
+}
+
+fn write_map(out: mut Writer, fields: Map[Str, Json], pretty: Bool, indent: Int) -> Unit {
+    if fields.len() == 0 {
+        put(mut out, "{}")
+        return
+    }
+    put(mut out, "{")
+    let entries = fields.entries()
+    for index in range(0, entries.len()) {
+        start_entry(mut out, index, pretty, indent + 1)
+        write_quoted(mut out, entries[index].key)
+        put(mut out, if pretty { ": " } else { ":" })
+        write_value(mut out, entries[index].value, pretty, indent + 1)
+    }
+    end_entries(mut out, pretty, indent)
+    put(mut out, "}")
+}
+
+fn write_in_order(out: mut Writer, value: Json, pretty: Bool, indent: Int, ranks: Map[Str, Int]) -> Unit {
+    match value {
+        JsonList(items) if items.len() > 0 => {
+            put(mut out, "[")
+            for index in range(0, items.len()) {
+                start_entry(mut out, index, pretty, indent + 1)
+                write_in_order(mut out, items[index], pretty, indent + 1, ranks)
+            }
+            end_entries(mut out, pretty, indent)
+            put(mut out, "]")
+        }
+        JsonMap(fields) if fields.len() > 0 => {
+            let entries = ordered_entries(fields, ranks)
+            put(mut out, "{")
+            for index in range(0, entries.len()) {
+                start_entry(mut out, index, pretty, indent + 1)
+                write_quoted(mut out, entries[index].key)
+                put(mut out, if pretty { ": " } else { ":" })
+                write_in_order(mut out, entries[index].value, pretty, indent + 1, ranks)
+            }
+            end_entries(mut out, pretty, indent)
+            put(mut out, "}")
+        }
+        _ => write_value(mut out, value, pretty, indent),
+    }
+}
+
+fn start_entry(out: mut Writer, index: Int, pretty: Bool, indent: Int) -> Unit {
+    if index > 0 {
+        put(mut out, ",")
+    }
+    if pretty {
+        put(mut out, line_break(indent))
+    }
+}
+
+fn end_entries(out: mut Writer, pretty: Bool, indent: Int) -> Unit {
+    if pretty {
+        put(mut out, line_break(indent))
+    }
+}
+
+fn line_break(indent: Int) -> Str {
+    "\n" + range(0, indent).map(fn(_) { "  " }).join("")
+}
+
+fn float_text(x: Float) -> Str {
+    if band(shr(float_bits(x), 52), FLOAT_EXPONENT_MASK) == FLOAT_EXPONENT_MASK { "null" } else { to_str(x) }
+}
+
+fn write_quoted(out: mut Writer, text: Str) -> Unit {
+    put(mut out, "\"")
+    let end = byte_len(text)
+    let mut at = scan_escape(text, 0, end)
+    if at == end {
+        put(mut out, text)
+    } else {
+        let mut segment = 0
+        while at < end {
+            put(mut out, byte_slice(text, segment, at))
+            put(mut out, escape_text(byte_at(text, at)))
+            segment = at + 1
+            at = scan_escape(text, segment, end)
+        }
+        put(mut out, byte_slice(text, segment, end))
+    }
+    put(mut out, "\"")
+}
+
+fn escape_text(b: Int) -> Str {
+    match b {
+        34 => "\\\"",
+        92 => "\\\\",
+        10 => "\\n",
+        13 => "\\r",
+        9 => "\\t",
+        8 => "\\b",
+        12 => "\\f",
+        _ => "\\u00${hex_digit(shr(b, 4))}${hex_digit(band(b, 15))}",
+    }
+}
+
+fn texts_of_every_layout() -> List[Str] {
+    ["ab\"d", "abcdefghijklmnopqrstuvwxyz\"0123456789"]
+}
+
+test "raw_byte_slice outside the text is empty" {
+    for text in texts_of_every_layout() {
+        let n = byte_len(text)
+        assert raw_byte_slice(text, 0, 2) == "ab"
+        assert raw_byte_slice(text, 2, 1) == ""
+        assert raw_byte_slice(text, 0, n + 1) == ""
+        assert raw_byte_slice(text, -1, 2) == ""
+        assert raw_byte_slice(text, 1, -1) == ""
+        assert raw_byte_slice(text, n, n) == ""
+        assert raw_byte_slice(text, 0, n) == text
+    }
+}
+
+test "scans clamp their bounds to the text" {
+    for text in texts_of_every_layout() {
+        let n = byte_len(text)
+        let quote = scan_byte(text, 34, 0, n)
+        assert scan_byte(text, 34, -8, n + 64) == quote
+        assert scan_byte(text, 0, -8, n + 64) == n
+        assert scan_byte(text, 34, quote + 1, n + 64) == n
+        assert ascii_range(text, -8, n + 4096)
+        assert ascii_range("abé", -8, 4096) == false
+        assert ascii_range(text, 0, -1)
+        assert scan_escape(text, -8, n + 64) == quote
+        assert scan_escape(text, quote + 1, n + 64) == n
+    }
+}
+
+test "a word cut inside a multi-byte character is an error, not an abort" {
+    assert parse_json("n😀l").is_err()
+    assert parse_json("[t😀ue]").is_err()
+    assert parse_json("fals😀").is_err()
+    assert parse_json("null") == Ok(JsonNull)
+}
+
+test "ordered output puts the listed keys first and the other keys after them, sorted" {
+    let text = "{\"b\": 1, \"a\": {\"z\": 1, \"id\": 2, \"b\": 3}, \"id\": 7, \"c\": [{\"b\": 1, \"id\": 2}]}"
+    let doc = parse_json(text).unwrap_or(JsonNull)
+    assert json_text_ordered(doc, ["id", "b"]) == "{\"id\":7,\"b\":1,\"a\":{\"id\":2,\"b\":3,\"z\":1},\"c\":[{\"id\":2,\"b\":1}]}"
+    assert json_text_ordered(doc, ["missing", "id", "id", "b", "id"]) == json_text_ordered(doc, ["id", "b"])
+    assert json_text_ordered(doc, []) == json_text(doc)
+    assert json_pretty_ordered(doc, []) == json_pretty(doc)
+    assert json_pretty_ordered(JsonMap(empty_map().insert("b", JsonInt(1)).insert("a", JsonNull)), ["b"]) == "{\n  \"b\": 1,\n  \"a\": null\n}"
+    assert parse_json(json_text_ordered(doc, ["c", "z"])) == Ok(doc)
+}
+
+test "ordered_keys lists an object's keys in the order the writers use" {
+    let doc = parse_json("{\"b\": 1, \"a\": 2, \"id\": 7, \"c\": 3}").unwrap_or(JsonNull)
+    assert ordered_keys(doc, ["id", "c"]) == ["id", "c", "a", "b"]
+    assert ordered_keys(doc, []) == ["a", "b", "c", "id"]
+    assert ordered_keys(JsonMap(empty_map()), ["id"]) == []
+    assert ordered_keys(JsonList([doc]), ["id"]) == []
+}
+
+test "a number too large for a Float is an error, never an infinity" {
+    assert parse_json("1e400") == Err("invalid JSON at line 1, column 1: the number `1e400` is too large for a Float")
+    assert parse_json("[1, -1e309]") == Err("invalid JSON at line 1, column 5: the number `-1e309` is too large for a Float")
+    assert parse_json("1${range(0, 400).map(fn(_) { "0" }).join("")}").is_err()
+    assert parse_json("1.7976931348623157e308") == Ok(JsonFloat(1.7976931348623157e308))
+    assert parse_json("1e-400") == Ok(JsonFloat(0.0))
+    assert parse_json("123456789012345678901234567890") == Ok(JsonFloat(123456789012345680000000000000.0))
+}

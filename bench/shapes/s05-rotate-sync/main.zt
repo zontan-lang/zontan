@@ -1,0 +1,92 @@
+module main
+
+import std.io (print)
+import std.env (args)
+import std.time (sleep_millis)
+import std.fs (read_file, write_file, append_file, list_dir, make_dir, exists, remove_file, stat, rename, FileInfo, FsError)
+
+const ROTATE_ABOVE_BYTES: Int = 64
+const KEPT_OLD_LOGS: Int = 2
+const PAST_MTIME_TICK_MILLIS: Int = 30
+
+fn describe(e: FsError) -> Str {
+    match e {
+        NotFound(path) => "${path}: not found",
+        PermissionDenied(path) => "${path}: permission denied",
+        Other(reason) => reason,
+    }
+}
+
+fn info(path: Str) -> Result[FileInfo, Str] uses fs {
+    stat(path).map_err(describe)
+}
+
+fn rotate(log: Str) -> Result[Bool, Str] uses fs {
+    if info(log)?.size <= ROTATE_ABOVE_BYTES {
+        return Ok(false)
+    }
+    let oldest = "${log}.${KEPT_OLD_LOGS}"
+    if exists(oldest) {
+        remove_file(oldest).map_err(describe)?
+    }
+    let mut n = KEPT_OLD_LOGS - 1
+    while n >= 1 {
+        let older = "${log}.${n}"
+        if exists(older) {
+            rename(older, "${log}.${n + 1}").map_err(describe)?
+        }
+        n -= 1
+    }
+    rename(log, "${log}.1").map_err(describe)?
+    write_file(log, "").map_err(describe)?
+    Ok(true)
+}
+
+fn changed(source: FileInfo, target: Str) -> Bool uses fs {
+    match stat(target) {
+        Ok(copy) => source.size != copy.size || source.modified_nanos > copy.modified_nanos,
+        Err(_) => true,
+    }
+}
+
+fn sync(from: Str, to: Str) -> Result[List[Str], Str] uses fs {
+    if !exists(to) {
+        make_dir(to).map_err(describe)?
+    }
+    let mut copied: List[Str] = []
+    for name in list_dir(from).map_err(describe)?.sort() {
+        let source = info("${from}/${name}")?
+        if source.is_file && changed(source, "${to}/${name}") {
+            write_file("${to}/${name}", read_file("${from}/${name}").map_err(describe)?).map_err(describe)?
+            copied = copied.push(name)
+        }
+    }
+    Ok(copied)
+}
+
+fn show_sync(label: Str, copied: List[Str]) -> Unit uses io {
+    print("${label}: copied [${copied.join(", ")}]")
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs, time {
+    let root = args().get(0).ok_or("usage: rotate-sync <dir>")?
+    let logs = "${root}/logs"
+    for name in list_dir(logs).map_err(describe)?.sort() {
+        if name.ends_with(".log") {
+            print("${name}: rotated ${rotate("${logs}/${name}")?}")
+        }
+    }
+    for name in list_dir(logs).map_err(describe)?.sort() {
+        print("  ${name} ${info("${logs}/${name}")?.size} bytes: ${read_file("${logs}/${name}").map_err(describe)?.split("\n")[0]}")
+    }
+    let src = "${root}/src"
+    let dst = "${root}/dst"
+    show_sync("first", sync(src, dst)?)
+    show_sync("unchanged", sync(src, dst)?)
+    sleep_millis(PAST_MTIME_TICK_MILLIS)
+    append_file("${src}/a.txt", "more\n").map_err(describe)?
+    write_file("${src}/b.txt", "BRAVO\n").map_err(describe)?
+    show_sync("after edits", sync(src, dst)?)
+    print("dst/b.txt: ${read_file("${dst}/b.txt").map_err(describe)?.trim()}")
+    Ok(())
+}

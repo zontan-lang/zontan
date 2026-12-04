@@ -1,0 +1,306 @@
+module region_mutants
+
+import std.io (print, eprint)
+import std.env (args, exit)
+import std.fs (read_file, write_file, make_dir, list_dir, exists)
+import std.process (run, command)
+
+const USAGE: Str = "usage: zontan run tools/region_mutants.zt <zontan> <target> <work dir> [runs] [mutant name...]  (from the repository root)"
+const COMPILER_DIR: Str = "compiler"
+const REGIONS: Str = "regions.zt"
+const PIPELINES: Str = "pipelines.zt"
+const CODEGEN: Str = "codegen.zt"
+const THREADS: Str = "threads.zt"
+const RT: Str = "rt.zt"
+const STRESS: Str = "tests/parallel/stress.sh"
+const DEFAULT_RUNS: Int = 3
+const BUILD_MILLIS: Int = 600_000
+const STRESS_MILLIS: Int = 1_800_000
+const RUN_SECONDS: Str = "20"
+const INDENT: Str = "\n    "
+
+struct Mutant {
+    name: Str,
+    file: Str,
+    old: Str,
+    new: Str,
+}
+
+struct Paths {
+    zontan: Str,
+    target: Str,
+    work: Str,
+    runs: Int,
+}
+
+fn lines(parts: List[Str]) -> Str {
+    parts.join(INDENT)
+}
+
+fn regions(name: Str, old: List[Str], new: List[Str]) -> Mutant {
+    Mutant { name: name, file: REGIONS, old: lines(old), new: lines(new) }
+}
+
+fn pipelines(name: Str, old: List[Str], new: List[Str]) -> Mutant {
+    Mutant { name: name, file: PIPELINES, old: lines(old), new: lines(new) }
+}
+
+fn codegen(name: Str, old: List[Str], new: List[Str]) -> Mutant {
+    Mutant { name: name, file: CODEGEN, old: lines(old), new: lines(new) }
+}
+
+fn threads(name: Str, old: List[Str], new: List[Str]) -> Mutant {
+    Mutant { name: name, file: THREADS, old: lines(old), new: lines(new) }
+}
+
+fn rt(name: Str, old: List[Str], new: List[Str]) -> Mutant {
+    Mutant { name: name, file: RT, old: lines(old), new: lines(new) }
+}
+
+fn mutants() -> List[Mutant] {
+    [
+        regions("abort_first_recorded",
+            ["emit(mut asm, cmp(unit, 10))", "b_cond(mut asm, HS, next)"],
+            ["emit(mut asm, ldr(13, base, UNITS))", "emit(mut asm, cmp(10, 13))", "b_cond(mut asm, LO, next)"]),
+        regions("abort_last_recorded",
+            ["emit(mut asm, cmp(unit, 10))", "b_cond(mut asm, HS, next)"],
+            ["emit(mut asm, cmp(unit, 10))"]),
+        regions("claims_above_lowest",
+            ["emit(mut asm, ldar(11, 9))", "emit(mut asm, cmp(unit, 11))", "b_cond(mut asm, HS, done)"],
+            ["emit(mut asm, ldar(11, 9))"]),
+        regions("worker_depth_restarted", ["emit(mut asm, ldr(28, 11, DEPTH))"], ["mov_imm(mut asm, 28, DEPTH_BASE)"]),
+        regions("resume_one_unit_late",
+            ["emit(mut asm, mul(0, 9, 11))", "emit(mut asm, add(0, 0, 12))"],
+            ["emit(mut asm, mul(0, 9, 11))", "emit(mut asm, add(0, 0, 12))", "emit(mut asm, add(0, 0, 11))"]),
+        regions("resume_at_end", ["emit(mut asm, cmp(9, 10))", "b_cond(mut asm, HS, resumed)"], ["b(mut asm, resumed)"]),
+        regions("no_wait_for_workers", ["cbz(mut asm, 10, waited)"], ["b(mut asm, waited)"]),
+        regions("region_never_closed", ["close_region(mut asm, base)"], ["emit(mut asm, mov(0, 0))"]),
+        regions("upper_units_not_cancelled", ["signal_thread(rt, mut asm, context)"], ["emit(mut asm, mov(0, 0))"]),
+        regions("coordinator_not_cancelled", ["cancel_coordinator(rt, mut asm, base, unit, next)"], ["emit(mut asm, mov(0, 0))"]),
+        regions("unit_end_not_clamped", ["emit(mut asm, csel(1, 1, 13, LO))"], ["emit(mut asm, mov(1, 1))"]),
+        regions("units_run_critical", ["emit(mut asm, str(ZR, 9, TASK_CRITICAL))"], ["emit(mut asm, mov(0, 0))"]),
+        regions("stop_in_unit_ignored", ["mov_imm(mut asm, result, UNIT_STOPPED)"], ["emit(mut asm, mov(0, 0))"]),
+        regions("probe_skips_an_element",
+            ["emit(mut asm, csel(k, segment, n, LO))"],
+            ["emit(mut asm, csel(k, segment, n, LO))", "emit(mut asm, add_imm(k, k, 1))"]),
+        regions("probe_abort_ignored", ["cbnz(mut asm, 0, probe_failed)"], ["emit(mut asm, mov(0, 0))"]),
+        pipelines("sum_low_test_skipped",
+            ["exit_on_overflow(mut b, total, low, exit)"],
+            ["exit_on_overflow(mut b, total, zero, exit)"]),
+        pipelines("sum_high_test_skipped",
+            ["exit_on_overflow(mut b, total, high, exit)"],
+            ["exit_on_overflow(mut b, total, zero, exit)"]),
+        pipelines("sum_resumes_one_slot_late",
+            ["let exit = Edge { target: scan.done, args: scan.state }"],
+            ["let exit = Edge { target: scan.done, args: [total, end] }"]),
+        pipelines("sum_extremes_are_the_total",
+            ["let recorded = b.add_builtin(UNIT_RECORD, [entry[2], entry[1], done[0], done[1], done[2]], TyUnit)"],
+            ["let recorded = b.add_builtin(UNIT_RECORD, [entry[2], entry[1], done[0], done[0], done[0]], TyUnit)"]),
+        pipelines("negative_chunk_not_rewalked",
+            ["let negative = b.add_inst(OCompare { op: OpLt, lhs: walked.done_state[1], rhs: zero }, TyBool)"],
+            ["let negative = b.add_inst(OBool(false), TyBool)"]),
+        pipelines("chunk_give_up_ignored",
+            ["checked_sum(mut b, total, item, leaves_int)"],
+            ["b.add_builtin(\"wrapping_add\", [total, item], TyInt)"]),
+        pipelines("filter_gather_off_by_one",
+            ["let moved = b.add_builtin(REGION_GATHER, [scan.state[0], scan.state[2], scan.state[1], kept_here], result)"],
+            [
+                "let one = b.add_inst(OInt(1), TyInt)",
+                "let shifted = b.add_builtin(\"wrapping_add\", [scan.state[1], one], TyInt)",
+                "let moved = b.add_builtin(REGION_GATHER, [scan.state[0], scan.state[2], shifted, kept_here], result)",
+            ]),
+        pipelines("filter_adopt_skipped",
+            ["let built = if by_index { gathered[0] } else { b.add_builtin(REGION_ADOPT, [gathered[0], gathered[1]], result) }"],
+            ["let built = gathered[0]"]),
+        codegen("filter_adopt_without_dup",
+            ["ld(mut fg, 1, args[1])", "    bl(mut fg.cg.asm, fg.cg.rt.dup_items)"],
+            ["ld(mut fg, 1, args[1])"]),
+        regions("decline_skipped", ["b_cond(mut asm, GE, declined)"], ["emit(mut asm, cmp(11, 10))"]),
+        threads("spawn_not_counted",
+            ["emit(mut asm, mov(parent, 0))", "add_running(mut asm, running, 1, 9, 10, 11)"],
+            ["emit(mut asm, mov(parent, 0))"]),
+        threads("task_end_not_counted",
+            ["emit(mut asm, mov(19, 0))", "add_running(mut asm, running, -1, 9, 10, 11)"],
+            ["emit(mut asm, mov(19, 0))"]),
+        threads("join_counted_darwin",
+            ["cbz(mut asm, 2, done)", "add_running(mut asm, running, -1, 9, 10, 11)"],
+            ["cbz(mut asm, 2, done)"]),
+        threads("join_counted_linux",
+            ["cbz(mut asm, 2, done)", "add_running(mut asm, running, -1, 10, 11, 12)"],
+            ["cbz(mut asm, 2, done)"]),
+        rt("sort_split_for_general", ["cbz(mut asm, total, whole)"], ["emit(mut asm, mov(0, 0))"]),
+        rt("sort_restore_skipped", ["cbz(mut asm, 0, sequential)", "if keyed {"], ["b(mut asm, sequential)", "if keyed {"]),
+        rt("sort_region_result_ignored", ["emit(mut asm, cmp(0, units))", "b_cond(mut asm, NE, failed)"], ["emit(mut asm, cmp(0, units))"]),
+        rt("sort_block_end_not_clamped",
+            ["emit(mut asm, cmp(13, 14))", "emit(mut asm, csel(13, 13, 14, LO))"],
+            ["emit(mut asm, cmp(13, 14))"]),
+        rt("sort_corank_off_by_one",
+            ["emit(mut asm, sub(14, MERGE_K, 15))", "emit(mut asm, sub_imm(14, 14, 1))"],
+            ["emit(mut asm, sub(14, MERGE_K, 15))"]),
+        rt("sort_parity_ignored", ["b_cond(mut asm, EQ, sorted)", "swap_buffers(mut asm, MERGE_SRC, MERGE_DST)"], ["b(mut asm, sorted)"]),
+        rt("keyed_sort_parity_ignored", ["b_cond(mut asm, EQ, sorted)", "swap_buffers(mut asm, KEYED_SRC, KEYED_DST)"], ["b(mut asm, sorted)"]),
+        regions("gather_skipped",
+            ["emit(mut asm, mov(2, resume))", "emit(mut asm, blr(9))"],
+            ["emit(mut asm, mov(2, resume))"]),
+        codegen("gather_counts_region_objects", ["tbz(mut cg.asm, 9, SHARED_BIT, born)"], ["emit(mut cg.asm, mov(9, 9))"]),
+        rt("coordinator_not_a_borrower",
+            ["emit(mut asm, ldr(scratch, scratch, 0))", "cbnz(mut asm, scratch, borrowed)"],
+            [
+                "emit(mut asm, ldr(scratch, scratch, 0))",
+                "let mine = new_label(mut asm)",
+                "context_base(mut asm, 11)",
+                "emit(mut asm, cmp(scratch, 11))",
+                "b_cond(mut asm, EQ, mine)",
+                "cbnz(mut asm, scratch, borrowed)",
+                "bind(mut asm, mine)",
+            ]),
+        regions("marks_not_cleared",
+            ["    mov_imm(mut asm, 0, WALK_MODE_CLEAR)", "    emit(mut asm, blr(9))"],
+            ["    emit(mut asm, mov(0, 0))"]),
+        regions("hand_over_skipped",
+            ["emit(mut asm, csel(adopt, adopt, ZR, EQ))"],
+            ["emit(mut asm, csel(adopt, adopt, ZR, EQ))", "b(mut asm, done)"]),
+        rt("current_page_dropped",
+            ["emit(mut asm, ldr_idx(slot, own_lists, class))", "emit(mut asm, str(slot, page, PAGE_NEXT))", "emit(mut asm, str_idx(page, own_lists, class))"],
+            ["emit(mut asm, mov(0, 0))"]),
+        rt("lock_not_taken",
+            ["bind(mut asm, again)", "emit(mut asm, ldaxr(12, 13))"],
+            ["b(mut asm, locked)", "bind(mut asm, again)", "emit(mut asm, ldaxr(12, 13))"]),
+        regions("spare_not_lent", ["bl(mut asm, rt.arena_lend)"], ["emit(mut asm, mov(0, 0))"]),
+        regions("spare_not_returned", ["bl(mut asm, rt.arena_return)"], ["emit(mut asm, mov(0, 0))"]),
+        regions("static_region_keeps_walks", ["forget_walks_if_static(mut asm, base)"], ["emit(mut asm, mov(0, 0))"]),
+    ]
+}
+
+fn occurrences(text: Str, part: Str) -> Int {
+    text.split(part).len() - 1
+}
+
+fn mutated_source(source: Str, mutant: Mutant) -> Result[Str, Str] {
+    let found = occurrences(source, mutant.old)
+    if found != 1 {
+        return Err("${mutant.name}: the replaced text occurs ${found} times in ${mutant.file}, not once")
+    }
+    Ok(source.replace(mutant.old, mutant.new))
+}
+
+fn copy_compiler(into: Str, mutant: Option[Mutant]) -> Result[Unit, Str] uses fs {
+    make_dir(into).map_err(fn(e) { "make_dir ${into}: ${e}" })?
+    for name in list_dir(COMPILER_DIR).map_err(fn(e) { "list ${COMPILER_DIR}: ${e}" })? {
+        if !name.ends_with(".zt") {
+            continue
+        }
+        let source = read_file("${COMPILER_DIR}/${name}").map_err(fn(e) { "read ${name}: ${e}" })?
+        let text = match mutant {
+            Some(m) if m.file == name => mutated_source(source, m)?,
+            _ => source,
+        }
+        write_file("${into}/${name}", text).map_err(fn(e) { "write ${name}: ${e}" })?
+    }
+    Ok(())
+}
+
+fn succeeded(program: Str, given: List[Str], millis: Int, env: List[Str]) -> Bool uses process {
+    let mut cmd = command(program, given)
+    cmd.timeout_millis = millis
+    cmd.env = env
+    match run(cmd) {
+        Ok(out) => out.status == 0 && !out.timed_out,
+        Err(_) => false,
+    }
+}
+
+fn build_variant(paths: Paths, dir: Str, mutant: Option[Mutant]) -> Result[Bool, Str] uses fs, process {
+    copy_compiler("${dir}/compiler", mutant)?
+    let compiler = "${dir}/zontan"
+    if !succeeded(paths.zontan, ["build", "${dir}/compiler/zontan.zt", "-o", compiler], BUILD_MILLIS, []) {
+        return Ok(false)
+    }
+    Ok(succeeded("sh", [STRESS, "build", compiler, paths.target, "${dir}/bins"], BUILD_MILLIS, []))
+}
+
+fn same_binaries(base: Str, dir: Str) -> Bool uses fs, process {
+    let names = list_dir("${base}/bins").unwrap_or([])
+    names.all(fn(name) { name.ends_with(".plain") || name == "stress.sh" || succeeded("cmp", ["-s", "${base}/bins/${name}", "${dir}/bins/${name}"], BUILD_MILLIS, []) })
+}
+
+fn verdict(paths: Paths, base: Str, mutant: Mutant) -> Result[Str, Str] uses fs, process {
+    let dir = "${paths.work}/${mutant.name}"
+    if !build_variant(paths, dir, Some(mutant))? {
+        return Ok("stillborn")
+    }
+    if same_binaries(base, dir) {
+        return Ok("unchanged")
+    }
+    let env = ["STRESS_TIMEOUT=${RUN_SECONDS}", "STRESS_FAST=1"]
+    if succeeded("sh", ["${dir}/bins/stress.sh", "run", "${dir}/bins", to_str(paths.runs)], STRESS_MILLIS, env) {
+        Ok("survived")
+    } else {
+        Ok("killed")
+    }
+}
+
+fn chosen_mutants(names: List[Str]) -> Result[List[Mutant], Str] {
+    let all = mutants()
+    if names.len() == 0 {
+        return Ok(all)
+    }
+    for name in names {
+        if !all.any(fn(m) { m.name == name }) {
+            return Err("no mutant named ${name}")
+        }
+    }
+    Ok(all.filter(fn(m) { names.contains(m.name) }))
+}
+
+fn mutation_run(given: List[Str]) -> Result[Bool, Str] uses io, fs, process {
+    if given.len() < 3 {
+        return Err(USAGE)
+    }
+    let runs = if given.len() > 3 { given[3].to_int().unwrap_or(DEFAULT_RUNS) } else { DEFAULT_RUNS }
+    let paths = Paths { zontan: given[0], target: given[1], work: given[2], runs: runs }
+    let chosen = chosen_mutants(if given.len() > 4 { given.slice(4, given.len()) } else { [] })?
+    if exists(paths.work) {
+        return Err("${paths.work} exists; give a new work directory")
+    }
+    make_dir(paths.work).map_err(fn(e) { "make_dir ${paths.work}: ${e}" })?
+    let base = "${paths.work}/base"
+    if !build_variant(paths, base, None)? {
+        return Err("the unmutated compiler or tests/parallel did not build")
+    }
+    let mut survivors = 0
+    for mutant in chosen {
+        let outcome = verdict(paths, base, mutant)?
+        print("${outcome} ${mutant.name}")
+        if outcome == "survived" || outcome == "unchanged" {
+            survivors += 1
+        }
+    }
+    print("${chosen.len() - survivors} of ${chosen.len()} mutants killed or stillborn on ${paths.target}")
+    Ok(survivors == 0)
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs, process {
+    match mutation_run(args()) {
+        Ok(true) => Ok(()),
+        Ok(false) => exit(1),
+        Err(message) => {
+            eprint(message)
+            exit(2)
+        },
+    }
+}
+
+test "every mutant replaces exactly one place in the compiler" uses fs {
+    for mutant in mutants() {
+        let source = read_file("${COMPILER_DIR}/${mutant.file}").unwrap_or("")
+        assert occurrences(source, mutant.old) == 1
+    }
+}
+
+test "mutant names are unique" {
+    let names = mutants().map(fn(m) { m.name })
+    for name in names {
+        assert names.filter(fn(other) { other == name }).len() == 1
+    }
+}

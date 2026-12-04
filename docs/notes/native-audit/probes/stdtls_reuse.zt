@@ -1,0 +1,44 @@
+module stdtls_reuse
+
+import std.io (print)
+import std.fs (read_file)
+import std.env (getenv)
+import std.task (spawn, wait)
+import std.net (connect_tls, set_ca_certs, read, write, close, Conn, NetError)
+
+fn error_text(error: NetError) -> Str {
+    match error {
+        BadCertificate(message) => "BadCertificate(${message})",
+        BadResponse(message) => "BadResponse(${message})",
+        Closed(message) => "Closed(${message})",
+        Timeout(message) => "Timeout(${message})",
+        NetOther(message) => "NetOther(${message})",
+        Refused(message) => "Refused(${message})",
+        _ => "another error",
+    }
+}
+
+fn echoed(conn: Conn, text: Str) -> Str uses net {
+    match write(conn, text) {
+        Ok(_) => {}
+        Err(error) => return "write: ${error_text(error)}"
+    }
+    match read(conn) {
+        Ok(back) => "read: ${back.trim()}",
+        Err(error) => "read: ${error_text(error)}",
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io, fs, env, net, task {
+    let port = getenv("FIXTURE_PORT").unwrap_or("").to_int().unwrap_or(0)
+    let ca_path = getenv("FIXTURE_CA").unwrap_or("")
+    set_ca_certs(read_file(ca_path).map_err(fn(e) { "cannot read ${ca_path}" })?).map_err(fn(e) { error_text(e) })?
+    let made = wait(spawn(fn() { connect_tls("echo.localhost", port) }))?
+    let conn = made.map_err(fn(e) { error_text(e) })?
+    print("in main: ${echoed(conn, "from main\n")}")
+    let in_new_task = wait(spawn(fn() { echoed(conn, "from the second task\n") }))?
+    print("in a new task: ${in_new_task}")
+    print("in main again: ${echoed(conn, "main again\n")}")
+    close(conn)
+    Ok(())
+}

@@ -1,0 +1,82 @@
+module usage
+
+import nodes (Expr, FnDecl, Pos, Problem, Program, Stmt, functions, top_level)
+import walk (child_blocks, statement_exprs)
+
+struct Binding {
+    name: Str,
+    pos: Pos,
+    kind: Str,
+}
+
+struct Tracker {
+    bindings: List[Binding],
+    read: Map[Int, Bool],
+}
+
+fn bind(t: mut Tracker, visible: mut Map[Str, Int], name: Str, pos: Pos, kind: Str) -> Unit {
+    visible = visible.insert(name, t.bindings.len())
+    t.bindings = t.bindings.push(Binding { name: name, pos: pos, kind: kind })
+}
+
+fn visit_block(t: mut Tracker, statements: List[Stmt], outer: Map[Str, Int]) -> Unit {
+    let mut visible = outer
+    for statement in statements {
+        for expr in statement_exprs(statement) {
+            mark_reads(expr, visible, mut t.read)
+        }
+        match statement {
+            Let { name, name_pos, .. } => t.bind(mut visible, name, name_pos, "variable"),
+            _ => {}
+        }
+        for block in child_blocks(statement) {
+            t.visit_block(block, visible)
+        }
+    }
+}
+
+fn visit_function(t: mut Tracker, function: FnDecl) -> Unit {
+    let mut visible: Map[Str, Int] = empty_map()
+    for param in function.params {
+        t.bind(mut visible, param.name, param.pos, "parameter")
+    }
+    t.visit_block(function.body, visible)
+}
+
+fn mark_reads(expr: Expr, visible: Map[Str, Int], read: mut Map[Int, Bool]) -> Unit {
+    match expr {
+        Num(_) => {}
+        Var { name, .. } => {
+            match visible.get(name) {
+                Some(index) => read = read.insert(index, true),
+                None => {}
+            }
+        }
+        Unary { operand, .. } => mark_reads(operand, visible, mut read),
+        Binary { left, right, .. } => {
+            mark_reads(left, visible, mut read)
+            mark_reads(right, visible, mut read)
+        }
+        Call { args, .. } => {
+            for arg in args {
+                mark_reads(arg, visible, mut read)
+            }
+        }
+    }
+}
+
+pub fn unused_bindings(program: Program) -> List[Problem] {
+    let mut t = Tracker { bindings: [], read: empty_map() }
+    for function in program.functions() {
+        t.visit_function(function)
+    }
+    t.visit_block(program.top_level(), empty_map())
+    let mut warnings: List[Problem] = []
+    for entry in t.bindings.enumerate() {
+        if !t.read.has_key(entry.index) {
+            let b = entry.item
+            warnings = warnings.push(Problem { pos: b.pos, message: "unused ${b.kind} ${b.name}" })
+        }
+    }
+    warnings
+}

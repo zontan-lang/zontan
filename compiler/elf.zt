@@ -1,0 +1,340 @@
+module elf
+
+import arm64 (Asm, NO_MANIFEST, Layout, resolve, push_le, next_multiple_of, new_asm, here, emit, ret, adr_data, data_words, data_bytes, is_bound, name_label, new_label, bind)
+
+const BASE: Int = 4_194_304
+const SEGMENT_ALIGN: Int = 65_536
+const ELF_HEADER_SIZE: Int = 64
+const PROGRAM_HEADER_SIZE: Int = 56
+const EM_AARCH64: Int = 183
+const PT_LOAD: Int = 1
+const PF_X: Int = 1
+const PF_W: Int = 2
+const PF_R: Int = 4
+const SECTION_HEADER_SIZE: Int = 64
+const SYMBOL_SIZE: Int = 24
+const SHT_PROGBITS: Int = 1
+const SHT_SYMTAB: Int = 2
+const SHT_STRTAB: Int = 3
+const SHF_ALLOC: Int = 2
+const SHF_ALLOC_EXEC: Int = 6
+const STR_HEADER_BYTES: Int = 16
+const TEXT_SECTION: Int = 1
+const STRTAB_SECTION: Int = 3
+const SHSTRTAB_SECTION: Int = 4
+const STT_FUNC: Int = 2
+
+pub struct Placed {
+    at: Int,
+    name: Str,
+}
+
+pub struct Image {
+    machine: Int,
+    text: List[Int],
+    data: List[Int],
+    bss: Int,
+    entry: Int,
+    symbols: List[Placed],
+    manifest: Int,
+}
+
+pub struct ManifestSpan {
+    start: Int,
+    size: Int,
+}
+
+pub fn manifest_span(data: List[Int], at: Int) -> ManifestSpan {
+    ManifestSpan { start: at + STR_HEADER_BYTES, size: read_le(data, at + 8, 8) }
+}
+
+struct Sections {
+    strtab: List[Int],
+    symtab: List[Int],
+    shstrtab: List[Int],
+}
+
+fn text_offset() -> Int {
+    next_multiple_of(ELF_HEADER_SIZE + 2 * PROGRAM_HEADER_SIZE, 16)
+}
+
+pub fn layout_for(text_size: Int) -> Layout {
+    let data_offset = next_multiple_of(text_offset() + text_size, SEGMENT_ALIGN)
+    Layout { text_addr: BASE + text_offset(), data_addr: BASE + data_offset }
+}
+
+pub fn data_size_of(data: List[Int]) -> Int {
+    next_multiple_of(data.len(), 16)
+}
+
+pub fn write_executable(asm: mut Asm, entry: Int) -> List[Int] {
+    if asm.imports.len() > 0 {
+        unreachable("static ELF executables import no symbols")
+    }
+    let layout = layout_for(4 * asm.code.len())
+    resolve(mut asm, layout, data_size_of(asm.data))
+    let mut text: List[Int] = []
+    for word in asm.code {
+        push_le(mut text, word, 4)
+    }
+    let symbols = placed_symbols(asm).map(fn(symbol) { Placed { at: 4 * symbol.at, name: symbol.name } })
+    write_image(Image { machine: EM_AARCH64, text: text, data: asm.data, bss: asm.bss, entry: 4 * asm.labels[entry], symbols: symbols, manifest: asm.manifest })
+}
+
+pub fn write_image(image: Image) -> List[Int] {
+    let text_size = image.text.len()
+    let layout = layout_for(text_size)
+    let data_offset = layout.data_addr - BASE
+    let data_size = data_size_of(image.data)
+    let sections = symbol_sections(image, layout.text_addr)
+    let file_end = data_offset + data_size
+    let symtab_offset = next_multiple_of(file_end + sections.strtab.len(), 8)
+    let shstrtab_offset = symtab_offset + sections.symtab.len()
+    let header_offset = next_multiple_of(shstrtab_offset + sections.shstrtab.len(), 8)
+
+    let mut out = [127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    push_le(mut out, 2, 2)
+    push_le(mut out, image.machine, 2)
+    push_le(mut out, 1, 4)
+    push_le(mut out, layout.text_addr + image.entry, 8)
+    push_le(mut out, ELF_HEADER_SIZE, 8)
+    push_le(mut out, header_offset, 8)
+    push_le(mut out, 0, 4)
+    push_le(mut out, ELF_HEADER_SIZE, 2)
+    push_le(mut out, PROGRAM_HEADER_SIZE, 2)
+    push_le(mut out, 2, 2)
+    push_le(mut out, SECTION_HEADER_SIZE, 2)
+    push_le(mut out, section_names(image).len() + 1, 2)
+    push_le(mut out, SHSTRTAB_SECTION, 2)
+
+    let text_end = text_offset() + text_size
+    push_load(mut out, PF_R + PF_X, 0, BASE, text_end, text_end)
+    push_load(mut out, PF_R + PF_W, data_offset, BASE + data_offset, data_size, data_size + image.bss)
+
+    pad_to(mut out, text_offset())
+    out = out + image.text
+    pad_to(mut out, data_offset)
+    out = out + image.data
+    pad_to(mut out, file_end)
+    out = out + sections.strtab
+    pad_to(mut out, symtab_offset)
+    out = out + sections.symtab + sections.shstrtab
+    pad_to(mut out, header_offset)
+    let section_name_at = name_offsets(section_names(image))
+    pad_to(mut out, header_offset + SECTION_HEADER_SIZE)
+    push_section(mut out, [section_name_at[0], SHT_PROGBITS, SHF_ALLOC_EXEC, layout.text_addr, text_offset(), text_size, 0, 0, 4, 0])
+    push_section(mut out, [section_name_at[1], SHT_SYMTAB, 0, 0, symtab_offset, sections.symtab.len(), STRTAB_SECTION, sections.symtab.len() / SYMBOL_SIZE, 8, SYMBOL_SIZE])
+    push_section(mut out, [section_name_at[2], SHT_STRTAB, 0, 0, file_end, sections.strtab.len(), 0, 0, 1, 0])
+    push_section(mut out, [section_name_at[3], SHT_STRTAB, 0, 0, shstrtab_offset, sections.shstrtab.len(), 0, 0, 1, 0])
+    if image.manifest != NO_MANIFEST {
+        let span = manifest_span(image.data, image.manifest)
+        push_section(mut out, [section_name_at[4], SHT_PROGBITS, SHF_ALLOC, layout.data_addr + span.start, data_offset + span.start, span.size, 0, 0, 1, 0])
+    }
+    out
+}
+
+pub const ELF_MANIFEST_SECTION: Str = "zontan.manifest"
+
+fn section_names(image: Image) -> List[Str] {
+    let names = [".text", ".symtab", ".strtab", ".shstrtab"]
+    if image.manifest == NO_MANIFEST { names } else { names.push(ELF_MANIFEST_SECTION) }
+}
+
+pub fn placed_symbols(asm: Asm) -> List[Placed] {
+    let mut placed: List[Placed] = []
+    for symbol in asm.symbols {
+        if is_bound(asm, symbol.label) {
+            placed = placed.push(Placed { at: asm.labels[symbol.label], name: symbol.name })
+        }
+    }
+    let sorted = placed.sort_by(fn(a, b) { a.at < b.at })
+    let mut distinct: List[Placed] = []
+    for symbol in sorted {
+        if symbol.at < asm.code.len() && (distinct.len() == 0 || distinct[distinct.len() - 1].at != symbol.at) {
+            distinct = distinct.push(symbol)
+        }
+    }
+    distinct
+}
+
+fn symbol_sections(image: Image, text_addr: Int) -> Sections {
+    let placed = image.symbols
+    let text_size = image.text.len()
+    let name_at = name_offsets(placed.map(fn(symbol) { symbol.name }))
+    let mut symtab: List[Int] = []
+    pad_to(mut symtab, SYMBOL_SIZE)
+    for index in range(0, placed.len()) {
+        let end = if index + 1 < placed.len() { placed[index + 1].at } else { text_size }
+        push_le(mut symtab, name_at[index], 4)
+        push_le(mut symtab, STT_FUNC, 1)
+        push_le(mut symtab, 0, 1)
+        push_le(mut symtab, TEXT_SECTION, 2)
+        push_le(mut symtab, text_addr + placed[index].at, 8)
+        push_le(mut symtab, end - placed[index].at, 8)
+    }
+    Sections {
+        strtab: string_table(placed.map(fn(symbol) { symbol.name })),
+        symtab: symtab,
+        shstrtab: string_table(section_names(image)),
+    }
+}
+
+pub fn name_offsets(names: List[Str]) -> List[Int] {
+    let mut offsets: List[Int] = []
+    let mut at = 1
+    for name in names {
+        offsets = offsets.push(at)
+        at += byte_len(name) + 1
+    }
+    offsets
+}
+
+pub fn string_table(names: List[Str]) -> List[Int] {
+    let mut bytes = [0]
+    for name in names {
+        for index in range(0, byte_len(name)) {
+            bytes = bytes.push(byte_at(name, index))
+        }
+        bytes = bytes.push(0)
+    }
+    bytes
+}
+
+fn push_section(out: mut List[Int], fields: List[Int]) -> Unit {
+    let sizes = [4, 4, 8, 8, 8, 8, 4, 4, 8, 8]
+    for index in range(0, sizes.len()) {
+        push_le(mut out, fields[index], sizes[index])
+    }
+}
+
+pub fn pad_to(out: mut List[Int], size: Int) -> Unit {
+    while out.len() < size {
+        out = out.push(0)
+    }
+}
+
+fn push_load(out: mut List[Int], flags: Int, offset: Int, addr: Int, file_size: Int, mem_size: Int) -> Unit {
+    push_le(mut out, PT_LOAD, 4)
+    push_le(mut out, flags, 4)
+    push_le(mut out, offset, 8)
+    push_le(mut out, addr, 8)
+    push_le(mut out, addr, 8)
+    push_le(mut out, file_size, 8)
+    push_le(mut out, mem_size, 8)
+    push_le(mut out, SEGMENT_ALIGN, 8)
+}
+
+pub fn read_le(bytes: List[Int], at: Int, size: Int) -> Int {
+    let mut value = 0
+    for index in range(0, size) {
+        value = value * 256 + bytes[at + size - 1 - index]
+    }
+    value
+}
+
+pub const NO_FIELD: Int = -1
+
+pub fn read_field(bytes: List[Int], at: Int, size: Int) -> Int {
+    if at < 0 || at + size > bytes.len() || (size == 8 && bytes[at + 7] > 127) {
+        return NO_FIELD
+    }
+    read_le(bytes, at, size)
+}
+
+pub fn name_at(bytes: List[Int], at: Int, wanted: Str, width: Int) -> Bool {
+    let n = byte_len(wanted)
+    if at < 0 || at + n > bytes.len() || n > width {
+        return false
+    }
+    for index in range(0, n) {
+        if bytes[at + index] != byte_at(wanted, index) {
+            return false
+        }
+    }
+    n == width || at + n >= bytes.len() || bytes[at + n] == 0
+}
+
+pub fn elf_section(bytes: List[Int], wanted: Str) -> Option[List[Int]] {
+    if bytes.len() < ELF_HEADER_SIZE || bytes.take(4) != [127, 69, 76, 70] {
+        return None
+    }
+    let headers = read_field(bytes, 40, 8)
+    let count = read_field(bytes, 60, 2)
+    let names_index = read_field(bytes, 62, 2)
+    if headers < 0 || names_index >= count || headers + count * SECTION_HEADER_SIZE > bytes.len() {
+        return None
+    }
+    let names = read_field(bytes, headers + names_index * SECTION_HEADER_SIZE + 24, 8)
+    for index in range(0, count) {
+        let at = headers + index * SECTION_HEADER_SIZE
+        let offset = read_field(bytes, at + 24, 8)
+        let size = read_field(bytes, at + 32, 8)
+        if names >= 0 && offset >= 0 && size >= 0 && offset + size <= bytes.len() && name_at(bytes, names + read_le(bytes, at, 4), wanted, byte_len(wanted) + 1) {
+            return Some(bytes.drop(offset).take(size))
+        }
+    }
+    None
+}
+
+test "a two-instruction program lays out headers, text and data" {
+    let mut asm = new_asm()
+    let entry = here(mut asm)
+    adr_data(mut asm, 0, data_words(mut asm, [7]))
+    emit(mut asm, ret())
+    let bytes = write_executable(mut asm, entry)
+    assert bytes.take(4) == [127, 69, 76, 70]
+    assert bytes.drop(24).take(8) == [176, 0, 64, 0, 0, 0, 0, 0]
+    assert bytes.drop(176).take(4) == [128, 0, 0, 144]
+    assert bytes.drop(65_536).take(8) == [7, 0, 0, 0, 0, 0, 0, 0]
+}
+
+test "named labels become function symbols sized up to the next one" {
+    let mut asm = new_asm()
+    let entry = here(mut asm)
+    name_label(mut asm, entry, "main")
+    emit(mut asm, ret())
+    emit(mut asm, ret())
+    let helper = new_label(mut asm)
+    name_label(mut asm, helper, "helper")
+    name_label(mut asm, new_label(mut asm), "never_bound")
+    bind(mut asm, helper)
+    emit(mut asm, ret())
+    let bytes = write_executable(mut asm, entry)
+    let headers = read_le(bytes, 40, 8)
+    assert read_le(bytes, 60, 2) == 5
+    let symtab = headers + 2 * SECTION_HEADER_SIZE
+    assert read_le(bytes, symtab + 4, 4) == SHT_SYMTAB
+    let symbols = read_le(bytes, symtab + 24, 8)
+    assert read_le(bytes, symtab + 32, 8) == 3 * SYMBOL_SIZE
+    assert read_le(bytes, symbols + SYMBOL_SIZE + 8, 8) == 4_194_480
+    assert read_le(bytes, symbols + SYMBOL_SIZE + 16, 8) == 8
+    assert read_le(bytes, symbols + 2 * SYMBOL_SIZE + 16, 8) == 4
+    let strings = read_le(bytes, headers + 3 * SECTION_HEADER_SIZE + 24, 8)
+    assert bytes.drop(strings).take(13) == [0, 109, 97, 105, 110, 0, 104, 101, 108, 112, 101, 114, 0]
+}
+
+test "the manifest section covers exactly the text bytes in the loaded data" {
+    let mut asm = new_asm()
+    let entry = here(mut asm)
+    emit(mut asm, ret())
+    asm.manifest = data_words(mut asm, [1, 3])
+    let ignored = data_bytes(mut asm, [104, 105, 10])
+    let bytes = write_executable(mut asm, entry)
+    assert elf_section(bytes, ELF_MANIFEST_SECTION) == Some([104, 105, 10])
+    assert elf_section(bytes, ".text") != None
+    assert elf_section(bytes, "zontan.manifes") == None
+    let headers = read_le(bytes, 40, 8)
+    let section = headers + 5 * SECTION_HEADER_SIZE
+    assert read_le(bytes, section + 8, 8) == SHF_ALLOC
+    assert read_le(bytes, section + 16, 8) == BASE + read_le(bytes, section + 24, 8)
+    assert read_le(bytes, section + 24, 8) == 65_536 + 16
+}
+
+test "a file that is not ELF, or a truncated one, has no sections" {
+    assert elf_section([1, 2, 3], ELF_MANIFEST_SECTION) == None
+    let mut asm = new_asm()
+    let entry = here(mut asm)
+    emit(mut asm, ret())
+    assert elf_section(write_executable(mut asm, entry), ELF_MANIFEST_SECTION) == None
+    assert elf_section(write_executable(mut asm, entry).take(100), ".text") == None
+}

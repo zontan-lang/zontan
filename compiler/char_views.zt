@@ -1,0 +1,611 @@
+module char_views
+
+import ast (BinaryOp)
+import types (Ty, AdtDef, AdtKind, FieldDef, holds_adt, struct_fields, payload_types)
+import ir (Site, Op, Edge, Term, Inst, IrBlock, Func, IrProgram, term_edges, with_edges, term_uses, op_operands, map_operands, map_term_uses, new_value)
+import unroll (predecessors)
+import dominance (dominators_of, dominates)
+import version (EdgeAt, edge_arg, SimpleLoop, Scope, Linear, scope_of, linear, simple_loops, loop_contains, clone_blocks, loop_size)
+import elements (substitute_aliases)
+import lower (remove_trivial_params)
+
+const ASCII_COPY_LIMIT: Int = 400
+
+struct InstAt {
+    block: Int,
+    at: Int,
+}
+
+struct CharsCall {
+    text: Int,
+    site: Site,
+}
+
+struct CharRun {
+    lp: SimpleLoop,
+    exit: Int,
+    run: Int,
+    counter: Int,
+    start: Int,
+    concat: InstAt,
+    text: Int,
+    list: Int,
+    site: Site,
+    latch_position: Int,
+}
+
+struct CharField {
+    adt: Int,
+    index: Int,
+    text: Int,
+    count: Int,
+}
+
+struct FieldView {
+    text: Int,
+    count: Int,
+}
+
+pub fn view_char_fields(program: mut IrProgram) -> Unit {
+    for adt in range(0, program.adts.len()) {
+        let def = program.adts[adt]
+        let fields = struct_fields(def).unwrap_or([])
+        for index in range(0, fields.len()) {
+            let candidate = CharField { adt: adt, index: index, text: 0, count: 0 }
+            if def.params.len() == 0 && fields[index].ty == TyList(TyStr) && char_field_viewable(program, candidate) {
+                add_view_slots(mut program, candidate)
+            }
+        }
+    }
+}
+
+fn adt_field_types(def: AdtDef) -> List[Ty] {
+    match def.kind {
+        AdtStruct(fields) => fields.map(fn(field) { field.ty }),
+        AdtEnum(variants) => {
+            let mut types: List[Ty] = []
+            for variant in variants {
+                types = types + payload_types(variant.payload)
+            }
+            types
+        }
+    }
+}
+
+fn adts_holding(adts: List[AdtDef], adt: Int) -> List[Int] {
+    let mut holding = [adt]
+    let mut growing = true
+    while growing {
+        growing = false
+        for other in range(0, adts.len()) {
+            let holds = adt_field_types(adts[other]).any(fn(ty) { holding.any(fn(held) { holds_adt(ty, held) }) })
+            if holds && !holding.contains(other) {
+                holding = holding.push(other)
+                growing = true
+            }
+        }
+    }
+    holding
+}
+
+fn char_field_viewable(program: IrProgram, field: CharField) -> Bool {
+    let holding = adts_holding(program.adts, field.adt)
+    program.funcs.all(fn(func) { func_keeps_field_viewable(func, field, holding) })
+}
+
+fn is_char_field(func: Func, field: CharField, base: Int, index: Int) -> Bool {
+    index == field.index && func.value_types[base] == TyAdt(field.adt, [])
+}
+
+fn chars_calls(func: Func) -> Map[Int, CharsCall] {
+    let mut calls: Map[Int, CharsCall] = empty_map()
+    for block in func.blocks {
+        for inst in block.insts {
+            match chars_call(func, inst) {
+                Some(call) => calls = calls.insert(inst.results[0], call),
+                None => {}
+            }
+        }
+    }
+    calls
+}
+
+fn passes_values_through(op: Op) -> Bool {
+    match op {
+        OField { .. } => true,
+        OSetField { .. } => true,
+        OMake { .. } => true,
+        OTuple(_) => true,
+        OList(_) => true,
+        OCall { .. } => true,
+        OCallClosure { .. } => true,
+        OClosure { .. } => true,
+        OVariantField { .. } => true,
+        OTag(_) => true,
+        OIndex { .. } => true,
+        OSetIndex { .. } => true,
+        OSelect { .. } => true,
+        _ => false,
+    }
+}
+
+fn func_keeps_field_viewable(func: Func, field: CharField, holding: List[Int]) -> Bool {
+    let calls = chars_calls(func)
+    let all_blocks = range(0, func.blocks.len())
+    let carries_field = fn(value: Int) -> Bool { holding.any(fn(adt) { holds_adt(func.value_types[value], adt) }) }
+    for block in func.blocks {
+        for inst in block.insts {
+            let keeps = match inst.op {
+                OField { base, index } if is_char_field(func, field, base, index) => read_only_by_len_and_index(func, inst.results[0]),
+                OSetField { base, index, .. } if is_char_field(func, field, base, index) => false,
+                OMake { adt, fields, .. } if adt == field.adt => calls.has_key(fields[field.index]) && use_count(func, all_blocks, fields[field.index]) == 1,
+                op => passes_values_through(op) || !op_operands(op).any(carries_field),
+            }
+            if !keeps {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn add_view_slots(program: mut IrProgram, candidate: CharField) -> Unit {
+    let def = program.adts[candidate.adt]
+    let fields = struct_fields(def).unwrap_or([])
+    let name = fields[candidate.index].name
+    let field = CharField { adt: candidate.adt, index: candidate.index, text: fields.len(), count: fields.len() + 1 }
+    let slots = [FieldDef { name: name + " text", ty: TyStr }, FieldDef { name: name + " count", ty: TyInt }]
+    program.adts[candidate.adt] = AdtDef { name: def.name, params: def.params, kind: AdtStruct(fields + slots) }
+    program.funcs = program.funcs.map(fn(func) { view_field_reads(view_field_makes(func, field), field) })
+}
+
+fn view_field_makes(start: Func, field: CharField) -> Func {
+    let mut func = start
+    let calls = chars_calls(func)
+    let mut made: List[Int] = []
+    for b in range(0, func.blocks.len()) {
+        let mut kept: List[Inst] = []
+        for inst in func.blocks[b].insts {
+            match inst.op {
+                OMake { adt, variant, fields } if adt == field.adt => {
+                    let list = fields[field.index]
+                    let call = calls[list]
+                    let count = new_value(mut func, TyInt)
+                    made = made.push(list)
+                    kept = kept.push(Inst { results: [count], op: OBuiltin { name: "len", args: [call.text], site: call.site } })
+                    kept = kept.push(Inst { results: inst.results, op: OMake { adt: adt, variant: variant, fields: fields + [call.text, count] } })
+                }
+                _ => kept = kept.push(inst),
+            }
+        }
+        func.blocks[b].insts = kept
+    }
+    for b in range(0, func.blocks.len()) {
+        func.blocks[b].insts = func.blocks[b].insts.map(fn(inst) {
+            match inst.op {
+                OBuiltin { name, args, site } if name == "chars" && inst.results.len() > 0 && made.contains(inst.results[0]) => Inst { results: inst.results, op: OBuiltin { name: "chars_view", args: args, site: site } },
+                _ => inst,
+            }
+        })
+    }
+    func
+}
+
+fn view_field_reads(start: Func, field: CharField) -> Func {
+    let mut func = start
+    let mut views: Map[Int, FieldView] = empty_map()
+    for b in range(0, func.blocks.len()) {
+        let mut kept: List[Inst] = []
+        for inst in func.blocks[b].insts {
+            kept = kept.push(inst)
+            match inst.op {
+                OField { base, index } if is_char_field(func, field, base, index) => {
+                    let text = new_value(mut func, TyStr)
+                    let count = new_value(mut func, TyInt)
+                    kept = kept.push(Inst { results: [text], op: OField { base: base, index: field.text } })
+                    kept = kept.push(Inst { results: [count], op: OField { base: base, index: field.count } })
+                    views = views.insert(inst.results[0], FieldView { text: text, count: count })
+                }
+                _ => {}
+            }
+        }
+        func.blocks[b].insts = kept
+    }
+    if views.len() == 0 {
+        return func
+    }
+    let mut alias: Map[Int, Int] = empty_map()
+    for b in range(0, func.blocks.len()) {
+        let mut kept: List[Inst] = []
+        for inst in func.blocks[b].insts {
+            match inst.op {
+                OBuiltin { name, args, .. } if name == "len" && args.len() == 1 && views.has_key(args[0]) => alias = alias.insert(inst.results[0], views[args[0]].count),
+                OIndex { base, index, site } if views.has_key(base) => kept = kept.push(Inst { results: inst.results, op: OBuiltin { name: "char_at", args: [views[base].text, base, index], site: site } }),
+                _ => kept = kept.push(inst),
+            }
+        }
+        func.blocks[b].insts = kept
+    }
+    substitute_aliases(func, alias)
+}
+
+pub fn view_ascii_chars(program: mut IrProgram) -> Unit {
+    program.funcs = program.funcs.map(view_in_func)
+}
+
+fn view_in_func(start: Func) -> Func {
+    let mut func = start
+    let mut working = true
+    while working {
+        match next_viewable_chars(func) {
+            Some(at) => func = view_chars(func, at),
+            None => working = false,
+        }
+    }
+    let mut fused = false
+    working = true
+    while working {
+        match next_char_run(func) {
+            Some(run) => {
+                func = fuse_char_run(func, run)
+                fused = true
+            }
+            None => working = false,
+        }
+    }
+    if fused {
+        func = remove_trivial_params(func)
+    }
+    working = true
+    while working {
+        match next_shadowed_char_at(func) {
+            Some(found) => {
+                let insts = func.blocks[found.block].insts
+                func.blocks[found.block].insts = insts.take(found.at) + insts.drop(found.at + 1)
+            }
+            None => working = false,
+        }
+    }
+    match versionable_view(func) {
+        Some(found) => version_on_ascii(func, found),
+        None => func,
+    }
+}
+
+fn builtin_named(inst: Inst, wanted: Str) -> Option[List[Int]] {
+    match inst.op {
+        OBuiltin { name, args, .. } if name == wanted => Some(args),
+        _ => None,
+    }
+}
+
+fn reachable_from(func: Func, starts: List[Int]) -> List[Int] {
+    let mut seen = func.blocks.map(fn(_) { false })
+    let mut stack = starts
+    while stack.len() > 0 {
+        let block = stack[stack.len() - 1]
+        stack = stack.take(stack.len() - 1)
+        if !seen[block] {
+            seen[block] = true
+            stack = stack + term_edges(func.blocks[block].term).map(fn(edge) { edge.target })
+        }
+    }
+    range(0, seen.len()).filter(fn(block) { seen[block] })
+}
+
+fn versionable_view(func: Func) -> Option[InstAt] {
+    for block in range(0, func.blocks.len()) {
+        let insts = func.blocks[block].insts
+        for at in range(0, insts.len()) {
+            if builtin_named(insts[at], "chars_view").is_some() {
+                let successors = term_edges(func.blocks[block].term).map(fn(edge) { edge.target })
+                let region = reachable_from(func, successors)
+                let size = insts.len() - at + loop_size(func, region)
+                return if !region.contains(block) && size <= ASCII_COPY_LIMIT { Some(InstAt { block: block, at: at }) } else { None }
+            }
+        }
+    }
+    None
+}
+
+fn version_on_ascii(start: Func, found: InstAt) -> Func {
+    let mut func = start
+    let view_inst = func.blocks[found.block].insts[found.at]
+    let text = match view_inst.op {
+        OBuiltin { args, .. } => args[0],
+        _ => unreachable("found by versionable_view"),
+    }
+    let site = match view_inst.op {
+        OBuiltin { site, .. } => site,
+        _ => unreachable("found by versionable_view"),
+    }
+    let view = view_inst.results[0]
+    let insts = func.blocks[found.block].insts
+    let rest = insts.drop(found.at + 1)
+    func.blocks[found.block].insts = insts.take(found.at + 1)
+    let term = func.blocks[found.block].term
+    func.blocks[found.block].term = TUnreachable
+    let general = func.blocks.len()
+    func.blocks = func.blocks.push(IrBlock { params: [], insts: rest, term: term })
+    let region = reachable_from(func, [general])
+    let copy = clone_blocks(mut func, region)
+    for original in region {
+        func = rewrite_for_ascii(func, copy.blocks[original], text, view)
+    }
+    func = classify_ascii_bytes(func)
+    let count = new_value(mut func, TyInt)
+    let zero = new_value(mut func, TyInt)
+    let empty = new_value(mut func, TyBool)
+    func.blocks[found.block].insts = func.blocks[found.block].insts + [
+        Inst { results: [count], op: OBuiltin { name: "len", args: [view], site: site } },
+        Inst { results: [zero], op: OInt(0) },
+        Inst { results: [empty], op: OCompare { op: OpEq, lhs: count, rhs: zero } },
+    ]
+    func.blocks[found.block].term = TBranch { cond: empty, then_edge: Edge { target: copy.blocks[general], args: [] }, else_edge: Edge { target: general, args: [] } }
+    func
+}
+
+fn rewrite_for_ascii(start: Func, block: Int, text: Int, view: Int) -> Func {
+    let mut func = start
+    let mut rewritten: List[Inst] = []
+    for inst in func.blocks[block].insts {
+        let op = match inst.op {
+            OBuiltin { name, args, site } if name == "len" && args == [text] => OBuiltin { name: "byte_len", args: args, site: site },
+            OBuiltin { name, args, site } if name == "char_run" && args.take(2) == [text, view] => OBuiltin { name: "raw_byte_slice", args: [text, args[2], args[3]], site: site },
+            OBuiltin { name, args, site } if name == "char_at" && args.take(2) == [text, view] => {
+                let byte = new_value(mut func, TyInt)
+                rewritten = rewritten.push(Inst { results: [byte], op: OBuiltin { name: "checked_byte_at", args: [text, args[2]], site: site } })
+                OBuiltin { name: "ascii_char", args: [byte], site: site }
+            }
+            other => other,
+        }
+        rewritten = rewritten.push(Inst { results: inst.results, op: op })
+    }
+    func.blocks[block].insts = rewritten
+    func
+}
+
+fn classify_ascii_bytes(start: Func) -> Func {
+    let mut func = start
+    let mut bytes: Map[Int, Int] = empty_map()
+    for block in func.blocks {
+        for inst in block.insts {
+            match builtin_named(inst, "ascii_char") {
+                Some(args) if inst.results.len() > 0 => bytes = bytes.insert(inst.results[0], args[0]),
+                _ => {}
+            }
+        }
+    }
+    for b in range(0, func.blocks.len()) {
+        func.blocks[b].insts = func.blocks[b].insts.map(fn(inst) {
+            match inst.op {
+                OBuiltin { name, args, site } if (name == "is_alpha" || name == "is_digit" || name == "is_space") && bytes.has_key(args[0]) => Inst { results: inst.results, op: OBuiltin { name: name, args: [bytes[args[0]]] + args.drop(1), site: site } },
+                _ => inst,
+            }
+        })
+    }
+    let all_blocks = range(0, func.blocks.len())
+    let unused = bytes.keys().filter(fn(char) { use_count(func, all_blocks, char) == 0 })
+    for b in range(0, func.blocks.len()) {
+        func.blocks[b].insts = func.blocks[b].insts.filter(fn(inst) { !(inst.results.len() > 0 && unused.contains(inst.results[0])) })
+    }
+    func
+}
+
+fn chars_call(func: Func, inst: Inst) -> Option[CharsCall] {
+    match inst.op {
+        OBuiltin { name, args, site } if name == "chars" && func.value_types[args[0]] == TyStr => Some(CharsCall { text: args[0], site: site }),
+        _ => None,
+    }
+}
+
+fn read_only_by_len_and_index(func: Func, list: Int) -> Bool {
+    for block in func.blocks {
+        for inst in block.insts {
+            let fine = match inst.op {
+                OBuiltin { name, args, .. } if name == "len" && args == [list] => true,
+                OIndex { base, index, .. } if base == list => index != list,
+                op => !op_operands(op).contains(list),
+            }
+            if !fine {
+                return false
+            }
+        }
+        if term_uses(block.term).contains(list) {
+            return false
+        }
+    }
+    true
+}
+
+fn next_viewable_chars(func: Func) -> Option[InstAt] {
+    for block in range(0, func.blocks.len()) {
+        let insts = func.blocks[block].insts
+        for at in range(0, insts.len()) {
+            if chars_call(func, insts[at]).is_some() && read_only_by_len_and_index(func, insts[at].results[0]) {
+                return Some(InstAt { block: block, at: at })
+            }
+        }
+    }
+    None
+}
+
+fn view_chars(start: Func, found: InstAt) -> Func {
+    let mut func = start
+    let inst = func.blocks[found.block].insts[found.at]
+    let call = match chars_call(func, inst) {
+        Some(call) => call,
+        None => unreachable("found by next_viewable_chars"),
+    }
+    let list = inst.results[0]
+    let count = new_value(mut func, TyInt)
+    let insts = func.blocks[found.block].insts
+    let viewed = Inst { results: inst.results, op: OBuiltin { name: "chars_view", args: [call.text], site: call.site } }
+    let counted = Inst { results: [count], op: OBuiltin { name: "len", args: [call.text], site: call.site } }
+    func.blocks[found.block].insts = insts.take(found.at).push(viewed).push(counted) + insts.drop(found.at + 1)
+    let mut alias: Map[Int, Int] = empty_map()
+    for b in range(0, func.blocks.len()) {
+        let mut kept: List[Inst] = []
+        for original in func.blocks[b].insts {
+            match original.op {
+                OBuiltin { name, args, .. } if name == "len" && args == [list] => alias = alias.insert(original.results[0], count),
+                OIndex { base, index, site } if base == list => kept = kept.push(Inst { results: original.results, op: OBuiltin { name: "char_at", args: [call.text, list, index], site: site } }),
+                _ => kept = kept.push(original),
+            }
+        }
+        func.blocks[b].insts = kept
+    }
+    substitute_aliases(func, alias)
+}
+
+fn next_char_run(func: Func) -> Option[CharRun] {
+    let preds = predecessors(func)
+    let scope = scope_of(func)
+    for lp in simple_loops(func, preds) {
+        match shared_exit(func, preds, lp) {
+            Some(exit) => {
+                let count = func.blocks[lp.header].params.len()
+                for run in range(0, count) {
+                    for counter in range(0, count) {
+                        match run_at(scope, lp, exit, run, counter) {
+                            Some(found) => return Some(found),
+                            None => {}
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    None
+}
+
+fn shared_exit(func: Func, preds: List[List[Int]], lp: SimpleLoop) -> Option[Int] {
+    let mut exits: List[Edge] = []
+    for block in lp.blocks {
+        exits = exits + term_edges(func.blocks[block].term).filter(fn(edge) { !loop_contains(lp, edge.target) })
+    }
+    if exits.len() == 0 {
+        return None
+    }
+    let target = exits[0].target
+    let all_plain = exits.all(fn(edge) { edge.target == target && edge.args.len() == 0 })
+    let only_from_loop = preds[target].all(fn(pred) { loop_contains(lp, pred) })
+    if all_plain && only_from_loop && func.blocks[target].params.len() == 0 { Some(target) } else { None }
+}
+
+fn use_count(func: Func, blocks: List[Int], value: Int) -> Int {
+    let mut count = 0
+    for block in blocks {
+        let b = func.blocks[block]
+        for inst in b.insts {
+            count += op_operands(inst.op).filter(fn(v) { v == value }).len()
+        }
+        count += term_uses(b.term).filter(fn(v) { v == value }).len()
+    }
+    count
+}
+
+fn run_at(scope: Scope, lp: SimpleLoop, exit: Int, position: Int, counter_position: Int) -> Option[CharRun] {
+    let func = scope.func
+    let params = func.blocks[lp.header].params
+    let run = params[position]
+    let counter = params[counter_position]
+    if func.value_types[run] != TyStr || func.value_types[counter] != TyInt {
+        return None
+    }
+    let initial = match scope.defs.get(edge_arg(func, lp.entry, position)) {
+        Some(OStr(text)) => text,
+        _ => return None,
+    }
+    let stepped = edge_arg(func, lp.latch, counter_position)
+    if initial != "" || linear(scope, stepped) != (Linear { base: counter, offset: 1 }) {
+        return None
+    }
+    let appended = edge_arg(func, lp.latch, position)
+    let lhs = match scope.defs.get(appended) {
+        Some(OConcat { lhs, .. }) => lhs,
+        _ => return None,
+    }
+    let rhs = match scope.defs.get(appended) {
+        Some(OConcat { rhs, .. }) => rhs,
+        _ => return None,
+    }
+    let args = match scope.defs.get(rhs) {
+        Some(OBuiltin { name, args, .. }) if name == "char_at" => args,
+        _ => return None,
+    }
+    let site = match scope.defs.get(rhs) {
+        Some(OBuiltin { site, .. }) => site,
+        _ => return None,
+    }
+    if lhs != run || args[2] != counter {
+        return None
+    }
+    let appended_once = use_count(func, range(0, func.blocks.len()), appended) == 1
+    let run_used_once_inside = use_count(func, lp.blocks, run) == 1
+    if !appended_once || !run_used_once_inside {
+        return None
+    }
+    let mut concat: Option[InstAt] = None
+    for block in range(0, func.blocks.len()) {
+        let insts = func.blocks[block].insts
+        for at in range(0, insts.len()) {
+            if concat.is_none() && insts[at].results.contains(appended) {
+                concat = Some(InstAt { block: block, at: at })
+            }
+        }
+    }
+    Some(CharRun { lp: lp, exit: exit, run: run, counter: counter, start: edge_arg(func, lp.entry, counter_position), concat: concat?, text: args[0], list: args[1], site: site, latch_position: position })
+}
+
+fn fuse_char_run(start: Func, plan: CharRun) -> Func {
+    let mut func = start
+    let latch_term = func.blocks[plan.lp.latch.block].term
+    let mut edges = term_edges(latch_term)
+    let mut latch_edge = edges[plan.lp.latch.at]
+    latch_edge.args[plan.latch_position] = plan.run
+    edges[plan.lp.latch.at] = latch_edge
+    func.blocks[plan.lp.latch.block].term = with_edges(latch_term, edges)
+    let insts = func.blocks[plan.concat.block].insts
+    func.blocks[plan.concat.block].insts = insts.take(plan.concat.at) + insts.drop(plan.concat.at + 1)
+    let fused = new_value(mut func, TyStr)
+    let rename = fn(value: Int) -> Int { if value == plan.run { fused } else { value } }
+    for b in range(0, func.blocks.len()) {
+        if !loop_contains(plan.lp, b) {
+            let block = func.blocks[b]
+            func.blocks[b].insts = block.insts.map(fn(inst) { Inst { results: inst.results, op: map_operands(inst.op, rename) } })
+            func.blocks[b].term = map_term_uses(block.term, rename)
+        }
+    }
+    let op = OBuiltin { name: "char_run", args: [plan.text, plan.list, plan.start, plan.counter], site: plan.site }
+    func.blocks[plan.exit].insts = [Inst { results: [fused], op: op }] + func.blocks[plan.exit].insts
+    func
+}
+
+fn next_shadowed_char_at(func: Func) -> Option[InstAt] {
+    let doms = dominators_of(func, predecessors(func))
+    let all_blocks = range(0, func.blocks.len())
+    for block in range(0, func.blocks.len()) {
+        let insts = func.blocks[block].insts
+        for at in range(0, insts.len()) {
+            let args = match builtin_named(insts[at], "char_at") {
+                Some(found) => found,
+                None => continue,
+            }
+            if use_count(func, all_blocks, insts[at].results[0]) != 0 {
+                continue
+            }
+            for other in range(0, func.blocks.len()) {
+                let other_insts = func.blocks[other].insts
+                for other_at in range(0, other_insts.len()) {
+                    let earlier = if block == other { other_at < at } else { dominates(doms, other, block) }
+                    if earlier && builtin_named(other_insts[other_at], "char_at") == Some(args) {
+                        return Some(InstAt { block: block, at: at })
+                    }
+                }
+            }
+        }
+    }
+    None
+}

@@ -1,0 +1,83 @@
+module stdtls_tasks
+
+import std.io (print)
+import std.fs (read_file)
+import std.env (getenv)
+import std.task (spawn, wait, Task)
+import std.net (connect_tls, set_ca_certs, read, write, close, Conn, NetError)
+
+fn error_text(error: NetError) -> Str {
+    match error {
+        BadCertificate(message) => "BadCertificate",
+        BadResponse(message) => "BadResponse",
+        Closed(message) => "Closed",
+        Timeout(message) => "Timeout",
+        NetOther(message) => message.split(": ")[1],
+        Refused(message) => "Refused",
+        _ => "another error",
+    }
+}
+
+fn echoed(conn: Conn, text: Str) -> Str uses net {
+    match write(conn, text) {
+        Ok(_) => {}
+        Err(error) => return "write " + error_text(error)
+    }
+    match read(conn) {
+        Ok(back) => if back == text { "echo" } else { "mismatch" },
+        Err(error) => "read " + error_text(error),
+    }
+}
+
+fn own_connection(port: Int, round: Int) -> Str uses net {
+    match connect_tls("echo.localhost", port) {
+        Ok(conn) => {
+            let outcome = echoed(conn, "round ${round}\n")
+            close(conn)
+            outcome
+        }
+        Err(error) => "connect " + error_text(error),
+    }
+}
+
+fn borrowed(conn: Conn, round: Int) -> Str uses net {
+    let first = echoed(conn, "borrowed ${round}\n")
+    close(conn)
+    "${first} / ${echoed(conn, "after close\n")}"
+}
+
+fn tally(results: List[Str]) -> Unit uses io {
+    let sorted = results.sort()
+    let mut i = 0
+    while i < sorted.len() {
+        let mut j = i
+        while j < sorted.len() && sorted[j] == sorted[i] {
+            j += 1
+        }
+        print("${sorted[i]}: ${j - i}")
+        i = j
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io, fs, env, net, task {
+    let port = getenv("FIXTURE_PORT").unwrap_or("").to_int().unwrap_or(0)
+    let ca_path = getenv("FIXTURE_CA").unwrap_or("")
+    set_ca_certs(read_file(ca_path).map_err(fn(e) { "cannot read ${ca_path}" })?).map_err(fn(e) { "set_ca_certs failed" })?
+    let mut results: List[Str] = []
+    for round in range(0, 20) {
+        let conn = connect_tls("echo.localhost", port).map_err(fn(e) { error_text(e) })?
+        let mut tasks: List[Task[Str]] = []
+        for k in range(0, 8) {
+            tasks = tasks.push(spawn(fn() { "borrower: " + borrowed(conn, k) }))
+            tasks = tasks.push(spawn(fn() { "own: " + own_connection(port, k) }))
+        }
+        results = results.push("main before: " + echoed(conn, "main ${round}\n"))
+        for task in tasks {
+            results = results.push(wait(task).unwrap_or("task failed"))
+        }
+        results = results.push("main after: " + echoed(conn, "main again ${round}\n"))
+        close(conn)
+    }
+    tally(results)
+    Ok(())
+}

@@ -1,0 +1,240 @@
+module equality_sets
+
+import ast (BinaryOp)
+import types (Ty)
+import ir (Op, Inst, IrBlock, Term, Func, IrProgram, new_value, op_operands, value_use_counts)
+import legalize (no_site)
+import version (Scope, scope_of, int_value)
+
+const WINDOW_SHIFT: Int = 6
+const WINDOW_WIDTH: Int = 64
+const WINDOW_LOW_BITS: Int = 63
+const TOP_BIT: Int = 63
+const MAX_WINDOWS: Int = 3
+const MIN_CONSTANTS_PER_WINDOW: Int = 5
+const CONSTANT_LIMIT: Int = 1_099_511_627_776
+
+struct EqualitySet {
+    tested: Int,
+    constants: List[Int],
+    members: List[Int],
+}
+
+struct Window {
+    index: Int,
+    mask: Int,
+}
+
+struct BlockSets {
+    sets: Map[Int, EqualitySet],
+    nested: Map[Int, Bool],
+}
+
+pub fn test_equality_sets(program: mut IrProgram) -> Unit {
+    program.funcs = program.funcs.map(fn(func) { equality_sets_in(func) })
+}
+
+fn equality_sets_in(start: Func) -> Func {
+    let mut func = start
+    let scope = scope_of(start)
+    let mut replaced: Map[Int, Bool] = empty_map()
+    for b in range(0, func.blocks.len()) {
+        replaced = rewrite_block(mut func, scope, b, replaced)
+    }
+    if replaced.len() == 0 { func } else { without_dead_members(func, replaced) }
+}
+
+fn is_true(scope: Scope, value: Int) -> Bool {
+    match scope.defs.get(value) {
+        Some(OBool(b)) => b,
+        _ => false,
+    }
+}
+
+fn small_constant(scope: Scope, value: Int) -> Option[Int] {
+    let n = int_value(scope, value)?
+    if n >= -CONSTANT_LIMIT && n <= CONSTANT_LIMIT { Some(n) } else { None }
+}
+
+fn equality_leaf(func: Func, scope: Scope, result: Int, lhs: Int, rhs: Int) -> Option[EqualitySet] {
+    let leaf = fn(tested: Int, constant: Int) { EqualitySet { tested: tested, constants: [constant], members: [result] } }
+    match small_constant(scope, rhs) {
+        Some(k) => return if func.value_types[lhs] == TyInt { Some(leaf(lhs, k)) } else { None },
+        None => {}
+    }
+    let k = small_constant(scope, lhs)?
+    if func.value_types[rhs] == TyInt { Some(leaf(rhs, k)) } else { None }
+}
+
+fn set_of(func: Func, scope: Scope, sets: Map[Int, EqualitySet], result: Int, op: Op) -> Option[EqualitySet] {
+    match op {
+        OCompare { op, lhs, rhs } if op == OpEq => equality_leaf(func, scope, result, lhs, rhs),
+        OSelect { cond, then_value, else_value } if is_true(scope, then_value) => {
+            let left = sets.get(cond)?
+            let right = sets.get(else_value)?
+            if left.tested != right.tested {
+                return None
+            }
+            Some(EqualitySet { tested: left.tested, constants: left.constants + right.constants, members: left.members + right.members.push(result) })
+        }
+        _ => None,
+    }
+}
+
+fn block_sets(func: Func, scope: Scope, block: IrBlock) -> BlockSets {
+    let mut sets: Map[Int, EqualitySet] = empty_map()
+    let mut nested: Map[Int, Bool] = empty_map()
+    for inst in block.insts {
+        if inst.results.len() != 1 {
+            continue
+        }
+        match set_of(func, scope, sets, inst.results[0], inst.op) {
+            Some(found) => {
+                match inst.op {
+                    OSelect { cond, else_value, .. } => nested = nested.insert(cond, true).insert(else_value, true),
+                    _ => {}
+                }
+                sets = sets.insert(inst.results[0], found)
+            }
+            None => {}
+        }
+    }
+    BlockSets { sets: sets, nested: nested }
+}
+
+fn distinct_sorted(xs: List[Int]) -> List[Int] {
+    let sorted = xs.sort()
+    let mut out: List[Int] = []
+    for x in sorted {
+        if out.last() != Some(x) {
+            out = out.push(x)
+        }
+    }
+    out
+}
+
+fn windows_of(constants: List[Int]) -> List[Window] {
+    let low = constants[0]
+    let mut windows: List[Window] = []
+    for k in constants {
+        let offset = k - low
+        let index = shr(offset, WINDOW_SHIFT)
+        let bit = shl(1, TOP_BIT - band(offset, WINDOW_LOW_BITS))
+        let last = windows.len() - 1
+        if last >= 0 && windows[last].index == index {
+            windows[last].mask = bor(windows[last].mask, bit)
+        } else {
+            windows = windows.push(Window { index: index, mask: bit })
+        }
+    }
+    windows
+}
+
+fn worth_lowering(constants: List[Int], windows: List[Window]) -> Bool {
+    windows.len() <= MAX_WINDOWS && constants.len() >= MIN_CONSTANTS_PER_WINDOW * windows.len()
+}
+
+fn int_inst(func: mut Func, n: Int) -> Inst {
+    Inst { results: [new_value(mut func, TyInt)], op: OInt(n) }
+}
+
+fn bool_inst(func: mut Func, b: Bool) -> Inst {
+    Inst { results: [new_value(mut func, TyBool)], op: OBool(b) }
+}
+
+fn builtin_inst(func: mut Func, name: Str, args: List[Int]) -> Inst {
+    Inst { results: [new_value(mut func, TyInt)], op: OBuiltin { name: name, args: args, site: no_site() } }
+}
+
+fn compare_inst(result: Int, op: BinaryOp, lhs: Int, rhs: Int) -> Inst {
+    Inst { results: [result], op: OCompare { op: op, lhs: lhs, rhs: rhs } }
+}
+
+fn lowered_set(func: mut Func, tested: Int, constants: List[Int], windows: List[Window], result: Int) -> List[Inst] {
+    let low = int_inst(mut func, constants[0])
+    let offset = builtin_inst(mut func, "wrapping_sub", [tested, low.results[0]])
+    let low_bits = int_inst(mut func, WINDOW_LOW_BITS)
+    let bit_at = builtin_inst(mut func, "band", [offset.results[0], low_bits.results[0]])
+    let shift = int_inst(mut func, WINDOW_SHIFT)
+    let window_at = builtin_inst(mut func, "ushr", [offset.results[0], shift.results[0]])
+    let zero = int_inst(mut func, 0)
+    let no = bool_inst(mut func, false)
+    let yes = bool_inst(mut func, true)
+    let mut out = [low, offset, low_bits, bit_at, shift, window_at, zero, no, yes]
+    let mut found = -1
+    for w in range(0, windows.len()) {
+        let mask = int_inst(mut func, windows[w].mask)
+        let moved = builtin_inst(mut func, "shl", [mask.results[0], bit_at.results[0]])
+        let has_bit = new_value(mut func, TyBool)
+        let index = int_inst(mut func, windows[w].index)
+        let in_window = new_value(mut func, TyBool)
+        let last = w == windows.len() - 1
+        let hit = if last && w == 0 { result } else { new_value(mut func, TyBool) }
+        out = out + [
+            mask,
+            moved,
+            compare_inst(has_bit, OpLt, moved.results[0], zero.results[0]),
+            index,
+            compare_inst(in_window, OpEq, window_at.results[0], index.results[0]),
+            Inst { results: [hit], op: OSelect { cond: in_window, then_value: has_bit, else_value: no.results[0] } },
+        ]
+        if w == 0 {
+            found = hit
+        } else {
+            let joined = if last { result } else { new_value(mut func, TyBool) }
+            out = out.push(Inst { results: [joined], op: OSelect { cond: found, then_value: yes.results[0], else_value: hit } })
+            found = joined
+        }
+    }
+    out
+}
+
+fn rewrite_block(func: mut Func, scope: Scope, b: Int, start: Map[Int, Bool]) -> Map[Int, Bool] {
+    let mut replaced = start
+    let found = block_sets(func, scope, func.blocks[b])
+    let insts = func.blocks[b].insts
+    let mut out: List[Inst] = []
+    for inst in insts {
+        let root = if inst.results.len() == 1 && found.nested.get(inst.results[0]) == None { found.sets.get(inst.results[0]) } else { None }
+        let lowering = match root {
+            Some(set) if set.members.len() > 1 => {
+                let constants = distinct_sorted(set.constants)
+                let windows = windows_of(constants)
+                if worth_lowering(constants, windows) { Some(lowered_set(mut func, set.tested, constants, windows, inst.results[0])) } else { None }
+            }
+            _ => None,
+        }
+        match lowering {
+            Some(lowered) => {
+                for member in root.unwrap_or(EqualitySet { tested: 0, constants: [], members: [] }).members {
+                    if member != inst.results[0] {
+                        replaced = replaced.insert(member, true)
+                    }
+                }
+                out = out + lowered
+            }
+            None => out = out.push(inst),
+        }
+    }
+    func.blocks[b].insts = out
+    replaced
+}
+
+fn without_dead_members(start: Func, members: Map[Int, Bool]) -> Func {
+    let mut func = start
+    let mut counts = value_use_counts(func)
+    for b in range(0, func.blocks.len()) {
+        let mut kept: List[Inst] = []
+        for inst in func.blocks[b].insts.reverse() {
+            if inst.results.len() == 1 && members.get(inst.results[0]) != None && counts[inst.results[0]] == 0 {
+                for operand in op_operands(inst.op) {
+                    counts[operand] -= 1
+                }
+            } else {
+                kept = kept.push(inst)
+            }
+        }
+        func.blocks[b].insts = kept.reverse()
+    }
+    func
+}

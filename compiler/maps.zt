@@ -1,0 +1,1111 @@
+module maps
+
+import ast (BinaryOp)
+import types (Ty, AdtDef, AdtKind, Payload, FieldDef, VariantDef, type_key)
+import ir (Site, Target, Op, Edge, Term, Inst, IrBlock, Func, IrProgram, term_edges, with_edges, new_value, op_operands, term_uses)
+import layout (permute_blocks, reverse_postorder)
+import dominance (dominators_of)
+import unroll (predecessors)
+import tasks (SHARED_COPY)
+import legalize (Builder, SHOW_TEXT, no_site, new_builder, add_block, switch_to, add_inst, add_builtin, increment, finish)
+
+const KEYS: Int = 0
+const VALUES: Int = 1
+const TABLE: Int = 2
+const MIN_CAPACITY: Int = 8
+pub const TAKE_VALUE: Str = "take_map_value"
+pub const TAKE_INDEXED_VALUE: Str = "take_map_value_or_abort"
+
+enum Helper {
+    HelperFind,
+    HelperGetAt,
+    HelperInsertAt,
+    HelperRebuild,
+    HelperRemove,
+    HelperValues,
+    HelperEntries,
+    HelperEntryLess,
+    HelperOrder,
+    HelperKeys,
+}
+
+struct Lowering {
+    option: Int,
+    entry: Int,
+    first_new: Int,
+    made: Map[Str, Int],
+    funcs: List[Func],
+    str_slot_orders: Bool,
+    int_slot_orders: Bool,
+}
+
+enum Placement {
+    PlaceAfter(Int),
+    PlaceCold,
+}
+
+struct Rewriting {
+    func: Func,
+    placements: List[Placement],
+    found: Map[Str, Int],
+    names: List[Str],
+    viewable: List[Bool],
+    views: Map[Int, EntriesView],
+    viewed_items: Map[Int, ViewedItem],
+}
+
+struct EntriesView {
+    keys: Int,
+    values: Int,
+    order: Int,
+    ordered: Int,
+    key: Ty,
+}
+
+struct ViewedItem {
+    view: EntriesView,
+    slot: Int,
+}
+
+struct FieldRead {
+    base: Int,
+    index: Int,
+}
+
+struct MapTypes {
+    key: Ty,
+    value: Ty,
+}
+
+struct Parts {
+    keys: Int,
+    values: Int,
+    table: Int,
+}
+
+struct Branches {
+    hit: Int,
+    miss: Int,
+}
+
+pub fn lower_maps(program: mut IrProgram) -> Unit {
+    lower_runtime_maps(mut program, true, true)
+}
+
+pub fn lower_runtime_maps(program: mut IrProgram, str_slot_orders: Bool, int_slot_orders: Bool) -> Unit {
+    let mut lowering = Lowering {
+        option: program.builtins.option,
+        entry: program.builtins.entry,
+        first_new: program.funcs.len(),
+        made: empty_map(),
+        funcs: [],
+        str_slot_orders: str_slot_orders,
+        int_slot_orders: int_slot_orders,
+    }
+    for f in range(0, program.funcs.len()) {
+        program.funcs[f] = rewrite(mut lowering, program.funcs[f])
+    }
+    program.funcs = program.funcs + lowering.funcs
+    retype(mut program)
+}
+
+fn emit(r: mut Rewriting, block: Int, op: Op, ty: Ty) -> Int {
+    let result = new_value(mut r.func, ty)
+    put(mut r, block, [result], op)
+    result
+}
+
+fn put(r: mut Rewriting, block: Int, results: List[Int], op: Op) -> Unit {
+    r.func.blocks[block].insts = r.func.blocks[block].insts.push(Inst { results: results, op: op })
+}
+
+fn placed_block(r: mut Rewriting, placement: Placement) -> Int {
+    r.func.blocks = r.func.blocks.push(IrBlock { params: [], insts: [], term: TUnreachable })
+    r.placements = r.placements.push(placement)
+    r.func.blocks.len() - 1
+}
+
+fn map_types(ty: Ty) -> Option[MapTypes] {
+    match ty {
+        TyMap(key, value) => Some(MapTypes { key: key, value: value }),
+        _ => None,
+    }
+}
+
+fn expected_map(ty: Ty) -> MapTypes {
+    match map_types(ty) {
+        Some(found) => found,
+        None => unreachable("the guard checked a map"),
+    }
+}
+
+fn is_map(ty: Ty) -> Bool {
+    map_types(ty).is_some()
+}
+
+fn rewrite(lowering: mut Lowering, start: Func) -> Func {
+    let original = start.blocks.len()
+    let doms = dominators_of(start, predecessors(start))
+    let mut r = Rewriting { func: start, placements: [], found: empty_map(), names: field_path_names(start), viewable: viewable_entries(start), views: empty_map(), viewed_items: empty_map() }
+    let mut found_at_end: List[Map[Str, Int]] = range(0, original).map(fn(_) { empty_map() })
+    let mut done = range(0, original).map(fn(_) { false })
+    for block in reverse_postorder(start) + range(0, original) {
+        if done[block] {
+            continue
+        }
+        done[block] = true
+        let idom = doms.idom[block]
+        r.found = if idom >= 0 && idom != block { found_at_end[idom] } else { empty_map() }
+        let insts = r.func.blocks[block].insts
+        r.func.blocks[block].insts = []
+        let mut current = block
+        for inst in insts {
+            current = rewrite_inst(mut lowering, mut r, block, current, inst)
+        }
+        found_at_end[block] = r.found
+    }
+    reorder_blocks(r.func, original, r.placements)
+}
+
+pub fn field_path_names(func: Func) -> List[Str] {
+    let mut field_of: List[Option[FieldRead]] = func.value_types.map(fn(_) { None })
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OField { base, index } => field_of[inst.results[0]] = Some(FieldRead { base: base, index: index }),
+                _ => {}
+            }
+        }
+    }
+    range(0, field_of.len()).map(fn(value) { field_path(field_of, value) })
+}
+
+fn field_path(field_of: List[Option[FieldRead]], value: Int) -> Str {
+    match field_of[value] {
+        Some(read) => "${field_path(field_of, read.base)}.${read.index}",
+        None => "${value}",
+    }
+}
+
+fn entries_of_map(types: List[Ty], op: Op) -> Bool {
+    match op {
+        OBuiltin { name, args, .. } => name == "entries" && first_is_map(types, args),
+        _ => false,
+    }
+}
+
+fn viewable_entries(func: Func) -> List[Bool] {
+    let mut listed = func.value_types.map(fn(_) { false })
+    let mut items_of = func.value_types.map(fn(_) { -1 })
+    for block in func.blocks {
+        for inst in block.insts {
+            if entries_of_map(func.value_types, inst.op) {
+                listed[inst.results[0]] = true
+            }
+        }
+    }
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OIndex { base, .. } if listed[base] => items_of[inst.results[0]] = base,
+                _ => {}
+            }
+        }
+    }
+    let mut viewable = listed
+    for block in func.blocks {
+        for inst in block.insts {
+            let reads_view = match inst.op {
+                OBuiltin { name, args, .. } => name == "len" && args.len() == 1 && listed[args[0]],
+                OField { base, .. } => items_of[base] >= 0,
+                _ => false,
+            }
+            let indexes_view = match inst.op {
+                OIndex { base, .. } => listed[base],
+                _ => false,
+            }
+            let operands = op_operands(inst.op)
+            for at in range(0, operands.len()) {
+                if !reads_view && !(indexes_view && at == 0) {
+                    escaped(mut viewable, items_of, operands[at])
+                }
+            }
+        }
+        for used in term_uses(block.term) {
+            escaped(mut viewable, items_of, used)
+        }
+    }
+    viewable
+}
+
+fn escaped(viewable: mut List[Bool], items_of: List[Int], value: Int) -> Unit {
+    let listed = if items_of[value] >= 0 { items_of[value] } else { value }
+    viewable[listed] = false
+}
+
+fn view_entries(lowering: mut Lowering, r: mut Rewriting, current: Int, result: Int, map: Int) -> Unit {
+    let types = expected_map(r.func.value_types[map])
+    let keys = emit(mut r, current, OField { base: map, index: KEYS }, TyList(types.key))
+    let values = emit(mut r, current, OField { base: map, index: VALUES }, TyList(types.value))
+    let callee = helper(mut lowering, HelperOrder, types.key, TyUnit)
+    let order = emit(mut r, current, OCall { func: callee, args: [keys], site: no_site() }, TyList(TyInt))
+    let count = emit(mut r, current, OBuiltin { name: "len", args: [order], site: no_site() }, TyInt)
+    let zero = emit(mut r, current, OInt(0), TyInt)
+    let ordered = emit(mut r, current, OCompare { op: OpEq, lhs: count, rhs: zero }, TyBool)
+    r.views = r.views.insert(result, EntriesView { keys: keys, values: values, order: order, ordered: ordered, key: types.key })
+}
+
+fn index_view(r: mut Rewriting, origin: Int, current: Int, result: Int, view: EntriesView, index: Int, site: Site) -> Int {
+    let memo = "view:${view.order}:${value_name(r, index)}"
+    match r.found.get(memo) {
+        Some(slot) => {
+            r.viewed_items = r.viewed_items.insert(result, ViewedItem { view: view, slot: slot })
+            return current
+        }
+        None => {}
+    }
+    let permuted = placed_block(mut r, PlaceAfter(origin))
+    let continuation = placed_block(mut r, PlaceAfter(origin))
+    let slot = new_value(mut r.func, TyInt)
+    r.func.blocks[continuation].params = [slot]
+    r.func.blocks[continuation].term = r.func.blocks[current].term
+    r.func.blocks[current].term = TBranch { cond: view.ordered, then_edge: Edge { target: continuation, args: [index] }, else_edge: Edge { target: permuted, args: [] } }
+    let sorted_slot = emit(mut r, permuted, OIndex { base: view.order, index: index, site: site }, TyInt)
+    r.func.blocks[permuted].term = TJump(Edge { target: continuation, args: [sorted_slot] })
+    let _ = emit(mut r, continuation, OIndex { base: view.keys, index: slot, site: site }, view.key)
+    r.found = r.found.insert(memo, slot)
+    r.viewed_items = r.viewed_items.insert(result, ViewedItem { view: view, slot: slot })
+    continuation
+}
+
+fn read_viewed_item(r: mut Rewriting, current: Int, results: List[Int], item: ViewedItem, index: Int) -> Unit {
+    let column = if index == KEYS { item.view.keys } else { item.view.values }
+    put(mut r, current, results, OIndex { base: column, index: item.slot, site: no_site() })
+}
+
+fn value_name(r: Rewriting, value: Int) -> Str {
+    if value < r.names.len() { r.names[value] } else { "${value}" }
+}
+
+fn first_is_map(types: List[Ty], args: List[Int]) -> Bool {
+    args.len() > 0 && is_map(types[args[0]])
+}
+
+fn rewrite_inst(lowering: mut Lowering, r: mut Rewriting, origin: Int, current: Int, inst: Inst) -> Int {
+    match inst.op {
+        OBuiltin { args, .. } if entries_of_map(r.func.value_types, inst.op) && r.viewable[inst.results[0]] => {
+            view_entries(mut lowering, mut r, current, inst.results[0], args[0])
+            return current
+        }
+        OBuiltin { name, args, site } if name == "len" && args.len() == 1 && r.views.has_key(args[0]) => {
+            let view = r.views[args[0]]
+            put(mut r, current, inst.results, OBuiltin { name: "len", args: [view.keys], site: site })
+            return current
+        }
+        OIndex { base, index, site } if r.views.has_key(base) => return index_view(mut r, origin, current, inst.results[0], r.views[base], index, site),
+        OField { base, index } if r.viewed_items.has_key(base) => {
+            read_viewed_item(mut r, current, inst.results, r.viewed_items[base], index)
+            return current
+        }
+        _ => {}
+    }
+    match inst.op {
+        OBuiltin { name, args, site } if first_is_map(r.func.value_types, args) && name != SHARED_COPY => {
+            if name == TAKE_VALUE || name == TAKE_INDEXED_VALUE {
+                return take_value(mut lowering, mut r, origin, current, inst.results, args, name == TAKE_INDEXED_VALUE, site)
+            }
+            let map = args[0]
+            let types = expected_map(r.func.value_types[map])
+            let helper_kind = if name == "remove" {
+                Some(HelperRemove)
+            } else if name == "values" {
+                Some(HelperValues)
+            } else if name == "entries" {
+                Some(HelperEntries)
+            } else {
+                None
+            }
+            match helper_kind {
+                Some(kind) => {
+                    let callee = helper(mut lowering, kind, types.key, types.value)
+                    put(mut r, current, inst.results, OCall { func: callee, args: args, site: site })
+                    return current
+                }
+                None => {}
+            }
+            if name == "get" {
+                let slot = find_slot(mut lowering, mut r, current, map, args[1], site)
+                let callee = helper(mut lowering, HelperGetAt, types.key, types.value)
+                put(mut r, current, inst.results, OCall { func: callee, args: [map, slot], site: site })
+            } else if name == "insert" {
+                let slot = find_slot(mut lowering, mut r, current, map, args[1], site)
+                return insert_entry(mut lowering, mut r, origin, current, inst.results[0], [map, args[1], args[2], slot], site)
+            } else if name == "len" {
+                let keys = emit(mut r, current, OField { base: map, index: KEYS }, TyList(types.key))
+                put(mut r, current, inst.results, OBuiltin { name: "len", args: [keys], site: site })
+            } else if name == "keys" && slot_order_builtin(lowering, types.key).is_some() {
+                let callee = helper(mut lowering, HelperKeys, types.key, types.value)
+                put(mut r, current, inst.results, OCall { func: callee, args: args, site: site })
+            } else if name == "keys" {
+                let keys = emit(mut r, current, OField { base: map, index: KEYS }, TyList(types.key))
+                put(mut r, current, inst.results, OBuiltin { name: "sort", args: [keys], site: site })
+            } else if name == "has_key" {
+                let slot = find_slot(mut lowering, mut r, current, map, args[1], site)
+                let zero = emit(mut r, current, OInt(0), TyInt)
+                put(mut r, current, inst.results, OCompare { op: OpGtEq, lhs: slot, rhs: zero })
+            } else {
+                unreachable("map builtin `${name}` has no native lowering")
+            }
+            current
+        }
+        OBuiltin { name, args, .. } if name == "empty_map" && args.len() == 0 => {
+            let types = expected_map(r.func.value_types[inst.results[0]])
+            let keys = emit(mut r, current, OList([]), TyList(types.key))
+            let values = emit(mut r, current, OList([]), TyList(types.value))
+            let table = emit(mut r, current, OList([]), TyList(TyInt))
+            put(mut r, current, inst.results, OTuple([keys, values, table]))
+            current
+        }
+        OSetIndex { base, index, value, site } if is_map(r.func.value_types[base]) => {
+            let slot = find_slot(mut lowering, mut r, current, base, index, site)
+            insert_entry(mut lowering, mut r, origin, current, inst.results[0], [base, index, value, slot], site)
+        }
+        OIndex { base, index, site } if is_map(r.func.value_types[base]) => {
+            let types = expected_map(r.func.value_types[base])
+            let slot = find_slot(mut lowering, mut r, current, base, index, site)
+            let zero = emit(mut r, current, OInt(0), TyInt)
+            let found = emit(mut r, current, OCompare { op: OpGtEq, lhs: slot, rhs: zero }, TyBool)
+            let continuation = placed_block(mut r, PlaceAfter(origin))
+            let missing = placed_block(mut r, PlaceCold)
+            let term = r.func.blocks[current].term
+            r.func.blocks[current].term = TBranch { cond: found, then_edge: Edge { target: continuation, args: [] }, else_edge: Edge { target: missing, args: [] } }
+            r.func.blocks[continuation].term = term
+            let message = missing_key_message(mut r, missing, types.key, index)
+            r.func.blocks[missing].term = TAbort { site: site, message: message }
+            let values = emit(mut r, continuation, OField { base: base, index: VALUES }, TyList(types.value))
+            put(mut r, continuation, inst.results, OIndex { base: values, index: slot, site: site })
+            continuation
+        }
+        _ => {
+            put(mut r, current, inst.results, inst.op)
+            current
+        }
+    }
+}
+
+fn find_slot(lowering: mut Lowering, r: mut Rewriting, current: Int, map: Int, wanted: Int, site: Site) -> Int {
+    let memo = "${value_name(r, map)}:${value_name(r, wanted)}"
+    match r.found.get(memo) {
+        Some(slot) => return slot,
+        None => {}
+    }
+    let types = expected_map(r.func.value_types[map])
+    let callee = helper(mut lowering, HelperFind, types.key, types.value)
+    let slot = emit(mut r, current, OCall { func: callee, args: [map, wanted], site: site }, TyInt)
+    r.found = r.found.insert(memo, slot)
+    slot
+}
+
+fn insert_entry(lowering: mut Lowering, r: mut Rewriting, origin: Int, current: Int, result: Int, args: List[Int], site: Site) -> Int {
+    let map = args[0]
+    let item = args[2]
+    let slot = args[3]
+    let map_ty = r.func.value_types[map]
+    let types = expected_map(map_ty)
+    let zero = emit(mut r, current, OInt(0), TyInt)
+    let present = emit(mut r, current, OCompare { op: OpGtEq, lhs: slot, rhs: zero }, TyBool)
+    let hit = placed_block(mut r, PlaceAfter(origin))
+    let miss = placed_block(mut r, PlaceAfter(origin))
+    let continuation = placed_block(mut r, PlaceAfter(origin))
+    let term = r.func.blocks[current].term
+    r.func.blocks[current].term = TBranch { cond: present, then_edge: Edge { target: hit, args: [] }, else_edge: Edge { target: miss, args: [] } }
+    r.func.blocks[continuation].params = [result]
+    r.func.blocks[continuation].term = term
+    let keys = emit(mut r, hit, OField { base: map, index: KEYS }, TyList(types.key))
+    let values = emit(mut r, hit, OField { base: map, index: VALUES }, TyList(types.value))
+    let table = emit(mut r, hit, OField { base: map, index: TABLE }, TyList(TyInt))
+    let replaced = emit(mut r, hit, OSetIndex { base: values, index: slot, value: item, site: no_site() }, TyList(types.value))
+    let updated = emit(mut r, hit, OTuple([keys, replaced, table]), map_ty)
+    r.func.blocks[hit].term = TJump(Edge { target: continuation, args: [updated] })
+    let callee = helper(mut lowering, HelperInsertAt, types.key, types.value)
+    let grown = emit(mut r, miss, OCall { func: callee, args: args, site: site }, map_ty)
+    r.func.blocks[miss].term = TJump(Edge { target: continuation, args: [grown] })
+    continuation
+}
+
+fn take_value(lowering: mut Lowering, r: mut Rewriting, origin: Int, current: Int, results: List[Int], args: List[Int], indexed: Bool, site: Site) -> Int {
+    let map = args[0]
+    let wanted = args[1]
+    let map_ty = r.func.value_types[map]
+    let types = expected_map(map_ty)
+    let slot = find_slot(mut lowering, mut r, current, map, wanted, site)
+    r.found = r.found.insert("${value_name(r, results[1])}:${value_name(r, wanted)}", slot)
+    let zero = emit(mut r, current, OInt(0), TyInt)
+    let present = emit(mut r, current, OCompare { op: OpGtEq, lhs: slot, rhs: zero }, TyBool)
+    let hit = placed_block(mut r, PlaceAfter(origin))
+    let miss = placed_block(mut r, if indexed { PlaceCold } else { PlaceAfter(origin) })
+    let continuation = placed_block(mut r, PlaceAfter(origin))
+    let term = r.func.blocks[current].term
+    r.func.blocks[current].term = TBranch { cond: present, then_edge: Edge { target: hit, args: [] }, else_edge: Edge { target: miss, args: [] } }
+    r.func.blocks[continuation].params = results
+    r.func.blocks[continuation].term = term
+    let keys = emit(mut r, hit, OField { base: map, index: KEYS }, TyList(types.key))
+    let values = emit(mut r, hit, OField { base: map, index: VALUES }, TyList(types.value))
+    let table = emit(mut r, hit, OField { base: map, index: TABLE }, TyList(TyInt))
+    let hole = emit(mut r, hit, OUndef, types.value)
+    let item = emit(mut r, hit, OIndex { base: values, index: slot, site: no_site() }, types.value)
+    let emptied = emit(mut r, hit, OSetIndex { base: values, index: slot, value: hole, site: no_site() }, TyList(types.value))
+    let rest = emit(mut r, hit, OTuple([keys, emptied, table]), map_ty)
+    let option_ty = r.func.value_types[results[0]]
+    let taken = if indexed { item } else { emit(mut r, hit, OMake { adt: lowering.option, variant: 0, fields: [item] }, option_ty) }
+    r.func.blocks[hit].term = TJump(Edge { target: continuation, args: [taken, rest] })
+    if indexed {
+        let message = missing_key_message(mut r, miss, types.key, wanted)
+        r.func.blocks[miss].term = TAbort { site: site, message: message }
+    } else {
+        let none = emit(mut r, miss, OMake { adt: lowering.option, variant: 1, fields: [] }, option_ty)
+        r.func.blocks[miss].term = TJump(Edge { target: continuation, args: [none, map] })
+    }
+    continuation
+}
+
+fn helper_code(kind: Helper) -> Int {
+    match kind {
+        HelperFind => 0,
+        HelperGetAt => 1,
+        HelperInsertAt => 2,
+        HelperRebuild => 3,
+        HelperRemove => 4,
+        HelperValues => 5,
+        HelperEntries => 6,
+        HelperEntryLess => 7,
+        HelperOrder => 8,
+        HelperKeys => 9,
+    }
+}
+
+fn helper(lowering: mut Lowering, kind: Helper, key: Ty, value: Ty) -> Int {
+    let memo = "${helper_code(kind)}:${type_key(key)}:${type_key(value)}"
+    match lowering.made.get(memo) {
+        Some(id) => return id,
+        None => {}
+    }
+    let func = match kind {
+        HelperFind => find_func(key, value),
+        HelperGetAt => get_at_func(key, value, lowering.option),
+        HelperInsertAt => insert_at_func(key, value, helper(mut lowering, HelperRebuild, key, TyUnit)),
+        HelperRebuild => rebuild_func(key),
+        HelperRemove => {
+            let found = helper(mut lowering, HelperFind, key, value)
+            remove_func(key, value, found)
+        }
+        HelperValues => column_func("map_values", key, value, VALUES, helper(mut lowering, HelperOrder, key, TyUnit)),
+        HelperKeys => column_func("map_keys", key, value, KEYS, helper(mut lowering, HelperOrder, key, TyUnit)),
+        HelperEntries => match slot_order_builtin(lowering, key) {
+            Some(_) => slot_entries_func(key, value, helper(mut lowering, HelperOrder, key, TyUnit), lowering.entry),
+            None => entries_func(key, value, helper(mut lowering, HelperEntryLess, key, value), lowering.entry),
+        },
+        HelperEntryLess => entry_less_func(key, value, lowering.entry),
+        HelperOrder => match slot_order_builtin(lowering, key) {
+            Some(builtin) => slot_order_func(key, builtin),
+            None => order_func(key, helper(mut lowering, HelperEntryLess, key, TyInt), lowering.entry),
+        },
+    }
+    let id = lowering.first_new + lowering.funcs.len()
+    lowering.funcs = lowering.funcs.push(func)
+    lowering.made = lowering.made.insert(memo, id)
+    id
+}
+
+fn slot_order_builtin(lowering: Lowering, key: Ty) -> Option[Str] {
+    if key == TyStr && lowering.str_slot_orders {
+        Some("str_slot_order")
+    } else if key == TyInt && lowering.int_slot_orders {
+        Some("int_slot_order")
+    } else {
+        None
+    }
+}
+
+fn missing_key_message(r: mut Rewriting, block: Int, key: Ty, wanted: Int) -> Int {
+    let shown = if key == TyStr { SHOW_TEXT } else { "to_str" }
+    let shown_key = emit(mut r, block, OBuiltin { name: shown, args: [wanted], site: no_site() }, TyStr)
+    let prefix = emit(mut r, block, OStr("key "), TyStr)
+    let suffix = emit(mut r, block, OStr(" is not in the map"), TyStr)
+    let head = emit(mut r, block, OConcat { lhs: prefix, rhs: shown_key }, TyStr)
+    emit(mut r, block, OConcat { lhs: head, rhs: suffix }, TyStr)
+}
+
+fn placed_after(placement: Placement, block: Int) -> Bool {
+    match placement {
+        PlaceAfter(origin) => origin == block,
+        PlaceCold => false,
+    }
+}
+
+fn reorder_blocks(start: Func, original: Int, placements: List[Placement]) -> Func {
+    if placements.len() == 0 {
+        return start
+    }
+    let mut order: List[Int] = []
+    for block in range(0, original) {
+        order = order.push(block)
+        for at in range(0, placements.len()) {
+            if placed_after(placements[at], block) {
+                order = order.push(original + at)
+            }
+        }
+    }
+    for at in range(0, placements.len()) {
+        if placements[at] == PlaceCold {
+            order = order.push(original + at)
+        }
+    }
+    permute_blocks(start, order)
+}
+
+fn map_ty(key: Ty, value: Ty) -> Ty {
+    TyMap(key, value)
+}
+
+fn int_value(b: mut Builder, n: Int) -> Int {
+    b.add_inst(OInt(n), TyInt)
+}
+
+fn arith(b: mut Builder, op: BinaryOp, lhs: Int, rhs: Int) -> Int {
+    b.add_inst(OArith { op: op, lhs: lhs, rhs: rhs, site: no_site() }, TyInt)
+}
+
+fn jump_to(b: mut Builder, target: Int, args: List[Int]) -> Unit {
+    b.finish(TJump(Edge { target: target, args: args }))
+}
+
+fn split_bare(b: mut Builder, cond: Int, then_block: Int, else_block: Int) -> Unit {
+    b.finish(TBranch { cond: cond, then_edge: Edge { target: then_block, args: [] }, else_edge: Edge { target: else_block, args: [] } })
+}
+
+fn call_func(b: mut Builder, func: Int, args: List[Int], ty: Ty) -> Int {
+    b.add_inst(OCall { func: func, args: args, site: no_site() }, ty)
+}
+
+fn compare(b: mut Builder, op: BinaryOp, lhs: Int, rhs: Int) -> Int {
+    b.add_inst(OCompare { op: op, lhs: lhs, rhs: rhs }, TyBool)
+}
+
+fn field(b: mut Builder, map: Int, index: Int, ty: Ty) -> Int {
+    b.add_inst(OField { base: map, index: index }, ty)
+}
+
+fn table_of(b: mut Builder, map: Int) -> Int {
+    field(mut b, map, TABLE, TyList(TyInt))
+}
+
+fn home_slot(b: mut Builder, key: Int, mask: Int) -> Int {
+    let hashed = b.add_builtin("hash", [key], TyInt)
+    b.add_builtin("band", [hashed, mask], TyInt)
+}
+
+fn next_slot(b: mut Builder, slot: Int, mask: Int) -> Int {
+    let following = b.increment(slot)
+    b.add_builtin("band", [following, mask], TyInt)
+}
+
+fn insertion_point(b: mut Builder, slot: Int) -> Int {
+    let minus_one = int_value(mut b, -1)
+    arith(mut b, OpSub, minus_one, slot)
+}
+
+fn returns(b: mut Builder, value: Int) -> Unit {
+    b.finish(TReturn([value]))
+}
+
+fn find_func(key: Ty, value: Ty) -> Func {
+    let mut b = new_builder("map_find", [map_ty(key, value), key], TyInt)
+    let map = b.func.blocks[0].params[0]
+    let wanted = b.func.blocks[0].params[1]
+    let table = table_of(mut b, map)
+    let capacity = b.add_builtin("len", [table], TyInt)
+    let zero = int_value(mut b, 0)
+    let unallocated = compare(mut b, OpEq, capacity, zero)
+    let nothing = b.add_block([])
+    let start = b.add_block([])
+    split_bare(mut b, unallocated, nothing, start)
+    b.switch_to(nothing)
+    let minus_one = int_value(mut b, -1)
+    returns(mut b, minus_one)
+    b.switch_to(start)
+    let keys = field(mut b, map, KEYS, TyList(key))
+    let one = int_value(mut b, 1)
+    let mask = arith(mut b, OpSub, capacity, one)
+    let first = home_slot(mut b, wanted, mask)
+    let probe = b.add_block([TyInt])
+    let slot = b.func.blocks[probe].params[0]
+    jump_to(mut b, probe, [first])
+    b.switch_to(probe)
+    let entry = at(mut b, table, slot, TyInt)
+    let vacant = compare(mut b, OpEq, entry, zero)
+    let absent = b.add_block([])
+    let occupied = b.add_block([])
+    split_bare(mut b, vacant, absent, occupied)
+    b.switch_to(absent)
+    let insertion = insertion_point(mut b, slot)
+    returns(mut b, insertion)
+    b.switch_to(occupied)
+    let index = arith(mut b, OpSub, entry, one)
+    let candidate = at(mut b, keys, index, key)
+    let equal = compare(mut b, OpEq, candidate, wanted)
+    let present = b.add_block([])
+    let collided = b.add_block([])
+    split_bare(mut b, equal, present, collided)
+    b.switch_to(present)
+    returns(mut b, index)
+    b.switch_to(collided)
+    let following = next_slot(mut b, slot, mask)
+    jump_to(mut b, probe, [following])
+    b.func
+}
+
+fn rebuild_func(key: Ty) -> Func {
+    let table_ty = TyList(TyInt)
+    let mut b = new_builder("map_rebuild", [TyList(key), TyInt], table_ty)
+    let keys = b.func.blocks[0].params[0]
+    let capacity = b.func.blocks[0].params[1]
+    let cleared = b.add_builtin("new_list", [capacity], table_ty)
+    let count = b.add_builtin("len", [keys], TyInt)
+    let one = int_value(mut b, 1)
+    let mask = arith(mut b, OpSub, capacity, one)
+    let zero = int_value(mut b, 0)
+    let head = b.add_block([TyInt, table_ty])
+    let index = b.func.blocks[head].params[0]
+    let table = b.func.blocks[head].params[1]
+    jump_to(mut b, head, [zero, cleared])
+    let place = b.add_block([])
+    let done = b.add_block([])
+    b.switch_to(head)
+    let more = compare(mut b, OpLt, index, count)
+    split_bare(mut b, more, place, done)
+    b.switch_to(done)
+    returns(mut b, table)
+    b.switch_to(place)
+    let placed_key = at(mut b, keys, index, key)
+    let first = home_slot(mut b, placed_key, mask)
+    let probe = b.add_block([TyInt])
+    let slot = b.func.blocks[probe].params[0]
+    jump_to(mut b, probe, [first])
+    b.switch_to(probe)
+    let entry = at(mut b, table, slot, TyInt)
+    let vacant = compare(mut b, OpEq, entry, zero)
+    let claim = b.add_block([])
+    let taken = b.add_block([])
+    split_bare(mut b, vacant, claim, taken)
+    b.switch_to(claim)
+    let next = b.increment(index)
+    let claimed = set(mut b, table, slot, next, TyInt)
+    jump_to(mut b, head, [next, claimed])
+    b.switch_to(taken)
+    let following = next_slot(mut b, slot, mask)
+    jump_to(mut b, probe, [following])
+    b.func
+}
+
+fn present_or_absent(b: mut Builder, slot: Int) -> Branches {
+    let zero = int_value(mut b, 0)
+    let present = compare(mut b, OpGtEq, slot, zero)
+    let hit = b.add_block([])
+    let miss = b.add_block([])
+    split_bare(mut b, present, hit, miss)
+    Branches { hit: hit, miss: miss }
+}
+
+fn get_at_func(key: Ty, value: Ty, option: Int) -> Func {
+    let result = TyAdt(option, [value])
+    let mut b = new_builder("map_get", [map_ty(key, value), TyInt], result)
+    let map = b.func.blocks[0].params[0]
+    let slot = b.func.blocks[0].params[1]
+    let branches = present_or_absent(mut b, slot)
+    b.switch_to(branches.hit)
+    let values = field(mut b, map, VALUES, TyList(value))
+    let item = at(mut b, values, slot, value)
+    let some = b.add_inst(OMake { adt: option, variant: 0, fields: [item] }, result)
+    returns(mut b, some)
+    b.switch_to(branches.miss)
+    let none = b.add_inst(OMake { adt: option, variant: 1, fields: [] }, result)
+    returns(mut b, none)
+    b.func
+}
+
+fn set(b: mut Builder, list: Int, index: Int, value: Int, ty: Ty) -> Int {
+    b.add_inst(OSetIndex { base: list, index: index, value: value, site: no_site() }, TyList(ty))
+}
+
+fn at(b: mut Builder, list: Int, index: Int, ty: Ty) -> Int {
+    b.add_inst(OIndex { base: list, index: index, site: no_site() }, ty)
+}
+
+fn parts(b: mut Builder, map: Int, key: Ty, value: Ty) -> Parts {
+    let keys = field(mut b, map, KEYS, TyList(key))
+    let values = field(mut b, map, VALUES, TyList(value))
+    let table = table_of(mut b, map)
+    Parts { keys: keys, values: values, table: table }
+}
+
+fn assemble(b: mut Builder, assembled: Parts, key: Ty, value: Ty) -> Int {
+    b.add_inst(OTuple([assembled.keys, assembled.values, assembled.table]), map_ty(key, value))
+}
+
+fn insert_at_func(key: Ty, value: Ty, rebuild: Int) -> Func {
+    let map = map_ty(key, value)
+    let mut b = new_builder("map_insert", [map, key, value, TyInt], map)
+    let params = b.func.blocks[0].params
+    let wanted = params[1]
+    let item = params[2]
+    let slot = params[3]
+    let old = parts(mut b, params[0], key, value)
+    let branches = present_or_absent(mut b, slot)
+    b.switch_to(branches.hit)
+    let replaced = set(mut b, old.values, slot, item, value)
+    let result = assemble(mut b, Parts { keys: old.keys, values: replaced, table: old.table }, key, value)
+    returns(mut b, result)
+    b.switch_to(branches.miss)
+    let count = b.add_builtin("len", [old.keys], TyInt)
+    let keys = b.add_builtin("push", [old.keys, wanted], TyList(key))
+    let values = b.add_builtin("push", [old.values, item], TyList(value))
+    let size = b.increment(count)
+    let capacity = b.add_builtin("len", [old.table], TyInt)
+    let needed = arith(mut b, OpAdd, size, size)
+    let crowded = compare(mut b, OpGt, needed, capacity)
+    let grow = b.add_block([])
+    let fill = b.add_block([])
+    split_bare(mut b, crowded, grow, fill)
+    b.switch_to(grow)
+    let doubled = arith(mut b, OpAdd, capacity, capacity)
+    let smallest = int_value(mut b, MIN_CAPACITY)
+    let wider = b.add_builtin("max", [doubled, smallest], TyInt)
+    let table = call_func(mut b, rebuild, [keys, wider], TyList(TyInt))
+    let grown = assemble(mut b, Parts { keys: keys, values: values, table: table }, key, value)
+    returns(mut b, grown)
+    b.switch_to(fill)
+    let position = insertion_point(mut b, slot)
+    let filled_table = set(mut b, old.table, position, size, TyInt)
+    let filled = assemble(mut b, Parts { keys: keys, values: values, table: filled_table }, key, value)
+    returns(mut b, filled)
+    b.func
+}
+
+fn remove_func(key: Ty, value: Ty, found: Int) -> Func {
+    let map = map_ty(key, value)
+    let mut b = new_builder("map_remove", [map, key], map)
+    let old = b.func.blocks[0].params[0]
+    let wanted = b.func.blocks[0].params[1]
+    let slot = call_func(mut b, found, [old, wanted], TyInt)
+    let branches = present_or_absent(mut b, slot)
+    b.switch_to(branches.miss)
+    returns(mut b, old)
+    b.switch_to(branches.hit)
+    let cols = parts(mut b, old, key, value)
+    let count = b.add_builtin("len", [cols.keys], TyInt)
+    let one = int_value(mut b, 1)
+    let last = arith(mut b, OpSub, count, one)
+    let capacity = b.add_builtin("len", [cols.table], TyInt)
+    let mask = arith(mut b, OpSub, capacity, one)
+    let removed_entry = b.increment(slot)
+    let hole = table_slot_holding(mut b, cols.table, mask, home_slot(mut b, wanted, mask), removed_entry)
+    let last_key = at(mut b, cols.keys, last, key)
+    let last_value = at(mut b, cols.values, last, value)
+    let last_slot = table_slot_holding(mut b, cols.table, mask, home_slot(mut b, last_key, mask), count)
+    let repointed = set(mut b, cols.table, last_slot, removed_entry, TyInt)
+    let moved_keys = set(mut b, cols.keys, slot, last_key, key)
+    let moved_values = set(mut b, cols.values, slot, last_value, value)
+    let table = shift_back_into(mut b, repointed, moved_keys, key, mask, hole)
+    let keys = b.add_builtin("take", [moved_keys, last], TyList(key))
+    let values = b.add_builtin("take", [moved_values, last], TyList(value))
+    let result = assemble(mut b, Parts { keys: keys, values: values, table: table }, key, value)
+    returns(mut b, result)
+    b.func
+}
+
+fn table_slot_holding(b: mut Builder, table: Int, mask: Int, first: Int, entry: Int) -> Int {
+    let probe = b.add_block([TyInt])
+    let slot = b.func.blocks[probe].params[0]
+    jump_to(mut b, probe, [first])
+    b.switch_to(probe)
+    let held = at(mut b, table, slot, TyInt)
+    let holds = compare(mut b, OpEq, held, entry)
+    let found = b.add_block([])
+    let onward = b.add_block([])
+    split_bare(mut b, holds, found, onward)
+    b.switch_to(onward)
+    let following = next_slot(mut b, slot, mask)
+    jump_to(mut b, probe, [following])
+    b.switch_to(found)
+    slot
+}
+
+fn shift_back_into(b: mut Builder, start_table: Int, keys: Int, key: Ty, mask: Int, start_hole: Int) -> Int {
+    let table_ty = TyList(TyInt)
+    let scan = b.add_block([TyInt, TyInt, table_ty])
+    let hole = b.func.blocks[scan].params[0]
+    let slot = b.func.blocks[scan].params[1]
+    let table = b.func.blocks[scan].params[2]
+    let first = next_slot(mut b, start_hole, mask)
+    jump_to(mut b, scan, [start_hole, first, start_table])
+    b.switch_to(scan)
+    let entry = at(mut b, table, slot, TyInt)
+    let zero = int_value(mut b, 0)
+    let vacant = compare(mut b, OpEq, entry, zero)
+    let close = b.add_block([])
+    let occupied = b.add_block([])
+    split_bare(mut b, vacant, close, occupied)
+    b.switch_to(occupied)
+    let one = int_value(mut b, 1)
+    let index = arith(mut b, OpSub, entry, one)
+    let home = home_slot(mut b, at(mut b, keys, index, key), mask)
+    let from_home = b.add_builtin("band", [arith(mut b, OpSub, slot, home), mask], TyInt)
+    let from_hole = b.add_builtin("band", [arith(mut b, OpSub, slot, hole), mask], TyInt)
+    let movable = compare(mut b, OpGtEq, from_home, from_hole)
+    let move = b.add_block([])
+    let stay = b.add_block([])
+    split_bare(mut b, movable, move, stay)
+    b.switch_to(move)
+    let moved = set(mut b, table, hole, entry, TyInt)
+    jump_to(mut b, scan, [slot, next_slot(mut b, slot, mask), moved])
+    b.switch_to(stay)
+    jump_to(mut b, scan, [hole, next_slot(mut b, slot, mask), table])
+    b.switch_to(close)
+    set(mut b, table, hole, zero, TyInt)
+}
+
+enum Collect {
+    CollectEntries { keys: Int, values: Int, key: Ty, value: Ty, entry: Int, item: Ty },
+    CollectSlots { keys: Int, key: Ty, entry: Int, item: Ty },
+    CollectPermuted { values: Int, slots: Int, value: Ty },
+    CollectPermutedEntries { keys: Int, values: Int, slots: Int, key: Ty, value: Ty, entry: Int, item: Ty },
+    CollectValues { sorted: Int, entry_ty: Ty, value: Ty },
+}
+
+fn collected_item(b: mut Builder, collect: Collect, index: Int) -> Int {
+    match collect {
+        CollectEntries { keys, values, key, value, entry, item } => {
+            let item_key = at(mut b, keys, index, key)
+            let item_value = at(mut b, values, index, value)
+            b.add_inst(OMake { adt: entry, variant: 0, fields: [item_key, item_value] }, item)
+        }
+        CollectSlots { keys, key, entry, item } => {
+            let item_key = at(mut b, keys, index, key)
+            b.add_inst(OMake { adt: entry, variant: 0, fields: [item_key, index] }, item)
+        }
+        CollectPermutedEntries { keys, values, slots, key, value, entry, item } => {
+            let slot = at(mut b, slots, index, TyInt)
+            let item_key = at(mut b, keys, slot, key)
+            let item_value = at(mut b, values, slot, value)
+            b.add_inst(OMake { adt: entry, variant: 0, fields: [item_key, item_value] }, item)
+        }
+        CollectPermuted { values, slots, value } => {
+            let slot = at(mut b, slots, index, TyInt)
+            at(mut b, values, slot, value)
+        }
+        CollectValues { sorted, entry_ty, value } => {
+            let item = at(mut b, sorted, index, entry_ty)
+            field(mut b, item, VALUES, value)
+        }
+    }
+}
+
+fn collect_each(b: mut Builder, count: Int, list: Ty, collect: Collect) -> Int {
+    let zero = int_value(mut b, 0)
+    let empty = b.add_inst(OList([]), list)
+    let head = b.add_block([TyInt, list])
+    let index = b.func.blocks[head].params[0]
+    let built = b.func.blocks[head].params[1]
+    jump_to(mut b, head, [zero, empty])
+    let item = b.add_block([])
+    let done = b.add_block([])
+    b.switch_to(head)
+    let more = compare(mut b, OpLt, index, count)
+    split_bare(mut b, more, item, done)
+    b.switch_to(item)
+    let made = collected_item(mut b, collect, index)
+    let grown = b.add_builtin("push", [built, made], list)
+    let next = b.increment(index)
+    jump_to(mut b, head, [next, grown])
+    b.switch_to(done)
+    built
+}
+
+fn entry_ty(key: Ty, value: Ty, entry: Int) -> Ty {
+    TyAdt(entry, [key, value])
+}
+
+fn entry_less_func(key: Ty, value: Ty, entry: Int) -> Func {
+    let item = entry_ty(key, value, entry)
+    let mut b = new_builder("map_entry_less", [item, item], TyBool)
+    let params = b.func.blocks[0].params
+    let left = field(mut b, params[0], KEYS, key)
+    let right = field(mut b, params[1], KEYS, key)
+    let less = compare(mut b, OpLt, left, right)
+    returns(mut b, less)
+    b.func
+}
+
+fn entries_func(key: Ty, value: Ty, less: Int, entry: Int) -> Func {
+    let item = entry_ty(key, value, entry)
+    let list = TyList(item)
+    let mut b = new_builder("map_entries", [map_ty(key, value)], list)
+    let map = b.func.blocks[0].params[0]
+    let keys = field(mut b, map, KEYS, TyList(key))
+    let values = field(mut b, map, VALUES, TyList(value))
+    let count = b.add_builtin("len", [keys], TyInt)
+    let unordered = collect_each(mut b, count, list, CollectEntries { keys: keys, values: values, key: key, value: value, entry: entry, item: item })
+    let in_order = b.add_block([])
+    let out_of_order = b.add_block([])
+    branch_on_key_order(mut b, keys, count, key, in_order, out_of_order)
+    b.switch_to(in_order)
+    returns(mut b, unordered)
+    b.switch_to(out_of_order)
+    let less_ty = TyFn([item, item], TyBool)
+    let comparator = b.add_inst(OClosure { target: TargetFunc(less), captures: [] }, less_ty)
+    let sorted = b.add_builtin("sort_by", [unordered, comparator], list)
+    returns(mut b, sorted)
+    b.func
+}
+
+fn slot_entries_func(key: Ty, value: Ty, order: Int, entry: Int) -> Func {
+    let item = entry_ty(key, value, entry)
+    let list = TyList(item)
+    let mut b = new_builder("map_entries", [map_ty(key, value)], list)
+    let map = b.func.blocks[0].params[0]
+    let keys = field(mut b, map, KEYS, TyList(key))
+    let values = field(mut b, map, VALUES, TyList(value))
+    let count = b.add_builtin("len", [keys], TyInt)
+    let slots = call_func(mut b, order, [keys], TyList(TyInt))
+    let in_order = b.add_block([])
+    let out_of_order = b.add_block([])
+    branch_on_empty(mut b, slots, in_order, out_of_order)
+    b.switch_to(in_order)
+    returns(mut b, collect_each(mut b, count, list, CollectEntries { keys: keys, values: values, key: key, value: value, entry: entry, item: item }))
+    b.switch_to(out_of_order)
+    let permuted = CollectPermutedEntries { keys: keys, values: values, slots: slots, key: key, value: value, entry: entry, item: item }
+    returns(mut b, collect_each(mut b, count, list, permuted))
+    b.func
+}
+
+fn slot_order_func(key: Ty, builtin: Str) -> Func {
+    let slots = TyList(TyInt)
+    let mut b = new_builder("map_order", [TyList(key)], slots)
+    let keys = b.func.blocks[0].params[0]
+    let count = b.add_builtin("len", [keys], TyInt)
+    let in_order = b.add_block([])
+    let out_of_order = b.add_block([])
+    branch_on_key_order(mut b, keys, count, key, in_order, out_of_order)
+    b.switch_to(in_order)
+    returns(mut b, b.add_inst(OList([]), slots))
+    b.switch_to(out_of_order)
+    returns(mut b, b.add_builtin(builtin, [keys], slots))
+    b.func
+}
+
+fn branch_on_empty(b: mut Builder, slots: Int, empty: Int, filled: Int) -> Unit {
+    let count = b.add_builtin("len", [slots], TyInt)
+    let zero = int_value(mut b, 0)
+    let none = compare(mut b, OpEq, count, zero)
+    split_bare(mut b, none, empty, filled)
+}
+
+fn order_func(key: Ty, less: Int, entry: Int) -> Func {
+    let slots = TyList(TyInt)
+    let mut b = new_builder("map_order", [TyList(key)], slots)
+    let keys = b.func.blocks[0].params[0]
+    let count = b.add_builtin("len", [keys], TyInt)
+    let in_order = b.add_block([])
+    let out_of_order = b.add_block([])
+    branch_on_key_order(mut b, keys, count, key, in_order, out_of_order)
+    b.switch_to(in_order)
+    let no_order = b.add_inst(OList([]), slots)
+    returns(mut b, no_order)
+    b.switch_to(out_of_order)
+    let item = entry_ty(key, TyInt, entry)
+    let list = TyList(item)
+    let unordered = collect_each(mut b, count, list, CollectSlots { keys: keys, key: key, entry: entry, item: item })
+    let comparator = b.add_inst(OClosure { target: TargetFunc(less), captures: [] }, TyFn([item, item], TyBool))
+    let sorted = b.add_builtin("sort_by", [unordered, comparator], list)
+    let order = collect_each(mut b, count, slots, CollectValues { sorted: sorted, entry_ty: item, value: TyInt })
+    returns(mut b, order)
+    b.func
+}
+
+fn branch_on_key_order(b: mut Builder, keys: Int, count: Int, key: Ty, in_order: Int, out_of_order: Int) -> Unit {
+    let one = int_value(mut b, 1)
+    let head = b.add_block([TyInt])
+    let index = b.func.blocks[head].params[0]
+    jump_to(mut b, head, [one])
+    let check = b.add_block([])
+    let rising = b.add_block([])
+    b.switch_to(head)
+    let more = compare(mut b, OpLt, index, count)
+    split_bare(mut b, more, check, in_order)
+    b.switch_to(check)
+    let previous = at(mut b, keys, arith(mut b, OpSub, index, one), key)
+    let current = at(mut b, keys, index, key)
+    let ascending = compare(mut b, OpLt, previous, current)
+    split_bare(mut b, ascending, rising, out_of_order)
+    b.switch_to(rising)
+    jump_to(mut b, head, [b.increment(index)])
+}
+
+fn column_func(name: Str, key: Ty, value: Ty, column: Int, order: Int) -> Func {
+    let element = if column == KEYS { key } else { value }
+    let list = TyList(element)
+    let mut b = new_builder(name, [map_ty(key, value)], list)
+    let map = b.func.blocks[0].params[0]
+    let keys = field(mut b, map, KEYS, TyList(key))
+    let items = if column == KEYS { keys } else { field(mut b, map, column, list) }
+    let slots = call_func(mut b, order, [keys], TyList(TyInt))
+    let count = b.add_builtin("len", [slots], TyInt)
+    let in_order = b.add_block([])
+    let out_of_order = b.add_block([])
+    branch_on_empty(mut b, slots, in_order, out_of_order)
+    b.switch_to(in_order)
+    returns(mut b, items)
+    b.switch_to(out_of_order)
+    let collected = collect_each(mut b, count, list, CollectPermuted { values: items, slots: slots, value: element })
+    returns(mut b, collected)
+    b.func
+}
+
+fn lowered(ty: Ty) -> Ty {
+    match ty {
+        TyMap(key, value) => TyTuple([TyList(lowered(key)), TyList(lowered(value)), TyList(TyInt)]),
+        TyList(element) => TyList(lowered(element)),
+        TyFn(params, result) => TyFn(params.map(lowered), lowered(result)),
+        TyTuple(items) => TyTuple(items.map(lowered)),
+        TyAdt(id, args) => TyAdt(id, args.map(lowered)),
+        _ => ty,
+    }
+}
+
+fn lowered_fields(fields: List[FieldDef]) -> List[FieldDef] {
+    fields.map(fn(field) { FieldDef { name: field.name, ty: lowered(field.ty) } })
+}
+
+fn lowered_variant(variant: VariantDef) -> VariantDef {
+    let payload = match variant.payload {
+        DefUnit => DefUnit,
+        DefTuple(types) => DefTuple(types.map(lowered)),
+        DefRecord(fields) => DefRecord(lowered_fields(fields)),
+    }
+    VariantDef { name: variant.name, payload: payload }
+}
+
+fn retype(program: mut IrProgram) -> Unit {
+    for f in range(0, program.funcs.len()) {
+        program.funcs[f].value_types = program.funcs[f].value_types.map(lowered)
+        program.funcs[f].results = program.funcs[f].results.map(lowered)
+    }
+    program.adts = program.adts.map(fn(def) {
+        let kind = match def.kind {
+            AdtStruct(fields) => AdtStruct(lowered_fields(fields)),
+            AdtEnum(variants) => AdtEnum(variants.map(lowered_variant)),
+        }
+        AdtDef { name: def.name, params: def.params, kind: kind }
+    })
+}

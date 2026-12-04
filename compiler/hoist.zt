@@ -1,0 +1,46 @@
+module hoist
+
+import ir (Op, Inst, Func, IrProgram, term_edges)
+
+pub fn hoist_loop_float_constants(program: mut IrProgram) -> Unit {
+    program.funcs = program.funcs.map(hoist_in_func)
+}
+
+fn reaches_itself(func: Func, start: Int) -> Bool {
+    let mut seen = func.blocks.map(fn(_) { false })
+    let mut pending = term_edges(func.blocks[start].term).map(fn(edge) { edge.target })
+    while pending.len() > 0 {
+        let block = pending[pending.len() - 1]
+        pending = pending.take(pending.len() - 1)
+        if block == start {
+            return true
+        }
+        if !seen[block] {
+            seen[block] = true
+            pending = pending + term_edges(func.blocks[block].term).map(fn(edge) { edge.target })
+        }
+    }
+    false
+}
+
+fn is_float_constant(inst: Inst) -> Bool {
+    match inst.op {
+        OFloat(_) => true,
+        _ => false,
+    }
+}
+
+fn hoist_in_func(start: Func) -> Func {
+    let mut func = start
+    let in_loop = range(0, func.blocks.len()).map(fn(block) { block > 0 && reaches_itself(start, block) })
+    let mut hoisted: List[Inst] = []
+    for block in range(0, func.blocks.len()) {
+        if in_loop[block] {
+            let insts = func.blocks[block].insts
+            hoisted = hoisted + insts.filter(is_float_constant)
+            func.blocks[block].insts = insts.filter(fn(inst) { !is_float_constant(inst) })
+        }
+    }
+    func.blocks[0].insts = hoisted + func.blocks[0].insts
+    func
+}

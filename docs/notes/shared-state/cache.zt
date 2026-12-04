@@ -1,0 +1,88 @@
+module cache
+
+import std.io (eprint)
+import std.net (listen, serve, set_timeout, read_request, write_response, http_get, Conn, NetError)
+import std.time (monotonic_nanos, sleep_millis)
+import std.task (spawn)
+import shared (Shared, Change, share, inspect, change)
+
+const TTL_NANOS: Int = 30_000_000_000
+const SWEEP_MILLIS: Int = 5000
+
+struct Page {
+    body: Str,
+    stored: Int,
+}
+
+fn fresh(pages: Map[Str, Page], url: Str, now: Int) -> Option[Str] {
+    let page = pages.get(url)?
+    if now - page.stored > TTL_NANOS { None } else { Some(page.body) }
+}
+
+fn put(pages: Map[Str, Page], url: Str, body: Str, now: Int) -> Change[Map[Str, Page], Unit] {
+    Change { state: pages.insert(url, Page { body: body, stored: now }), reply: () }
+}
+
+fn sweep(pages: Map[Str, Page], now: Int) -> Change[Map[Str, Page], Int] {
+    let mut kept: Map[Str, Page] = empty_map()
+    for entry in pages {
+        if now - entry.value.stored <= TTL_NANOS {
+            kept[entry.key] = entry.value
+        }
+    }
+    Change { state: kept, reply: pages.len() - kept.len() }
+}
+
+fn cached_get(pages: Shared[Map[Str, Page]], url: Str) -> Result[Str, NetError] uses net, time, task {
+    let now = monotonic_nanos()
+    match pages.inspect(fn(p) { fresh(p, url, now) }) {
+        Some(body) => Ok(body),
+        None => {
+            let body = http_get(url)?.body
+            pages.change(fn(p) { put(p, url, body, now) })
+            Ok(body)
+        }
+    }
+}
+
+fn sweep_forever(pages: Shared[Map[Str, Page]]) -> Unit uses io, time, task {
+    while true {
+        sleep_millis(SWEEP_MILLIS)
+        let now = monotonic_nanos()
+        let dropped = pages.change(fn(p) { sweep(p, now) })
+        if dropped > 0 {
+            eprint("dropped ${dropped} stale pages")
+        }
+    }
+}
+
+fn handle(conn: Conn, pages: Shared[Map[Str, Page]]) -> Unit uses net, time, task {
+    match set_timeout(conn, 2000).and_then(fn(_) { read_request(conn) }) {
+        Ok(request) => {
+            let _ = match cached_get(pages, "http://127.0.0.1:9000${request.path}") {
+                Ok(body) => write_response(conn, 200, [], body),
+                Err(e) => write_response(conn, 502, [], "${to_str(e)}\n"),
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io, net, time, task {
+    let listener = listen("127.0.0.1", 8080).map_err(fn(e) { "cannot listen: ${to_str(e)}" })?
+    let empty: Map[Str, Page] = empty_map()
+    let pages = share(empty)
+    let sweeper = spawn(fn() { sweep_forever(pages) })
+    serve(listener, 64, fn(conn) { handle(conn, pages) })
+    Ok(())
+}
+
+test "a page is fresh for the time to live" {
+    let empty: Map[Str, Page] = empty_map()
+    let stored = put(empty, "/a", "body", 1_000).state
+    assert fresh(stored, "/a", 2_000) == Some("body")
+    assert fresh(stored, "/a", 1_000 + TTL_NANOS + 1).is_none()
+    let swept = sweep(stored, 1_000 + TTL_NANOS + 1)
+    assert swept.reply == 1
+    assert swept.state.len() == 0
+}

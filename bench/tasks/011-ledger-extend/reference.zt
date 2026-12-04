@@ -1,0 +1,188 @@
+module ledger
+
+pub enum Reason {
+    BadCommand,
+    UnknownAccount(Str),
+    AccountExists(Str),
+    AccountClosed(Str),
+    InsufficientFunds(Str),
+    NonZeroBalance(Str),
+    SameAccount,
+    AccountFrozen(Str),
+    NotFrozen(Str),
+}
+
+pub struct Rejection {
+    line: Int,
+    reason: Reason,
+}
+
+pub struct Ledger {
+    balances: Map[Str, Int],
+    rejections: List[Rejection],
+    frozen: List[Str],
+}
+
+struct Account {
+    balance: Int,
+    limit: Int,
+    closed: Bool,
+    frozen: Bool,
+}
+
+enum Command {
+    Open { name: Str, limit: Int },
+    Deposit { name: Str, amount: Int },
+    Withdraw { name: Str, amount: Int },
+    Transfer { from: Str, to: Str, amount: Int },
+    Close(Str),
+    Freeze(Str),
+    Unfreeze(Str),
+}
+
+pub fn run_ledger(text: Str) -> Ledger {
+    let mut accounts: Map[Str, Account] = empty_map()
+    let mut rejections: List[Rejection] = []
+    for numbered in text.split("\n").enumerate() {
+        let trimmed = numbered.item.trim()
+        if trimmed == "" || trimmed.starts_with("#") {
+            continue
+        }
+        let words = trimmed.split(" ").filter(fn(w) { w != "" })
+        let outcome = parse_command(words).ok_or(BadCommand).and_then(fn(command) { execute(accounts, command) })
+        match outcome {
+            Ok(updated) => accounts = updated,
+            Err(reason) => rejections = rejections.push(Rejection { line: numbered.index + 1, reason: reason }),
+        }
+    }
+    let mut balances: Map[Str, Int] = empty_map()
+    let mut frozen: List[Str] = []
+    for entry in accounts {
+        if !entry.value.closed {
+            balances = balances.insert(entry.key, entry.value.balance)
+        }
+        if entry.value.frozen {
+            frozen = frozen.push(entry.key)
+        }
+    }
+    Ledger { balances: balances, rejections: rejections, frozen: frozen }
+}
+
+fn parse_command(words: List[Str]) -> Option[Command] {
+    let verb = words.get(0)?
+    let args = words.drop(1)
+    if verb == "open" && args.len() == 2 {
+        return Some(Open { name: parse_name(args[0])?, limit: parse_number(args[1])? })
+    }
+    if verb == "deposit" && args.len() == 2 {
+        return Some(Deposit { name: parse_name(args[0])?, amount: parse_amount(args[1])? })
+    }
+    if verb == "withdraw" && args.len() == 2 {
+        return Some(Withdraw { name: parse_name(args[0])?, amount: parse_amount(args[1])? })
+    }
+    if verb == "transfer" && args.len() == 3 {
+        return Some(Transfer { from: parse_name(args[0])?, to: parse_name(args[1])?, amount: parse_amount(args[2])? })
+    }
+    if verb == "close" && args.len() == 1 {
+        return Some(Close(parse_name(args[0])?))
+    }
+    if verb == "freeze" && args.len() == 1 {
+        return Some(Freeze(parse_name(args[0])?))
+    }
+    if verb == "unfreeze" && args.len() == 1 {
+        return Some(Unfreeze(parse_name(args[0])?))
+    }
+    None
+}
+
+fn parse_name(word: Str) -> Option[Str] {
+    let valid = word.chars().all(fn(c) { c.is_digit() || c == "_" || (c.is_alpha() && c == c.lower()) })
+    if word != "" && valid { Some(word) } else { None }
+}
+
+fn parse_number(word: Str) -> Option[Int] {
+    if word != "" && word.chars().all(fn(c) { c.is_digit() }) { word.to_int() } else { None }
+}
+
+fn parse_amount(word: Str) -> Option[Int] {
+    parse_number(word).and_then(fn(n) { if n > 0 { Some(n) } else { None } })
+}
+
+fn execute(accounts: Map[Str, Account], command: Command) -> Result[Map[Str, Account], Reason] {
+    match command {
+        Open { name, limit } => {
+            if accounts.has_key(name) {
+                return Err(AccountExists(name))
+            }
+            Ok(accounts.insert(name, Account { balance: 0, limit: limit, closed: false, frozen: false }))
+        }
+        Deposit { name, amount } => {
+            let account = usable(accounts, name)?
+            Ok(accounts.insert(name, with_balance(account, account.balance + amount)))
+        }
+        Withdraw { name, amount } => {
+            let account = usable(accounts, name)?
+            Ok(accounts.insert(name, pay(account, name, amount)?))
+        }
+        Transfer { from, to, amount } => {
+            let payer = usable(accounts, from)?
+            let payee = usable(accounts, to)?
+            if from == to {
+                return Err(SameAccount)
+            }
+            let paid = pay(payer, from, amount)?
+            Ok(accounts.insert(from, paid).insert(to, with_balance(payee, payee.balance + amount)))
+        }
+        Close(name) => {
+            let account = usable(accounts, name)?
+            if account.frozen {
+                return Err(AccountFrozen(name))
+            }
+            if account.balance != 0 {
+                return Err(NonZeroBalance(name))
+            }
+            Ok(accounts.insert(name, Account { balance: 0, limit: account.limit, closed: true, frozen: false }))
+        }
+        Freeze(name) => {
+            let account = usable(accounts, name)?
+            if account.frozen {
+                return Err(AccountFrozen(name))
+            }
+            Ok(accounts.insert(name, with_frozen(account, true)))
+        }
+        Unfreeze(name) => {
+            let account = usable(accounts, name)?
+            if !account.frozen {
+                return Err(NotFrozen(name))
+            }
+            Ok(accounts.insert(name, with_frozen(account, false)))
+        }
+    }
+}
+
+fn usable(accounts: Map[Str, Account], name: Str) -> Result[Account, Reason] {
+    let account = accounts.get(name).ok_or(UnknownAccount(name))?
+    if account.closed {
+        return Err(AccountClosed(name))
+    }
+    Ok(account)
+}
+
+fn pay(account: Account, name: Str, amount: Int) -> Result[Account, Reason] {
+    if account.frozen {
+        return Err(AccountFrozen(name))
+    }
+    let balance = account.balance - amount
+    if balance < -account.limit {
+        return Err(InsufficientFunds(name))
+    }
+    Ok(with_balance(account, balance))
+}
+
+fn with_balance(account: Account, balance: Int) -> Account {
+    Account { balance: balance, limit: account.limit, closed: account.closed, frozen: account.frozen }
+}
+
+fn with_frozen(account: Account, frozen: Bool) -> Account {
+    Account { balance: account.balance, limit: account.limit, closed: account.closed, frozen: frozen }
+}

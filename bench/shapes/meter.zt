@@ -1,0 +1,244 @@
+module meter
+
+import std.io (print, eprint)
+import std.env (args)
+import std.fs (read_file, list_dir, exists, is_dir, FsError)
+import std.process (run, command)
+
+const CATALOG: Str = "docs/shapes.md"
+const STD_TARGET_PERCENT: Int = 75
+
+struct Row {
+    id: Str,
+    weight: Int,
+    tag: Str,
+    missing: List[Str],
+    without: Str,
+    proofs: List[Str],
+}
+
+struct Gap {
+    item: Str,
+    total: Int,
+    alone: Int,
+    shapes: List[Str],
+}
+
+fn describe(e: FsError) -> Str {
+    match e {
+        NotFound(path) => "${path}: not found",
+        PermissionDenied(path) => "${path}: permission denied",
+        Other(reason) => reason,
+    }
+}
+
+fn listed(cell: Str, sep: Str) -> List[Str] {
+    if cell == "-" {
+        return []
+    }
+    cell.split(sep).map(trim).filter(fn(part) { part != "" })
+}
+
+fn is_catalog_row(line: Str) -> Bool {
+    line.starts_with("| S") && line.byte_len() > 6 && is_digit(line.slice(3, 4)) && is_digit(line.slice(4, 5))
+}
+
+pub fn parse_row(line: Str) -> Result[Row, Str] {
+    let cells = line.split("|").map(trim)
+    if cells.len() != 10 {
+        return Err("expected 8 columns, found ${cells.len() - 2}")
+    }
+    let id = cells[1]
+    let families = listed(cells[3], " ")
+    let weight = to_int(cells[4]).ok_or("${id}: weight `${cells[4]}` is not a number")?
+    if weight != min(3, families.len()) {
+        return Err("${id}: weight ${weight} must be min(3, ${families.len()} families)")
+    }
+    let tag = cells[5]
+    let missing = listed(cells[6], ";")
+    let without = cells[7]
+    let covered = tag == "std" || tag == "process"
+    if !covered && tag != "gap" {
+        return Err("${id}: unknown tag `${tag}`")
+    }
+    if covered && (missing.len() > 0 || without != "-") {
+        return Err("${id}: a covered row has `-` in Missing and Without it")
+    }
+    if !covered && missing.len() == 0 {
+        return Err("${id}: a gap row names its missing items")
+    }
+    if !covered && without != "beyond" && without != "none" && !without.starts_with("own ~") {
+        return Err("${id}: Without it is `own ~N`, `beyond` or `none`, not `${without}`")
+    }
+    Ok(Row { id: id, weight: weight, tag: tag, missing: missing, without: without, proofs: listed(cells[8], ", ") })
+}
+
+fn eval_task_exists(number: Str) -> Bool uses fs {
+    list_dir("bench/tasks").unwrap_or([]).any(fn(name) { name.starts_with("${number}-") })
+}
+
+fn proof_exists(proof: Str) -> Bool uses fs {
+    if proof.starts_with("eval ") {
+        return eval_task_exists(proof.slice(5, proof.len()))
+    }
+    if proof.starts_with("doc ") {
+        return exists("lib/doc/${proof.slice(4, proof.len())}.md")
+    }
+    exists(proof)
+}
+
+fn lines_of(path: Str) -> List[Str] uses fs {
+    match read_file(path) {
+        Ok(text) => text.split("\n").filter(fn(line) { line != "" }),
+        Err(_) => [],
+    }
+}
+
+fn run_probe(zontan: Str, dir: Str, work: Str) -> Result[Unit, Str] uses fs, process {
+    let copied = run("cp", ["-R", dir, work])?
+    if copied.status != 0 {
+        return Err("cannot copy ${dir}: ${copied.stderr}")
+    }
+    let name = last(dir.split("/")).unwrap_or(dir)
+    let mut cmd = command(zontan, concat(["run", "main.zt"], lines_of("${dir}/args")))
+    cmd.dir = "${work}/${name}"
+    cmd.stdin = read_file("${dir}/stdin").unwrap_or("")
+    cmd.timeout_millis = 120000
+    let out = run(cmd)?
+    if out.timed_out {
+        return Err("timed out")
+    }
+    if out.status != 0 {
+        return Err("exit ${out.status}: ${out.stderr.split("\n").get(0).unwrap_or("")}")
+    }
+    let expected = read_file("${dir}/expected").map_err(describe)?
+    if out.stdout != expected {
+        return Err("standard output differs from ${dir}/expected")
+    }
+    Ok(())
+}
+
+fn percent(part: Int, whole: Int) -> Str {
+    "${to_fixed(100.0 * to_float(part) / to_float(whole), 1)}%"
+}
+
+fn add_gaps(gaps: mut Map[Str, Gap], row: Row) -> Unit {
+    for item in row.missing {
+        let mut gap = gaps.get(item).unwrap_or(Gap { item: item, total: 0, alone: 0, shapes: [] })
+        gap.total += row.weight
+        if row.missing.len() == 1 {
+            gap.alone += row.weight
+        }
+        gap.shapes = gap.shapes.push(row.id)
+        gaps[item] = gap
+    }
+}
+
+fn ranked(gaps: Map[Str, Gap]) -> List[Gap] {
+    gaps.values().sort_by(fn(a, b) {
+        a.alone > b.alone || (a.alone == b.alone && (a.total > b.total || (a.total == b.total && a.item < b.item)))
+    })
+}
+
+fn sum_weights(rows: List[Row], keep: fn(Row) -> Bool) -> Int {
+    rows.filter(keep).map(fn(r) { r.weight }).sum()
+}
+
+fn count_rows(rows: List[Row], keep: fn(Row) -> Bool) -> Int {
+    rows.filter(keep).len()
+}
+
+fn is_proven(row: Row) -> Bool {
+    row.tag != "gap" && row.proofs.len() > 0
+}
+
+fn report(rows: List[Row]) -> Unit uses io {
+    let total = sum_weights(rows, fn(r) { true })
+    let in_std = fn(r: Row) { is_proven(r) && r.tag == "std" }
+    let in_process = fn(r: Row) { is_proven(r) }
+    let writable = fn(r: Row) { is_proven(r) || r.without.starts_with("own ~") }
+    let n = rows.len()
+    print("shapes ${n}, total weight ${total}")
+    print("std          ${percent(sum_weights(rows, in_std), total)} weighted, ${count_rows(rows, in_std)}/${n} shapes")
+    print("std+process  ${percent(sum_weights(rows, in_process), total)} weighted, ${count_rows(rows, in_process)}/${n} shapes")
+    print("writable     ${percent(sum_weights(rows, writable), total)} weighted, ${count_rows(rows, writable)}/${n} shapes")
+    for row in rows.filter(fn(r) { r.tag != "gap" && r.proofs.len() == 0 }) {
+        print("unproven ${row.id}")
+    }
+    let mut gaps: Map[Str, Gap] = empty_map()
+    for row in rows.filter(fn(r) { r.tag == "gap" }) {
+        add_gaps(mut gaps, row)
+    }
+    print("gap items (closed alone, total weight, shapes; equal rows go by cost in goals.md):")
+    for gap in ranked(gaps) {
+        print("  ${pad_right(gap.item, 16, " ")} ${pad_left(to_str(gap.alone), 2, " ")} ${pad_left(to_str(gap.total), 2, " ")}  ${join(gap.shapes, " ")}")
+    }
+    let heavy_open = rows.filter(fn(r) { r.weight == 3 && !is_proven(r) }).map(fn(r) { r.id })
+    let std_met = sum_weights(rows, in_std) * 100 >= STD_TARGET_PERCENT * total
+    print("target: every weight-3 shape covered: ${if heavy_open.len() == 0 { "met" } else { "missed (${join(heavy_open, " ")})" }}")
+    print("target: std coverage >= ${STD_TARGET_PERCENT}% weighted: ${if std_met { "met" } else { "missed" }}")
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs, process {
+    let zontan_arg = args().get(0).ok_or("usage: zontan run bench/shapes/meter.zt <zontan>, from the repository root")?
+    let root = run("pwd", [])?.stdout.trim()
+    let zontan = if zontan_arg.starts_with("/") { zontan_arg } else { "${root}/${zontan_arg}" }
+    let text = read_file(CATALOG).map_err(describe)?
+    let mut rows: List[Row] = []
+    let mut problems: List[Str] = []
+    for line in text.split("\n").filter(is_catalog_row) {
+        match parse_row(line) {
+            Ok(row) => rows = rows.push(row),
+            Err(reason) => problems = problems.push(reason),
+        }
+    }
+    let work = run("mktemp", ["-d"])?.stdout.trim()
+    for row in rows {
+        for proof in row.proofs {
+            if !proof_exists(proof) {
+                problems = problems.push("${row.id}: proof `${proof}` does not exist")
+            } else if proof.starts_with("bench/shapes/") {
+                match run_probe(zontan, proof, work) {
+                    Ok(_) => print("ok   ${row.id} ${proof}"),
+                    Err(reason) => problems = problems.push("${row.id}: ${proof}: ${reason}"),
+                }
+            }
+        }
+    }
+    let removed = run("rm", ["-rf", work])?
+    if removed.status != 0 {
+        problems = problems.push("cannot remove ${work}")
+    }
+    report(rows)
+    for problem in problems {
+        eprint("FAIL ${problem}")
+    }
+    if problems.len() > 0 {
+        return Err("${problems.len()} problem(s)")
+    }
+    Ok(())
+}
+
+test "a covered row parses" {
+    let row = parse_row("| S01 | Search | L T S | 3 | std | - | - | bench/shapes/a, eval 005 |")
+    assert row.map(fn(r) { r.proofs }) == Ok(["bench/shapes/a", "eval 005"])
+}
+
+test "a gap row lists its items in order" {
+    let row = parse_row("| S31 | Run | T S | 2 | gap | time format; time zones | own ~40 | - |")
+    assert row.map(fn(r) { r.missing }) == Ok(["time format", "time zones"])
+}
+
+test "the weight follows the families" {
+    assert parse_row("| S02 | Grep | L T S A | 2 | gap | regex | beyond | - |").is_err()
+    assert parse_row("| S02 | Grep | T | 1 | std | regex | - | x |").is_err()
+    assert parse_row("| S02 | Grep | T | 1 | gap | regex | maybe | - |").is_err()
+}
+
+test "gap items rank by the weight they close alone, then by total" {
+    let mut gaps: Map[Str, Gap] = empty_map()
+    add_gaps(mut gaps, Row { id: "S1", weight: 2, tag: "gap", missing: ["b", "a"], without: "none", proofs: [] })
+    add_gaps(mut gaps, Row { id: "S2", weight: 2, tag: "gap", missing: ["a"], without: "none", proofs: [] })
+    add_gaps(mut gaps, Row { id: "S3", weight: 3, tag: "gap", missing: ["c"], without: "none", proofs: [] })
+    assert ranked(gaps).map(fn(g) { g.item }) == ["c", "a", "b"]
+}

@@ -1,0 +1,197 @@
+module tiny_test
+
+import tiny (TinyError, Outcome, run)
+
+fn ok(output: List[Str]) -> Outcome {
+    Outcome { output: output, error: None }
+}
+
+fn failed(output: List[Str], error: TinyError) -> Outcome {
+    Outcome { output: output, error: Some(error) }
+}
+
+struct Case {
+    source: Str,
+    pos: Int,
+}
+
+fn case(source: Str, pos: Int) -> Case {
+    Case { source: source, pos: pos }
+}
+
+test "arithmetic and precedence" {
+    assert run("print 1 + 2 * 3; print (1 + 2) * 3; print 10 - 4 - 3; print 100 / 10 / 5;") == ok(["7", "9", "3", "2"])
+    assert run("print -7 / 2; print 7 % 3; print -7 % 3; print 7 % -3; print --4; print 2 * -3;") == ok(["-3", "1", "-1", "1", "4", "-6"])
+    assert run("print 0;") == ok(["0"])
+}
+
+test "booleans and comparisons" {
+    let source = "print 1 < 2; print 2 <= 1; print 3 == 3; print true != false; print !true; print 1 + 1 == 2 && 3 > 2;"
+    assert run(source) == ok(["true", "false", "true", "true", "false", "true"])
+    assert run("print false || true && false; print (false || true) && false;") == ok(["false", "false"])
+    assert run("print true == (1 < 2); print 5 >= 5;") == ok(["true", "true"])
+}
+
+test "variables and scopes" {
+    assert run("let x = 1; x = x + 1; print x;") == ok(["2"])
+    assert run("let x = 1; if true { let x = 10; print x; } print x;") == ok(["10", "1"])
+    assert run("let x = 1; if true { x = 5; let y = 2; } print x;") == ok(["5"])
+    assert run("let x = 1; let x = x + 1; print x;") == ok(["2"])
+    assert run("let n = 0; while n < 3 { let sq = n * n; print sq; n = n + 1; }") == ok(["0", "1", "4"])
+}
+
+test "if else chains" {
+    let source = "fn sign(n) {\n    if n < 0 { return -1; } else if n == 0 { return 0; } else { return 1; }\n}\nprint sign(-5); print sign(0); print sign(9);\nif false { print 1; }\nif false { print 2; } else { print 3; }\n"
+    assert run(source) == ok(["-1", "0", "1", "3"])
+}
+
+test "functions and recursion" {
+    let source = "print fact(10);\nfn fact(n) { if n <= 1 { return 1; } return n * fact(n - 1); }\nfn fib(n) { if n < 2 { return n; } return fib(n - 1) + fib(n - 2); }\nprint fib(15);\nfn nothing() { let a = 1; }\nprint nothing();\nfn both(a, b) { print a; print b; return a == b; }\nprint both(1, 2);\n"
+    assert run(source) == ok(["3628800", "610", "0", "1", "2", "false"])
+}
+
+test "function scope is isolated" {
+    assert run("let g = 7; fn f(x) { let g = x; return g; } print f(3); print g;") == ok(["3", "7"])
+    assert run("let g = 7; fn f() { return g; } print f();") == failed([], UnknownVariable { pos: 27, name: "g" })
+    assert run("let f = 2; fn f(f) { return f * 10; } print f(f);") == ok(["20"])
+}
+
+test "return inside loops" {
+    let source = "fn first_square_over(limit) {\n    let i = 0;\n    while true { if i * i > limit { return i; } i = i + 1; }\n}\nprint first_square_over(50);\n"
+    assert run(source) == ok(["8"])
+}
+
+test "short circuit" {
+    let source = "fn boom() { print 99; return true; } print false && boom(); print true || boom(); print true && boom();"
+    assert run(source) == ok(["false", "true", "99", "true"])
+    assert run("print false && 1 / 0 == 0;") == ok(["false"])
+}
+
+test "comments and whitespace" {
+    assert run("# header\nlet a = 4; # four\n\tprint a\n*\na; #end") == ok(["16"])
+    assert run("") == ok([])
+    assert run("# only a comment") == ok([])
+    assert run("fn f() { print 1; }") == ok([])
+}
+
+test "expression statements" {
+    assert run("fn p(x) { print x; return x; } p(4); 1 + 2; p(p(5));") == ok(["4", "5", "5"])
+    assert run("let x = 3; x; (x);") == ok([])
+}
+
+test "unexpected char" {
+    assert run("print 1;\nprint 2 $ 3;") == failed([], UnexpectedChar { pos: 17, ch: "$" })
+    assert run("print true & false;") == failed([], UnexpectedChar { pos: 11, ch: "&" })
+    assert run("print (1 + ;  |") == failed([], UnexpectedChar { pos: 14, ch: "|" })
+    assert run("let x = 1.5;") == failed([], UnexpectedChar { pos: 9, ch: "." })
+}
+
+test "unexpected token" {
+    let cases = [
+        case("print 1 print 2;", 8),
+        case("let 5 = 1;", 4),
+        case("let if = 1;", 4),
+        case("print 1 < 2 < 3;", 12),
+        case("print (1 + 2;", 12),
+        case("print 1 +;", 9),
+        case("return 1;", 0),
+        case("if true { return 1; }", 10),
+        case("fn f() { fn g() { } }", 9),
+        case("while true { fn g() { } }", 13),
+        case("f(1) = 2;", 5),
+        case("fn f(a b) { }", 7),
+        case("fn (a) { }", 3),
+        case("print 1; }", 9),
+        case("else { }", 0),
+        case("x == 1 = 2;", 7),
+        case("print f(1,);", 10),
+        case("let x = = 1;", 8),
+    ]
+    for c in cases {
+        assert [c.source, to_str(run(c.source))] == [c.source, to_str(failed([], UnexpectedToken { pos: c.pos }))]
+    }
+}
+
+test "unexpected end" {
+    for source in ["print 1", "let x =", "if true { print 1;", "fn f(", "print (1 + 2", "while x", "print f(1,"] {
+        assert [source, to_str(run(source))] == [source, to_str(failed([], UnexpectedEnd))]
+    }
+}
+
+test "parse errors run nothing" {
+    assert run("print 1; print 2 +;") == failed([], UnexpectedToken { pos: 18 })
+    assert run("print 1;\nfn f() { }\nfn g() { }\nfn f(x) { }") == failed([], DuplicateFunction { pos: 34, name: "f" })
+    assert run("fn a() {} fn a() {} fn a() {} print 1 +") == failed([], UnexpectedEnd)
+}
+
+test "runtime errors keep output" {
+    assert run("print 1; print x; print 2;") == failed(["1"], UnknownVariable { pos: 15, name: "x" })
+    assert run("let a = 1; print a; b = 2;") == failed(["1"], UnknownVariable { pos: 20, name: "b" })
+    assert run("if true { let t = 1; } print 5; t = 2;") == failed(["5"], UnknownVariable { pos: 32, name: "t" })
+    assert run("b = c;") == failed([], UnknownVariable { pos: 4, name: "c" })
+}
+
+test "division by zero" {
+    assert run("print 6 / 3; print 1 % (2 - 2);") == failed(["2"], DivisionByZero { pos: 21 })
+    assert run("let z = 0; print 5 / z;") == failed([], DivisionByZero { pos: 19 })
+}
+
+test "type mismatch" {
+    let cases = [
+        case("print 1 + true;", 8),
+        case("print !5;", 6),
+        case("print -false;", 6),
+        case("print 1 == true;", 8),
+        case("print 1 && true;", 8),
+        case("print false || 1;", 12),
+        case("print false < true;", 12),
+        case("if 1 { print 1; }", 0),
+        case("print 0; while 2 - 2 { }", 9),
+        case("let ok = false; if ok { } else if 3 { }", 31),
+        case("print true && 5;", 11),
+    ]
+    for c in cases {
+        assert [c.source, to_str(run(c.source).error)] == [c.source, to_str(Some(TypeMismatch { pos: c.pos }))]
+    }
+}
+
+test "operands are evaluated before the type check" {
+    assert run("print true + x;") == failed([], UnknownVariable { pos: 13, name: "x" })
+    assert run("print (1 / 0) + true;") == failed([], DivisionByZero { pos: 9 })
+    assert run("fn p(v) { print v; return v; } print p(true) + p(2);") == failed(["true", "2"], TypeMismatch { pos: 45 })
+}
+
+test "calls" {
+    assert run("print 1; print nope(1);") == failed(["1"], UnknownFunction { pos: 15, name: "nope" })
+    assert run("fn f(a, b) { return a; } print f(1);") == failed([], WrongArity { pos: 31, expected: 2, given: 1 })
+    assert run("fn f() { return 1; } print f(x);") == failed([], WrongArity { pos: 27, expected: 0, given: 1 })
+    assert run("print nope(x);") == failed([], UnknownFunction { pos: 6, name: "nope" })
+    let source = "fn f(a, b) { return a + b; } fn p(v) { print v; return v; } print f(p(1), p(x));"
+    assert run(source) == failed(["1"], UnknownVariable { pos: 76, name: "x" })
+}
+
+test "stack overflow" {
+    let down = "fn down(n) { if n == 0 { return 0; } return 1 + down(n - 1); } "
+    assert run(down + "print down(49);") == ok(["49"])
+    assert run(down + "print 7; print down(50);") == failed(["7"], StackOverflow { pos: 48 })
+    let result = run("fn loop(n) { print n; loop(n + 1); } loop(1);")
+    assert result.output == range(1, 51).map(fn(n) { to_str(n) })
+    assert result.error == Some(StackOverflow { pos: 22 })
+}
+
+test "step limit" {
+    assert run("let i = 0; while true { i = i + 1; }") == failed([], StepLimit)
+    let result = run("let i = 0; while i < 5000 { print i; i = i + 1; }")
+    assert result.output.len() == 4999
+    assert result.output[4998] == "4998"
+    assert result.error == Some(StepLimit)
+    assert run("let i = 0; while i < 9998 { i = i + 1; }") == ok([])
+    assert run("let i = 0; while i < 9998 { i = i + 1; } print i;") == failed([], StepLimit)
+    assert run("let i = 0; while i < 9997 { i = i + 1; } print i;") == ok(["9997"])
+    let calls = "fn f(n) { if n > 0 { return n; } return 0; } let i = 0; while i < LIMIT { i = i + f(1); } print i;"
+    assert run(calls.replace("LIMIT", "3332")) == ok(["3332"])
+    assert run(calls.replace("LIMIT", "3333")) == failed([], StepLimit)
+    let chain = "let i = 0; while i < LIMIT { if false { } else if i < 0 { } i = i + 1; } print i;"
+    assert run(chain.replace("LIMIT", "3332")) == ok(["3332"])
+    assert run(chain.replace("LIMIT", "3333")) == failed([], StepLimit)
+}

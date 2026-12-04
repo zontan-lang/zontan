@@ -1,0 +1,85 @@
+module aead
+
+import std.io (print)
+import std.env (args)
+import std.fs (read_bytes, write_bytes, FsError)
+import std.time (monotonic_nanos)
+import std.crypto (aes_gcm_seal, aes_gcm_open, chacha20_poly1305_seal, chacha20_poly1305_open)
+
+const TARGET_BYTES: Int = 268435456
+
+fn shown(error: FsError) -> Str {
+    "${error}"
+}
+
+fn sizes() -> List[Int] {
+    [1024, 65536, 16777216]
+}
+
+fn key() -> Bytes {
+    to_bytes("a key of thirty-two bytes, fixed")
+}
+
+fn seal(algorithm: Str, plain: Bytes) -> Bytes uses rand {
+    if algorithm == "aes" {
+        return aes_gcm_seal(key(), plain, b"bench")
+    }
+    chacha20_poly1305_seal(key(), plain, b"bench")
+}
+
+fn open(algorithm: Str, sealed: Bytes) -> Option[Bytes] {
+    if algorithm == "aes" {
+        return aes_gcm_open(key(), sealed, b"bench")
+    }
+    chacha20_poly1305_open(key(), sealed, b"bench")
+}
+
+fn known_algorithm(algorithm: Str) -> Bool {
+    algorithm == "aes" || algorithm == "chacha"
+}
+
+fn bench(algorithm: Str, data: Bytes) -> Result[Unit, Str] uses io, rand, time {
+    for size in sizes() {
+        let plain = data.slice(0, size)
+        let calls = TARGET_BYTES / size
+        let sealed_once = seal(algorithm, plain)
+        let mut check = 0
+        let sealing = monotonic_nanos()
+        for _ in range(0, calls) {
+            check = band(check + seal(algorithm, plain)[size], 255)
+        }
+        let seal_ns = (monotonic_nanos() - sealing) / calls
+        let opening = monotonic_nanos()
+        for _ in range(0, calls) {
+            match open(algorithm, sealed_once) {
+                Some(opened) => { check = band(check + opened[size - 1], 255) },
+                None => { return Err("open failed") },
+            }
+        }
+        let open_ns = (monotonic_nanos() - opening) / calls
+        print("${algorithm} ${size} seal ${seal_ns} ns open ${open_ns} ns (check ${check})")
+    }
+    Ok(())
+}
+
+fn main() -> Result[Unit, Str] uses io, rand, env, fs, time {
+    let given = args()
+    if given.len() < 3 || !known_algorithm(given[0]) {
+        return Err("usage: aead <aes|chacha> bench <file> | seal <in> <out> | open <in> <out>")
+    }
+    let algorithm = given[0]
+    let data = read_bytes(given[2]).map_err(shown)?
+    if given[1] == "bench" {
+        return bench(algorithm, data)
+    }
+    if given.len() != 4 {
+        return Err("usage: aead <aes|chacha> seal|open <in> <out>")
+    }
+    if given[1] == "seal" {
+        return write_bytes(given[3], seal(algorithm, data)).map_err(shown)
+    }
+    match open(algorithm, data) {
+        Some(plain) => write_bytes(given[3], plain).map_err(shown),
+        None => Err("open failed")
+    }
+}

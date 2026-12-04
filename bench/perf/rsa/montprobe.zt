@@ -1,0 +1,1248 @@
+module montprobe
+
+import std.io (print)
+import std.env (getenv)
+import std.fs (read_bytes)
+import std.time (monotonic_nanos)
+import std.crypto (from_hex)
+import std.native (mul_high, new_list)
+
+struct Carried {
+    value: Int,
+    carry: Int,
+}
+
+struct Key {
+    bits: Int,
+    modulus: Bytes,
+    signature: Bytes,
+}
+
+fn add64(x: Int, y: Int, carry: Int) -> Carried {
+    let sum = wrapping_add(wrapping_add(x, y), carry)
+    Carried { value: sum, carry: ushr(bor(band(x, y), band(bor(x, y), bnot(sum))), 63) }
+}
+
+fn sub64(x: Int, y: Int, borrow: Int) -> Carried {
+    let diff = wrapping_sub(wrapping_sub(x, y), borrow)
+    Carried { value: diff, carry: ushr(bor(band(bnot(x), y), band(bnot(bxor(x, y)), diff)), 63) }
+}
+
+fn mac(t: Int, x: Int, y: Int, c: Int) -> Carried {
+    let lo = wrapping_mul(x, y)
+    let hi = mul_high(x, y)
+    let s1 = add64(lo, t, 0)
+    let s2 = add64(s1.value, c, 0)
+    Carried { value: s2.value, carry: wrapping_add(wrapping_add(hi, s1.carry), s2.carry) }
+}
+
+fn below(x: Int, y: Int) -> Bool {
+    sub64(x, y, 0).carry == 1
+}
+
+fn limbs_of(bytes: Bytes, size: Int) -> List[Int] {
+    let mut limbs = new_list(size + 2)
+    let mut i = 0
+    while i < bytes.len() {
+        let position = bytes.len() - 1 - i
+        let word = i / 8
+        if word < size {
+            limbs[word] = bor(limbs[word], shl(bytes[position], 8 * (i % 8)))
+        }
+        i += 1
+    }
+    limbs
+}
+
+fn negated_inverse(odd: Int) -> Int {
+    let mut inverse = odd
+    for _ in range(0, 6) {
+        inverse = wrapping_mul(inverse, wrapping_sub(2, wrapping_mul(odd, inverse)))
+    }
+    wrapping_sub(0, inverse)
+}
+
+fn at_least(x: List[Int], at: Int, n: List[Int], size: Int) -> Bool {
+    let mut i = size - 1
+    while i >= 0 {
+        if x[at + i] != n[i] {
+            return below(n[i], x[at + i])
+        }
+        i -= 1
+    }
+    true
+}
+
+fn reduce_into(out: mut List[Int], t: List[Int], at: Int, top: Int, n: List[Int], size: Int) -> Unit {
+    if top != 0 || at_least(t, at, n, size) {
+        let mut borrow = 0
+        for j in range(0, size) {
+            let d = sub64(t[at + j], n[j], borrow)
+            out[j] = d.value
+            borrow = d.carry
+        }
+    } else {
+        for j in range(0, size) {
+            out[j] = t[at + j]
+        }
+    }
+}
+
+fn mont_cios(out: mut List[Int], t: mut List[Int], a: List[Int], b: List[Int], n: List[Int], n0inv: Int, size: Int) -> Unit {
+    for j in range(0, size + 2) {
+        t[j] = 0
+    }
+    for i in range(0, size) {
+        let bi = b[i]
+        let mut c = 0
+        for j in range(0, size) {
+            let r = mac(t[j], a[j], bi, c)
+            t[j] = r.value
+            c = r.carry
+        }
+        let top = add64(t[size], c, 0)
+        t[size] = top.value
+        t[size + 1] = top.carry
+        let m = wrapping_mul(t[0], n0inv)
+        let first = mac(t[0], m, n[0], 0)
+        c = first.carry
+        for j in range(1, size) {
+            let r = mac(t[j], m, n[j], c)
+            t[j - 1] = r.value
+            c = r.carry
+        }
+        let top2 = add64(t[size], c, 0)
+        t[size - 1] = top2.value
+        t[size] = wrapping_add(t[size + 1], top2.carry)
+    }
+    reduce_into(mut out, t, 0, t[size], n, size)
+}
+
+fn sos_reduce(out: mut List[Int], t: mut List[Int], n: List[Int], n0inv: Int, size: Int) -> Unit {
+    let mut extra = 0
+    for i in range(0, size) {
+        let m = wrapping_mul(t[i], n0inv)
+        let mut c = 0
+        for j in range(0, size) {
+            let r = mac(t[i + j], m, n[j], c)
+            t[i + j] = r.value
+            c = r.carry
+        }
+        let s = add64(t[i + size], c, extra)
+        t[i + size] = s.value
+        extra = s.carry
+    }
+    reduce_into(mut out, t, size, extra, n, size)
+}
+
+fn mont_sos(out: mut List[Int], t: mut List[Int], a: List[Int], b: List[Int], n: List[Int], n0inv: Int, size: Int) -> Unit {
+    for i in range(0, size) {
+        let ai = a[i]
+        let mut c = 0
+        if i == 0 {
+            for j in range(0, size) {
+                let r = mac(0, ai, b[j], c)
+                t[j] = r.value
+                c = r.carry
+            }
+        } else {
+            for j in range(0, size) {
+                let r = mac(t[i + j], ai, b[j], c)
+                t[i + j] = r.value
+                c = r.carry
+            }
+        }
+        t[i + size] = c
+    }
+    sos_reduce(mut out, mut t, n, n0inv, size)
+}
+
+fn mont_sqr(out: mut List[Int], t: mut List[Int], a: List[Int], n: List[Int], n0inv: Int, size: Int) -> Unit {
+    t[0] = 0
+    t[2 * size - 1] = 0
+    for i in range(0, size - 1) {
+        let ai = a[i]
+        let mut c = 0
+        if i == 0 {
+            for j in range(1, size) {
+                let r = mac(0, ai, a[j], c)
+                t[j] = r.value
+                c = r.carry
+            }
+        } else {
+            for j in range(i + 1, size) {
+                let r = mac(t[i + j], ai, a[j], c)
+                t[i + j] = r.value
+                c = r.carry
+            }
+        }
+        t[i + size] = c
+    }
+    let mut high = 0
+    let mut c = 0
+    for i in range(0, size) {
+        let ai = a[i]
+        let low_word = t[2 * i]
+        let high_word = t[2 * i + 1]
+        let doubled_low = bor(shl(low_word, 1), high)
+        let doubled_high = bor(shl(high_word, 1), ushr(low_word, 63))
+        high = ushr(high_word, 63)
+        let s0 = add64(doubled_low, wrapping_mul(ai, ai), c)
+        let s1 = add64(doubled_high, mul_high(ai, ai), s0.carry)
+        t[2 * i] = s0.value
+        t[2 * i + 1] = s1.value
+        c = s1.carry
+    }
+    sos_reduce(mut out, mut t, n, n0inv, size)
+}
+
+fn reciprocal(d: Int) -> Int {
+    let mut high = bnot(d)
+    let mut low = -1
+    let mut quotient = 0
+    for _ in range(0, 64) {
+        let top = ushr(high, 63)
+        high = bor(shl(high, 1), ushr(low, 63))
+        low = shl(low, 1)
+        quotient = shl(quotient, 1)
+        if top == 1 || !below(high, d) {
+            high = wrapping_sub(high, d)
+            quotient = bor(quotient, 1)
+        }
+    }
+    quotient
+}
+
+struct Divided {
+    quotient: Int,
+    remainder: Int,
+}
+
+fn divide_2by1(u1: Int, u0: Int, d: Int, v: Int) -> Divided {
+    let p_low = wrapping_mul(v, u1)
+    let p_high = mul_high(v, u1)
+    let q0s = add64(p_low, u0, 0)
+    let q1 = wrapping_add(wrapping_add(wrapping_add(p_high, u1), q0s.carry), 1)
+    let mut q = q1
+    let mut r = wrapping_sub(u0, wrapping_mul(q, d))
+    if below(q0s.value, r) {
+        q = wrapping_sub(q, 1)
+        r = wrapping_add(r, d)
+    }
+    if !below(r, d) {
+        q = wrapping_add(q, 1)
+        r = wrapping_sub(r, d)
+    }
+    Divided { quotient: q, remainder: r }
+}
+
+fn times_r_mod(out: mut List[Int], u: mut List[Int], x: List[Int], n: List[Int], size: Int, shift: Int, divisor: List[Int], v: Int) -> Unit {
+    for j in range(0, size) {
+        u[j] = 0
+    }
+    let mut prior = 0
+    for j in range(0, size) {
+        let word = x[j]
+        u[size + j] = if shift == 0 { word } else { bor(shl(word, shift), prior) }
+        prior = if shift == 0 { 0 } else { ushr(word, 64 - shift) }
+    }
+    u[2 * size] = prior
+    let top = divisor[size - 1]
+    let second = divisor[size - 2]
+    let mut j = size - 1
+    while j >= 0 {
+        let u2 = u[j + size]
+        let u1 = u[j + size - 1]
+        let u0 = u[j + size - 2]
+        let mut q = -1
+        if u2 != top {
+            let est = divide_2by1(u2, u1, top, v)
+            q = est.quotient
+            let mut r = est.remainder
+            let mut done = false
+            while !done {
+                let p_high = mul_high(q, second)
+                let p_low = wrapping_mul(q, second)
+                if below(r, p_high) || (p_high == r && below(u0, p_low)) {
+                    q = wrapping_sub(q, 1)
+                    let nr = add64(r, top, 0)
+                    r = nr.value
+                    done = nr.carry == 1
+                } else {
+                    done = true
+                }
+            }
+        }
+        let mut c = 0
+        let mut borrow = 0
+        for i in range(0, size) {
+            let p = mac(0, q, divisor[i], c)
+            c = p.carry
+            let d = sub64(u[i + j], p.value, borrow)
+            u[i + j] = d.value
+            borrow = d.carry
+        }
+        let last = sub64(u[j + size], c, borrow)
+        u[j + size] = last.value
+        if last.carry == 1 {
+            let mut carry = 0
+            for i in range(0, size) {
+                let s = add64(u[i + j], divisor[i], carry)
+                u[i + j] = s.value
+                carry = s.carry
+            }
+            u[j + size] = wrapping_add(u[j + size], carry)
+        }
+        j -= 1
+    }
+    for i in range(0, size) {
+        let low = ushr(u[i], shift)
+        let high = if shift == 0 { 0 } else { shl(u[i + 1], 64 - shift) }
+        out[i] = bor(low, high)
+    }
+}
+
+fn shifted_divisor(n: List[Int], size: Int, shift: Int) -> List[Int] {
+    let mut d = new_list(size)
+    let mut prior = 0
+    for j in range(0, size) {
+        d[j] = if shift == 0 { n[j] } else { bor(shl(n[j], shift), prior) }
+        prior = if shift == 0 { 0 } else { ushr(n[j], 64 - shift) }
+    }
+    d
+}
+
+fn doubled_mod(x: mut List[Int], n: List[Int], size: Int) -> Unit {
+    let mut high = 0
+    for j in range(0, size) {
+        let w = x[j]
+        x[j] = bor(shl(w, 1), high)
+        high = ushr(w, 63)
+    }
+    if high != 0 || at_least(x, 0, n, size) {
+        let mut borrow = 0
+        for j in range(0, size) {
+            let d = sub64(x[j], n[j], borrow)
+            x[j] = d.value
+            borrow = d.carry
+        }
+    }
+}
+
+fn r_squared(n: List[Int], size: Int) -> List[Int] {
+    let mut x = new_list(size + 2)
+    x[0] = 1
+    for _ in range(0, 128 * size) {
+        doubled_mod(mut x, n, size)
+    }
+    x
+}
+
+fn same(a: List[Int], b: List[Int], size: Int) -> Bool {
+    for j in range(0, size) {
+        if a[j] != b[j] {
+            return false
+        }
+    }
+    true
+}
+
+fn hex_word(w: Int) -> Str {
+    let digits = "0123456789abcdef"
+    let mut text = ""
+    let mut shift = 60
+    while shift >= 0 {
+        let nibble = band(ushr(w, shift), 15)
+        text = text + digits.slice(nibble, nibble + 1)
+        shift -= 4
+    }
+    text
+}
+
+fn keys_of(path: Str) -> List[Key] uses fs {
+    let text = match read_bytes(path) {
+        Ok(data) => to_text(data).unwrap_or(""),
+        Err(_) => "",
+    }
+    let mut keys: List[Key] = []
+    let mut seen: List[Int] = []
+    let mut modulus = b""
+    let mut exponent = 0
+    let mut bits = 0
+    for line in text.trim().split("\n") {
+        let fields = line.split(" ")
+        if fields[0] == "key" {
+            modulus = from_hex(fields[2]).unwrap_or(b"")
+            exponent = fields[3].to_int().unwrap_or(0)
+            let mut first = 0
+            while first < modulus.len() && modulus[first] == 0 {
+                first += 1
+            }
+            bits = 8 * (modulus.len() - first) - (leading_zeros(modulus[first]) - 56)
+        } else if exponent == 65537 && fields[3] == "valid" && !seen.contains(bits) {
+            seen = seen.push(bits)
+            keys = keys.push(Key { bits: bits, modulus: modulus, signature: from_hex(fields[2]).unwrap_or(b"") })
+        }
+    }
+    keys
+}
+
+fn ns_per(nanos: Int, count: Int) -> Str {
+    let tenths = nanos * 10 / count
+    "${tenths / 10}.${tenths % 10}"
+}
+
+fn sos_reduce_i(out: mut List[Int], t: mut List[Int], n: List[Int], n0inv: Int, size: Int) -> Unit {
+    let mut extra = 0
+    for i in range(0, size) {
+        let m = wrapping_mul(t[i], n0inv)
+        let mut c = 0
+        for j in range(0, size) {
+            let x = n[j]
+            let lo = wrapping_mul(m, x)
+            let hi = mul_high(m, x)
+            let s1 = add64(lo, t[i + j], 0)
+            let s2 = add64(s1.value, c, 0)
+            t[i + j] = s2.value
+            c = wrapping_add(wrapping_add(hi, s1.carry), s2.carry)
+        }
+        let s = add64(t[i + size], c, extra)
+        t[i + size] = s.value
+        extra = s.carry
+    }
+    reduce_into(mut out, t, size, extra, n, size)
+}
+
+fn mont_sos_i(out: mut List[Int], t: mut List[Int], a: List[Int], b: List[Int], n: List[Int], n0inv: Int, size: Int) -> Unit {
+    for j in range(0, size) {
+        t[j] = 0
+    }
+    for i in range(0, size) {
+        let ai = a[i]
+        let mut c = 0
+        for j in range(0, size) {
+            let x = b[j]
+            let lo = wrapping_mul(ai, x)
+            let hi = mul_high(ai, x)
+            let s1 = add64(lo, t[i + j], 0)
+            let s2 = add64(s1.value, c, 0)
+            t[i + j] = s2.value
+            c = wrapping_add(wrapping_add(hi, s1.carry), s2.carry)
+        }
+        t[i + size] = c
+    }
+    sos_reduce_i(mut out, mut t, n, n0inv, size)
+}
+
+fn mont_cios_i(out: mut List[Int], t: mut List[Int], a: List[Int], b: List[Int], n: List[Int], n0inv: Int, size: Int) -> Unit {
+    for j in range(0, size + 2) {
+        t[j] = 0
+    }
+    for i in range(0, size) {
+        let bi = b[i]
+        let mut c = 0
+        for j in range(0, size) {
+            let x = a[j]
+            let lo = wrapping_mul(x, bi)
+            let hi = mul_high(x, bi)
+            let s1 = add64(lo, t[j], 0)
+            let s2 = add64(s1.value, c, 0)
+            t[j] = s2.value
+            c = wrapping_add(wrapping_add(hi, s1.carry), s2.carry)
+        }
+        let top = add64(t[size], c, 0)
+        t[size] = top.value
+        t[size + 1] = top.carry
+        let m = wrapping_mul(t[0], n0inv)
+        let first = add64(wrapping_mul(m, n[0]), t[0], 0)
+        c = wrapping_add(mul_high(m, n[0]), first.carry)
+        for j in range(1, size) {
+            let x = n[j]
+            let lo = wrapping_mul(m, x)
+            let hi = mul_high(m, x)
+            let s1 = add64(lo, t[j], 0)
+            let s2 = add64(s1.value, c, 0)
+            t[j - 1] = s2.value
+            c = wrapping_add(wrapping_add(hi, s1.carry), s2.carry)
+        }
+        let top2 = add64(t[size], c, 0)
+        t[size - 1] = top2.value
+        t[size] = wrapping_add(t[size + 1], top2.carry)
+    }
+    reduce_into(mut out, t, 0, t[size], n, size)
+}
+
+fn mont_sqr_i(out: mut List[Int], t: mut List[Int], a: List[Int], n: List[Int], n0inv: Int, size: Int) -> Unit {
+    for j in range(0, size) {
+        t[j] = 0
+    }
+    t[2 * size - 1] = 0
+    for i in range(0, size - 1) {
+        let ai = a[i]
+        let mut c = 0
+        for j in range(i + 1, size) {
+            let x = a[j]
+            let lo = wrapping_mul(ai, x)
+            let hi = mul_high(ai, x)
+            let s1 = add64(lo, t[i + j], 0)
+            let s2 = add64(s1.value, c, 0)
+            t[i + j] = s2.value
+            c = wrapping_add(wrapping_add(hi, s1.carry), s2.carry)
+        }
+        t[i + size] = c
+    }
+    let mut high = 0
+    let mut c = 0
+    for i in range(0, size) {
+        let ai = a[i]
+        let low_word = t[2 * i]
+        let high_word = t[2 * i + 1]
+        let doubled_low = bor(shl(low_word, 1), high)
+        let doubled_high = bor(shl(high_word, 1), ushr(low_word, 63))
+        high = ushr(high_word, 63)
+        let s0 = add64(doubled_low, wrapping_mul(ai, ai), c)
+        let s1 = add64(doubled_high, mul_high(ai, ai), s0.carry)
+        t[2 * i] = s0.value
+        t[2 * i + 1] = s1.value
+        c = s1.carry
+    }
+    sos_reduce_i(mut out, mut t, n, n0inv, size)
+}
+
+fn row_u4(t: mut List[Int], at: Int, x: List[Int], from: Int, size: Int, m: Int) -> Int {
+    let mut c = 0
+    for q in range(0, size / 4) {
+        let j = from + 4 * q
+        let k = at + 4 * q
+        let x0 = x[j]
+        let x1 = x[j + 1]
+        let x2 = x[j + 2]
+        let x3 = x[j + 3]
+        let a0 = add64(wrapping_mul(m, x0), t[k], 0)
+        let b0 = add64(a0.value, c, 0)
+        t[k] = b0.value
+        c = wrapping_add(wrapping_add(mul_high(m, x0), a0.carry), b0.carry)
+        let a1 = add64(wrapping_mul(m, x1), t[k + 1], 0)
+        let b1 = add64(a1.value, c, 0)
+        t[k + 1] = b1.value
+        c = wrapping_add(wrapping_add(mul_high(m, x1), a1.carry), b1.carry)
+        let a2 = add64(wrapping_mul(m, x2), t[k + 2], 0)
+        let b2 = add64(a2.value, c, 0)
+        t[k + 2] = b2.value
+        c = wrapping_add(wrapping_add(mul_high(m, x2), a2.carry), b2.carry)
+        let a3 = add64(wrapping_mul(m, x3), t[k + 3], 0)
+        let b3 = add64(a3.value, c, 0)
+        t[k + 3] = b3.value
+        c = wrapping_add(wrapping_add(mul_high(m, x3), a3.carry), b3.carry)
+    }
+    c
+}
+
+fn mont_sos_u4(out: mut List[Int], t: mut List[Int], a: List[Int], b: List[Int], n: List[Int], n0inv: Int, size: Int) -> Unit {
+    for j in range(0, size) {
+        t[j] = 0
+    }
+    for i in range(0, size) {
+        t[i + size] = row_u4(mut t, i, b, 0, size, a[i])
+    }
+    let mut extra = 0
+    for i in range(0, size) {
+        let m = wrapping_mul(t[i], n0inv)
+        let c = row_u4(mut t, i, n, 0, size, m)
+        let s = add64(t[i + size], c, extra)
+        t[i + size] = s.value
+        extra = s.carry
+    }
+    reduce_into(mut out, t, size, extra, n, size)
+}
+
+fn mont_comba(out: mut List[Int], t: mut List[Int], a: List[Int], b: List[Int], n: List[Int], n0inv: Int, size: Int) -> Unit {
+    let mut r0 = 0
+    let mut r1 = 0
+    let mut r2 = 0
+    for k in range(0, 2 * size - 1) {
+        let low = if k < size { 0 } else { k - size + 1 }
+        let high = if k < size { k } else { size - 1 }
+        for i in range(low, high + 1) {
+            let x = a[i]
+            let y = b[k - i]
+            let s0 = add64(r0, wrapping_mul(x, y), 0)
+            let s1 = add64(r1, mul_high(x, y), s0.carry)
+            r0 = s0.value
+            r1 = s1.value
+            r2 = wrapping_add(r2, s1.carry)
+        }
+        t[k] = r0
+        r0 = r1
+        r1 = r2
+        r2 = 0
+    }
+    t[2 * size - 1] = r0
+    sos_reduce_i(mut out, mut t, n, n0inv, size)
+}
+
+fn mont_fips(out: mut List[Int], m: mut List[Int], a: List[Int], b: List[Int], n: List[Int], n0inv: Int, size: Int) -> Unit {
+    let mut r0 = 0
+    let mut r1 = 0
+    let mut r2 = 0
+    for k in range(0, size) {
+        for i in range(0, k) {
+            let x = a[i]
+            let y = b[k - i]
+            let s0 = add64(r0, wrapping_mul(x, y), 0)
+            let s1 = add64(r1, mul_high(x, y), s0.carry)
+            r0 = s0.value
+            r1 = s1.value
+            r2 = wrapping_add(r2, s1.carry)
+            let p = m[i]
+            let q = n[k - i]
+            let u0 = add64(r0, wrapping_mul(p, q), 0)
+            let u1 = add64(r1, mul_high(p, q), u0.carry)
+            r0 = u0.value
+            r1 = u1.value
+            r2 = wrapping_add(r2, u1.carry)
+        }
+        let x = a[k]
+        let y = b[0]
+        let s0 = add64(r0, wrapping_mul(x, y), 0)
+        let s1 = add64(r1, mul_high(x, y), s0.carry)
+        r0 = s0.value
+        r1 = s1.value
+        r2 = wrapping_add(r2, s1.carry)
+        let mk = wrapping_mul(r0, n0inv)
+        m[k] = mk
+        let u0 = add64(r0, wrapping_mul(mk, n[0]), 0)
+        let u1 = add64(r1, mul_high(mk, n[0]), u0.carry)
+        r0 = u1.value
+        r1 = wrapping_add(r2, u1.carry)
+        r2 = 0
+    }
+    for k in range(size, 2 * size - 1) {
+        for i in range(k - size + 1, size) {
+            let x = a[i]
+            let y = b[k - i]
+            let s0 = add64(r0, wrapping_mul(x, y), 0)
+            let s1 = add64(r1, mul_high(x, y), s0.carry)
+            r0 = s0.value
+            r1 = s1.value
+            r2 = wrapping_add(r2, s1.carry)
+            let p = m[i]
+            let q = n[k - i]
+            let u0 = add64(r0, wrapping_mul(p, q), 0)
+            let u1 = add64(r1, mul_high(p, q), u0.carry)
+            r0 = u0.value
+            r1 = u1.value
+            r2 = wrapping_add(r2, u1.carry)
+        }
+        m[size + k - size] = r0
+        r0 = r1
+        r1 = r2
+        r2 = 0
+    }
+    m[2 * size - 1] = r0
+    reduce_into(mut out, m, size, r1, n, size)
+}
+
+fn times_r_mod_i(out: mut List[Int], u: mut List[Int], x: List[Int], size: Int, shift: Int, divisor: List[Int], v: Int) -> Unit {
+    for j in range(0, size) {
+        u[j] = 0
+    }
+    let mut prior = 0
+    for j in range(0, size) {
+        let word = x[j]
+        u[size + j] = if shift == 0 { word } else { bor(shl(word, shift), prior) }
+        prior = if shift == 0 { 0 } else { ushr(word, 64 - shift) }
+    }
+    u[2 * size] = prior
+    let top = divisor[size - 1]
+    let second = divisor[size - 2]
+    let mut j = size - 1
+    while j >= 0 {
+        let u2 = u[j + size]
+        let u1 = u[j + size - 1]
+        let u0 = u[j + size - 2]
+        let mut q = -1
+        if u2 != top {
+            let est = divide_2by1(u2, u1, top, v)
+            q = est.quotient
+            let mut r = est.remainder
+            let mut done = false
+            while !done {
+                let p_high = mul_high(q, second)
+                let p_low = wrapping_mul(q, second)
+                if below(r, p_high) || (p_high == r && below(u0, p_low)) {
+                    q = wrapping_sub(q, 1)
+                    let nr = add64(r, top, 0)
+                    r = nr.value
+                    done = nr.carry == 1
+                } else {
+                    done = true
+                }
+            }
+        }
+        let mut c = 0
+        let mut borrow = 0
+        for i in range(0, size) {
+            let y = divisor[i]
+            let p = add64(wrapping_mul(q, y), c, 0)
+            c = wrapping_add(mul_high(q, y), p.carry)
+            let d = sub64(u[i + j], p.value, borrow)
+            u[i + j] = d.value
+            borrow = d.carry
+        }
+        let last = sub64(u[j + size], c, borrow)
+        u[j + size] = last.value
+        if last.carry == 1 {
+            let mut carry = 0
+            for i in range(0, size) {
+                let s = add64(u[i + j], divisor[i], carry)
+                u[i + j] = s.value
+                carry = s.carry
+            }
+            u[j + size] = wrapping_add(u[j + size], carry)
+        }
+        j -= 1
+    }
+    for i in range(0, size) {
+        let low = ushr(u[i], shift)
+        let high = if shift == 0 { 0 } else { shl(u[i + 1], 64 - shift) }
+        out[i] = bor(low, high)
+    }
+}
+
+fn times_r_mod_2(out: mut List[Int], u: mut List[Int], x: List[Int], size: Int, shift: Int, divisor: List[Int], v: Int) -> Unit {
+    for j in range(0, size) {
+        u[j] = 0
+    }
+    let mut prior = 0
+    for j in range(0, size) {
+        let word = x[j]
+        u[size + j] = if shift == 0 { word } else { bor(shl(word, shift), prior) }
+        prior = if shift == 0 { 0 } else { ushr(word, 64 - shift) }
+    }
+    u[2 * size] = prior
+    let top = divisor[size - 1]
+    let second = divisor[size - 2]
+    let mut j = size - 1
+    while j >= 0 {
+        let u2 = u[j + size]
+        let u1 = u[j + size - 1]
+        let u0 = u[j + size - 2]
+        let mut q = -1
+        if u2 != top {
+            let est = divide_2by1(u2, u1, top, v)
+            q = est.quotient
+            let mut r = est.remainder
+            let mut done = false
+            while !done {
+                let p_high = mul_high(q, second)
+                let p_low = wrapping_mul(q, second)
+                if below(r, p_high) || (p_high == r && below(u0, p_low)) {
+                    q = wrapping_sub(q, 1)
+                    let nr = add64(r, top, 0)
+                    r = nr.value
+                    done = nr.carry == 1
+                } else {
+                    done = true
+                }
+            }
+        }
+        let mut c = 0
+        for i in range(0, size) {
+            let y = divisor[i]
+            let hi = mul_high(q, y)
+            let p = add64(wrapping_mul(q, y), c, 0)
+            let h = wrapping_add(hi, p.carry)
+            let d = sub64(u[i + j], p.value, 0)
+            u[i + j] = d.value
+            c = wrapping_add(h, d.carry)
+        }
+        let last = sub64(u[j + size], c, 0)
+        u[j + size] = last.value
+        if last.carry == 1 {
+            let mut carry = 0
+            for i in range(0, size) {
+                let s = add64(u[i + j], divisor[i], carry)
+                u[i + j] = s.value
+                carry = s.carry
+            }
+            u[j + size] = wrapping_add(u[j + size], carry)
+        }
+        j -= 1
+    }
+    for i in range(0, size) {
+        let low = ushr(u[i], shift)
+        let high = if shift == 0 { 0 } else { shl(u[i + 1], 64 - shift) }
+        out[i] = bor(low, high)
+    }
+}
+
+fn mont_fios(out: mut List[Int], t: mut List[Int], a: List[Int], b: List[Int], n: List[Int], n0inv: Int, size: Int) -> Unit {
+    for j in range(0, size + 1) {
+        t[j] = 0
+    }
+    let a0 = a[0]
+    let n0 = n[0]
+    for i in range(0, size) {
+        let bi = b[i]
+        let p = add64(wrapping_mul(a0, bi), t[0], 0)
+        let mut c1 = wrapping_add(mul_high(a0, bi), p.carry)
+        let m = wrapping_mul(p.value, n0inv)
+        let q = add64(wrapping_mul(m, n0), p.value, 0)
+        let mut c2 = wrapping_add(mul_high(m, n0), q.carry)
+        for j in range(1, size) {
+            let x = a[j]
+            let y = n[j]
+            let s1 = add64(wrapping_mul(x, bi), t[j], 0)
+            let s2 = add64(s1.value, c1, 0)
+            c1 = wrapping_add(wrapping_add(mul_high(x, bi), s1.carry), s2.carry)
+            let u1 = add64(wrapping_mul(m, y), s2.value, 0)
+            let u2 = add64(u1.value, c2, 0)
+            c2 = wrapping_add(wrapping_add(mul_high(m, y), u1.carry), u2.carry)
+            t[j - 1] = u2.value
+        }
+        let top = add64(t[size], c1, 0)
+        let top2 = add64(top.value, c2, 0)
+        t[size - 1] = top2.value
+        t[size] = wrapping_add(top.carry, top2.carry)
+    }
+    reduce_into(mut out, t, 0, t[size], n, size)
+}
+
+fn mont_fips_sqr(out: mut List[Int], m: mut List[Int], a: List[Int], n: List[Int], n0inv: Int, size: Int) -> Unit {
+    let mut r0 = 0
+    let mut r1 = 0
+    let mut r2 = 0
+    for k in range(0, 2 * size - 1) {
+        let low = if k < size { 0 } else { k - size + 1 }
+        let mut c0 = 0
+        let mut c1 = 0
+        let mut c2 = 0
+        for i in range(low, (k + 1) / 2) {
+            let x = a[i]
+            let y = a[k - i]
+            let s0 = add64(c0, wrapping_mul(x, y), 0)
+            let s1 = add64(c1, mul_high(x, y), s0.carry)
+            c0 = s0.value
+            c1 = s1.value
+            c2 = wrapping_add(c2, s1.carry)
+        }
+        let d0 = add64(r0, shl(c0, 1), 0)
+        let d1 = add64(r1, bor(shl(c1, 1), ushr(c0, 63)), d0.carry)
+        r0 = d0.value
+        r1 = d1.value
+        r2 = wrapping_add(wrapping_add(r2, bor(shl(c2, 1), ushr(c1, 63))), d1.carry)
+        if k % 2 == 0 {
+            let x = a[k / 2]
+            let e0 = add64(r0, wrapping_mul(x, x), 0)
+            let e1 = add64(r1, mul_high(x, x), e0.carry)
+            r0 = e0.value
+            r1 = e1.value
+            r2 = wrapping_add(r2, e1.carry)
+        }
+        if k < size {
+            for i in range(0, k) {
+                let p = m[i]
+                let q = n[k - i]
+                let u0 = add64(r0, wrapping_mul(p, q), 0)
+                let u1 = add64(r1, mul_high(p, q), u0.carry)
+                r0 = u0.value
+                r1 = u1.value
+                r2 = wrapping_add(r2, u1.carry)
+            }
+            let mk = wrapping_mul(r0, n0inv)
+            m[k] = mk
+            let u0 = add64(r0, wrapping_mul(mk, n[0]), 0)
+            let u1 = add64(r1, mul_high(mk, n[0]), u0.carry)
+            r0 = u1.value
+            r1 = wrapping_add(r2, u1.carry)
+            r2 = 0
+        } else {
+            for i in range(k - size + 1, size) {
+                let p = m[i]
+                let q = n[k - i]
+                let u0 = add64(r0, wrapping_mul(p, q), 0)
+                let u1 = add64(r1, mul_high(p, q), u0.carry)
+                r0 = u0.value
+                r1 = u1.value
+                r2 = wrapping_add(r2, u1.carry)
+            }
+            m[k] = r0
+            r0 = r1
+            r1 = r2
+            r2 = 0
+        }
+    }
+    m[2 * size - 1] = r0
+    reduce_into(mut out, m, size, r1, n, size)
+}
+
+fn mont_fios2(out: mut List[Int], t: mut List[Int], a: List[Int], b: List[Int], n: List[Int], n0inv: Int, size: Int) -> Unit {
+    for j in range(0, size + 1) {
+        t[j] = 0
+    }
+    let a0 = a[0]
+    let n0 = n[0]
+    for i in range(0, size) {
+        let bi = b[i]
+        let p = add64(wrapping_mul(a0, bi), t[0], 0)
+        let mut c1 = wrapping_add(mul_high(a0, bi), p.carry)
+        let m = wrapping_mul(p.value, n0inv)
+        let q = add64(wrapping_mul(m, n0), p.value, 0)
+        let mut c2 = wrapping_add(mul_high(m, n0), q.carry)
+        for j in range(1, size) {
+            let x = a[j]
+            let y = n[j]
+            let hi1 = mul_high(x, bi)
+            let s1 = add64(wrapping_mul(x, bi), t[j], 0)
+            let h1 = wrapping_add(hi1, s1.carry)
+            let s2 = add64(s1.value, c1, 0)
+            c1 = wrapping_add(h1, s2.carry)
+            let hi2 = mul_high(m, y)
+            let u1 = add64(wrapping_mul(m, y), s2.value, 0)
+            let h2 = wrapping_add(hi2, u1.carry)
+            let u2 = add64(u1.value, c2, 0)
+            c2 = wrapping_add(h2, u2.carry)
+            t[j - 1] = u2.value
+        }
+        let top = add64(t[size], c1, 0)
+        let top2 = add64(top.value, c2, 0)
+        t[size - 1] = top2.value
+        t[size] = wrapping_add(top.carry, top2.carry)
+    }
+    reduce_into(mut out, t, 0, t[size], n, size)
+}
+
+fn mont_fips2(out: mut List[Int], m: mut List[Int], a: List[Int], b: List[Int], n: List[Int], n0inv: Int, size: Int) -> Unit {
+    let mut r0 = 0
+    let mut r1 = 0
+    let mut r2 = 0
+    for k in range(0, size) {
+        for i in range(0, k) {
+            let x = a[i]
+            let y = b[k - i]
+            let lo = wrapping_mul(x, y)
+            let hi = mul_high(x, y)
+            let s0 = add64(r0, lo, 0)
+            let s1 = add64(r1, hi, s0.carry)
+            r2 = wrapping_add(r2, s1.carry)
+            let p = m[i]
+            let q = n[k - i]
+            let lo2 = wrapping_mul(p, q)
+            let hi2 = mul_high(p, q)
+            let u0 = add64(s0.value, lo2, 0)
+            let u1 = add64(s1.value, hi2, u0.carry)
+            r2 = wrapping_add(r2, u1.carry)
+            r0 = u0.value
+            r1 = u1.value
+        }
+        let x = a[k]
+        let y = b[0]
+        let lo = wrapping_mul(x, y)
+        let hi = mul_high(x, y)
+        let s0 = add64(r0, lo, 0)
+        let s1 = add64(r1, hi, s0.carry)
+        r2 = wrapping_add(r2, s1.carry)
+        let mk = wrapping_mul(s0.value, n0inv)
+        m[k] = mk
+        let lo2 = wrapping_mul(mk, n[0])
+        let hi2 = mul_high(mk, n[0])
+        let u0 = add64(s0.value, lo2, 0)
+        let u1 = add64(s1.value, hi2, u0.carry)
+        r0 = u1.value
+        r1 = wrapping_add(r2, u1.carry)
+        r2 = 0
+    }
+    for k in range(size, 2 * size - 1) {
+        for i in range(k - size + 1, size) {
+            let x = a[i]
+            let y = b[k - i]
+            let lo = wrapping_mul(x, y)
+            let hi = mul_high(x, y)
+            let s0 = add64(r0, lo, 0)
+            let s1 = add64(r1, hi, s0.carry)
+            r2 = wrapping_add(r2, s1.carry)
+            let p = m[i]
+            let q = n[k - i]
+            let lo2 = wrapping_mul(p, q)
+            let hi2 = mul_high(p, q)
+            let u0 = add64(s0.value, lo2, 0)
+            let u1 = add64(s1.value, hi2, u0.carry)
+            r2 = wrapping_add(r2, u1.carry)
+            r0 = u0.value
+            r1 = u1.value
+        }
+        m[k] = r0
+        r0 = r1
+        r1 = r2
+        r2 = 0
+    }
+    m[2 * size - 1] = r0
+    reduce_into(mut out, m, size, r1, n, size)
+}
+
+fn fios_row(t: mut List[Int], a: List[Int], n: List[Int], bi: Int, m: Int, first: Carried, size: Int) -> Carried {
+    let mut c1 = first.value
+    let mut c2 = first.carry
+    for j in range(1, size) {
+        let x = a[j]
+        let y = n[j]
+        let hi1 = mul_high(x, bi)
+        let s1 = add64(wrapping_mul(x, bi), t[j], 0)
+        let h1 = wrapping_add(hi1, s1.carry)
+        let s2 = add64(s1.value, c1, 0)
+        c1 = wrapping_add(h1, s2.carry)
+        let hi2 = mul_high(m, y)
+        let u1 = add64(wrapping_mul(m, y), s2.value, 0)
+        let h2 = wrapping_add(hi2, u1.carry)
+        let u2 = add64(u1.value, c2, 0)
+        c2 = wrapping_add(h2, u2.carry)
+        t[j - 1] = u2.value
+    }
+    Carried { value: c1, carry: c2 }
+}
+
+fn fios_row2(t: mut List[Int], a: List[Int], n: List[Int], bi: Int, m: Int, first: Carried, size: Int) -> Carried {
+    let mut c1 = first.value
+    let mut c2 = first.carry
+    let last = size - 1
+    let mut j = 1
+    while j < last {
+        let x = a[j]
+        let y = n[j]
+        let hi1 = mul_high(x, bi)
+        let s1 = add64(wrapping_mul(x, bi), t[j], 0)
+        let h1 = wrapping_add(hi1, s1.carry)
+        let s2 = add64(s1.value, c1, 0)
+        c1 = wrapping_add(h1, s2.carry)
+        let hi2 = mul_high(m, y)
+        let u1 = add64(wrapping_mul(m, y), s2.value, 0)
+        let h2 = wrapping_add(hi2, u1.carry)
+        let u2 = add64(u1.value, c2, 0)
+        c2 = wrapping_add(h2, u2.carry)
+        t[j - 1] = u2.value
+        let x1 = a[j + 1]
+        let y1 = n[j + 1]
+        let hi3 = mul_high(x1, bi)
+        let s3 = add64(wrapping_mul(x1, bi), t[j + 1], 0)
+        let h3 = wrapping_add(hi3, s3.carry)
+        let s4 = add64(s3.value, c1, 0)
+        c1 = wrapping_add(h3, s4.carry)
+        let hi4 = mul_high(m, y1)
+        let u3 = add64(wrapping_mul(m, y1), s4.value, 0)
+        let h4 = wrapping_add(hi4, u3.carry)
+        let u4 = add64(u3.value, c2, 0)
+        c2 = wrapping_add(h4, u4.carry)
+        t[j] = u4.value
+        j += 2
+    }
+    while j < size {
+        let x = a[j]
+        let y = n[j]
+        let hi1 = mul_high(x, bi)
+        let s1 = add64(wrapping_mul(x, bi), t[j], 0)
+        let h1 = wrapping_add(hi1, s1.carry)
+        let s2 = add64(s1.value, c1, 0)
+        c1 = wrapping_add(h1, s2.carry)
+        let hi2 = mul_high(m, y)
+        let u1 = add64(wrapping_mul(m, y), s2.value, 0)
+        let h2 = wrapping_add(hi2, u1.carry)
+        let u2 = add64(u1.value, c2, 0)
+        c2 = wrapping_add(h2, u2.carry)
+        t[j - 1] = u2.value
+        j += 1
+    }
+    Carried { value: c1, carry: c2 }
+}
+
+fn mont_fios3(out: mut List[Int], t: mut List[Int], a: List[Int], b: List[Int], n: List[Int], n0inv: Int, size: Int, unrolled: Bool) -> Unit {
+    for j in range(0, size + 1) {
+        t[j] = 0
+    }
+    let a0 = a[0]
+    let n0 = n[0]
+    for i in range(0, size) {
+        let bi = b[i]
+        let p = add64(wrapping_mul(a0, bi), t[0], 0)
+        let c1 = wrapping_add(mul_high(a0, bi), p.carry)
+        let m = wrapping_mul(p.value, n0inv)
+        let q = add64(wrapping_mul(m, n0), p.value, 0)
+        let c2 = wrapping_add(mul_high(m, n0), q.carry)
+        let first = Carried { value: c1, carry: c2 }
+        let c = if unrolled { fios_row2(mut t, a, n, bi, m, first, size) } else { fios_row(mut t, a, n, bi, m, first, size) }
+        let top = add64(t[size], c.value, 0)
+        let top2 = add64(top.value, c.carry, 0)
+        t[size - 1] = top2.value
+        t[size] = wrapping_add(top.carry, top2.carry)
+    }
+    reduce_into(mut out, t, 0, t[size], n, size)
+}
+
+fn sqr_u4(out: mut List[Int], t: mut List[Int], a: List[Int], n: List[Int], n0inv: Int, size: Int) -> Unit {
+    mont_sos_u4(mut out, mut t, a, a, n, n0inv, size)
+}
+
+fn run_op(which: Int, out: mut List[Int], t: mut List[Int], a: List[Int], n: List[Int], n0inv: Int, size: Int) -> Unit {
+    if which == 0 {
+        mont_cios(mut out, mut t, a, a, n, n0inv, size)
+    } else if which == 1 {
+        mont_sos(mut out, mut t, a, a, n, n0inv, size)
+    } else if which == 2 {
+        mont_sqr(mut out, mut t, a, n, n0inv, size)
+    } else if which == 3 {
+        mont_cios_i(mut out, mut t, a, a, n, n0inv, size)
+    } else if which == 4 {
+        mont_sos_i(mut out, mut t, a, a, n, n0inv, size)
+    } else if which == 5 {
+        mont_sqr_i(mut out, mut t, a, n, n0inv, size)
+    } else if which == 6 {
+        mont_sos_u4(mut out, mut t, a, a, n, n0inv, size)
+    } else if which == 7 {
+        mont_comba(mut out, mut t, a, a, n, n0inv, size)
+    } else if which == 8 {
+        mont_fips(mut out, mut t, a, a, n, n0inv, size)
+    } else if which == 9 {
+        mont_fios(mut out, mut t, a, a, n, n0inv, size)
+    } else if which == 10 {
+        mont_fips_sqr(mut out, mut t, a, n, n0inv, size)
+    } else if which == 11 {
+        mont_fios2(mut out, mut t, a, a, n, n0inv, size)
+    } else if which == 12 {
+        mont_fips2(mut out, mut t, a, a, n, n0inv, size)
+    } else if which == 13 {
+        mont_fios3(mut out, mut t, a, a, n, n0inv, size, false)
+    } else {
+        mont_fios3(mut out, mut t, a, a, n, n0inv, size, true)
+    }
+}
+
+fn variant_name(which: Int) -> Str {
+    ["cios", "sos", "sqr", "cios_i", "sos_i", "sqr_i", "sos_u4", "comba", "fips", "fios", "fips_sqr", "fios2", "fips2", "fios_row", "fios_row2"][which]
+}
+
+const VARIANTS: Int = 15
+
+fn probe(key: Key, base: Int, rounds: Int) -> Unit uses time, io {
+    let size = (key.bits + 63) / 64
+    let n = limbs_of(key.modulus, size)
+    let s = limbs_of(key.signature, size)
+    let n0inv = negated_inverse(n[0])
+    let r2 = r_squared(n, size)
+    let mut t = new_list(2 * size + 2)
+    let mut x2 = new_list(size + 2)
+    let mut x3 = new_list(size + 2)
+    let mut x4 = new_list(size + 2)
+    mont_sos(mut x2, mut t, s, r2, n, n0inv, size)
+    let shift = leading_zeros(n[size - 1])
+    let divisor = shifted_divisor(n, size, shift)
+    let v = reciprocal(divisor[size - 1])
+    times_r_mod(mut x3, mut t, s, n, size, shift, divisor, v)
+    times_r_mod_i(mut x4, mut t, s, size, shift, divisor, v)
+    let mut x5 = new_list(size + 2)
+    times_r_mod_2(mut x5, mut t, s, size, shift, divisor, v)
+    let mut a = new_list(size + 2)
+    let mut b = new_list(size + 2)
+    let mut ref = new_list(size + 2)
+    for j in range(0, size) {
+        a[j] = x2[j]
+    }
+    let mut bad = ""
+    for _ in range(0, 8) {
+        mont_sqr(mut ref, mut t, a, n, n0inv, size)
+        for which in range(0, VARIANTS) {
+            run_op(which, mut b, mut t, a, n, n0inv, size)
+            if !same(b, ref, size) {
+                bad = bad + " " + variant_name(which)
+            }
+        }
+        for j in range(0, size) {
+            a[j] = ref[j]
+        }
+    }
+    let mut em = new_list(size + 2)
+    for j in range(0, size) {
+        a[j] = x4[j]
+    }
+    for _ in range(0, 16) {
+        mont_fios2(mut b, mut t, a, a, n, n0inv, size)
+        for j in range(0, size) {
+            a[j] = b[j]
+        }
+    }
+    mont_fios2(mut em, mut t, a, s, n, n0inv, size)
+    print("bits ${key.bits} limbs ${size} mismatches [${bad}] div==mont ${same(x2, x3, size)} div_i==mont ${same(x2, x4, size)} div_2==mont ${same(x2, x5, size)} em top ${hex_word(em[size - 1])} ${hex_word(em[size - 2])}")
+    let count = base * 32 * 32 / (size * size) + 1
+    let mut best = new_list(VARIANTS + 4)
+    for _ in range(0, rounds) {
+        for which in range(0, VARIANTS) {
+            let started = monotonic_nanos()
+            for _ in range(0, count) {
+                run_op(which, mut b, mut t, a, n, n0inv, size)
+                run_op(which, mut a, mut t, b, n, n0inv, size)
+            }
+            let took = monotonic_nanos() - started
+            if best[which] == 0 || took < best[which] {
+                best[which] = took
+            }
+        }
+        let mut started = monotonic_nanos()
+        for _ in range(0, count) {
+            times_r_mod(mut x3, mut t, s, n, size, shift, divisor, v)
+        }
+        let mut took = monotonic_nanos() - started
+        if best[VARIANTS] == 0 || took < best[VARIANTS] {
+            best[VARIANTS] = took
+        }
+        started = monotonic_nanos()
+        for _ in range(0, count) {
+            times_r_mod_i(mut x3, mut t, s, size, shift, divisor, v)
+        }
+        took = monotonic_nanos() - started
+        if best[VARIANTS + 1] == 0 || took < best[VARIANTS + 1] {
+            best[VARIANTS + 1] = took
+        }
+        started = monotonic_nanos()
+        for _ in range(0, count) {
+            times_r_mod_2(mut x3, mut t, s, size, shift, divisor, v)
+        }
+        took = monotonic_nanos() - started
+        if best[VARIANTS + 3] == 0 || took < best[VARIANTS + 3] {
+            best[VARIANTS + 3] = took
+        }
+        started = monotonic_nanos()
+        let exps = count / 20 + 1
+        for _ in range(0, exps) {
+            let d2 = shifted_divisor(n, size, shift)
+            let v2 = reciprocal(d2[size - 1])
+            times_r_mod_i(mut x3, mut t, s, size, shift, d2, v2)
+            mont_fios2(mut a, mut t, x3, x3, n, n0inv, size)
+            mont_fios2(mut b, mut t, a, a, n, n0inv, size)
+            for _ in range(0, 7) {
+                mont_fios2(mut a, mut t, b, b, n, n0inv, size)
+                mont_fios2(mut b, mut t, a, a, n, n0inv, size)
+            }
+            mont_fios2(mut em, mut t, b, s, n, n0inv, size)
+        }
+        took = (monotonic_nanos() - started) * count / exps
+        if best[VARIANTS + 2] == 0 || took < best[VARIANTS + 2] {
+            best[VARIANTS + 2] = took
+        }
+    }
+    let mut line = "  ns per op:"
+    for which in range(0, VARIANTS) {
+        line = line + " " + variant_name(which) + " " + ns_per(best[which], 2 * count)
+    }
+    print(line + " div " + ns_per(best[VARIANTS], count) + " div_i " + ns_per(best[VARIANTS + 1], count) + " div_2 " + ns_per(best[VARIANTS + 3], count) + " e65537_core_fios2 " + ns_per(best[VARIANTS + 2], count) + " (count ${count})")
+}
+
+test "montgomery probe (MONT_DIR, MONT_N, MONT_ROUNDS)" uses fs, env, time, io {
+    let dir = getenv("MONT_DIR").unwrap_or("")
+    if dir == "" {
+        return
+    }
+    let base = getenv("MONT_N").unwrap_or("20000").to_int().unwrap_or(20000)
+    let rounds = getenv("MONT_ROUNDS").unwrap_or("3").to_int().unwrap_or(3)
+    for key in keys_of("${dir}/wycheproof_rsa_pkcs1v15.txt") {
+        probe(key, base, rounds)
+    }
+}

@@ -1,0 +1,148 @@
+module main
+
+import std.io (print, eprint)
+import std.env (args, exit, getenv)
+import std.fs (read_file, read_chunks, list_dir, is_dir, exists, FsError)
+import std.crypto (sha256, hmac_sha256, hex, base64, from_base64, constant_time_equal)
+
+const USAGE: Str = "usage: manifest build <dir> | manifest check <dir> <manifest_file>"
+const SIGNATURE_PREFIX: Str = "signature: "
+
+fn fail_usage(reason: Str) -> Unit uses io, env {
+    eprint(reason)
+    exit(2)
+}
+
+fn file_digest(path: Str) -> Result[Str, FsError] uses fs {
+    let chunks = read_chunks(path)?
+    Ok(sha256(chunks).hex())
+}
+
+fn join_path(dir: Str, name: Str) -> Str {
+    if dir == "" { name } else { "${dir}/${name}" }
+}
+
+fn collect_files(root: Str, relative: Str) -> Result[List[Str], FsError] uses fs {
+    let mut found: List[Str] = []
+    for name in list_dir(join_path(root, relative))? {
+        let path = join_path(relative, name)
+        if is_dir(join_path(root, path)) {
+            found = found + collect_files(root, path)?
+        } else {
+            found = found.push(path)
+        }
+    }
+    Ok(found)
+}
+
+fn list_files(root: Str) -> Result[List[Str], FsError] uses fs {
+    Ok(collect_files(root, "")?.sort())
+}
+
+fn signed_text(lines: List[Str]) -> Str {
+    lines.map(fn(line) { "${line}\n" }).join("")
+}
+
+fn signature_line(key: Str, lines: List[Str]) -> Str {
+    "${SIGNATURE_PREFIX}${base64(hmac_sha256(key, signed_text(lines)))}"
+}
+
+fn build(root: Str, key: Str) -> Result[Unit, Str] uses io, fs {
+    let paths = list_files(root).map_err(fn(e) { to_str(e) })?
+    let mut lines: List[Str] = []
+    for path in paths {
+        let digest = file_digest(join_path(root, path)).map_err(fn(e) { to_str(e) })?
+        lines = lines.push("${digest}  ${path}")
+    }
+    for line in lines {
+        print(line)
+    }
+    print(signature_line(key, lines))
+    Ok(())
+}
+
+fn signature_is_valid(key: Str, entries: List[Str], last: Str) -> Bool {
+    if !last.starts_with(SIGNATURE_PREFIX) {
+        return false
+    }
+    return match from_base64(last.slice(SIGNATURE_PREFIX.len(), last.len())) {
+        Err(_) => false,
+        Ok(claimed) => constant_time_equal(claimed, hmac_sha256(key, signed_text(entries))),
+    }
+}
+
+fn check(root: Str, manifest_path: Str, key: Str) -> Result[Int, Str] uses io, fs {
+    let text = read_file(manifest_path).map_err(fn(e) { to_str(e) })?
+    let lines = text.split("\n").filter(fn(line) { line != "" })
+    if lines.len() == 0 {
+        eprint("bad signature")
+        return Ok(2)
+    }
+    let entries = lines.take(lines.len() - 1)
+    if !signature_is_valid(key, entries, lines[lines.len() - 1]) {
+        eprint("bad signature")
+        return Ok(2)
+    }
+    let mut listed: Map[Str, Bool] = empty_map()
+    let mut good = 0
+    let mut problems = 0
+    for line in entries {
+        let parts = line.split("  ")
+        let path = parts.drop(1).join("  ")
+        listed = listed.insert(path, true)
+        let full = join_path(root, path)
+        let digest = if exists(full) { file_digest(full).unwrap_or("") } else { "" }
+        if digest == "" {
+            print("MISSING ${path}")
+            problems += 1
+        } else if digest == parts[0] {
+            print("OK ${path}")
+            good += 1
+        } else {
+            print("CHANGED ${path}")
+            problems += 1
+        }
+    }
+    for path in list_files(root).map_err(fn(e) { to_str(e) })? {
+        if !listed.has_key(path) {
+            print("NEW ${path}")
+            problems += 1
+        }
+    }
+    print("${good} ok, ${problems} problems")
+    Ok(if problems == 0 { 0 } else { 1 })
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs {
+    let argv = args()
+    let key = getenv("MANIFEST_KEY").unwrap_or("")
+    let is_build = argv.len() == 2 && argv[0] == "build"
+    let is_check = argv.len() == 3 && argv[0] == "check"
+    if !is_build && !is_check {
+        fail_usage(USAGE)
+    }
+    if key == "" {
+        fail_usage("${USAGE} (MANIFEST_KEY is not set)")
+    }
+    if !is_dir(argv[1]) {
+        eprint("error: ${argv[1]} is not a directory")
+        exit(2)
+    }
+    if is_build {
+        match build(argv[1], key) {
+            Ok(_) => (),
+            Err(m) => {
+                eprint("error: ${m}")
+                exit(2)
+            },
+        }
+        return Ok(())
+    }
+    return match check(argv[1], argv[2], key) {
+        Ok(code) => if code == 0 { Ok(()) } else { exit(code) },
+        Err(m) => {
+            eprint("error: ${m}")
+            exit(2)
+        },
+    }
+}

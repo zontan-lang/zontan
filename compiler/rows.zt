@@ -1,0 +1,284 @@
+module rows
+
+import ast (BinaryOp)
+import types (Ty)
+import ir (Site, Op, Edge, Term, Inst, IrBlock, Func, IrProgram, term_edges, with_edges, term_uses, op_operands, new_value)
+import unroll (predecessors)
+import version (EdgeAt, SimpleLoop, Scope, Linear, SetAt, Read, MemberUses, Copy, Emit, scope_of, linear, simple_loops, loop_contains, single_exit, loop_size, member_uses, exported_params, version_loop, emit_push, emit_shifted, emit_finish, edge_args, replace_edge)
+import elements (substitute_aliases)
+
+const MAX_LOOP_INSTS: Int = 300
+const MAX_ROW_OFFSET: Int = 1048576
+
+struct RowRead {
+    read: Int,
+    base: Int,
+}
+
+struct OtherRead {
+    read: Int,
+    offset: Int,
+}
+
+struct Plan {
+    lp: SimpleLoop,
+    exit: Int,
+    position: Int,
+    row: Int,
+    members: List[Int],
+    row_reads: List[RowRead],
+    other_reads: List[OtherRead],
+    lengths: List[Int],
+    exported: List[Int],
+    site: Site,
+}
+
+struct Applied {
+    func: Func,
+    versioned: List[Int],
+}
+
+pub fn hoist_written_rows(program: mut IrProgram) -> Unit {
+    program.funcs = program.funcs.map(hoist_in_func)
+}
+
+fn hoist_in_func(start: Func) -> Func {
+    let mut func = start
+    let mut versioned: List[Int] = []
+    let mut planning = true
+    while planning {
+        match next_plan(func, versioned) {
+            Some(plan) => {
+                let applied = apply(func, plan)
+                func = applied.func
+                versioned = versioned + applied.versioned
+            }
+            None => planning = false,
+        }
+    }
+    func
+}
+
+fn next_plan(func: Func, versioned: List[Int]) -> Option[Plan] {
+    let preds = predecessors(func)
+    let scope = scope_of(func)
+    for lp in simple_loops(func, preds) {
+        if versioned.contains(lp.header) {
+            continue
+        }
+        for at in range(0, func.blocks[lp.header].params.len()) {
+            match plan_at(scope, preds, lp, at) {
+                Some(plan) => return Some(plan),
+                None => {}
+            }
+        }
+    }
+    None
+}
+
+fn dead_after_entry(func: Func, scope: Scope, value: Int, header: Int) -> Bool {
+    let defined_in = scope.home.get(value)
+    let mut seen = func.blocks.map(fn(_) { false })
+    let mut pending = [header]
+    while pending.len() > 0 {
+        let block = pending[pending.len() - 1]
+        pending = pending.take(pending.len() - 1)
+        if defined_in == Some(block) || seen[block] {
+            continue
+        }
+        seen[block] = true
+        let body = func.blocks[block]
+        let in_insts = body.insts.any(fn(inst) { op_operands(inst.op).contains(value) })
+        if in_insts || term_uses(body.term).contains(value) {
+            return false
+        }
+        pending = pending + term_edges(body.term).map(fn(edge) { edge.target })
+    }
+    true
+}
+
+fn is_row_table(ty: Ty) -> Bool {
+    match ty {
+        TyList(TyList(_)) => true,
+        _ => false,
+    }
+}
+
+fn plan_at(scope: Scope, preds: List[List[Int]], lp: SimpleLoop, position: Int) -> Option[Plan] {
+    let func = scope.func
+    let table = func.blocks[lp.header].params[position]
+    if !is_row_table(func.value_types[table]) || loop_size(func, lp.blocks) > MAX_LOOP_INSTS {
+        return None
+    }
+    let exit = single_exit(func, preds, lp)?
+    let found = member_uses(func, lp, position)?
+    if found.sets.len() == 0 {
+        return None
+    }
+    let row = found.sets[0].index
+    let site = found.sets[0].site
+    let row_form = linear(scope, row)
+    let invariant = match scope.home.get(row) {
+        Some(block) => !loop_contains(lp, block),
+        None => false,
+    }
+    if !invariant || found.sets.any(fn(set) { linear(scope, set.index) != row_form }) {
+        return None
+    }
+    let mut row_reads: List[RowRead] = []
+    let mut other_reads: List[OtherRead] = []
+    for read in found.reads {
+        let form = linear(scope, read.index)
+        if form == row_form {
+            row_reads = row_reads.push(RowRead { read: read.result, base: read.base })
+        } else if form.base == row_form.base && within_row_offset(form.offset - row_form.offset) {
+            other_reads = other_reads.push(OtherRead { read: read.result, offset: form.offset - row_form.offset })
+        } else {
+            return None
+        }
+    }
+    let args = edge_args(func, lp.entry)
+    let initial = args[position]
+    let passed_once = args.filter(fn(arg) { arg == initial }).len() == 1
+    if !passed_once || !dead_after_entry(func, scope, initial, lp.header) {
+        return None
+    }
+    let exported = exported_params(func, lp)?
+    Some(Plan {
+        lp: lp,
+        exit: exit,
+        position: position,
+        row: row,
+        members: found.members,
+        row_reads: row_reads,
+        other_reads: other_reads,
+        lengths: found.lengths,
+        exported: exported,
+        site: site,
+    })
+}
+
+fn within_row_offset(offset: Int) -> Bool {
+    offset >= -MAX_ROW_OFFSET && offset <= MAX_ROW_OFFSET
+}
+
+fn element_of(ty: Ty) -> Ty {
+    match ty {
+        TyList(element) => element,
+        _ => unreachable("the planned header parameter is a list of rows"),
+    }
+}
+
+fn sorted_offsets(reads: List[OtherRead]) -> List[Int] {
+    let mut unique: Map[Int, Bool] = empty_map()
+    for read in reads {
+        unique = unique.insert(read.offset, true)
+    }
+    unique.keys()
+}
+
+fn apply(start: Func, plan: Plan) -> Applied {
+    let mut func = start
+    let copy = version_loop(mut func, plan.lp, plan.exit, plan.exported)
+    let header = plan.lp.header
+    let entry = plan.lp.entry
+    let header_params = func.blocks[header].params
+    let start_args = edge_args(func, plan.lp.entry)
+    let table = start_args[plan.position]
+    let row_ty = element_of(func.value_types[header_params[plan.position]])
+
+    let offsets = sorted_offsets(plan.other_reads)
+    let low = if offsets.len() > 0 { min(offsets[0], 0) } else { 0 }
+    let high = if offsets.len() > 0 { max(offsets[offsets.len() - 1], 0) } else { 0 }
+    let check_low = func.blocks.len()
+    let check_high = check_low + 1
+    let take = check_low + 2
+    let leave = check_low + 3
+    let fallback = Edge { target: copy.blocks[header], args: start_args }
+    let row_param = new_value(mut func, row_ty)
+    let row = plan.row
+    let mut emit = Emit { func: func, site: plan.site, insts: [] }
+
+    let length = emit_push(mut emit, TyInt, OBuiltin { name: "len", args: [table], site: plan.site })
+    let lowest = emit_shifted(mut emit, row, low)
+    let zero = emit_push(mut emit, TyInt, OInt(0))
+    let above = emit_push(mut emit, TyBool, OCompare { op: OpGtEq, lhs: lowest, rhs: zero })
+    let low_block = emit_finish(mut emit, TBranch { cond: above, then_edge: Edge { target: check_high, args: [] }, else_edge: fallback })
+
+    let highest = emit_shifted(mut emit, row, high)
+    let below = emit_push(mut emit, TyBool, OCompare { op: OpLt, lhs: highest, rhs: length })
+    let high_block = emit_finish(mut emit, TBranch { cond: below, then_edge: Edge { target: take, args: [] }, else_edge: fallback })
+
+    let taken = emit_push(mut emit, row_ty, OIndex { base: table, index: row, site: plan.site })
+    emit.insts = emit.insts.push(Inst { results: [], op: OTake { value: taken, base: table, index: row } })
+    let mut hoisted: Map[Int, Int] = empty_map()
+    for offset in offsets {
+        let index = emit_shifted(mut emit, row, offset)
+        let read = emit_push(mut emit, row_ty, OIndex { base: table, index: index, site: plan.site })
+        hoisted = hoisted.insert(offset, read)
+    }
+    let mut taken_args = start_args
+    taken_args[plan.position] = taken
+    let take_block = emit_finish(mut emit, TJump(Edge { target: header, args: taken_args }))
+
+    let table_ty = emit.func.value_types[table]
+    let put = emit_push(mut emit, table_ty, OSetIndex { base: table, index: row, value: row_param, site: plan.site })
+    let exit_args = plan.exported.map(fn(at) { if at == plan.position { put } else { header_params[at] } })
+    let leave_block = emit_finish(mut emit, TJump(Edge { target: plan.exit, args: exit_args }))
+    func = emit.func
+    func.blocks = func.blocks + [low_block, high_block, take_block, leave_block]
+
+    func.blocks[entry.block].term = replace_edge(func.blocks[entry.block].term, entry.at, Edge { target: check_low, args: [] })
+    let header_term = func.blocks[header].term
+    func.blocks[header].term = with_edges(header_term, term_edges(header_term).map(fn(edge) { if edge.target == plan.exit { Edge { target: leave, args: [] } } else { edge } }))
+    func = rewrite_body(func, plan, table, row_param, hoisted, row_ty)
+    Applied { func: func, versioned: plan.lp.blocks.map(fn(block) { copy.blocks[block] }) }
+}
+
+fn rewrite_body(start: Func, plan: Plan, table: Int, row_param: Int, hoisted: Map[Int, Int], row_ty: Ty) -> Func {
+    let mut func = start
+    let header_table = func.blocks[plan.lp.header].params[plan.position]
+    let mut row_of: Map[Int, Int] = empty_map()
+    row_of = row_of.insert(header_table, row_param)
+    for block in plan.lp.blocks {
+        for param in func.blocks[block].params {
+            if param != header_table && plan.members.contains(param) {
+                let row = new_value(mut func, row_ty)
+                row_of = row_of.insert(param, row)
+            }
+        }
+        for inst in func.blocks[block].insts {
+            match inst.op {
+                OSetIndex { base, value, .. } if plan.members.contains(base) => row_of = row_of.insert(inst.results[0], value),
+                _ => {}
+            }
+        }
+    }
+    let mut alias: Map[Int, Int] = empty_map()
+    for read in plan.row_reads {
+        alias = alias.insert(read.read, row_of[read.base])
+    }
+    for read in plan.other_reads {
+        alias = alias.insert(read.read, hoisted[read.offset])
+    }
+    let row_or_same = fn(value: Int) -> Int { row_of.get(value).unwrap_or(value) }
+    let removed = fn(inst: Inst) -> Bool {
+        match inst.op {
+            OSetIndex { base, .. } => plan.members.contains(base),
+            OIndex { .. } => alias.has_key(inst.results[0]),
+            _ => false,
+        }
+    }
+    for block in plan.lp.blocks {
+        let body = func.blocks[block]
+        func.blocks[block].params = body.params.map(row_or_same)
+        func.blocks[block].insts = body.insts.filter(fn(inst) { !removed(inst) }).map(fn(inst) {
+            match inst.op {
+                OBuiltin { name, args, site } if inst.results.len() > 0 && plan.lengths.contains(inst.results[0]) => Inst { results: inst.results, op: OBuiltin { name: name, args: [table] + args.drop(1), site: site } },
+                _ => inst,
+            }
+        })
+        func.blocks[block].term = with_edges(body.term, term_edges(body.term).map(fn(edge) { Edge { target: edge.target, args: edge.args.map(row_or_same) } }))
+    }
+    substitute_aliases(func, alias)
+}

@@ -1,0 +1,2485 @@
+module x64_translate
+
+import arm64 (Asm, is_bound, name_label, name_user_function, StopHandler, SignalHandler, CONTEXT_SPAN, BSS_FLAG, resolve_data, reserve_bss, new_asm, emit, add_imm, new_label, bind, b, here, cbnz, ldaxr, stlxr, yield_hint, scvtf, fsqrt, frintm, frinta, fadd, ldr_d, str_d, bl, fmov_dd)
+import elf (Image, Placed, layout_for, data_size_of, placed_symbols, write_image)
+import x64 (lock_cmpxchg, rdtsc, pause, X64, Operand, Target, new_x64, new_local, bind_local, mem, mem_index, fits_i32, mov_load, mov_store, mov_rr, mov_imm, mov_store_imm, test_imm, test_rr, movzx_byte, mov_store_byte, mov_store_byte_imm, movzx_word, mov_store_word, mov_store_word_imm, mov_store32, mov_store32_imm, lea, alu_rr, alu_imm, alu_rr32, imul32, shift_imm32, shrd_imm, cmc, imul, neg, imul_wide, mul_wide, div, idiv, cqo, shift_imm, shift_reg, shift_reg32, mov32, movsxd, alu_imm32, lzcnt, bswap, bt_imm, setcc, cmov, jmp, jcc, jmp_indirect, push_mem, pop_mem, pushfq, popfq, syscall, cpuid, mfence, ret, ud2, movsd_load, movsd_store, movupd_load, movupd_store, movq_to_xmm, movq_from_xmm, sse, movapd, movddup, cvtsi2sd, cvttsd2si, roundsd, RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15, CC_O, CC_NO, CC_B, CC_AE, CC_E, CC_NE, CC_BE, CC_A, CC_S, CC_NS, CC_P, CC_NP, CC_L, CC_GE, CC_LE, CC_G, ADD, OR, AND, SUB, CMP, ADC, SBB, ROR, SHR, SHL, SAR, P66, PF2, SSE_ADD, SSE_MUL, SSE_SQRT, SSE_AND, SSE_OR, SSE_XOR, SSE_UNPCKL, SSE_UNPCKH, SSE_HADD, SSE_UCOMI, SSE_ANDN, SSE_CMP, CMP_UNORD, sse_imm, ROUND_TRUNC)
+import x64_decode (Inst, Addr, Decoded, decode_all, SP_REG, ZR_REG, NO_REG, PRE_INDEX, POST_INDEX, F_ADD, F_MUL, ROUND_AWAY, ARITH_SUB)
+
+const X86_SYS_FUTEX: Int = 202
+const X86_FUTEX_WAKE_PRIVATE: Int = 129
+const X86_WAKE_EVERY_WAITER: Int = 2_147_483_647
+const EM_X86_64: Int = 62
+const NO_HOME: Int = -1
+const GPR_SLOTS: Int = 0
+const RDX_SAVE: Int = 248
+const FLAGS_SAVE: Int = 256
+const EXCLUSIVE_VALUE: Int = 264
+const FPR_SLOTS: Int = 272
+const SPARE: Int = 784
+const FSPARE: Int = 848
+const SYS_SAVE: Int = 912
+const SELF: Int = 1040
+const AREA_SIZE: Int = 1056
+const X86_CLONE: Int = 56
+const X86_COUNTER_FREQUENCY: Int = 1_000_000_000
+const X86_ARCH_PRCTL: Int = 158
+const ARCH_SET_FS: Int = 4098
+const CLONE_VM_BIT: Int = 8
+const CLONE_SETTLS: Int = 524_288
+const CLONE_SETTLS_BIT: Int = 19
+const X86_RT_SIGACTION: Int = 13
+const X86_RT_SIGRETURN: Int = 15
+const SA_RESTORER: Int = 67_108_864
+const SIGACTION_FLAGS: Int = 8
+const SIGACTION_RESTORER: Int = 16
+const UCONTEXT_RIP: Int = 168
+const X86_WRITE: Int = 1
+const X86_EXIT_GROUP: Int = 231
+const STDERR: Int = 2
+const UNSUPPORTED_CPU_EXIT: Int = 1
+const UNSUPPORTED_CPU: Str = "zontan: this program needs an x86-64 CPU with SSE4.1, LZCNT and BMI2 (Intel Haswell, AMD Excavator or Zen, or later)\n"
+const CPUID_LIMIT_LEAF: Int = 0
+const CPUID_FEATURE_LEAF: Int = 1
+const CPUID_STRUCTURED_LEAF: Int = 7
+const CPUID_EXTENDED_LEAF: Int = 2_147_483_649
+const SSE41_BIT: Int = 19
+const BMI2_BIT: Int = 8
+const LZCNT_BIT: Int = 5
+const SIGN_MASK: Int = 0
+const ABS_MASK: Int = 16
+const HALF_BELOW: Int = 32
+const FLOAT_SCRATCH: Int = 15
+const KIND_UNKNOWN: Int = 0
+const KIND_SUB: Int = 1
+const KIND_ADD: Int = 2
+const KIND_FLOAT: Int = 3
+const KIND_CONFLICT: Int = 4
+const KIND_LOGIC: Int = 5
+const KIND_NONE: Int = -1
+const PARITY_IGNORED: Int = 0
+const PARITY_FALSE: Int = 1
+const PARITY_TRUE: Int = 2
+
+struct Tx {
+    x: X64,
+    gpr_home: List[Int],
+    fpr_home: List[Int],
+    area: Int,
+    consts: Int,
+    unsupported_cpu: Int,
+    free: List[Int],
+    ffree: List[Int],
+    busy: List[Int],
+    fbusy: List[Int],
+    borrowed: List[Int],
+    fborrowed: List[Int],
+    word: Int,
+    added: List[AddedJump],
+    stored_gpr: Int,
+    stored_from: Int,
+    stored_end: Int,
+    restorer: Int,
+    exclusive_loaded: Bool,
+    dirty: Int,
+    taken_stub: Int,
+    stubs: List[EdgeFlush],
+}
+
+struct EdgeFlush {
+    local: Int,
+    flushed: Int,
+    word: Int,
+}
+
+pub struct AddedJump {
+    word: Int,
+    reason: Str,
+}
+
+struct Cc {
+    cc: Int,
+    parity: Int,
+}
+
+struct Flow {
+    live_out: List[Bool],
+    kind_in: List[Int],
+}
+
+struct Translated {
+    x: X64,
+    offsets: List[Int],
+    added: List[AddedJump],
+}
+
+fn gpr_pool() -> List[Int] {
+    [RBX, RSI, RDI, RBP, RDX, RCX, R8, R9, R10, R12, R13, R14, R15]
+}
+
+fn scratch_regs() -> List[Int] {
+    [RAX, R11]
+}
+
+pub fn x64_added_jumps(asm: mut Asm) -> Result[List[AddedJump], Str] {
+    Ok(translate(mut asm, 0)?.added)
+}
+
+fn tag_added_jump(tx: mut Tx, reason: Str) -> Unit {
+    tx.added = tx.added.push(AddedJump { word: tx.word, reason: reason })
+}
+
+pub fn write_x64_executable(asm: mut Asm, entry: Int) -> Result[List[Int], Str] {
+    let translated = translate(mut asm, asm.labels[entry])?
+    let mut x = translated.x
+    let layout = layout_for(x.bytes.len())
+    let data_size = data_size_of(asm.data)
+    for reloc in asm.data_relocs {
+        put_le(mut asm.data, reloc.at, layout.data_addr + resolve_data(reloc.target, data_size), 8)
+    }
+    for reloc in asm.code_relocs {
+        put_le(mut asm.data, reloc.at, layout.text_addr + translated.offsets[asm.labels[reloc.target]], 8)
+    }
+    for patch in x.patches {
+        let target = match patch.target {
+            Word(index) => layout.text_addr + translated.offsets[index],
+            Local(local) => layout.text_addr + x.locals[local],
+            Data(offset) => layout.data_addr + resolve_data(offset, data_size),
+        }
+        let delta = target - (layout.text_addr + patch.end)
+        if !fits_i32(delta) {
+            return Err("x86-64 displacement out of range")
+        }
+        put_le(mut x.bytes, patch.at, delta, 4)
+    }
+    let offsets = translated.offsets
+    let symbols = placed_symbols(asm).map(fn(symbol) { Placed { at: offsets[symbol.at], name: symbol.name } })
+    Ok(write_image(Image { machine: EM_X86_64, text: x.bytes, data: asm.data, bss: asm.bss, entry: 0, symbols: symbols, manifest: asm.manifest }))
+}
+
+fn put_le(bytes: mut List[Int], at: Int, value: Int, size: Int) -> Unit {
+    for index in range(0, size) {
+        bytes[at + index] = band(shr(value, 8 * index), 255)
+    }
+}
+
+fn translate(asm: mut Asm, entry_word: Int) -> Result[Translated, Str] {
+    let decoded = decode_all(asm)?
+    let inst_at = instruction_index(decoded, asm.code.len())
+    let flow = analyze_flags(decoded, inst_at)
+    let nan = analyze_nan_signs(asm, decoded, inst_at, entry_word)
+    let unsupported_cpu = asm.data.len()
+    for index in range(0, byte_len(UNSUPPORTED_CPU)) {
+        asm.data = asm.data.push(byte_at(UNSUPPORTED_CPU, index))
+    }
+    while asm.data.len() % 16 != 0 {
+        asm.data = asm.data.push(0)
+    }
+    let consts = asm.data.len()
+    let sign = -9_223_372_036_854_775_807 - 1
+    for word in [sign, sign, 9_223_372_036_854_775_807, 9_223_372_036_854_775_807, 4_602_678_819_172_646_911, 4_602_678_819_172_646_911] {
+        for index in range(0, 8) {
+            asm.data = asm.data.push(band(shr(word, 8 * index), 255))
+        }
+    }
+    let area = reserve_bss(mut asm, 2 * AREA_SIZE)
+    let mut tx = Tx {
+        x: new_x64(),
+        gpr_home: choose_homes(count_gprs(decoded, code_weights(asm)), gpr_pool()),
+        fpr_home: choose_homes(count_fprs(decoded), range(0, 15)),
+        area: area,
+        consts: consts,
+        unsupported_cpu: unsupported_cpu,
+        free: scratch_regs(),
+        ffree: [FLOAT_SCRATCH],
+        busy: [],
+        fbusy: [],
+        borrowed: [],
+        fborrowed: [],
+        word: 0,
+        added: [],
+        stored_gpr: NO_REG,
+        stored_from: NO_HOME,
+        stored_end: -1,
+        restorer: -1,
+        exclusive_loaded: false,
+        dirty: 0,
+        taken_stub: -1,
+        stubs: [],
+    }
+    let stop_at = match asm.stop_handler {
+        Some(handler) => asm.labels[handler.label],
+        None => -1,
+    }
+    let signal_at = match asm.signal_handler {
+        Some(handler) => asm.labels[handler.label],
+        None => -1,
+    }
+    let entered = entered_other_than_by_fallthrough(asm, entry_word)
+    let mut offsets: List[Int] = []
+    for _ in range(0, asm.code.len() + 1) {
+        offsets = offsets.push(0)
+    }
+    emit_entry(mut tx, entry_word)
+    for k in range(0, decoded.len()) {
+        let d = decoded[k]
+        for word in range(d.at, d.at + d.words) {
+            offsets[word] = tx.x.bytes.len()
+        }
+        let previous = if k > 0 { Some(decoded[k - 1].inst) } else { None }
+        tx.word = d.at
+        if entered[d.at] {
+            tx.stored_end = -1
+        }
+        if d.at == stop_at {
+            match asm.stop_handler {
+                Some(handler) => emit_stop_handler(mut tx, handler, asm.labels[handler.resume]),
+                None => (),
+            }
+        }
+        if d.at == signal_at {
+            match asm.signal_handler {
+                Some(handler) => emit_signal_handler(mut tx, handler),
+                None => (),
+            }
+        }
+        tx.dirty = nan.dirty_in[k]
+        flush_unsigned_nans(mut tx, nan.flush_before[k])
+        tx.taken_stub = if nan.flush_taken[k] == 0 { -1 } else { stub_for(mut tx, nan.flush_taken[k], d.inst) }
+        emit_one(mut tx, d, previous, flow.live_out[k], flow.kind_in[k])?
+        tx.taken_stub = -1
+        flush_unsigned_nans(mut tx, nan.flush_after[k])
+    }
+    offsets[asm.code.len()] = tx.x.bytes.len()
+    for stub in tx.stubs {
+        bind_local(mut tx.x, stub.local)
+        flush_unsigned_nans(mut tx, stub.flushed)
+        jmp(mut tx.x, Word(stub.word))
+    }
+    if tx.restorer >= 0 {
+        bind_local(mut tx.x, tx.restorer)
+        mov_imm(mut tx.x, RAX, X86_RT_SIGRETURN)
+        syscall(mut tx.x)
+        ud2(mut tx.x)
+    }
+    Ok(Translated { x: tx.x, offsets: offsets, added: tx.added })
+}
+
+struct CpuFeature {
+    leaf: Int,
+    reg: Int,
+    bit: Int,
+}
+
+fn required_cpu_features() -> List[CpuFeature] {
+    [
+        CpuFeature { leaf: CPUID_FEATURE_LEAF, reg: RCX, bit: SSE41_BIT },
+        CpuFeature { leaf: CPUID_STRUCTURED_LEAF, reg: RBX, bit: BMI2_BIT },
+        CpuFeature { leaf: CPUID_EXTENDED_LEAF, reg: RCX, bit: LZCNT_BIT },
+    ]
+}
+
+fn emit_cpu_check(tx: mut Tx) -> Unit {
+    let unsupported = new_local(mut tx.x)
+    let supported = new_local(mut tx.x)
+    mov_imm(mut tx.x, RAX, CPUID_LIMIT_LEAF)
+    cpuid(mut tx.x)
+    alu_imm(mut tx.x, CMP, Reg(RAX), CPUID_STRUCTURED_LEAF)
+    jcc(mut tx.x, CC_B, Local(unsupported))
+    for feature in required_cpu_features() {
+        mov_imm(mut tx.x, RAX, feature.leaf)
+        mov_imm(mut tx.x, RCX, 0)
+        cpuid(mut tx.x)
+        bt_imm(mut tx.x, Reg(feature.reg), feature.bit)
+        jcc(mut tx.x, CC_AE, Local(unsupported))
+    }
+    jmp(mut tx.x, Local(supported))
+    bind_local(mut tx.x, unsupported)
+    mov_imm(mut tx.x, RDI, STDERR)
+    lea(mut tx.x, RSI, Rip(Data(tx.unsupported_cpu)))
+    mov_imm(mut tx.x, RDX, byte_len(UNSUPPORTED_CPU))
+    mov_imm(mut tx.x, RAX, X86_WRITE)
+    syscall(mut tx.x)
+    mov_imm(mut tx.x, RDI, UNSUPPORTED_CPU_EXIT)
+    mov_imm(mut tx.x, RAX, X86_EXIT_GROUP)
+    syscall(mut tx.x)
+    bind_local(mut tx.x, supported)
+}
+
+fn emit_entry(tx: mut Tx, entry_word: Int) -> Unit {
+    emit_cpu_check(mut tx)
+    lea(mut tx.x, RSI, Rip(Data(bor(BSS_FLAG, tx.area))))
+    mov_store(mut tx.x, mem(RSI, SELF), RSI)
+    mov_imm(mut tx.x, RDI, ARCH_SET_FS)
+    mov_imm(mut tx.x, RAX, X86_ARCH_PRCTL)
+    syscall(mut tx.x)
+    for reg in [RBX, RCX, RDX, RSI, RDI, R11] {
+        mov_imm(mut tx.x, reg, 0)
+    }
+    if entry_word != 0 {
+        jmp(mut tx.x, Word(entry_word))
+    }
+}
+
+fn emit_stop_handler(tx: mut Tx, handler: StopHandler, resume_word: Int) -> Unit {
+    let ignore = new_local(mut tx.x)
+    let redirect = new_local(mut tx.x)
+    mov_rr(mut tx.x, RAX, RSP)
+    alu_imm(mut tx.x, AND, Reg(RAX), 0 - CONTEXT_SPAN)
+    mov_load(mut tx.x, R11, mem(RAX, handler.stop))
+    test_rr(mut tx.x, R11, R11)
+    jcc(mut tx.x, CC_E, Local(ignore))
+    mov_load(mut tx.x, R11, mem(RAX, handler.critical))
+    test_rr(mut tx.x, R11, R11)
+    jcc(mut tx.x, CC_E, Local(redirect))
+    mov_store_imm(mut tx.x, mem(RAX, handler.pending), 1)
+    bind_local(mut tx.x, ignore)
+    ret(mut tx.x)
+    bind_local(mut tx.x, redirect)
+    lea(mut tx.x, R11, Rip(Word(resume_word)))
+    mov_store(mut tx.x, mem(RDX, UCONTEXT_RIP), R11)
+    ret(mut tx.x)
+}
+
+fn emit_signal_handler(tx: mut Tx, handler: SignalHandler) -> Unit {
+    let again = new_local(mut tx.x)
+    mov_imm(mut tx.x, R8, 1)
+    shift_reg(mut tx.x, SHL, R8, Reg(R8), RDI)
+    lea(mut tx.x, R9, Rip(Data(bor(BSS_FLAG, handler.pending))))
+    mov_load(mut tx.x, RAX, mem(R9, 0))
+    bind_local(mut tx.x, again)
+    mov_rr(mut tx.x, R10, RAX)
+    alu_rr(mut tx.x, OR, R10, Reg(R8))
+    lock_cmpxchg(mut tx.x, mem(R9, 0), R10)
+    jcc(mut tx.x, CC_NE, Local(again))
+    mov_rr(mut tx.x, RDI, R9)
+    mov_imm(mut tx.x, RSI, X86_FUTEX_WAKE_PRIVATE)
+    mov_imm(mut tx.x, RDX, X86_WAKE_EVERY_WAITER)
+    mov_imm(mut tx.x, RAX, X86_SYS_FUTEX)
+    syscall(mut tx.x)
+    ret(mut tx.x)
+}
+
+fn entered_other_than_by_fallthrough(asm: Asm, entry_word: Int) -> List[Bool] {
+    let mut entered = range(0, asm.code.len() + 1).map(fn(_) { false })
+    entered[entry_word] = true
+    for at in asm.labels {
+        if at >= 0 {
+            entered[at] = true
+        }
+    }
+    entered
+}
+
+fn instruction_index(decoded: List[Decoded], words: Int) -> List[Int] {
+    let mut inst_at: List[Int] = []
+    for _ in range(0, words + 1) {
+        inst_at = inst_at.push(-1)
+    }
+    for k in range(0, decoded.len()) {
+        inst_at[decoded[k].at] = k
+    }
+    inst_at[words] = decoded.len()
+    inst_at
+}
+
+fn choose_homes(counts: List[Int], pool: List[Int]) -> List[Int] {
+    let order = range(0, counts.len()).sort_by(fn(a, b) { counts[a] > counts[b] || (counts[a] == counts[b] && a < b) })
+    let mut homes = counts.map(fn(_) { NO_HOME })
+    for index in range(0, min(pool.len(), order.len())) {
+        if counts[order[index]] > 0 {
+            homes[order[index]] = pool[index]
+        }
+    }
+    homes
+}
+
+fn addr_gprs(a: Addr) -> List[Int] {
+    [a.base, a.index]
+}
+
+fn gpr_operands(inst: Inst) -> List[Int] {
+    let all = match inst {
+        MovReg { rd, rm } => [rd, rm],
+        MovImm { rd, .. } => [rd],
+        AddImm { rd, rn, .. } => [rd, rn],
+        AddShift { rd, rn, rm, .. } => [rd, rn, rm],
+        AddWord { rd, rn, rm } => [rd, rn, rm],
+        Sub { rd, rn, rm } => [rd, rn, rm],
+        FlagImm { rd, rn, .. } => [rd, rn],
+        FlagReg { rd, rn, rm, .. } => [rd, rn, rm],
+        Logic { rd, rn, rm, .. } => [rd, rn, rm],
+        LogicImm { rd, rn, .. } => [rd, rn],
+        TestImm { rn, .. } => [rn],
+        WordArith { rd, rn, rm, .. } => [rd, rn, rm],
+        RotateWord { rd, rn, .. } => [rd, rn],
+        RotateReg { rd, rn, rm } => [rd, rn, rm],
+        Widen { rd, rn, .. } => [rd, rn],
+        CompareWord { rn, rm, .. } => [rn, rm],
+        ShiftWordReg { rd, rn, rm } => [rd, rn, rm],
+        ShiftWordImm { rd, rn, .. } => [rd, rn],
+        Extract { rd, high, low, .. } => [rd, high, low],
+        Carrying { rd, rn, rm, .. } => [rd, rn, rm],
+        Mul { rd, rn, rm } => [rd, rn, rm],
+        MulHigh { rd, rn, rm, .. } => [rd, rn, rm],
+        Msub { rd, rn, rm, ra } => [rd, rn, rm, ra],
+        Div { rd, rn, rm, .. } => [rd, rn, rm],
+        ShiftReg { rd, rn, rm, .. } => [rd, rn, rm],
+        ShiftImm { rd, rn, .. } => [rd, rn],
+        Cset { rd, .. } => [rd],
+        Csel { rd, rn, rm, .. } => [rd, rn, rm],
+        Csinc { rd, rn, rm, .. } => [rd, rn, rm],
+        Clz { rd, rn } => [rd, rn],
+        Rev { rd, rn } => [rd, rn],
+        Load { rt, addr, .. } => [rt] + addr_gprs(addr),
+        Store { rt, addr, .. } => [rt] + addr_gprs(addr),
+        StoreRelease { rt, addr } => [rt] + addr_gprs(addr),
+        LoadExclusive { rt, base } => [rt, base],
+        StoreExclusive { status, rt, base } => [status, rt, base],
+        ReadCounter { rd, .. } => [rd],
+        Pair { rt, rt2, base, .. } => [rt, rt2, base],
+        FLoad { addr, .. } => addr_gprs(addr),
+        FStore { addr, .. } => addr_gprs(addr),
+        FPair { base, .. } => [base],
+        JumpZero { rt, .. } => [rt],
+        JumpBit { rt, .. } => [rt],
+        JumpReg { rn } => [rn],
+        CallReg { rn } => [rn, 30],
+        Call { .. } => [30],
+        Return => [30],
+        AdrCode { rd, .. } => [rd],
+        AdrData { rd, .. } => [rd],
+        FromGpr { rn, .. } => [rn],
+        ToGpr { rd, .. } => [rd],
+        IntToFloat { rn, .. } => [rn],
+        FloatToInt { rd, .. } => [rd],
+        _ => [],
+    }
+    all.filter(fn(r) { r >= 0 && r < 31 })
+}
+
+fn fpr_operands(inst: Inst) -> List[Int] {
+    match inst {
+        FLoad { rt, .. } => [rt],
+        FLoadData { rt, .. } => [rt],
+        FStore { rt, .. } => [rt],
+        FPair { rt, rt2, .. } => [rt, rt2],
+        FArith { rd, rn, rm, .. } => [rd, rn, rm],
+        FSqrt { rd, rn, .. } => [rd, rn],
+        FMask { rd, rn, .. } => [rd, rn],
+        FRound { rd, rn, .. } => [rd, rn],
+        FMov { rd, rn } => [rd, rn],
+        FCsel { rd, rn, rm, .. } => [rd, rn, rm],
+        Fcmp { rn, rm } => [rn, rm],
+        FromGpr { rd, .. } => [rd],
+        ToGpr { rn, .. } => [rn],
+        IntToFloat { rd, .. } => [rd],
+        FloatToInt { rn, .. } => [rn],
+        FImm { rd, .. } => [rd],
+        FMulLane { rd, rn, rm, .. } => [rd, rn, rm],
+        FAddPair { rd, rn } => [rd, rn],
+        Zip { rd, rn, rm } => [rd, rn, rm],
+        Dup { rd, rn, .. } => [rd, rn],
+        _ => [],
+    }
+}
+
+const USER_CODE_WEIGHT: Int = 1000
+
+fn code_weights(asm: Asm) -> List[Int] {
+    let mut starts_user_function = range(0, asm.code.len() + 1).map(fn(_) { false })
+    for symbol in asm.symbols {
+        if symbol.user && is_bound(asm, symbol.label) {
+            starts_user_function[asm.labels[symbol.label]] = true
+        }
+    }
+    let mut weights = asm.code.map(fn(_) { 1 })
+    let placed = placed_symbols(asm)
+    for index in range(0, placed.len()) {
+        if starts_user_function[placed[index].at] {
+            let end = if index + 1 < placed.len() { placed[index + 1].at } else { asm.code.len() }
+            for at in range(placed[index].at, end) {
+                weights[at] = USER_CODE_WEIGHT
+            }
+        }
+    }
+    weights
+}
+
+fn count_gprs(decoded: List[Decoded], weights: List[Int]) -> List[Int] {
+    let mut counts = range(0, 31).map(fn(_) { 0 })
+    for d in decoded {
+        for r in gpr_operands(d.inst) {
+            counts[r] += weights[d.at]
+        }
+    }
+    counts
+}
+
+fn count_fprs(decoded: List[Decoded]) -> List[Int] {
+    let mut counts = range(0, 32).map(fn(_) { 0 })
+    for d in decoded {
+        for v in fpr_operands(d.inst) {
+            counts[v] += 1
+        }
+    }
+    counts
+}
+
+fn successors(inst: Inst, k: Int, inst_at: List[Int], count: Int) -> List[Int] {
+    let next = if k + 1 < count { [k + 1] } else { [] }
+    match inst {
+        Jump { target } => [inst_at[target]],
+        JumpIf { target, .. } => next.push(inst_at[target]),
+        JumpZero { target, .. } => next.push(inst_at[target]),
+        JumpBit { target, .. } => next.push(inst_at[target]),
+        JumpReg { .. } => [],
+        Return => [],
+        Trap => [],
+        _ => next,
+    }
+}
+
+fn reads_flags(inst: Inst) -> Bool {
+    match inst {
+        JumpIf { .. } => true,
+        Cset { .. } => true,
+        Csel { .. } => true,
+        Csinc { .. } => true,
+        FCsel { .. } => true,
+        Carrying { .. } => true,
+        _ => false,
+    }
+}
+
+fn flag_kind_set(inst: Inst) -> Int {
+    match inst {
+        FlagImm { adding, .. } => if adding { KIND_ADD } else { KIND_SUB },
+        FlagReg { adding, .. } => if adding { KIND_ADD } else { KIND_SUB },
+        CompareWord { .. } => KIND_SUB,
+        Carrying { adding, .. } => if adding { KIND_ADD } else { KIND_SUB },
+        Fcmp { .. } => KIND_FLOAT,
+        TestImm { .. } => KIND_LOGIC,
+        Call { .. } => KIND_UNKNOWN,
+        CallReg { .. } => KIND_UNKNOWN,
+        _ => KIND_NONE,
+    }
+}
+
+fn clobbers_flags(inst: Inst) -> Bool {
+    match inst {
+        AddShift { rn, rm, right, amount, .. } => right || amount > 3 || rn == ZR_REG || rm == ZR_REG,
+        AddWord { .. } => true,
+        Sub { .. } => true,
+        Logic { .. } => true,
+        LogicImm { .. } => true,
+        WordArith { .. } => true,
+        RotateWord { .. } => true,
+        RotateReg { .. } => true,
+        ShiftWordImm { .. } => true,
+        Extract { .. } => true,
+        Mul { .. } => true,
+        MulHigh { .. } => true,
+        Msub { .. } => true,
+        Div { .. } => true,
+        ShiftImm { amount, .. } => amount != 0,
+        Clz { .. } => true,
+        StoreExclusive { .. } => true,
+        ReadCounter { frequency, .. } => !frequency,
+        JumpZero { .. } => true,
+        JumpBit { .. } => true,
+        Syscall => true,
+        _ => false,
+    }
+}
+
+fn join_kind(a: Int, b: Int) -> Int {
+    if a == KIND_NONE { b } else if b == KIND_NONE || a == b { a } else { KIND_CONFLICT }
+}
+
+fn analyze_flags(decoded: List[Decoded], inst_at: List[Int]) -> Flow {
+    let count = decoded.len()
+    let succ = range(0, count).map(fn(k) { successors(decoded[k].inst, k, inst_at, count) })
+    let mut live_in = range(0, count).map(fn(_) { false })
+    let mut live_out = live_in
+    let mut changed = true
+    while changed {
+        changed = false
+        let mut k = count - 1
+        while k >= 0 {
+            let mut out = false
+            for s in succ[k] {
+                out = out || live_in[s]
+            }
+            let inst = decoded[k].inst
+            let inside = reads_flags(inst) || (out && flag_kind_set(inst) == KIND_NONE)
+            if inside != live_in[k] || out != live_out[k] {
+                live_in[k] = inside
+                live_out[k] = out
+                changed = true
+            }
+            k -= 1
+        }
+    }
+    let mut kind_in = range(0, count).map(fn(_) { KIND_NONE })
+    changed = true
+    while changed {
+        changed = false
+        for k in range(0, count) {
+            let set = flag_kind_set(decoded[k].inst)
+            let out = if set == KIND_NONE { kind_in[k] } else { set }
+            for s in succ[k] {
+                let joined = join_kind(kind_in[s], out)
+                if joined != kind_in[s] {
+                    kind_in[s] = joined
+                    changed = true
+                }
+            }
+        }
+    }
+    Flow { live_out: live_out, kind_in: kind_in }
+}
+
+const ALL_FPRS: Int = 4_294_967_295
+const ARGUMENT_FPRS: Int = 255
+const CALLER_VISIBLE_FPRS: Int = 65_535
+const MAGNITUDE_BITS: Int = 9_223_372_036_854_775_807
+const INFINITY_BITS: Int = 9_218_868_437_227_405_312
+
+struct NanFlow {
+    dirty_in: List[Int],
+    flush_before: List[Int],
+    flush_after: List[Int],
+    flush_taken: List[Int],
+}
+
+fn fpr_bit(v: Int) -> Int {
+    shl(1, v)
+}
+
+fn holds(set: Int, v: Int) -> Bool {
+    band(set, fpr_bit(v)) != 0
+}
+
+fn fpr_set(vs: List[Int]) -> Int {
+    let mut set = 0
+    for v in vs {
+        set = bor(set, fpr_bit(v))
+    }
+    set
+}
+
+fn without(set: Int, removed: Int) -> Int {
+    band(set, bxor(removed, ALL_FPRS))
+}
+
+fn with_bit(set: Int, v: Int, on: Bool) -> Int {
+    if on { bor(set, fpr_bit(v)) } else { without(set, fpr_bit(v)) }
+}
+
+fn fpr_reads(inst: Inst) -> List[Int] {
+    match inst {
+        FStore { rt, .. } => [rt],
+        FPair { load, rt, rt2, .. } => if load { [] } else { [rt, rt2] },
+        FArith { rn, rm, .. } => [rn, rm],
+        FSqrt { rn, .. } => [rn],
+        FMask { rn, .. } => [rn],
+        FRound { rn, .. } => [rn],
+        FMov { rn, .. } => [rn],
+        FCsel { rn, rm, .. } => [rn, rm],
+        Fcmp { rn, rm } => [rn, rm],
+        ToGpr { rn, .. } => [rn],
+        FloatToInt { rn, .. } => [rn],
+        FMulLane { rn, rm, .. } => [rn, rm],
+        FAddPair { rn, .. } => [rn],
+        Zip { rn, rm, .. } => [rn, rm],
+        Dup { rn, .. } => [rn],
+        _ => [],
+    }
+}
+
+fn fpr_writes(inst: Inst) -> List[Int] {
+    match inst {
+        FLoad { rt, .. } => [rt],
+        FLoadData { rt, .. } => [rt],
+        FPair { load, rt, rt2, .. } => if load { [rt, rt2] } else { [] },
+        FArith { rd, .. } => [rd],
+        FSqrt { rd, .. } => [rd],
+        FMask { rd, .. } => [rd],
+        FRound { rd, .. } => [rd],
+        FMov { rd, .. } => [rd],
+        FCsel { rd, .. } => [rd],
+        FromGpr { rd, .. } => [rd],
+        IntToFloat { rd, .. } => [rd],
+        FImm { rd, .. } => [rd],
+        FMulLane { rd, .. } => [rd],
+        FAddPair { rd, .. } => [rd],
+        Zip { rd, .. } => [rd],
+        Dup { rd, .. } => [rd],
+        _ => [],
+    }
+}
+
+fn leaves_code_unseen(inst: Inst) -> Bool {
+    match inst {
+        Call { .. } => true,
+        CallReg { .. } => true,
+        JumpReg { .. } => true,
+        Return => true,
+        _ => false,
+    }
+}
+
+fn is_conditional_branch(inst: Inst) -> Bool {
+    match inst {
+        JumpIf { .. } => true,
+        JumpZero { .. } => true,
+        JumpBit { .. } => true,
+        _ => false,
+    }
+}
+
+fn is_jump(inst: Inst) -> Bool {
+    match inst {
+        Jump { .. } => true,
+        _ => false,
+    }
+}
+
+fn is_negative_nan(bits: Int) -> Bool {
+    bits < 0 && band(bits, MAGNITUDE_BITS) > INFINITY_BITS
+}
+
+fn constant_may_be_negative_nan(data: List[Int], offset: Int) -> Bool {
+    if band(offset, BSS_FLAG) != 0 || offset < 0 || offset + 8 > data.len() {
+        return true
+    }
+    let mut bits = 0
+    for index in range(0, 8) {
+        bits = bor(bits, shl(data[offset + index], 8 * index))
+    }
+    is_negative_nan(bits)
+}
+
+fn signed_nan_after(inst: Inst, raw: Int, data: List[Int]) -> Int {
+    let defined = without(raw, fpr_set(fpr_writes(inst)))
+    match inst {
+        FLoad { rt, .. } => with_bit(defined, rt, true),
+        FPair { load, rt, rt2, .. } => if load { bor(defined, fpr_set([rt, rt2])) } else { defined },
+        FromGpr { rd, rn } => with_bit(defined, rd, rn != ZR_REG),
+        FMask { op, rd, .. } => with_bit(defined, rd, op == SSE_XOR),
+        FImm { rd, bits } => with_bit(defined, rd, is_negative_nan(bits)),
+        FLoadData { rt, offset } => with_bit(defined, rt, constant_may_be_negative_nan(data, offset)),
+        FMov { rd, rn } => with_bit(defined, rd, holds(raw, rn)),
+        FRound { rd, rn, .. } => with_bit(defined, rd, holds(raw, rn)),
+        Dup { rd, rn, .. } => with_bit(defined, rd, holds(raw, rn)),
+        Zip { rd, rn, rm } => with_bit(defined, rd, holds(raw, rn) || holds(raw, rm)),
+        FCsel { rd, rn, rm, .. } => with_bit(defined, rd, holds(raw, rn) || holds(raw, rm)),
+        Call { .. } => kept_across_call(raw),
+        CallReg { .. } => kept_across_call(raw),
+        _ => defined,
+    }
+}
+
+fn kept_across_call(raw: Int) -> Int {
+    bor(without(raw, ARGUMENT_FPRS), ARGUMENT_FPRS)
+}
+
+fn flushed_before(inst: Inst, dirty: Int, raw: Int, live: Int) -> Int {
+    if leaves_code_unseen(inst) {
+        return band(dirty, live)
+    }
+    match inst {
+        Zip { rn, rm, .. } => mixed_select_flush(dirty, raw, rn, rm),
+        FCsel { rn, rm, .. } => mixed_select_flush(dirty, raw, rn, rm),
+        _ => 0,
+    }
+}
+
+fn mixed_select_flush(dirty: Int, raw: Int, rn: Int, rm: Int) -> Int {
+    let mut flushed = 0
+    if holds(dirty, rn) && holds(raw, rm) {
+        flushed = with_bit(flushed, rn, true)
+    }
+    if holds(dirty, rm) && holds(raw, rn) {
+        flushed = with_bit(flushed, rm, true)
+    }
+    flushed
+}
+
+fn unsigned_nan_after(inst: Inst, dirty: Int) -> Int {
+    let defined = without(dirty, fpr_set(fpr_writes(inst)))
+    match inst {
+        FArith { rd, .. } => with_bit(defined, rd, true),
+        FSqrt { rd, .. } => with_bit(defined, rd, true),
+        FMulLane { rd, .. } => with_bit(defined, rd, true),
+        FAddPair { rd, .. } => with_bit(defined, rd, true),
+        FMov { rd, rn } => with_bit(defined, rd, holds(dirty, rn)),
+        FRound { rd, rn, .. } => with_bit(defined, rd, holds(dirty, rn)),
+        Dup { rd, rn, .. } => with_bit(defined, rd, holds(dirty, rn)),
+        Zip { rd, rn, rm } => with_bit(defined, rd, holds(dirty, rn) || holds(dirty, rm)),
+        FCsel { rd, rn, rm, .. } => with_bit(defined, rd, holds(dirty, rn) || holds(dirty, rm)),
+        _ => defined,
+    }
+}
+
+fn fpr_entries(asm: Asm, decoded: List[Decoded], inst_at: List[Int], entry_word: Int) -> List[Int] {
+    let mut words = [entry_word]
+    match asm.stop_handler {
+        Some(handler) => { words = words + [asm.labels[handler.label], asm.labels[handler.resume]] }
+        None => (),
+    }
+    match asm.signal_handler {
+        Some(handler) => { words = words.push(asm.labels[handler.label]) }
+        None => (),
+    }
+    for reloc in asm.code_relocs {
+        words = words.push(asm.labels[reloc.target])
+    }
+    for d in decoded {
+        match d.inst {
+            Call { target } => { words = words.push(target) }
+            AdrCode { target, .. } => { words = words.push(target) }
+            _ => (),
+        }
+    }
+    words.filter(fn(word) { word >= 0 && word < inst_at.len() }).map(fn(word) { inst_at[word] }).filter(fn(k) { k >= 0 && k < decoded.len() })
+}
+
+fn fpr_liveness(decoded: List[Decoded], succ: List[List[Int]]) -> List[Int] {
+    let count = decoded.len()
+    let mut live_in = range(0, count).map(fn(_) { 0 })
+    let mut changed = true
+    while changed {
+        changed = false
+        let mut k = count - 1
+        while k >= 0 {
+            let inst = decoded[k].inst
+            let mut out = 0
+            for s in succ[k] {
+                out = bor(out, live_in[s])
+            }
+            let inside = match inst {
+                Call { .. } => bor(ARGUMENT_FPRS, out),
+                CallReg { .. } => bor(ARGUMENT_FPRS, out),
+                Return => CALLER_VISIBLE_FPRS,
+                JumpReg { .. } => ALL_FPRS,
+                _ => bor(fpr_set(fpr_reads(inst)), without(out, fpr_set(fpr_writes(inst)))),
+            }
+            if inside != live_in[k] {
+                live_in[k] = inside
+                changed = true
+            }
+            k -= 1
+        }
+    }
+    live_in
+}
+
+fn signed_nan_flow(decoded: List[Decoded], succ: List[List[Int]], entries: List[Int], data: List[Int]) -> List[Int] {
+    let count = decoded.len()
+    let mut raw_in = range(0, count).map(fn(_) { 0 })
+    for k in entries {
+        raw_in[k] = ALL_FPRS
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        for k in range(0, count) {
+            let out = signed_nan_after(decoded[k].inst, raw_in[k], data)
+            for s in succ[k] {
+                let joined = bor(raw_in[s], out)
+                if joined != raw_in[s] {
+                    raw_in[s] = joined
+                    changed = true
+                }
+            }
+        }
+    }
+    raw_in
+}
+
+struct EdgeFlushes {
+    before: Int,
+    after: Int,
+    taken: Int,
+}
+
+fn place_flushes(inst: Inst, k: Int, at: Int, out: Int, early: Int, inst_at: List[Int], count: Int, raw_and_live: List[Int]) -> EdgeFlushes {
+    let fallthrough_need = if k + 1 < count && !is_jump(inst) { band(out, raw_and_live[k + 1]) } else { 0 }
+    if is_jump(inst) {
+        return EdgeFlushes { before: bor(early, band(out, raw_and_live[inst_at[branch_target_word(inst)]])), after: 0, taken: 0 }
+    }
+    if !is_conditional_branch(inst) {
+        return EdgeFlushes { before: early, after: fallthrough_need, taken: 0 }
+    }
+    let word = branch_target_word(inst)
+    let taken_need = band(out, raw_and_live[inst_at[word]])
+    let shared = if word <= at { taken_need } else { band(taken_need, fallthrough_need) }
+    EdgeFlushes { before: bor(early, shared), after: without(fallthrough_need, shared), taken: without(taken_need, shared) }
+}
+
+fn analyze_nan_signs(asm: Asm, decoded: List[Decoded], inst_at: List[Int], entry_word: Int) -> NanFlow {
+    let count = decoded.len()
+    let succ = range(0, count).map(fn(k) { successors(decoded[k].inst, k, inst_at, count) })
+    let live_in = fpr_liveness(decoded, succ)
+    let raw_in = signed_nan_flow(decoded, succ, fpr_entries(asm, decoded, inst_at, entry_word), asm.data)
+    let raw_and_live = range(0, count).map(fn(k) { band(raw_in[k], live_in[k]) })
+    let mut dirty_in = range(0, count).map(fn(_) { 0 })
+    let mut flush_before = dirty_in
+    let mut flush_after = dirty_in
+    let mut flush_taken = dirty_in
+    let mut changed = true
+    while changed {
+        changed = false
+        for k in range(0, count) {
+            let inst = decoded[k].inst
+            let early = flushed_before(inst, dirty_in[k], raw_in[k], live_in[k])
+            let out = unsigned_nan_after(inst, without(dirty_in[k], early))
+            let placed = place_flushes(inst, k, decoded[k].at, out, early, inst_at, count, raw_and_live)
+            flush_before[k] = placed.before
+            flush_after[k] = placed.after
+            flush_taken[k] = placed.taken
+            for s in succ[k] {
+                let flushed = if s == k + 1 && !is_jump(inst) { bor(placed.before, placed.after) } else { bor(placed.before, placed.taken) }
+                let joined = bor(dirty_in[s], without(out, flushed))
+                if joined != dirty_in[s] {
+                    dirty_in[s] = joined
+                    changed = true
+                }
+            }
+        }
+    }
+    NanFlow { dirty_in: dirty_in, flush_before: flush_before, flush_after: flush_after, flush_taken: flush_taken }
+}
+
+fn slot(offset: Int) -> Operand {
+    Fs(offset)
+}
+
+fn constant(tx: Tx, offset: Int) -> Operand {
+    Rip(Data(tx.consts + offset))
+}
+
+fn gpr_slot(r: Int) -> Operand {
+    slot(GPR_SLOTS + 8 * r)
+}
+
+fn fpr_slot(v: Int) -> Operand {
+    slot(FPR_SLOTS + 16 * v)
+}
+
+fn home(tx: Tx, r: Int) -> Int {
+    if r == SP_REG { RSP } else if r == ZR_REG || r == NO_REG { NO_HOME } else { tx.gpr_home[r] }
+}
+
+fn spilled(tx: Tx, r: Int) -> Bool {
+    r >= 0 && r < 31 && tx.gpr_home[r] == NO_HOME
+}
+
+fn operand(tx: Tx, r: Int) -> Operand {
+    let h = home(tx, r)
+    if h == NO_HOME { gpr_slot(r) } else { Reg(h) }
+}
+
+fn scratch(tx: mut Tx) -> Int {
+    if tx.free.len() > 0 {
+        let reg = tx.free[tx.free.len() - 1]
+        tx.free = tx.free.take(tx.free.len() - 1)
+        return reg
+    }
+    let candidates = gpr_pool().filter(fn(r) { !tx.busy.contains(r) && !tx.borrowed.contains(r) })
+    let reg = candidates[0]
+    mov_store(mut tx.x, slot(SPARE + 8 * tx.borrowed.len()), reg)
+    tx.borrowed = tx.borrowed.push(reg)
+    reg
+}
+
+fn fscratch(tx: mut Tx) -> Int {
+    if tx.ffree.len() > 0 {
+        let reg = tx.ffree[tx.ffree.len() - 1]
+        tx.ffree = tx.ffree.take(tx.ffree.len() - 1)
+        return reg
+    }
+    let candidates = range(0, 15).filter(fn(r) { !tx.fbusy.contains(r) && !tx.fborrowed.contains(r) })
+    let reg = candidates[0]
+    movupd_store(mut tx.x, slot(FSPARE + 16 * tx.fborrowed.len()), reg)
+    tx.fborrowed = tx.fborrowed.push(reg)
+    reg
+}
+
+fn begin(tx: mut Tx, inst: Inst) -> Unit {
+    tx.busy = gpr_operands(inst).map(fn(r) { home(tx, r) }).filter(fn(h) { h != NO_HOME })
+    tx.fbusy = fpr_operands(inst).map(fn(v) { tx.fpr_home[v] }).filter(fn(h) { h != NO_HOME })
+}
+
+fn finish(tx: mut Tx) -> Unit {
+    let mut index = tx.borrowed.len() - 1
+    while index >= 0 {
+        mov_load(mut tx.x, tx.borrowed[index], slot(SPARE + 8 * index))
+        index -= 1
+    }
+    index = tx.fborrowed.len() - 1
+    while index >= 0 {
+        movupd_load(mut tx.x, tx.fborrowed[index], slot(FSPARE + 16 * index))
+        index -= 1
+    }
+    tx.free = scratch_regs()
+    tx.ffree = [FLOAT_SCRATCH]
+    tx.borrowed = []
+    tx.fborrowed = []
+}
+
+fn load_into(tx: mut Tx, reg: Int, r: Int) -> Unit {
+    if r == ZR_REG {
+        mov_imm(mut tx.x, reg, 0)
+        return
+    }
+    let h = if home(tx, r) == NO_HOME { still_held(tx, r) } else { home(tx, r) }
+    if h == NO_HOME {
+        mov_load(mut tx.x, reg, gpr_slot(r))
+    } else if h != reg {
+        mov_rr(mut tx.x, reg, h)
+    }
+}
+
+fn store_slot(tx: mut Tx, r: Int, reg: Int) -> Unit {
+    mov_store(mut tx.x, gpr_slot(r), reg)
+    tx.stored_gpr = r
+    tx.stored_from = reg
+    tx.stored_end = tx.x.bytes.len()
+}
+
+fn still_held(tx: Tx, r: Int) -> Int {
+    if tx.stored_gpr == r && tx.stored_end == tx.x.bytes.len() { tx.stored_from } else { NO_HOME }
+}
+
+fn read(tx: mut Tx, r: Int) -> Int {
+    let h = home(tx, r)
+    if h != NO_HOME {
+        return h
+    }
+    let reg = scratch(mut tx)
+    load_into(mut tx, reg, r)
+    reg
+}
+
+fn source(tx: mut Tx, r: Int) -> Operand {
+    if r == ZR_REG { Reg(read(mut tx, r)) } else { operand(tx, r) }
+}
+
+fn target_reg(tx: mut Tx, r: Int) -> Int {
+    let h = home(tx, r)
+    if h == NO_HOME { scratch(mut tx) } else { h }
+}
+
+fn store_result(tx: mut Tx, r: Int, reg: Int) -> Unit {
+    if r == ZR_REG {
+        return
+    }
+    let h = home(tx, r)
+    if h == NO_HOME {
+        store_slot(mut tx, r, reg)
+    } else if h != reg {
+        mov_rr(mut tx.x, h, reg)
+    }
+}
+
+fn fhome(tx: Tx, v: Int) -> Int {
+    tx.fpr_home[v]
+}
+
+fn foperand(tx: Tx, v: Int) -> Operand {
+    let h = fhome(tx, v)
+    if h == NO_HOME { fpr_slot(v) } else { Reg(h) }
+}
+
+fn fcopy(tx: mut Tx, reg: Int, v: Int) -> Unit {
+    let h = fhome(tx, v)
+    if h == NO_HOME {
+        movupd_load(mut tx.x, reg, fpr_slot(v))
+    } else if h != reg {
+        movapd(mut tx.x, reg, h)
+    }
+}
+
+fn fread(tx: mut Tx, v: Int) -> Int {
+    let h = fhome(tx, v)
+    if h != NO_HOME {
+        return h
+    }
+    let reg = fscratch(mut tx)
+    fcopy(mut tx, reg, v)
+    reg
+}
+
+fn ftarget(tx: mut Tx, v: Int) -> Int {
+    let h = fhome(tx, v)
+    if h == NO_HOME { fscratch(mut tx) } else { h }
+}
+
+fn zero_unless_source(tx: mut Tx, target: Int, source: Operand) -> Unit {
+    match source {
+        Reg(r) => if r == target { return },
+        _ => {}
+    }
+    sse(mut tx.x, P66, SSE_XOR, target, Reg(target))
+}
+
+fn fresult(tx: mut Tx, v: Int, reg: Int) -> Unit {
+    let h = fhome(tx, v)
+    if h == NO_HOME {
+        movupd_store(mut tx.x, fpr_slot(v), reg)
+    } else if h != reg {
+        movapd(mut tx.x, h, reg)
+    }
+}
+
+fn emit_one(tx: mut Tx, d: Decoded, previous: Option[Inst], live_out: Bool, kind: Int) -> Result[Unit, Str] {
+    let inst = d.inst
+    let wrap = live_out && clobbers_flags(inst) && !is_test_branch(inst)
+    if wrap {
+        pushfq(mut tx.x)
+        pop_mem(mut tx.x, slot(FLAGS_SAVE))
+    }
+    begin(mut tx, inst)
+    emit_inst(mut tx, d, previous, live_out, kind)?
+    finish(mut tx)
+    if wrap {
+        push_mem(mut tx.x, slot(FLAGS_SAVE))
+        popfq(mut tx.x)
+    }
+    Ok(())
+}
+
+fn is_test_branch(inst: Inst) -> Bool {
+    match inst {
+        JumpZero { .. } => true,
+        JumpBit { .. } => true,
+        _ => false,
+    }
+}
+
+fn emit_inst(tx: mut Tx, d: Decoded, previous: Option[Inst], live_out: Bool, kind: Int) -> Result[Unit, Str] {
+    match d.inst {
+        MovReg { rd, rm } => emit_mov_reg(mut tx, rd, rm),
+        MovImm { rd, value } => emit_mov_imm(mut tx, rd, value),
+        AddImm { rd, rn, imm } => {
+            let t = target_reg(mut tx, rd)
+            if imm == 0 {
+                load_into(mut tx, t, rn)
+            } else {
+                lea(mut tx.x, t, mem(read(mut tx, rn), imm))
+            }
+            store_result(mut tx, rd, t)
+        }
+        AddShift { rd, rn, rm, right, amount } => emit_add_shift(mut tx, rd, rn, rm, right, amount),
+        AddWord { rd, rn, rm } => {
+            let t = scratch(mut tx)
+            mov32(mut tx.x, t, source(mut tx, rm))
+            alu_rr(mut tx.x, ADD, t, operand(tx, rn))
+            store_result(mut tx, rd, t)
+        },
+        Sub { rd, rn, rm } => emit_binary(mut tx, SUB, false, false, rd, rn, rm),
+        FlagImm { adding, rd, rn, imm } => emit_flag_imm(mut tx, adding, rd, rn, imm),
+        FlagReg { adding, rd, rn, rm, asr } => emit_flag_reg(mut tx, adding, rd, rn, rm, asr),
+        Logic { op, rd, rn, rm } => emit_binary(mut tx, op, true, false, rd, rn, rm),
+        LogicImm { op, rd, rn, value } => emit_logic_imm(mut tx, op, rd, rn, value),
+        TestImm { rn, value } => emit_test_imm(mut tx, rn, value),
+        WordArith { op, rd, rn, rm } => emit_binary(mut tx, op, op != ARITH_SUB, true, rd, rn, rm),
+        RotateWord { rd, rn, amount } => {
+            let t = target_reg(mut tx, rd)
+            load_into(mut tx, t, rn)
+            shift_imm32(mut tx.x, ROR, Reg(t), amount)
+            store_result(mut tx, rd, t)
+        }
+        RotateReg { rd, rn, rm } => emit_rotate_reg(mut tx, rd, rn, rm),
+        Widen { signed, rd, rn } => {
+            let t = target_reg(mut tx, rd)
+            if signed { movsxd(mut tx.x, t, source(mut tx, rn)) } else { mov32(mut tx.x, t, source(mut tx, rn)) }
+            store_result(mut tx, rd, t)
+        }
+        CompareWord { rn, rm, imm } => {
+            if rm == NO_REG {
+                alu_imm32(mut tx.x, CMP, Reg(read(mut tx, rn)), imm)
+            } else {
+                alu_rr32(mut tx.x, CMP, read(mut tx, rn), source(mut tx, rm))
+            }
+        }
+        ShiftWordReg { rd, rn, rm } => {
+            let t = target_reg(mut tx, rd)
+            let count = read(mut tx, rm)
+            shift_reg32(mut tx.x, SHL, t, source(mut tx, rn), count)
+            store_result(mut tx, rd, t)
+        }
+        ShiftWordImm { rd, rn, amount } => {
+            let t = target_reg(mut tx, rd)
+            load_into(mut tx, t, rn)
+            shift_imm32(mut tx.x, SHL, Reg(t), amount)
+            store_result(mut tx, rd, t)
+        }
+        Extract { rd, high, low, lsb } => emit_extract(mut tx, rd, high, low, lsb),
+        Carrying { adding, rd, rn, rm } => emit_carrying(mut tx, adding, rd, rn, rm, kind, d.at)?,
+        Mul { rd, rn, rm } => emit_binary(mut tx, -1, true, false, rd, rn, rm),
+        MulHigh { signed, rd, rn, rm } => emit_mul_high(mut tx, signed, rd, rn, rm),
+        Msub { rd, rn, rm, ra } => {
+            let t = scratch(mut tx)
+            load_into(mut tx, t, rn)
+            imul(mut tx.x, t, source(mut tx, rm))
+            let u = scratch(mut tx)
+            load_into(mut tx, u, ra)
+            alu_rr(mut tx.x, SUB, u, Reg(t))
+            store_result(mut tx, rd, u)
+        }
+        Div { signed, rd, rn, rm } => emit_div(mut tx, signed, rd, rn, rm),
+        ShiftReg { kind: shift, rd, rn, rm } => {
+            let t = target_reg(mut tx, rd)
+            let count = read(mut tx, rm)
+            shift_reg(mut tx.x, shift, t, source(mut tx, rn), count)
+            store_result(mut tx, rd, t)
+        }
+        ShiftImm { kind: shift, rd, rn, amount } => {
+            let t = target_reg(mut tx, rd)
+            load_into(mut tx, t, rn)
+            if amount != 0 {
+                shift_imm(mut tx.x, shift, Reg(t), amount)
+            }
+            store_result(mut tx, rd, t)
+        }
+        Cset { rd, cond } => emit_cset(mut tx, rd, condition(cond, kind, d.at)?),
+        Csel { rd, rn, rm, cond } => emit_csel(mut tx, rd, rn, rm, condition(cond, kind, d.at)?),
+        Csinc { rd, rn, rm, cond } => emit_csinc(mut tx, rd, rn, rm, condition(cond, kind, d.at)?),
+        FCsel { rd, rn, rm, cond } => emit_fcsel(mut tx, rd, rn, rm, condition(cond, kind, d.at)?),
+        Clz { rd, rn } => {
+            let t = target_reg(mut tx, rd)
+            lzcnt(mut tx.x, t, source(mut tx, rn))
+            store_result(mut tx, rd, t)
+        }
+        Rev { rd, rn } => {
+            let t = target_reg(mut tx, rd)
+            load_into(mut tx, t, rn)
+            bswap(mut tx.x, t)
+            store_result(mut tx, rd, t)
+        }
+        Load { rt, addr, size } => {
+            let at = address(mut tx, addr)
+            let t = target_reg(mut tx, rt)
+            if size == 1 { movzx_byte(mut tx.x, t, at) } else if size == 2 { movzx_word(mut tx.x, t, at) } else if size == 4 { mov32(mut tx.x, t, at) } else { mov_load(mut tx.x, t, at) }
+            store_result(mut tx, rt, t)
+        }
+        Store { rt, addr, size } => emit_store(mut tx, rt, addr, size),
+        StoreRelease { rt, addr } => {
+            emit_store(mut tx, rt, addr, 8)
+            mfence(mut tx.x)
+        }
+        LoadExclusive { rt, base } => {
+            tx.exclusive_loaded = true
+            let t = target_reg(mut tx, rt)
+            mov_load(mut tx.x, t, mem(read(mut tx, base), 0))
+            mov_store(mut tx.x, slot(EXCLUSIVE_VALUE), t)
+            store_result(mut tx, rt, t)
+        }
+        StoreExclusive { status, rt, base } => emit_store_exclusive(mut tx, status, rt, base, d.at)?,
+        Fence => mfence(mut tx.x),
+        ReadCounter { rd, frequency } => emit_read_counter(mut tx, rd, frequency),
+        Pause => pause(mut tx.x),
+        Pair { load, rt, rt2, base, disp, writeback } => emit_pair(mut tx, load, rt, rt2, base, disp, writeback),
+        FLoad { rt, addr, size } => {
+            let at = address(mut tx, addr)
+            let t = ftarget(mut tx, rt)
+            if size == 8 { movsd_load(mut tx.x, t, at) } else { movupd_load(mut tx.x, t, at) }
+            fresult(mut tx, rt, t)
+        }
+        FStore { rt, addr, size } => {
+            let at = address(mut tx, addr)
+            let v = observed(mut tx, rt)
+            if size == 8 { movsd_store(mut tx.x, at, v) } else { movupd_store(mut tx.x, at, v) }
+        }
+        FPair { load, rt, rt2, base, disp } => {
+            let b = read(mut tx, base)
+            if load {
+                let first = ftarget(mut tx, rt)
+                movsd_load(mut tx.x, first, mem(b, disp))
+                fresult(mut tx, rt, first)
+                let second = ftarget(mut tx, rt2)
+                movsd_load(mut tx.x, second, mem(b, disp + 8))
+                fresult(mut tx, rt2, second)
+            } else {
+                movsd_store(mut tx.x, mem(b, disp), observed(mut tx, rt))
+                movsd_store(mut tx.x, mem(b, disp + 8), observed(mut tx, rt2))
+            }
+        }
+        Jump { target } => jmp(mut tx.x, Word(target)),
+        Call { target } => {
+            set_link(mut tx, d.at + 1)
+            jmp(mut tx.x, Word(target))
+        }
+        JumpIf { cond, target } => emit_jump_if(mut tx, condition(cond, kind, d.at)?, taken(tx, target)),
+        JumpZero { rt, nonzero, target } => {
+            if rt == ZR_REG {
+                if !nonzero {
+                    jmp(mut tx.x, taken(tx, target))
+                }
+            } else {
+                emit_test_branch(mut tx, live_out, operand(tx, rt), -1, if nonzero { CC_NE } else { CC_E }, target)
+            }
+        }
+        JumpBit { rt, bit, nonzero, target } => {
+            emit_test_branch(mut tx, live_out, operand(tx, rt), bit, if nonzero { CC_B } else { CC_AE }, target)
+        }
+        JumpReg { rn } => jmp_indirect(mut tx.x, operand(tx, rn)),
+        CallReg { rn } => {
+            if rn == 30 {
+                load_into(mut tx, RAX, rn)
+                set_link(mut tx, d.at + 1)
+                jmp_indirect(mut tx.x, Reg(RAX))
+            } else {
+                set_link(mut tx, d.at + 1)
+                jmp_indirect(mut tx.x, operand(tx, rn))
+            }
+        }
+        Return => jmp_indirect(mut tx.x, operand(tx, 30)),
+        Syscall => emit_syscall(mut tx, previous, d.at)?,
+        Trap => ud2(mut tx.x),
+        AdrCode { rd, target } => {
+            let t = target_reg(mut tx, rd)
+            lea(mut tx.x, t, Rip(Word(target)))
+            store_result(mut tx, rd, t)
+        }
+        AdrData { rd, offset } => {
+            let t = target_reg(mut tx, rd)
+            lea(mut tx.x, t, Rip(Data(offset)))
+            store_result(mut tx, rd, t)
+        }
+        FLoadData { rt, offset } => {
+            let t = ftarget(mut tx, rt)
+            movsd_load(mut tx.x, t, Rip(Data(offset)))
+            fresult(mut tx, rt, t)
+        }
+        FArith { op, rd, rn, rm, packed } => emit_farith(mut tx, op, rd, rn, rm, packed),
+        FSqrt { rd, rn, packed } => {
+            let t = ftarget(mut tx, rd)
+            if !packed {
+                zero_unless_source(mut tx, t, foperand(tx, rn))
+            }
+            sse(mut tx.x, if packed { P66 } else { PF2 }, SSE_SQRT, t, foperand(tx, rn))
+            fresult(mut tx, rd, t)
+        }
+        FMask { op, rd, rn } => {
+            let t = if op == SSE_XOR && holds(tx.dirty, rn) { canonical_copy(mut tx, rn) } else { copied_into_target(mut tx, rd, rn) }
+            sse(mut tx.x, P66, op, t, constant(tx, if op == SSE_XOR { SIGN_MASK } else { ABS_MASK }))
+            fresult(mut tx, rd, t)
+        }
+        FRound { rd, rn, mode } => {
+            if mode == ROUND_AWAY {
+                let t = fscratch(mut tx)
+                fcopy(mut tx, t, rn)
+                sse(mut tx.x, P66, SSE_AND, t, constant(tx, SIGN_MASK))
+                sse(mut tx.x, P66, SSE_OR, t, constant(tx, HALF_BELOW))
+                sse(mut tx.x, PF2, SSE_ADD, t, foperand(tx, rn))
+                let r = ftarget(mut tx, rd)
+                zero_unless_source(mut tx, r, Reg(t))
+                roundsd(mut tx.x, r, Reg(t), ROUND_TRUNC)
+                fresult(mut tx, rd, r)
+            } else {
+                let t = ftarget(mut tx, rd)
+                zero_unless_source(mut tx, t, foperand(tx, rn))
+                roundsd(mut tx.x, t, foperand(tx, rn), mode)
+                fresult(mut tx, rd, t)
+            }
+        }
+        FMov { rd, rn } => {
+            let t = ftarget(mut tx, rd)
+            fcopy(mut tx, t, rn)
+            fresult(mut tx, rd, t)
+        }
+        Fcmp { rn, rm } => sse(mut tx.x, P66, SSE_UCOMI, fread(mut tx, rn), foperand(tx, rm)),
+        FromGpr { rd, rn } => {
+            let t = ftarget(mut tx, rd)
+            if rn == ZR_REG {
+                sse(mut tx.x, P66, SSE_XOR, t, Reg(t))
+            } else {
+                movq_to_xmm(mut tx.x, t, operand(tx, rn))
+            }
+            fresult(mut tx, rd, t)
+        }
+        ToGpr { rd, rn } => {
+            if rd != ZR_REG {
+                movq_from_xmm(mut tx.x, operand(tx, rd), observed(mut tx, rn))
+            }
+        }
+        IntToFloat { rd, rn } => {
+            let t = ftarget(mut tx, rd)
+            sse(mut tx.x, P66, SSE_XOR, t, Reg(t))
+            cvtsi2sd(mut tx.x, t, source(mut tx, rn))
+            fresult(mut tx, rd, t)
+        }
+        FloatToInt { rd, rn } => {
+            let t = target_reg(mut tx, rd)
+            cvttsd2si(mut tx.x, t, foperand(tx, rn))
+            store_result(mut tx, rd, t)
+        }
+        FImm { rd, bits } => {
+            let g = scratch(mut tx)
+            mov_imm(mut tx.x, g, bits)
+            let t = ftarget(mut tx, rd)
+            movq_to_xmm(mut tx.x, t, Reg(g))
+            fresult(mut tx, rd, t)
+        }
+        FMulLane { rd, rn, rm, lane } => {
+            let t = fscratch(mut tx)
+            if lane == 0 {
+                movddup(mut tx.x, t, foperand(tx, rm))
+            } else {
+                fcopy(mut tx, t, rm)
+                sse(mut tx.x, P66, SSE_UNPCKH, t, Reg(t))
+            }
+            sse(mut tx.x, P66, SSE_MUL, t, foperand(tx, rn))
+            fresult(mut tx, rd, t)
+        }
+        FAddPair { rd, rn } => {
+            let t = fscratch(mut tx)
+            fcopy(mut tx, t, rn)
+            sse(mut tx.x, P66, SSE_HADD, t, Reg(t))
+            fresult(mut tx, rd, t)
+        }
+        Zip { rd, rn, rm } => {
+            let t = fscratch(mut tx)
+            fcopy(mut tx, t, rn)
+            sse(mut tx.x, P66, SSE_UNPCKL, t, foperand(tx, rm))
+            fresult(mut tx, rd, t)
+        }
+        Dup { rd, rn, packed, .. } => {
+            if packed {
+                let t = ftarget(mut tx, rd)
+                movddup(mut tx.x, t, foperand(tx, rn))
+                fresult(mut tx, rd, t)
+            } else {
+                let t = fscratch(mut tx)
+                fcopy(mut tx, t, rn)
+                sse(mut tx.x, P66, SSE_UNPCKH, t, Reg(t))
+                fresult(mut tx, rd, t)
+            }
+        }
+    }
+    Ok(())
+}
+
+fn emit_store(tx: mut Tx, rt: Int, addr: Addr, size: Int) -> Unit {
+    let at = address(mut tx, addr)
+    if rt == ZR_REG {
+        if size == 1 { mov_store_byte_imm(mut tx.x, at, 0) } else if size == 2 { mov_store_word_imm(mut tx.x, at, 0) } else if size == 4 { mov_store32_imm(mut tx.x, at, 0) } else { mov_store_imm(mut tx.x, at, 0) }
+    } else {
+        let v = read(mut tx, rt)
+        if size == 1 { mov_store_byte(mut tx.x, at, v) } else if size == 2 { mov_store_word(mut tx.x, at, v) } else if size == 4 { mov_store32(mut tx.x, at, v) } else { mov_store(mut tx.x, at, v) }
+    }
+}
+
+fn emit_store_exclusive(tx: mut Tx, status: Int, rt: Int, base: Int, at: Int) -> Result[Unit, Str] {
+    if !tx.exclusive_loaded || rt == ZR_REG {
+        return Err("stlxr without a matching ldaxr or with xzr source at arm64 word ${at}")
+    }
+    tx.free = [R11]
+    mov_load(mut tx.x, RAX, slot(EXCLUSIVE_VALUE))
+    let b = read(mut tx, base)
+    lock_cmpxchg(mut tx.x, mem(b, 0), read(mut tx, rt))
+    setcc(mut tx.x, CC_NE, RAX)
+    movzx_byte(mut tx.x, RAX, Reg(RAX))
+    store_result(mut tx, status, RAX)
+    tx.exclusive_loaded = false
+    Ok(())
+}
+
+fn emit_read_counter(tx: mut Tx, rd: Int, frequency: Bool) -> Unit {
+    if frequency {
+        let t = target_reg(mut tx, rd)
+        mov_imm(mut tx.x, t, X86_COUNTER_FREQUENCY)
+        store_result(mut tx, rd, t)
+        return
+    }
+    tx.free = [R11]
+    let saved = home(tx, rd) != RDX
+    if saved {
+        mov_store(mut tx.x, slot(RDX_SAVE), RDX)
+    }
+    rdtsc(mut tx.x)
+    shift_imm(mut tx.x, SHL, Reg(RDX), 32)
+    alu_rr(mut tx.x, OR, RAX, Reg(RDX))
+    if saved {
+        mov_load(mut tx.x, RDX, slot(RDX_SAVE))
+    }
+    store_result(mut tx, rd, RAX)
+}
+
+fn emit_mov_reg(tx: mut Tx, rd: Int, rm: Int) -> Unit {
+    if rd == ZR_REG {
+        return
+    }
+    let h = home(tx, rd)
+    if h != NO_HOME {
+        load_into(mut tx, h, rm)
+    } else if rm == ZR_REG {
+        mov_store_imm(mut tx.x, gpr_slot(rd), 0)
+    } else if rm != rd {
+        let value = read(mut tx, rm)
+        store_slot(mut tx, rd, value)
+    }
+}
+
+fn emit_mov_imm(tx: mut Tx, rd: Int, value: Int) -> Unit {
+    let h = home(tx, rd)
+    if h != NO_HOME {
+        mov_imm(mut tx.x, h, value)
+    } else if fits_i32(value) {
+        mov_store_imm(mut tx.x, gpr_slot(rd), value)
+    } else {
+        let t = scratch(mut tx)
+        mov_imm(mut tx.x, t, value)
+        store_slot(mut tx, rd, t)
+    }
+}
+
+fn apply(tx: mut Tx, op: Int, narrow: Bool, reg: Int, src: Operand) -> Unit {
+    if narrow {
+        if op < 0 { imul32(mut tx.x, reg, src) } else { alu_rr32(mut tx.x, op, reg, src) }
+    } else {
+        if op < 0 { imul(mut tx.x, reg, src) } else { alu_rr(mut tx.x, op, reg, src) }
+    }
+}
+
+fn emit_binary(tx: mut Tx, op: Int, commutative: Bool, narrow: Bool, rd: Int, rn: Int, rm: Int) -> Unit {
+    let h = home(tx, rd)
+    if h != NO_HOME && home(tx, rm) != h {
+        load_into(mut tx, h, rn)
+        apply(mut tx, op, narrow, h, source(mut tx, rm))
+    } else if h != NO_HOME && commutative {
+        apply(mut tx, op, narrow, h, source(mut tx, rn))
+    } else {
+        let t = scratch(mut tx)
+        load_into(mut tx, t, rn)
+        apply(mut tx, op, narrow, t, source(mut tx, rm))
+        store_result(mut tx, rd, t)
+    }
+}
+
+fn emit_logic_imm(tx: mut Tx, op: Int, rd: Int, rn: Int, value: Int) -> Unit {
+    let t = target_reg(mut tx, rd)
+    load_into(mut tx, t, rn)
+    if fits_i32(value) {
+        alu_imm(mut tx.x, op, Reg(t), value)
+    } else {
+        let mask = scratch(mut tx)
+        mov_imm(mut tx.x, mask, value)
+        alu_rr(mut tx.x, op, t, Reg(mask))
+    }
+    store_result(mut tx, rd, t)
+}
+
+fn emit_test_imm(tx: mut Tx, rn: Int, value: Int) -> Unit {
+    let tested = read(mut tx, rn)
+    if fits_i32(value) {
+        test_imm(mut tx.x, Reg(tested), value)
+        return
+    }
+    let mask = scratch(mut tx)
+    mov_imm(mut tx.x, mask, value)
+    test_rr(mut tx.x, tested, mask)
+}
+
+fn emit_extract(tx: mut Tx, rd: Int, high: Int, low: Int, lsb: Int) -> Unit {
+    let h = home(tx, rd)
+    let t = if h != NO_HOME && h != home(tx, high) { h } else { scratch(mut tx) }
+    load_into(mut tx, t, low)
+    shrd_imm(mut tx.x, t, read(mut tx, high), lsb)
+    store_result(mut tx, rd, t)
+}
+
+fn emit_rotate_reg(tx: mut Tx, rd: Int, rn: Int, rm: Int) -> Unit {
+    let back = scratch(mut tx)
+    load_into(mut tx, back, rm)
+    neg(mut tx.x, Reg(back))
+    let wrapped = scratch(mut tx)
+    shift_reg(mut tx.x, SHL, wrapped, source(mut tx, rn), back)
+    let t = target_reg(mut tx, rd)
+    shift_reg(mut tx.x, SHR, t, source(mut tx, rn), read(mut tx, rm))
+    alu_rr(mut tx.x, OR, t, Reg(wrapped))
+    store_result(mut tx, rd, t)
+}
+
+fn emit_carrying(tx: mut Tx, adding: Bool, rd: Int, rn: Int, rm: Int, kind: Int, at: Int) -> Result[Unit, Str] {
+    if kind != KIND_ADD && kind != KIND_SUB {
+        return Err("carry in after flags of kind ${kind} at arm64 word ${at}")
+    }
+    if (kind == KIND_ADD) != adding {
+        cmc(mut tx.x)
+    }
+    emit_binary(mut tx, if adding { ADC } else { SBB }, adding, false, rd, rn, rm)
+    Ok(())
+}
+
+fn emit_add_shift(tx: mut Tx, rd: Int, rn: Int, rm: Int, right: Bool, amount: Int) -> Unit {
+    if !right && amount <= 3 && rn != ZR_REG && rm != ZR_REG {
+        let t = target_reg(mut tx, rd)
+        let base = read(mut tx, rn)
+        lea(mut tx.x, t, mem_index(base, read(mut tx, rm), shl(1, amount), 0))
+        store_result(mut tx, rd, t)
+        return
+    }
+    let t = scratch(mut tx)
+    load_into(mut tx, t, rm)
+    if amount > 0 {
+        shift_imm(mut tx.x, if right { SHR } else { SHL }, Reg(t), amount)
+    }
+    if rn != ZR_REG {
+        alu_rr(mut tx.x, ADD, t, operand(tx, rn))
+    }
+    store_result(mut tx, rd, t)
+}
+
+fn emit_flag_imm(tx: mut Tx, adding: Bool, rd: Int, rn: Int, imm: Int) -> Unit {
+    if rd == ZR_REG && !adding {
+        alu_imm(mut tx.x, CMP, Reg(read(mut tx, rn)), imm)
+        return
+    }
+    let h = home(tx, rd)
+    let t = if h == NO_HOME { scratch(mut tx) } else { h }
+    load_into(mut tx, t, rn)
+    alu_imm(mut tx.x, if adding { ADD } else { SUB }, Reg(t), imm)
+    store_result(mut tx, rd, t)
+}
+
+fn emit_flag_reg(tx: mut Tx, adding: Bool, rd: Int, rn: Int, rm: Int, asr: Int) -> Unit {
+    if asr > 0 {
+        let t = scratch(mut tx)
+        load_into(mut tx, t, rm)
+        shift_imm(mut tx.x, SAR, Reg(t), asr)
+        alu_rr(mut tx.x, CMP, read(mut tx, rn), Reg(t))
+        return
+    }
+    if rn == ZR_REG && !adding {
+        let t = target_reg(mut tx, rd)
+        load_into(mut tx, t, rm)
+        neg(mut tx.x, Reg(t))
+        store_result(mut tx, rd, t)
+        return
+    }
+    if rd == ZR_REG && !adding {
+        alu_rr(mut tx.x, CMP, read(mut tx, rn), source(mut tx, rm))
+        return
+    }
+    emit_binary(mut tx, if adding { ADD } else { SUB }, adding, false, rd, rn, rm)
+}
+
+fn emit_mul_high(tx: mut Tx, signed: Bool, rd: Int, rn: Int, rm: Int) -> Unit {
+    tx.free = [R11]
+    load_into(mut tx, RAX, rn)
+    let saved = home(tx, rd) != RDX
+    if saved {
+        mov_store(mut tx.x, slot(RDX_SAVE), RDX)
+    }
+    if signed {
+        imul_wide(mut tx.x, source(mut tx, rm))
+    } else {
+        mul_wide(mut tx.x, source(mut tx, rm))
+    }
+    store_result(mut tx, rd, RDX)
+    if saved {
+        mov_load(mut tx.x, RDX, slot(RDX_SAVE))
+    }
+}
+
+fn emit_div(tx: mut Tx, signed: Bool, rd: Int, rn: Int, rm: Int) -> Unit {
+    tx.free = []
+    load_into(mut tx, R11, rm)
+    load_into(mut tx, RAX, rn)
+    let saved = home(tx, rd) != RDX
+    if saved {
+        mov_store(mut tx.x, slot(RDX_SAVE), RDX)
+    }
+    let zero = new_local(mut tx.x)
+    let divide = new_local(mut tx.x)
+    let finished = new_local(mut tx.x)
+    alu_imm(mut tx.x, CMP, Reg(R11), 0)
+    tag_added_jump(mut tx, "divisor_zero")
+    jcc(mut tx.x, CC_E, Local(zero))
+    if signed {
+        alu_imm(mut tx.x, CMP, Reg(R11), -1)
+        tag_added_jump(mut tx, "divisor_minus_one")
+        jcc(mut tx.x, CC_NE, Local(divide))
+        neg(mut tx.x, Reg(RAX))
+        jmp(mut tx.x, Local(finished))
+        bind_local(mut tx.x, divide)
+        cqo(mut tx.x)
+        idiv(mut tx.x, Reg(R11))
+    } else {
+        bind_local(mut tx.x, divide)
+        mov_imm(mut tx.x, RDX, 0)
+        div(mut tx.x, Reg(R11))
+    }
+    jmp(mut tx.x, Local(finished))
+    bind_local(mut tx.x, zero)
+    mov_imm(mut tx.x, RAX, 0)
+    bind_local(mut tx.x, finished)
+    if saved {
+        mov_load(mut tx.x, RDX, slot(RDX_SAVE))
+    }
+    store_result(mut tx, rd, RAX)
+}
+
+fn condition(cond: Int, kind: Int, at: Int) -> Result[Cc, Str] {
+    let plain = fn(cc: Int) -> Result[Cc, Str] { Ok(Cc { cc: cc, parity: PARITY_IGNORED }) }
+    let unsupported = Err("condition ${cond} after flags of kind ${kind} at arm64 word ${at}")
+    if kind == KIND_FLOAT {
+        return match cond {
+            0 => Ok(Cc { cc: CC_E, parity: PARITY_FALSE }),
+            1 => Ok(Cc { cc: CC_NE, parity: PARITY_TRUE }),
+            2 => Ok(Cc { cc: CC_AE, parity: PARITY_TRUE }),
+            3 => Ok(Cc { cc: CC_B, parity: PARITY_FALSE }),
+            4 => Ok(Cc { cc: CC_B, parity: PARITY_FALSE }),
+            5 => Ok(Cc { cc: CC_AE, parity: PARITY_TRUE }),
+            6 => plain(CC_P),
+            7 => plain(CC_NP),
+            8 => Ok(Cc { cc: CC_A, parity: PARITY_TRUE }),
+            9 => Ok(Cc { cc: CC_BE, parity: PARITY_FALSE }),
+            10 => plain(CC_AE),
+            11 => plain(CC_B),
+            12 => plain(CC_A),
+            13 => plain(CC_BE),
+            _ => unsupported,
+        }
+    }
+    if kind == KIND_LOGIC {
+        return match cond {
+            0 => plain(CC_E),
+            1 => plain(CC_NE),
+            4 => plain(CC_S),
+            5 => plain(CC_NS),
+            _ => unsupported,
+        }
+    }
+    if kind != KIND_SUB && kind != KIND_ADD {
+        return unsupported
+    }
+    let adding = kind == KIND_ADD
+    match cond {
+        0 => plain(CC_E),
+        1 => plain(CC_NE),
+        2 => plain(if adding { CC_B } else { CC_AE }),
+        3 => plain(if adding { CC_AE } else { CC_B }),
+        4 => plain(CC_S),
+        5 => plain(CC_NS),
+        6 => plain(CC_O),
+        7 => plain(CC_NO),
+        8 => if adding { unsupported } else { plain(CC_A) },
+        9 => if adding { unsupported } else { plain(CC_BE) },
+        10 => plain(CC_GE),
+        11 => plain(CC_L),
+        12 => plain(CC_G),
+        13 => plain(CC_LE),
+        _ => unsupported,
+    }
+}
+
+fn emit_jump_if(tx: mut Tx, c: Cc, target: Target) -> Unit {
+    if c.parity == PARITY_FALSE {
+        let skip = new_local(mut tx.x)
+        jcc(mut tx.x, CC_P, Local(skip))
+        jcc(mut tx.x, c.cc, target)
+        bind_local(mut tx.x, skip)
+    } else {
+        jcc(mut tx.x, c.cc, target)
+        if c.parity == PARITY_TRUE {
+            jcc(mut tx.x, CC_P, target)
+        }
+    }
+}
+
+fn emit_cset(tx: mut Tx, rd: Int, c: Cc) -> Unit {
+    let t = target_reg(mut tx, rd)
+    setcc(mut tx.x, c.cc, t)
+    movzx_byte(mut tx.x, t, Reg(t))
+    if c.parity != PARITY_IGNORED {
+        let z = scratch(mut tx)
+        mov_imm(mut tx.x, z, if c.parity == PARITY_TRUE { 1 } else { 0 })
+        cmov(mut tx.x, CC_P, t, Reg(z))
+    }
+    store_result(mut tx, rd, t)
+}
+
+fn emit_csel(tx: mut Tx, rd: Int, rn: Int, rm: Int, c: Cc) -> Unit {
+    let h = home(tx, rd)
+    let t = if h != NO_HOME && h != home(tx, rn) && c.parity == PARITY_IGNORED { h } else { scratch(mut tx) }
+    load_into(mut tx, t, rm)
+    cmov(mut tx.x, c.cc, t, source(mut tx, rn))
+    if c.parity == PARITY_FALSE {
+        cmov(mut tx.x, CC_P, t, source(mut tx, rm))
+    } else if c.parity == PARITY_TRUE {
+        cmov(mut tx.x, CC_P, t, source(mut tx, rn))
+    }
+    store_result(mut tx, rd, t)
+}
+
+fn incremented_into(tx: mut Tx, t: Int, rm: Int) -> Unit {
+    load_into(mut tx, t, rm)
+    lea(mut tx.x, t, mem(t, 1))
+}
+
+fn emit_csinc(tx: mut Tx, rd: Int, rn: Int, rm: Int, c: Cc) -> Unit {
+    let h = home(tx, rd)
+    let t = if h != NO_HOME && h != home(tx, rn) && c.parity == PARITY_IGNORED { h } else { scratch(mut tx) }
+    incremented_into(mut tx, t, rm)
+    cmov(mut tx.x, c.cc, t, source(mut tx, rn))
+    if c.parity == PARITY_FALSE {
+        let u = scratch(mut tx)
+        incremented_into(mut tx, u, rm)
+        cmov(mut tx.x, CC_P, t, Reg(u))
+    } else if c.parity == PARITY_TRUE {
+        cmov(mut tx.x, CC_P, t, source(mut tx, rn))
+    }
+    store_result(mut tx, rd, t)
+}
+
+fn emit_fcsel(tx: mut Tx, rd: Int, rn: Int, rm: Int, c: Cc) -> Unit {
+    let t = fscratch(mut tx)
+    fcopy(mut tx, t, rn)
+    let chosen = new_local(mut tx.x)
+    tag_added_jump(mut tx, "float_select")
+    emit_jump_if(mut tx, c, Local(chosen))
+    fcopy(mut tx, t, rm)
+    bind_local(mut tx.x, chosen)
+    fresult(mut tx, rd, t)
+}
+
+fn emit_test(tx: mut Tx, tested: Operand, bit: Int) -> Unit {
+    if bit < 0 {
+        alu_imm(mut tx.x, CMP, tested, 0)
+    } else {
+        bt_imm(mut tx.x, tested, bit)
+    }
+}
+
+fn emit_test_branch(tx: mut Tx, live: Bool, tested: Operand, bit: Int, cc: Int, word: Int) -> Unit {
+    let target = taken(tx, word)
+    if !live {
+        emit_test(mut tx, tested, bit)
+        jcc(mut tx.x, cc, target)
+        return
+    }
+    pushfq(mut tx.x)
+    pop_mem(mut tx.x, slot(FLAGS_SAVE))
+    emit_test(mut tx, tested, bit)
+    let skip = new_local(mut tx.x)
+    jcc(mut tx.x, bxor(cc, 1), Local(skip))
+    push_mem(mut tx.x, slot(FLAGS_SAVE))
+    popfq(mut tx.x)
+    jmp(mut tx.x, target)
+    bind_local(mut tx.x, skip)
+    push_mem(mut tx.x, slot(FLAGS_SAVE))
+    popfq(mut tx.x)
+}
+
+fn set_link(tx: mut Tx, next_word: Int) -> Unit {
+    let h = home(tx, 30)
+    if h != NO_HOME {
+        lea(mut tx.x, h, Rip(Word(next_word)))
+    } else {
+        lea(mut tx.x, RAX, Rip(Word(next_word)))
+        mov_store(mut tx.x, gpr_slot(30), RAX)
+    }
+}
+
+fn address(tx: mut Tx, a: Addr) -> Operand {
+    let base = read(mut tx, a.base)
+    if a.index == NO_REG || a.index == ZR_REG {
+        mem(base, a.disp)
+    } else {
+        mem_index(base, read(mut tx, a.index), a.scale, a.disp)
+    }
+}
+
+fn emit_pair(tx: mut Tx, load: Bool, rt: Int, rt2: Int, base: Int, disp: Int, writeback: Int) -> Unit {
+    let b = read(mut tx, base)
+    let at = if writeback == POST_INDEX { 0 } else { disp }
+    if load {
+        if home(tx, rt) == b && rt != ZR_REG {
+            load_pair_part(mut tx, rt2, b, at + 8)
+            load_pair_part(mut tx, rt, b, at)
+        } else {
+            load_pair_part(mut tx, rt, b, at)
+            load_pair_part(mut tx, rt2, b, at + 8)
+        }
+    } else {
+        store_pair_part(mut tx, rt, b, at)
+        store_pair_part(mut tx, rt2, b, at + 8)
+    }
+    if writeback != 0 {
+        lea(mut tx.x, b, mem(b, disp))
+        store_result(mut tx, base, b)
+    }
+}
+
+fn load_pair_part(tx: mut Tx, rt: Int, b: Int, disp: Int) -> Unit {
+    if rt == ZR_REG {
+        return
+    }
+    let h = home(tx, rt)
+    if h != NO_HOME {
+        mov_load(mut tx.x, h, mem(b, disp))
+    } else {
+        let t = scratch(mut tx)
+        mov_load(mut tx.x, t, mem(b, disp))
+        store_slot(mut tx, rt, t)
+        tx.free = tx.free.push(t)
+    }
+}
+
+fn store_pair_part(tx: mut Tx, rt: Int, b: Int, disp: Int) -> Unit {
+    if rt == ZR_REG {
+        mov_store_imm(mut tx.x, mem(b, disp), 0)
+        return
+    }
+    let h = home(tx, rt)
+    if h != NO_HOME {
+        mov_store(mut tx.x, mem(b, disp), h)
+    } else {
+        let t = scratch(mut tx)
+        mov_load(mut tx.x, t, gpr_slot(rt))
+        mov_store(mut tx.x, mem(b, disp), t)
+        tx.free = tx.free.push(t)
+    }
+}
+
+fn emit_farith(tx: mut Tx, op: Int, rd: Int, rn: Int, rm: Int, packed: Bool) -> Unit {
+    let prefix = if packed { P66 } else { PF2 }
+    let commutative = op == F_ADD || op == F_MUL
+    let h = fhome(tx, rd)
+    if h != NO_HOME && fhome(tx, rm) != h {
+        fcopy(mut tx, h, rn)
+        sse(mut tx.x, prefix, op, h, foperand(tx, rm))
+        fresult(mut tx, rd, h)
+    } else if h != NO_HOME && commutative {
+        sse(mut tx.x, prefix, op, h, foperand(tx, rn))
+        fresult(mut tx, rd, h)
+    } else {
+        let t = fscratch(mut tx)
+        fcopy(mut tx, t, rn)
+        sse(mut tx.x, prefix, op, t, foperand(tx, rm))
+        fresult(mut tx, rd, t)
+    }
+}
+
+fn copied_into_target(tx: mut Tx, rd: Int, rn: Int) -> Int {
+    let t = ftarget(mut tx, rd)
+    fcopy(mut tx, t, rn)
+    t
+}
+
+fn canonical_copy(tx: mut Tx, v: Int) -> Int {
+    let t = fscratch(mut tx)
+    fcopy(mut tx, t, v)
+    sse_imm(mut tx.x, P66, SSE_CMP, t, Reg(t), CMP_UNORD)
+    sse(mut tx.x, P66, SSE_AND, t, constant(tx, SIGN_MASK))
+    sse(mut tx.x, P66, SSE_ANDN, t, foperand(tx, v))
+    t
+}
+
+fn observed(tx: mut Tx, v: Int) -> Int {
+    if holds(tx.dirty, v) { canonical_copy(mut tx, v) } else { fread(mut tx, v) }
+}
+
+fn taken(tx: Tx, word: Int) -> Target {
+    if tx.taken_stub >= 0 { Local(tx.taken_stub) } else { Word(word) }
+}
+
+fn branch_target_word(inst: Inst) -> Int {
+    match inst {
+        Jump { target } => target,
+        JumpIf { target, .. } => target,
+        JumpZero { target, .. } => target,
+        JumpBit { target, .. } => target,
+        _ => unreachable("only a branch has a taken edge"),
+    }
+}
+
+fn stub_for(tx: mut Tx, flushed: Int, inst: Inst) -> Int {
+    let local = new_local(mut tx.x)
+    tx.stubs = tx.stubs.push(EdgeFlush { local: local, flushed: flushed, word: branch_target_word(inst) })
+    local
+}
+
+fn flush_unsigned_nans(tx: mut Tx, flushed: Int) -> Unit {
+    for v in range(0, 32) {
+        if holds(flushed, v) {
+            fresult(mut tx, v, canonical_copy(mut tx, v))
+            finish(mut tx)
+        }
+    }
+}
+
+fn x86_syscall(number: Int) -> Option[Int] {
+    match number {
+        63 => Some(0),
+        64 => Some(1),
+        56 => Some(257),
+        57 => Some(3),
+        62 => Some(8),
+        222 => Some(9),
+        215 => Some(11),
+        226 => Some(10),
+        233 => Some(28),
+        216 => Some(25),
+        94 => Some(231),
+        93 => Some(60),
+        98 => Some(202),
+        131 => Some(234),
+        135 => Some(14),
+        139 => Some(15),
+        178 => Some(186),
+        113 => Some(228),
+        278 => Some(318),
+        279 => Some(319),
+        281 => Some(322),
+        221 => Some(59),
+        59 => Some(293),
+        24 => Some(292),
+        220 => Some(56),
+        129 => Some(62),
+        73 => Some(271),
+        25 => Some(72),
+        260 => Some(61),
+        52 => Some(91),
+        198 => Some(41),
+        200 => Some(49),
+        201 => Some(50),
+        203 => Some(42),
+        204 => Some(51),
+        123 => Some(204),
+        206 => Some(44),
+        208 => Some(54),
+        242 => Some(288),
+        48 => Some(269),
+        34 => Some(258),
+        35 => Some(263),
+        38 => Some(264),
+        53 => Some(268),
+        88 => Some(280),
+        36 => Some(266),
+        61 => Some(217),
+        49 => Some(80),
+        134 => Some(13),
+        172 => Some(39),
+        436 => Some(436),
+        444 => Some(444),
+        445 => Some(445),
+        446 => Some(446),
+        167 => Some(157),
+        277 => Some(317),
+        437 => Some(437),
+        291 => Some(332),
+        78 => Some(267),
+        165 => Some(98),
+        164 => Some(160),
+        _ => None,
+    }
+}
+
+fn syscall_number(previous: Option[Inst], at: Int) -> Result[Int, Str] {
+    let unknown = Err("svc without a constant syscall number at arm64 word ${at}")
+    match previous {
+        Some(MovImm { rd: 8, value }) => match x86_syscall(value) {
+            Some(number) => Ok(number),
+            None => Err("arm64 syscall ${value} has no x86-64 translation"),
+        },
+        _ => unknown,
+    }
+}
+
+fn emit_syscall(tx: mut Tx, previous: Option[Inst], at: Int) -> Result[Unit, Str] {
+    let number = syscall_number(previous, at)?
+    let clobbered = [RDI, RSI, RDX, R10, R8, R9, RCX]
+    let args = if number == X86_CLONE { [RDI, RSI, RDX, R8, R10, R9] } else { [RDI, RSI, RDX, R10, R8, R9] }
+    for r in clobbered {
+        mov_store(mut tx.x, slot(SYS_SAVE + 8 * r), r)
+    }
+    for index in range(0, args.len()) {
+        let h = home(tx, index)
+        if h == NO_HOME {
+            mov_load(mut tx.x, args[index], gpr_slot(index))
+        } else if clobbered.contains(h) {
+            mov_load(mut tx.x, args[index], slot(SYS_SAVE + 8 * h))
+        } else {
+            mov_rr(mut tx.x, args[index], h)
+        }
+    }
+    if number == X86_CLONE {
+        give_shared_memory_child_its_own_area(mut tx)
+    }
+    if number == X86_RT_SIGACTION {
+        return_handlers_through_sigreturn(mut tx)
+    }
+    mov_imm(mut tx.x, RAX, number)
+    syscall(mut tx.x)
+    let result_home = home(tx, 0)
+    for r in clobbered {
+        if r != result_home {
+            mov_load(mut tx.x, r, slot(SYS_SAVE + 8 * r))
+        }
+    }
+    store_result(mut tx, 0, RAX)
+    Ok(())
+}
+
+fn give_shared_memory_child_its_own_area(tx: mut Tx) -> Unit {
+    let unshared = new_local(mut tx.x)
+    let copy = new_local(mut tx.x)
+    bt_imm(mut tx.x, Reg(RDI), CLONE_VM_BIT)
+    jcc(mut tx.x, CC_AE, Local(unshared))
+    let area_given = new_local(mut tx.x)
+    mov_load(mut tx.x, R11, Fs(SELF))
+    bt_imm(mut tx.x, Reg(RDI), CLONE_SETTLS_BIT)
+    jcc(mut tx.x, CC_B, Local(area_given))
+    lea(mut tx.x, R8, mem(R11, AREA_SIZE))
+    alu_imm(mut tx.x, OR, Reg(RDI), CLONE_SETTLS)
+    bind_local(mut tx.x, area_given)
+    mov_imm(mut tx.x, RCX, 0)
+    bind_local(mut tx.x, copy)
+    mov_load(mut tx.x, RAX, mem_index(R11, RCX, 1, 0))
+    mov_store(mut tx.x, mem_index(R8, RCX, 1, 0), RAX)
+    alu_imm(mut tx.x, ADD, Reg(RCX), 8)
+    alu_imm(mut tx.x, CMP, Reg(RCX), AREA_SIZE)
+    jcc(mut tx.x, CC_B, Local(copy))
+    mov_store(mut tx.x, mem(R8, SELF), R8)
+    bind_local(mut tx.x, unshared)
+}
+
+fn return_handlers_through_sigreturn(tx: mut Tx) -> Unit {
+    if tx.restorer < 0 {
+        tx.restorer = new_local(mut tx.x)
+    }
+    let no_action = new_local(mut tx.x)
+    test_rr(mut tx.x, RSI, RSI)
+    jcc(mut tx.x, CC_E, Local(no_action))
+    alu_imm(mut tx.x, OR, mem(RSI, SIGACTION_FLAGS), SA_RESTORER)
+    lea(mut tx.x, R11, Rip(Local(tx.restorer)))
+    mov_store(mut tx.x, mem(RSI, SIGACTION_RESTORER), R11)
+    bind_local(mut tx.x, no_action)
+}
+
+fn spilling_snippet(entered_between: Bool, scratch_reused_between: Bool) -> List[Int] {
+    let mut asm = new_asm()
+    let between = new_label(mut asm)
+    for _ in range(0, 3) {
+        for r in range(0, 13) {
+            emit(mut asm, add_imm(r, r, 1))
+        }
+    }
+    emit(mut asm, add_imm(14, 0, 1))
+    if scratch_reused_between {
+        emit(mut asm, add_imm(1, 15, 1))
+    }
+    if entered_between {
+        bind(mut asm, between)
+    }
+    emit(mut asm, add_imm(15, 14, 1))
+    if entered_between {
+        b(mut asm, between)
+    }
+    match translate(mut asm, 0) {
+        Ok(translated) => translated.x.bytes,
+        Err(message) => unreachable(message),
+    }
+}
+
+fn slot_loads(code: List[Int], r: Int) -> Int {
+    let mut count = 0
+    for reg in scratch_regs() {
+        let mut load = new_x64()
+        mov_load(mut load, reg, gpr_slot(r))
+        count += occurrences(code, load.bytes)
+    }
+    count
+}
+
+test "an executable asks cpuid for its limit before any other instruction" {
+    let code = spilling_snippet(false, false)
+    assert code[0] == 184 && code[1] == 0 && code[5] == 15 && code[6] == 162
+}
+
+test "a spilled register just stored is read from the register that stored it" {
+    assert slot_loads(spilling_snippet(false, false), 14) == 0
+}
+
+test "a spilled register is reloaded once its storing register may have changed" {
+    assert slot_loads(spilling_snippet(false, true), 14) == 1
+}
+
+test "a spilled register is reloaded where a branch enters after its store" {
+    assert slot_loads(spilling_snippet(true, false), 14) == 1
+}
+
+fn exclusive_increment_code() -> List[Int] {
+    let mut asm = new_asm()
+    let again = here(mut asm)
+    emit(mut asm, ldaxr(10, 9))
+    emit(mut asm, add_imm(10, 10, 1))
+    emit(mut asm, stlxr(11, 10, 9))
+    cbnz(mut asm, 11, again)
+    match translate(mut asm, 0) {
+        Ok(translated) => translated.x.bytes,
+        Err(message) => unreachable(message),
+    }
+}
+
+fn occurrences(code: List[Int], pattern: List[Int]) -> Int {
+    let mut count = 0
+    for at in range(0, code.len() - pattern.len() + 1) {
+        if code.slice(at, at + pattern.len()) == pattern {
+            count += 1
+        }
+    }
+    count
+}
+
+test "an exclusive store compares with the loaded value even after its register changed" {
+    let mut expected = new_x64()
+    mov_load(mut expected, RAX, slot(EXCLUSIVE_VALUE))
+    assert occurrences(exclusive_increment_code(), expected.bytes) == 1
+}
+
+fn spin_lock_code() -> List[Int] {
+    let mut asm = new_asm()
+    let again = new_label(mut asm)
+    let busy = new_label(mut asm)
+    let locked = new_label(mut asm)
+    bind(mut asm, again)
+    emit(mut asm, ldaxr(12, 13))
+    cbnz(mut asm, 12, busy)
+    emit(mut asm, stlxr(12, 14, 13))
+    cbnz(mut asm, 12, again)
+    b(mut asm, locked)
+    bind(mut asm, busy)
+    emit(mut asm, yield_hint())
+    b(mut asm, again)
+    bind(mut asm, locked)
+    emit(mut asm, add_imm(12, 12, 0))
+    match translate(mut asm, 0) {
+        Ok(translated) => translated.x.bytes,
+        Err(message) => unreachable(message),
+    }
+}
+
+test "a spin lock that yields while busy stores with one compare-exchange against the loaded zero" {
+    let mut expected = new_x64()
+    mov_load(mut expected, RAX, slot(EXCLUSIVE_VALUE))
+    let mut paused = new_x64()
+    pause(mut paused)
+    let code = spin_lock_code()
+    assert occurrences(code, expected.bytes) == 1
+    assert occurrences(code, paused.bytes) == 1
+}
+
+fn homes_with_user_function_between_runtime_code() -> List[Int] {
+    let mut asm = new_asm()
+    name_label(mut asm, here(mut asm), "runtime.busy")
+    for r in range(0, 14) {
+        emit(mut asm, add_imm(r, r, 1))
+        emit(mut asm, add_imm(r, r, 1))
+    }
+    name_user_function(mut asm, here(mut asm), "loop_body")
+    emit(mut asm, add_imm(23, 23, 1))
+    name_label(mut asm, here(mut asm), "drop")
+    emit(mut asm, add_imm(24, 24, 1))
+    match decode_all(asm) {
+        Ok(decoded) => choose_homes(count_gprs(decoded, code_weights(asm)), gpr_pool()),
+        Err(message) => unreachable(message),
+    }
+}
+
+test "registers of the program's own functions get x86 homes before busier runtime registers" {
+    assert homes_with_user_function_between_runtime_code()[23] != NO_HOME
+}
+
+test "a user function's weight stops at the next named label" {
+    assert homes_with_user_function_between_runtime_code()[24] == NO_HOME
+}
+
+fn int_to_float_code() -> List[Int] {
+    translated_code(scvtf(0, 1))
+}
+
+fn translated_code(word: Int) -> List[Int] {
+    let mut asm = new_asm()
+    emit(mut asm, word)
+    match translate(mut asm, 0) {
+        Ok(translated) => translated.x.bytes,
+        Err(message) => unreachable(message),
+    }
+}
+
+fn register_zeroings(code: List[Int]) -> Int {
+    let mut count = 0
+    for r in range(0, 16) {
+        let mut zeroing = new_x64()
+        sse(mut zeroing, P66, SSE_XOR, r, Reg(r))
+        count += occurrences(code, zeroing.bytes)
+    }
+    count
+}
+
+test "an integer is converted into a zeroed register so it does not wait for the old value" {
+    assert register_zeroings(int_to_float_code()) == 1
+}
+
+test "a scalar square root writes a zeroed register so it does not wait for the old value" {
+    assert register_zeroings(translated_code(fsqrt(0, 1))) == 1
+}
+
+test "a rounding writes a zeroed register so it does not wait for the old value" {
+    assert register_zeroings(translated_code(frintm(0, 1))) == 1
+    assert register_zeroings(translated_code(frinta(0, 1))) == 1
+}
+
+fn translated_words(words: List[Int]) -> List[Int] {
+    let mut asm = new_asm()
+    for word in words {
+        emit(mut asm, word)
+    }
+    match translate(mut asm, 0) {
+        Ok(translated) => translated.x.bytes,
+        Err(message) => unreachable(message),
+    }
+}
+
+fn accumulating_loop(start: Int) -> List[Int] {
+    let mut asm = new_asm()
+    emit(mut asm, start)
+    let again = here(mut asm)
+    emit(mut asm, fadd(0, 0, 1))
+    cbnz(mut asm, 2, again)
+    emit(mut asm, str_d(0, 3, 0))
+    match translate(mut asm, 0) {
+        Ok(translated) => translated.x.bytes,
+        Err(message) => unreachable(message),
+    }
+}
+
+fn nan_sign_clearings(code: List[Int]) -> Int {
+    let mut clearing = new_x64()
+    sse_imm(mut clearing, P66, SSE_CMP, FLOAT_SCRATCH, Reg(FLOAT_SCRATCH), CMP_UNORD)
+    occurrences(code, clearing.bytes)
+}
+
+fn scratch_write_backs(code: List[Int]) -> Int {
+    let mut count = 0
+    for r in range(0, FLOAT_SCRATCH) {
+        let mut write_back = new_x64()
+        movapd(mut write_back, r, FLOAT_SCRATCH)
+        count += occurrences(code, write_back.bytes)
+    }
+    count
+}
+
+test "chained float arithmetic clears the NaN sign once, where the result is stored" {
+    let code = translated_words([fadd(0, 1, 2), fadd(0, 0, 1), str_d(0, 3, 0)])
+    assert nan_sign_clearings(code) == 1
+    assert scratch_write_backs(code) == 0
+}
+
+test "a loop sum started from a loaded value clears its NaN sign in place before looping back" {
+    let code = accumulating_loop(ldr_d(0, 3, 0))
+    assert nan_sign_clearings(code) == 1
+    assert scratch_write_backs(code) == 1
+}
+
+test "a loop sum started from a converted integer clears its NaN sign only where it is stored" {
+    let code = accumulating_loop(scvtf(0, 4))
+    assert nan_sign_clearings(code) == 1
+    assert scratch_write_backs(code) == 0
+}
+
+fn loop_with_exit_call() -> List[Int] {
+    let mut asm = new_asm()
+    let callee = new_label(mut asm)
+    emit(mut asm, ldr_d(16, 3, 0))
+    let again = here(mut asm)
+    emit(mut asm, fadd(17, 16, 16))
+    emit(mut asm, str_d(17, 3, 0))
+    cbnz(mut asm, 2, again)
+    bl(mut asm, callee)
+    bind(mut asm, callee)
+    emit(mut asm, add_imm(0, 0, 1))
+    match translate(mut asm, 0) {
+        Ok(translated) => translated.x.bytes,
+        Err(message) => unreachable(message),
+    }
+}
+
+test "a loop temporary in a caller-saved register is not cleared in place for a call after the loop" {
+    let code = loop_with_exit_call()
+    assert nan_sign_clearings(code) == 1
+    assert scratch_write_backs(code) == 0
+}
+
+fn sum_started_across_a_call(start_register: Int) -> List[Int] {
+    let mut asm = new_asm()
+    let callee = new_label(mut asm)
+    emit(mut asm, scvtf(start_register, 4))
+    bl(mut asm, callee)
+    emit(mut asm, fmov_dd(16, start_register))
+    let again = here(mut asm)
+    emit(mut asm, fadd(16, 16, 17))
+    cbnz(mut asm, 2, again)
+    emit(mut asm, str_d(16, 3, 0))
+    bind(mut asm, callee)
+    emit(mut asm, add_imm(0, 0, 1))
+    match translate(mut asm, 0) {
+        Ok(translated) => translated.x.bytes,
+        Err(message) => unreachable(message),
+    }
+}
+
+test "a start value outside the argument registers keeps its known NaN sign across a call" {
+    let code = sum_started_across_a_call(20)
+    assert nan_sign_clearings(code) == 1
+    assert scratch_write_backs(code) == 0
+}
+
+test "a start value in an argument register may hold any NaN after a call" {
+    assert scratch_write_backs(sum_started_across_a_call(0)) == 1
+}
+
+fn loop_with_forward_exit_to_entered_block() -> Translated {
+    let mut asm = new_asm()
+    let cold = new_label(mut asm)
+    emit(mut asm, scvtf(16, 4))
+    let again = here(mut asm)
+    emit(mut asm, fadd(16, 16, 17))
+    cbnz(mut asm, 2, cold)
+    cbnz(mut asm, 5, again)
+    bl(mut asm, cold)
+    bind(mut asm, cold)
+    emit(mut asm, str_d(16, 3, 0))
+    match translate(mut asm, 0) {
+        Ok(translated) => translated,
+        Err(message) => unreachable(message),
+    }
+}
+
+test "a forward branch to a block entered from elsewhere clears the NaN sign only on its own edge, out of line" {
+    let translated = loop_with_forward_exit_to_entered_block()
+    let code = translated.x.bytes
+    let mut write_back = new_x64()
+    movapd(mut write_back, translated_home_of_16(), FLOAT_SCRATCH)
+    let offsets = translated.offsets
+    assert occurrences(code.slice(offsets[1], offsets[4]), write_back.bytes) == 0
+    assert occurrences(code.slice(offsets[offsets.len() - 1], code.len()), write_back.bytes) == 1
+}
+
+fn translated_home_of_16() -> Int {
+    let mut asm = new_asm()
+    emit(mut asm, scvtf(16, 4))
+    emit(mut asm, fadd(16, 16, 17))
+    match decode_all(asm) {
+        Ok(decoded) => choose_homes(count_fprs(decoded), range(0, 15))[16],
+        Err(message) => unreachable(message),
+    }
+}

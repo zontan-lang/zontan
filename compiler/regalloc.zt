@@ -1,0 +1,629 @@
+module regalloc
+
+import types (Ty)
+import ast (BinaryOp)
+import ir (Func, Inst, Op, Term, op_operands, term_edges, term_uses)
+
+pub enum Home {
+    HomeSlot,
+    HomeX(Int),
+    HomeD(Int),
+}
+
+const X_POOL_FIRST: Int = 19
+const X_POOL_LAST: Int = 27
+const X_SCRATCH_FIRST: Int = 0
+const X_SCRATCH_LAST: Int = 8
+const X_ARGUMENTS: Int = 8
+const EVERY_SCRATCH: Int = 511
+const D_CALLEE_SAVED_FIRST: Int = 8
+const D_CALLEE_SAVED_LAST: Int = 15
+const D_CALLER_SAVED_FIRST: Int = 16
+const D_CALLER_SAVED_LAST: Int = 31
+const D_ARGUMENTS_FIRST: Int = 3
+const D_ARGUMENTS_LAST: Int = 7
+const LOOP_WEIGHT: Int = 8
+const MAX_LOOP_DEPTH: Int = 6
+const DENSITY_SCALE: Int = 65_536
+const D_RANK_BASE: Int = 1_000
+
+pub fn is_callee_saved(home: Home) -> Bool {
+    match home {
+        HomeX(reg) => reg >= X_POOL_FIRST && reg <= X_POOL_LAST,
+        HomeD(reg) => reg >= D_CALLEE_SAVED_FIRST && reg <= D_CALLEE_SAVED_LAST,
+        HomeSlot => false,
+    }
+}
+
+fn home_rank(home: Home) -> Int {
+    match home {
+        HomeSlot => 0,
+        HomeX(reg) => 1 + reg,
+        HomeD(reg) => D_RANK_BASE + reg,
+    }
+}
+
+pub fn home_less(a: Home, b: Home) -> Bool {
+    home_rank(a) < home_rank(b)
+}
+
+struct Interval {
+    start: Int,
+    end: Int,
+}
+
+struct Span {
+    ranges: List[Interval],
+    used: Bool,
+}
+
+struct Boundaries {
+    calls: List[Int],
+    moves: List[Int],
+    clobbers: List[Int],
+}
+
+struct Hints {
+    argument_register: List[Option[Int]],
+    updated_base: List[Option[Int]],
+    reusable_operands: List[List[Int]],
+    edge_partners: List[List[Int]],
+}
+
+pub struct Liveness {
+    live_in: List[Map[Int, Bool]],
+    live_out: List[Map[Int, Bool]],
+}
+
+struct Active {
+    value: Int,
+    span: Span,
+}
+
+struct Priority {
+    density: Int,
+    value: Int,
+}
+
+struct Eviction {
+    cost: Priority,
+    home: Home,
+    evicted: List[Int],
+}
+
+pub fn allocate(func: Func, calls_code: fn(Inst) -> Bool, writes_result_last: fn(Int, Inst) -> Bool, needs_home: fn(Int) -> Bool, keeps_scratch: fn(Inst) -> Bool, jump_keeps_scratch: fn(Int) -> Bool) -> List[Home] {
+    let starts = block_starts(func)
+    let live = liveness(func)
+    let mut found = spans(func, starts, live.live_in, live.live_out)
+    for value in range(0, found.len()) {
+        if !needs_home(value) {
+            found[value] = None
+        }
+    }
+    let mut call_points: List[Int] = []
+    for index in range(0, func.blocks.len()) {
+        let block = func.blocks[index]
+        for at in range(0, block.insts.len()) {
+            if calls_code(block.insts[at]) {
+                call_points = call_points.push(starts[index] + 1 + at)
+            }
+        }
+    }
+    let mut moves = call_points
+    for index in range(0, func.blocks.len()) {
+        let block = func.blocks[index]
+        match block.term {
+            TReturn(_) => moves = moves.push(starts[index] + 1 + block.insts.len()),
+            _ => {}
+        }
+    }
+    moves = moves.push(0)
+    let boundaries = Boundaries { calls: call_points, moves: moves, clobbers: scratch_clobbers(func, starts, keeps_scratch, jump_keeps_scratch) }
+    scan(func, found, boundaries, hints_of(func, writes_result_last), spill_weights(func))
+}
+
+fn scratch_clobbers(func: Func, starts: List[Int], keeps_scratch: fn(Inst) -> Bool, jump_keeps_scratch: fn(Int) -> Bool) -> List[Int] {
+    let point_count = func.blocks.fold(0, fn(total, block) { total + block.insts.len() + 2 })
+    let mut clobbers: List[Int] = range(0, point_count).map(fn(_) { 0 })
+    for index in range(0, func.blocks.len()) {
+        let block = func.blocks[index]
+        for at in range(0, block.insts.len()) {
+            if !keeps_scratch(block.insts[at]) {
+                clobbers[starts[index] + 1 + at] = EVERY_SCRATCH
+            }
+        }
+        if !jump_keeps_scratch(index) {
+            clobbers[starts[index] + 1 + block.insts.len()] = EVERY_SCRATCH
+        }
+    }
+    clobbers
+}
+
+fn scratch_kept(boundaries: Boundaries, span: Span) -> List[Home] {
+    let mut clobbered = 0
+    for interval in span.ranges {
+        for at in range(interval.start, interval.end + 1) {
+            clobbered = bor(clobbered, boundaries.clobbers[at])
+        }
+    }
+    x_homes(X_SCRATCH_FIRST + 1, X_SCRATCH_LAST).push(HomeX(X_SCRATCH_FIRST)).filter(fn(home) {
+        match home {
+            HomeX(reg) => band(shr(clobbered, reg), 1) == 0,
+            _ => false,
+        }
+    })
+}
+
+struct LoopDepths {
+    hot: List[Int],
+    region_scans: List[Int],
+}
+
+fn region_slot_counts(func: Func) -> Map[Int, Bool] {
+    let mut found: Map[Int, Bool] = empty_map()
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OParallel { .. } => found = found.insert(inst.results[0], true),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+fn scans_region_slots(func: Func, header: Int, slot_counts: Map[Int, Bool]) -> Bool {
+    let block = func.blocks[header]
+    let cond = match block.term {
+        TBranch { cond, .. } => cond,
+        _ => return false,
+    }
+    block.insts.any(fn(inst) {
+        match inst.op {
+            OCompare { op: OpLt, rhs, .. } => inst.results[0] == cond && slot_counts.has_key(rhs),
+            _ => false,
+        }
+    })
+}
+
+fn loop_depths(func: Func) -> LoopDepths {
+    let count = func.blocks.len()
+    let slot_counts = region_slot_counts(func)
+    let mut predecessors: List[List[Int]] = range(0, count).map(fn(_) { [] })
+    let mut latches: List[List[Int]] = range(0, count).map(fn(_) { [] })
+    for source in range(0, count) {
+        for edge in term_edges(func.blocks[source].term) {
+            predecessors[edge.target] = predecessors[edge.target].push(source)
+            if edge.target <= source {
+                latches[edge.target] = latches[edge.target].push(source)
+            }
+        }
+    }
+    let mut depths: List[Int] = range(0, count).map(fn(_) { 0 })
+    let mut region_scans: List[Int] = range(0, count).map(fn(_) { 0 })
+    for header in range(0, count) {
+        if latches[header].len() == 0 {
+            continue
+        }
+        let scan = scans_region_slots(func, header, slot_counts)
+        let mut in_loop: List[Bool] = range(0, count).map(fn(_) { false })
+        in_loop[header] = true
+        let mut pending = latches[header]
+        while pending.len() > 0 {
+            let block = pending[pending.len() - 1]
+            pending = pending.take(pending.len() - 1)
+            if !in_loop[block] {
+                in_loop[block] = true
+                pending = pending + predecessors[block]
+            }
+        }
+        for block in range(0, count) {
+            if in_loop[block] && scan {
+                region_scans[block] = region_scans[block] + 1
+            } else if in_loop[block] {
+                depths[block] = depths[block] + 1
+            }
+        }
+    }
+    LoopDepths { hot: depths, region_scans: region_scans }
+}
+
+fn power(base: Int, exponent: Int) -> Int {
+    range(0, exponent).fold(1, fn(product, _) { product * base })
+}
+
+fn spill_weights(func: Func) -> List[Int] {
+    let depths = loop_depths(func)
+    let mut weights: List[Int] = func.value_types.map(fn(_) { 0 })
+    for index in range(0, func.blocks.len()) {
+        let block = func.blocks[index]
+        let weight = power(LOOP_WEIGHT, min(depths.hot[index], MAX_LOOP_DEPTH)) / power(LOOP_WEIGHT, depths.region_scans[index])
+        let mut touched = block.params
+        for inst in block.insts {
+            touched = touched + inst.results
+        }
+        for inst in block.insts {
+            touched = touched + op_operands(inst.op)
+        }
+        touched = touched + term_uses(block.term)
+        for value in touched {
+            weights[value] = weights[value] + weight
+        }
+    }
+    weights
+}
+
+fn argument_registers(func: Func) -> List[Option[Int]] {
+    let mut registers: List[Option[Int]] = func.value_types.map(fn(_) { None })
+    let params = func.blocks[0].params
+    for index in range(0, min(params.len(), X_ARGUMENTS)) {
+        let ty = func.value_types[params[index]]
+        if ty != TyFloat && ty != TyFloat2 {
+            registers[params[index]] = Some(index)
+        }
+    }
+    registers
+}
+
+fn hints_of(func: Func, writes_result_last: fn(Int, Inst) -> Bool) -> Hints {
+    let mut updated_base: List[Option[Int]] = func.value_types.map(fn(_) { None })
+    let mut reusable_operands: List[List[Int]] = func.value_types.map(fn(_) { [] })
+    let mut edge_partners: List[List[Int]] = func.value_types.map(fn(_) { [] })
+    for index in range(0, func.blocks.len()) {
+        let block = func.blocks[index]
+        for inst in block.insts {
+            match inst.op {
+                OSetField { base, .. } => updated_base[inst.results[0]] = Some(base),
+                OSetIndex { base, .. } => updated_base[inst.results[0]] = Some(base),
+                OSetItemFields { base, .. } => updated_base[inst.results[0]] = Some(base),
+                _ => {}
+            }
+            if inst.results.len() == 1 && writes_result_last(index, inst) {
+                reusable_operands[inst.results[0]] = op_operands(inst.op)
+            }
+        }
+        for edge in term_edges(block.term) {
+            let params = func.blocks[edge.target].params
+            for i in range(0, min(params.len(), edge.args.len())) {
+                let param = params[i]
+                let arg = edge.args[i]
+                edge_partners[param] = edge_partners[param].push(arg)
+                edge_partners[arg] = edge_partners[arg].push(param)
+            }
+        }
+    }
+    Hints { argument_register: argument_registers(func), updated_base: updated_base, reusable_operands: reusable_operands, edge_partners: edge_partners }
+}
+
+fn block_starts(func: Func) -> List[Int] {
+    let mut starts: List[Int] = []
+    let mut next = 0
+    for block in func.blocks {
+        starts = starts.push(next)
+        next += block.insts.len() + 2
+    }
+    starts
+}
+
+fn union_into(set: Map[Int, Bool], values: List[Int]) -> Map[Int, Bool] {
+    values.fold(set, fn(acc, value) { acc.insert(value, true) })
+}
+
+pub fn liveness(func: Func) -> Liveness {
+    let count = func.blocks.len()
+    let mut upward: List[Map[Int, Bool]] = []
+    let mut defs: List[Map[Int, Bool]] = []
+    for block in func.blocks {
+        let mut defined = union_into(empty_map(), block.params)
+        for inst in block.insts {
+            defined = union_into(defined, inst.results)
+        }
+        let mut used: List[Int] = []
+        for inst in block.insts {
+            used = used + op_operands(inst.op)
+        }
+        used = used + term_uses(block.term)
+        upward = upward.push(union_into(empty_map(), used.filter(fn(value) { !defined.has_key(value) })))
+        defs = defs.push(defined)
+    }
+    let mut live_in = upward
+    let mut live_out: List[Map[Int, Bool]] = range(0, count).map(fn(_) { empty_map() })
+    let mut changed = true
+    while changed {
+        changed = false
+        let mut index = count - 1
+        while index >= 0 {
+            let mut out: Map[Int, Bool] = empty_map()
+            for edge in term_edges(func.blocks[index].term) {
+                out = union_into(out, live_in[edge.target].keys())
+            }
+            let defined = defs[index]
+            let inside = union_into(upward[index], out.keys().filter(fn(value) { !defined.has_key(value) }))
+            if inside != live_in[index] || out != live_out[index] {
+                live_in[index] = inside
+                live_out[index] = out
+                changed = true
+            }
+            index -= 1
+        }
+    }
+    Liveness { live_in: live_in, live_out: live_out }
+}
+
+fn span_start(span: Span) -> Int {
+    span.ranges[0].start
+}
+
+fn span_end(span: Span) -> Int {
+    span.ranges[span.ranges.len() - 1].end
+}
+
+fn span_length(span: Span) -> Int {
+    span.ranges.fold(0, fn(total, interval) { total + interval.end - interval.start })
+}
+
+fn crosses(span: Span, at: Int) -> Bool {
+    span.ranges.any(fn(interval) { interval.start < at && at < interval.end })
+}
+
+fn touches(span: Span, at: Int) -> Bool {
+    span.ranges.any(fn(interval) { interval.start <= at && at <= interval.end })
+}
+
+fn conflicts(span: Span, other: Span, shared_point: Option[Int]) -> Bool {
+    let mut mine = 0
+    let mut theirs = 0
+    while mine < span.ranges.len() && theirs < other.ranges.len() {
+        let own = span.ranges[mine]
+        let foreign = other.ranges[theirs]
+        let low = max(own.start, foreign.start)
+        let high = min(own.end, foreign.end)
+        if low < high || (low == high && Some(low) != shared_point) {
+            return true
+        }
+        if own.end < foreign.end {
+            mine += 1
+        } else {
+            theirs += 1
+        }
+    }
+    false
+}
+
+fn touch(found: mut List[Option[Span]], value: Int, at: Int, used: Bool, block_start: Int) -> Unit {
+    let mut span = found[value].unwrap_or(Span { ranges: [], used: false })
+    let last = span.ranges.len() - 1
+    if last >= 0 && span.ranges[last].start >= block_start {
+        span.ranges[last] = Interval { start: span.ranges[last].start, end: max(span.ranges[last].end, at) }
+    } else {
+        span.ranges = span.ranges.push(Interval { start: at, end: at })
+    }
+    span.used = span.used || used
+    found[value] = Some(span)
+}
+
+fn spans(func: Func, starts: List[Int], live_in: List[Map[Int, Bool]], live_out: List[Map[Int, Bool]]) -> List[Option[Span]] {
+    let mut found: List[Option[Span]] = func.value_types.map(fn(_) { None })
+    for index in range(0, func.blocks.len()) {
+        let block = func.blocks[index]
+        let start = starts[index]
+        let term = start + 1 + block.insts.len()
+        for value in block.params {
+            touch(mut found, value, start, false, start)
+        }
+        for entry in live_in[index] {
+            touch(mut found, entry.key, start, false, start)
+        }
+        for offset in range(0, block.insts.len()) {
+            let at = start + 1 + offset
+            let inst = block.insts[offset]
+            for value in op_operands(inst.op) {
+                touch(mut found, value, at, true, start)
+            }
+            for value in inst.results {
+                touch(mut found, value, at, false, start)
+            }
+        }
+        for value in term_uses(block.term) {
+            touch(mut found, value, term, true, start)
+        }
+        for entry in live_out[index] {
+            touch(mut found, entry.key, term, false, start)
+        }
+    }
+    found
+}
+
+fn x_homes(first: Int, last: Int) -> List[Home] {
+    range(first, last + 1).map(fn(reg) { HomeX(reg) })
+}
+
+fn d_homes(first: Int, last: Int) -> List[Home] {
+    range(first, last + 1).map(fn(reg) { HomeD(reg) })
+}
+
+fn candidates(ty: Ty, crosses_call: Bool, touches_moves: Bool, scratch: List[Home]) -> List[Home] {
+    let callee_saved = d_homes(D_CALLEE_SAVED_FIRST, D_CALLEE_SAVED_LAST)
+    let arguments = if touches_moves { [] } else { d_homes(D_ARGUMENTS_FIRST, D_ARGUMENTS_LAST) }
+    let caller_saved = d_homes(D_CALLER_SAVED_FIRST, D_CALLER_SAVED_LAST) + arguments
+    if ty == TyFloat2 && crosses_call {
+        return []
+    }
+    if ty == TyFloat && crosses_call {
+        return callee_saved
+    }
+    if ty == TyFloat || ty == TyFloat2 {
+        return caller_saved + callee_saved
+    }
+    scratch + x_homes(X_POOL_FIRST, X_POOL_LAST)
+}
+
+fn keep_priority(weights: List[Int], value: Int, span: Span) -> Priority {
+    Priority { density: weights[value] * DENSITY_SCALE / (span_length(span) + 1), value: value }
+}
+
+fn priority_less(a: Priority, b: Priority) -> Bool {
+    a.density < b.density || (a.density == b.density && a.value < b.value)
+}
+
+fn holders(homes: List[Home], active: List[Active], span: Span, home: Home, dying: Option[Int]) -> List[Int] {
+    let mut found: List[Int] = []
+    for at in range(0, active.len()) {
+        let other = active[at]
+        if homes[other.value] != home {
+            continue
+        }
+        let shared_point = if dying == Some(other.value) { Some(span_start(span)) } else { None }
+        if conflicts(span, other.span, shared_point) {
+            found = found.push(at)
+        }
+    }
+    found
+}
+
+fn is_free(homes: List[Home], active: List[Active], span: Span, home: Home) -> Bool {
+    holders(homes, active, span, home, None).len() == 0
+}
+
+fn dying_home(homes: List[Home], active: List[Active], spans: List[Option[Span]], span: Span, pool: List[Home], candidate: Int) -> Option[Home] {
+    let home = homes[candidate]
+    let start = span_start(span)
+    let dies_here = match spans[candidate] {
+        Some(other) => other.ranges.any(fn(interval) { interval.end == start }),
+        None => false,
+    }
+    if dies_here && pool.contains(home) && holders(homes, active, span, home, Some(candidate)).len() == 0 {
+        Some(home)
+    } else {
+        None
+    }
+}
+
+fn free_home(homes: List[Home], active: List[Active], spans: List[Option[Span]], hints: Hints, value: Int, span: Span, pool: List[Home]) -> Option[Home] {
+    match hints.argument_register[value] {
+        Some(reg) => if pool.contains(HomeX(reg)) && is_free(homes, active, span, HomeX(reg)) {
+            return Some(HomeX(reg))
+        },
+        None => {}
+    }
+    match hints.updated_base[value] {
+        Some(base) => match dying_home(homes, active, spans, span, pool, base) {
+            Some(home) => return Some(home),
+            None => {}
+        },
+        None => {}
+    }
+    for operand in hints.reusable_operands[value] {
+        match dying_home(homes, active, spans, span, pool, operand) {
+            Some(home) => return Some(home),
+            None => {}
+        }
+    }
+    for partner in hints.edge_partners[value] {
+        let home = homes[partner]
+        if pool.contains(home) && is_free(homes, active, span, home) {
+            return Some(home)
+        }
+    }
+    for home in pool {
+        if is_free(homes, active, span, home) {
+            return Some(home)
+        }
+    }
+    None
+}
+
+fn cheapest_eviction(homes: List[Home], active: List[Active], span: Span, pool: List[Home], weights: List[Int]) -> Option[Eviction] {
+    let mut best: Option[Eviction] = None
+    for home in pool {
+        let evicted = holders(homes, active, span, home, None)
+        if evicted.len() == 0 {
+            continue
+        }
+        let mut cost = keep_priority(weights, active[evicted[0]].value, active[evicted[0]].span)
+        for at in evicted.drop(1) {
+            let priority = keep_priority(weights, active[at].value, active[at].span)
+            if !priority_less(priority, cost) {
+                cost = priority
+            }
+        }
+        let cheaper = match best {
+            Some(found) => priority_less(cost, found.cost),
+            None => true,
+        }
+        if cheaper {
+            best = Some(Eviction { cost: cost, home: home, evicted: evicted })
+        }
+    }
+    best
+}
+
+fn swap_remove(active: List[Active], at: Int) -> List[Active] {
+    let last = active.len() - 1
+    let mut kept = active
+    kept[at] = active[last]
+    kept.take(last)
+}
+
+fn scan(func: Func, spans: List[Option[Span]], boundaries: Boundaries, hints: Hints, weights: List[Int]) -> List[Home] {
+    let mut homes: List[Home] = spans.map(fn(_) { HomeSlot })
+    let mut order: List[Active] = []
+    for value in range(0, spans.len()) {
+        match spans[value] {
+            Some(span) if span.used => order = order.push(Active { value: value, span: span }),
+            _ => {}
+        }
+    }
+    order = order.sort_by(fn(a, b) { span_start(a.span) < span_start(b.span) })
+    let mut active: List[Active] = []
+    for entry in order {
+        let value = entry.value
+        let span = entry.span
+        let start = span_start(span)
+        active = active.filter(fn(other) { span_end(other.span) >= start })
+        let crosses_call = boundaries.calls.any(fn(at) { crosses(span, at) })
+        let touches_moves = boundaries.moves.any(fn(at) { touches(span, at) })
+        let pool = candidates(func.value_types[value], crosses_call, touches_moves, scratch_kept(boundaries, span))
+        match free_home(homes, active, spans, hints, value, span, pool) {
+            Some(home) => {
+                homes[value] = home
+                active = active.push(entry)
+                continue
+            }
+            None => {}
+        }
+        match cheapest_eviction(homes, active, span, pool, weights) {
+            Some(choice) if priority_less(choice.cost, keep_priority(weights, value, span)) => {
+                let mut i = choice.evicted.len() - 1
+                while i >= 0 {
+                    let at = choice.evicted[i]
+                    homes[active[at].value] = HomeSlot
+                    active = swap_remove(active, at)
+                    i -= 1
+                }
+                homes[value] = choice.home
+                active = active.push(entry)
+            }
+            _ => {}
+        }
+    }
+    homes
+}
+
+fn interval_span(bounds: List[Int]) -> Span {
+    Span { ranges: range(0, bounds.len() / 2).map(fn(i) { Interval { start: bounds[2 * i], end: bounds[2 * i + 1] } }), used: true }
+}
+
+test "spans conflict on overlaps and on a touching point unless it is shared" {
+    assert conflicts(interval_span([0, 4]), interval_span([4, 9]), None)
+    assert !conflicts(interval_span([0, 4]), interval_span([4, 9]), Some(4))
+    assert !conflicts(interval_span([0, 2, 6, 8]), interval_span([3, 5]), None)
+    assert conflicts(interval_span([0, 2, 6, 8]), interval_span([3, 7]), None)
+}
+
+test "homes order slot, then x registers, then d registers" {
+    assert home_less(HomeSlot, HomeX(1))
+    assert home_less(HomeX(27), HomeD(3))
+    assert home_less(HomeD(8), HomeD(15))
+    assert is_callee_saved(HomeX(19)) && !is_callee_saved(HomeX(8)) && is_callee_saved(HomeD(15)) && !is_callee_saved(HomeD(16))
+}

@@ -1,0 +1,236 @@
+module map_takes
+
+import types (Ty, AdtDef)
+import ir (Op, Inst, Func, IrProgram, term_edges, term_uses, op_operands, map_operands, new_value, inline_words)
+import unroll (predecessors)
+import dominance (Dominators, dominators_of, dominates)
+import maps (TAKE_VALUE, TAKE_INDEXED_VALUE, field_path_names)
+import rc (is_heap)
+
+struct Place {
+    block: Int,
+    at: Int,
+}
+
+struct Lookup {
+    map: Int,
+    key: Int,
+}
+
+pub fn take_map_values(program: mut IrProgram) -> Unit {
+    let adts = program.adts
+    program.funcs = program.funcs.map(fn(func) { take_in_func(adts, func) })
+}
+
+struct Puts {
+    places: List[Place],
+    rereads: List[Int],
+}
+
+fn take_in_func(adts: List[AdtDef], start: Func) -> Func {
+    let mut func = start
+    let doms = dominators_of(func, predecessors(func))
+    let names = key_names(func)
+    let homes = defining_blocks(func)
+    let reads = field_reads_by_path(func, names)
+    let mut dead_rereads: Map[Int, Bool] = empty_map()
+    for block in range(0, func.blocks.len()) {
+        for at in range(0, func.blocks[block].insts.len()) {
+            let lookup_at = Place { block: block, at: at }
+            let lookup = match movable_lookup(adts, func, func.blocks[block].insts[at].op) {
+                Some(found) => found,
+                None => continue,
+            }
+            match later_puts(func, doms, names, homes, reads, lookup_at, lookup) {
+                Some(puts) if !nearer_lookup_takes(adts, func, doms, names, homes, reads, lookup_at, lookup, puts.places) => {
+                    take_and_put(mut func, lookup_at, lookup, puts.places)
+                    for reread in puts.rereads {
+                        dead_rereads = dead_rereads.insert(reread, true)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if dead_rereads.len() > 0 {
+        for block in range(0, func.blocks.len()) {
+            func.blocks[block].insts = func.blocks[block].insts.filter(fn(inst) { inst.results.len() != 1 || !dead_rereads.has_key(inst.results[0]) })
+        }
+    }
+    func
+}
+
+fn nearer_lookup_takes(adts: List[AdtDef], func: Func, doms: Dominators, names: List[Str], homes: List[Int], reads: Map[Str, List[Place]], lookup_at: Place, lookup: Lookup, puts: List[Place]) -> Bool {
+    for block in range(0, func.blocks.len()) {
+        for at in range(0, func.blocks[block].insts.len()) {
+            let nearer_at = Place { block: block, at: at }
+            if !dominated(doms, lookup_at, nearer_at) || !puts.all(fn(put) { dominated(doms, nearer_at, put) }) {
+                continue
+            }
+            let nearer = match movable_lookup(adts, func, func.blocks[block].insts[at].op) {
+                Some(found) if names[found.map] == names[lookup.map] && names[found.key] == names[lookup.key] => found,
+                _ => continue,
+            }
+            if later_puts(func, doms, names, homes, reads, nearer_at, nearer).is_some() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn field_reads_by_path(func: Func, names: List[Str]) -> Map[Str, List[Place]] {
+    let mut reads: Map[Str, List[Place]] = empty_map()
+    for block in range(0, func.blocks.len()) {
+        let insts = func.blocks[block].insts
+        for at in range(0, insts.len()) {
+            match insts[at].op {
+                OField { .. } => {
+                    let path = names[insts[at].results[0]]
+                    reads = reads.insert(path, reads.get(path).unwrap_or([]).push(Place { block: block, at: at }))
+                }
+                _ => {}
+            }
+        }
+    }
+    reads
+}
+
+fn key_names(func: Func) -> List[Str] {
+    let mut names = field_path_names(func)
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OStr(text) => names[inst.results[0]] = "str ${text}",
+                OInt(n) => names[inst.results[0]] = "int ${n}",
+                _ => {}
+            }
+        }
+    }
+    names
+}
+
+fn defining_blocks(func: Func) -> List[Int] {
+    let mut homes = func.value_types.map(fn(_) { -1 })
+    for block in range(0, func.blocks.len()) {
+        for param in func.blocks[block].params {
+            homes[param] = block
+        }
+        for inst in func.blocks[block].insts {
+            for result in inst.results {
+                homes[result] = block
+            }
+        }
+    }
+    homes
+}
+
+fn movable_lookup(adts: List[AdtDef], func: Func, op: Op) -> Option[Lookup] {
+    let lookup = match op {
+        OBuiltin { name, args, .. } if name == "get" && args.len() == 2 => Lookup { map: args[0], key: args[1] },
+        OIndex { base, index, .. } => Lookup { map: base, key: index },
+        _ => return None,
+    }
+    match func.value_types[lookup.map] {
+        TyMap(_, value) if is_heap(value) && inline_words(adts, value) == 0 => Some(lookup),
+        _ => None,
+    }
+}
+
+fn later_puts(func: Func, doms: Dominators, names: List[Str], homes: List[Int], reads: Map[Str, List[Place]], lookup_at: Place, lookup: Lookup) -> Option[Puts] {
+    let mut places = reachable_uses(func, homes[lookup.map], lookup_at, lookup.map)?
+    if !all_put_back(func, doms, names, lookup_at, lookup, places) {
+        return None
+    }
+    let mut rereads: List[Int] = []
+    for read_at in reads.get(names[lookup.map]).unwrap_or([]) {
+        let reread = func.blocks[read_at.block].insts[read_at.at].results[0]
+        if reread == lookup.map {
+            continue
+        }
+        match reachable_uses(func, homes[reread], read_at, reread) {
+            Some(found_uses) if found_uses.len() > 0 && all_put_back(func, doms, names, lookup_at, lookup, found_uses) => {
+                places = places + found_uses
+                rereads = rereads.push(reread)
+            }
+            _ => {}
+        }
+    }
+    if places.len() == 0 {
+        return None
+    }
+    Some(Puts { places: places, rereads: rereads })
+}
+
+fn all_put_back(func: Func, doms: Dominators, names: List[Str], lookup_at: Place, lookup: Lookup, places: List[Place]) -> Bool {
+    places.all(fn(place) { dominated(doms, lookup_at, place) && puts_back(func, names, place, lookup) })
+}
+
+fn reachable_uses(func: Func, home: Int, start: Place, value: Int) -> Option[List[Place]] {
+    let mut found: List[Place] = []
+    let mut seen: Map[Int, Bool] = empty_map()
+    let mut pending = [Place { block: start.block, at: start.at + 1 }]
+    while pending.len() > 0 {
+        let next = pending[pending.len() - 1]
+        pending = pending.take(pending.len() - 1)
+        let block = func.blocks[next.block]
+        for at in range(next.at, block.insts.len()) {
+            if op_operands(block.insts[at].op).contains(value) {
+                found = found.push(Place { block: next.block, at: at })
+            }
+        }
+        if term_uses(block.term).contains(value) {
+            return None
+        }
+        for edge in term_edges(block.term) {
+            if edge.target != home && !seen.has_key(edge.target) {
+                seen = seen.insert(edge.target, true)
+                pending = pending.push(Place { block: edge.target, at: 0 })
+            }
+        }
+    }
+    Some(found)
+}
+
+fn dominated(doms: Dominators, first: Place, later: Place) -> Bool {
+    if first.block == later.block { later.at > first.at } else { dominates(doms, first.block, later.block) }
+}
+
+fn puts_back(func: Func, names: List[Str], place: Place, lookup: Lookup) -> Bool {
+    match func.blocks[place.block].insts[place.at].op {
+        OBuiltin { name, args, .. } if name == "insert" && args.len() == 3 => same_slot_put(names, lookup, args[0], args[1], args[2]),
+        OSetIndex { base, index, value, .. } => same_slot_put(names, lookup, base, index, value),
+        _ => false,
+    }
+}
+
+fn same_slot_put(names: List[Str], lookup: Lookup, map: Int, key: Int, value: Int) -> Bool {
+    names[map] == names[lookup.map] && key != map && value != map && names[key] == names[lookup.key]
+}
+
+fn put_map(op: Op) -> Int {
+    match op {
+        OSetIndex { base, .. } => base,
+        OBuiltin { args, .. } => args[0],
+        _ => unreachable("only map puts are rewritten"),
+    }
+}
+
+fn take_and_put(func: mut Func, lookup_at: Place, lookup: Lookup, puts: List[Place]) -> Unit {
+    let remaining = new_value(mut func, func.value_types[lookup.map])
+    let lookup_inst = func.blocks[lookup_at.block].insts[lookup_at.at]
+    func.blocks[lookup_at.block].insts[lookup_at.at] = Inst { results: [lookup_inst.results[0], remaining], op: taking(lookup_inst.op, lookup) }
+    for place in puts {
+        let put = func.blocks[place.block].insts[place.at]
+        let old_map = put_map(put.op)
+        func.blocks[place.block].insts[place.at].op = map_operands(put.op, fn(operand) { if operand == old_map { remaining } else { operand } })
+    }
+}
+
+fn taking(op: Op, lookup: Lookup) -> Op {
+    match op {
+        OIndex { site, .. } => OBuiltin { name: TAKE_INDEXED_VALUE, args: [lookup.map, lookup.key], site: site },
+        OBuiltin { site, .. } => OBuiltin { name: TAKE_VALUE, args: [lookup.map, lookup.key], site: site },
+        _ => unreachable("only map lookups are taken"),
+    }
+}

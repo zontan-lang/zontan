@@ -1,0 +1,2232 @@
+module web
+
+import std.native (object_address, object_at, new_str, sys_write, web_slots, web_print, keep_object, take_object, poke, stdin_lines, web_hosted, web_apply, web_park, web_fetch, web_timer, web_focus, web_listen, web_item_get, web_item_set, web_item_remove, web_path, web_go, web_title, web_read)
+import std.net (HttpResponse, NetError)
+import std.web_dom (split_word, unescape, needs, whole_number, SCRIPT_COMMANDS, Dom, new_dom, apply, dom_html, element_html, select, listens, attr_of, has_flag, tag_of, set_attr, set_flag, text_content, escape_text, open_tag, is_void, live_count, CREATE_ELEMENT, CREATE_TEXT, SET_TEXT, SET_ATTR, REMOVE_ATTR, SET_FLAG, LISTEN, UNLISTEN, INSERT, REMOVE, CLEAR, MOUNT, APPEND)
+
+pub struct Event {
+    value: Str,
+    checked: Bool,
+    key: Str,
+    shift: Bool,
+    ctrl: Bool,
+    alt: Bool,
+    meta: Bool,
+    x: Float,
+    y: Float,
+    button: Int,
+}
+
+enum Node[M] {
+    TextNode { content: Str },
+    ElementNode { tag: Str, attrs: List[Attr[M]], children: List[Html[M]] },
+    LazyNode { code: Int, address: Int, pick: fn(Int, Html[M], Html[M]) -> Html[M] },
+}
+
+enum Prop[M] {
+    PlainProp { name: Str, value: Str },
+    FlagProp { name: Str, on: Bool },
+    KeyProp { id: Str },
+    HandlerProp { event: Str, handle: fn(Event) -> Option[M] },
+    NoProp,
+}
+
+enum Command[M] {
+    FetchCommand { method: Str, url: Str, headers: List[Str], body: Str, done: fn(Result[HttpResponse, NetError]) -> M },
+    TimerCommand { millis: Int, msg: M },
+    FocusCommand { id: Str },
+}
+
+pub struct Html[M] {
+    node: Node[M],
+}
+
+pub struct Attr[M] {
+    prop: Prop[M],
+}
+
+pub struct Cmd[M] {
+    command: Command[M],
+}
+
+pub struct Step[S, M] {
+    model: S,
+    commands: List[Cmd[M]],
+}
+
+pub struct App[S, M] {
+    first: Step[S, M],
+    update: fn(S, M) -> Step[S, M],
+    view: fn(S) -> Html[M],
+    listeners: List[Listener[M]],
+}
+
+struct Listener[M] {
+    event: Str,
+    handle: fn(Event) -> Option[M],
+}
+
+struct Waiting[M] {
+    method: Str,
+    url: Str,
+    done: fn(Result[HttpResponse, NetError]) -> M,
+}
+
+struct Timer[M] {
+    due: Int,
+    order: Int,
+    msg: M,
+}
+
+struct Origin {
+    keys: List[Str],
+    values: List[Str],
+    path: Str,
+    title: Str,
+    session: Bool,
+}
+
+struct Shape {
+    id: Int,
+    children: List[Shape],
+    events: List[Str],
+    handlers: List[Int],
+    keyed: Bool,
+}
+
+struct Differ[M] {
+    ops: List[Int],
+    held: List[Str],
+    next_node: Int,
+    free_nodes: List[Int],
+    next_handler: Int,
+    free_handlers: List[Int],
+    typed: List[Int],
+    toggled: List[Int],
+    rendered: List[Html[M]],
+}
+
+struct Held[A] {
+    arg: A,
+}
+
+struct ClosureWords {
+    code: Int,
+    drop: Int,
+}
+
+struct Kids {
+    shapes: List[Shape],
+    keyed: Bool,
+}
+
+struct Screen[M] {
+    dom: Dom,
+    tree: Html[M],
+    shape: Shape,
+    differ: Differ[M],
+}
+
+pub struct Page[S, M] {
+    model: S,
+    app: App[S, M],
+    screen: Screen[M],
+    waiting: List[Waiting[M]],
+    timers: List[Timer[M]],
+    clock: Int,
+    issued: Int,
+}
+
+struct Props[M] {
+    names: List[Str],
+    values: List[Str],
+    flags: List[Str],
+    events: List[Str],
+    handles: List[fn(Event) -> Option[M]],
+}
+
+pub fn text[M](content: Str) -> Html[M] {
+    Html { node: TextNode { content: content } }
+}
+
+pub fn el[M](tag: Str, attrs: List[Attr[M]], children: List[Html[M]]) -> Html[M] {
+    if is_tag_name(tag) && !is_risky_tag(tag) {
+        return Html { node: ElementNode { tag: tag, attrs: attrs, children: children } }
+    }
+    let refusal = element_refusal(tag, attrs)
+    if refusal != "" {
+        report_refusal(refusal)
+        return text("")
+    }
+    Html { node: ElementNode { tag: tag, attrs: attrs, children: children } }
+}
+
+pub fn lazy[A, M](view: fn(A) -> Html[M], arg: A) -> Html[M] {
+    let words: ClosureWords = object_at(object_address(view))
+    let held = Held { arg: arg }
+    Html { node: LazyNode {
+        code: words.code,
+        address: object_address(held),
+        pick: fn(other, kept, otherwise) {
+            if other == 0 {
+                return view(held.arg)
+            }
+            let was: Held[A] = object_at(other)
+            if was.arg == held.arg { kept } else { otherwise }
+        },
+    } }
+}
+
+fn resolve[M](html: Html[M]) -> Html[M] {
+    match html.node {
+        LazyNode { pick, .. } => resolve(pick(0, html, html)),
+        _ => html,
+    }
+}
+
+fn is_lazy[M](html: Html[M]) -> Bool {
+    match html.node {
+        LazyNode { .. } => true,
+        _ => false,
+    }
+}
+
+fn same_lazy[M](before: Html[M], after: Html[M]) -> Bool {
+    match after.node {
+        LazyNode { code, pick, .. } => match before.node {
+            LazyNode { code: was_code, address, .. } => code == was_code && object_address(pick(address, before, after)) == object_address(before),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn shown[M](rendered: List[Html[M]], shape: Shape, html: Html[M]) -> Html[M] {
+    if is_lazy(html) { rendered[shape.id] } else { html }
+}
+
+fn fresh_of[M](differ: Differ[M], old: Shape, before: Html[M], after: Html[M]) -> Html[M] {
+    if same_lazy(before, after) { differ.rendered[old.id] } else { resolve(after) }
+}
+
+fn remember[M](differ: mut Differ[M], id: Int, html: Html[M]) -> Unit {
+    while differ.rendered.len() <= id {
+        differ.rendered = differ.rendered.push(html)
+    }
+    differ.rendered[id] = html
+}
+
+pub fn attr[M](name: Str, value: Str) -> Attr[M] {
+    if is_attribute_name(name) && !is_risky_attribute(name) {
+        return Attr { prop: PlainProp { name: name, value: value } }
+    }
+    let refusal = attribute_refusal(name, value)
+    if refusal != "" {
+        report_refusal(refusal)
+        return Attr { prop: NoProp }
+    }
+    Attr { prop: PlainProp { name: name, value: value } }
+}
+
+pub fn flag[M](name: Str, on: Bool) -> Attr[M] {
+    if is_attribute_name(name) && !is_risky_attribute(name) {
+        return Attr { prop: FlagProp { name: name, on: on } }
+    }
+    let refusal = attribute_refusal(name, "")
+    if refusal != "" {
+        report_refusal(refusal)
+        return Attr { prop: NoProp }
+    }
+    Attr { prop: FlagProp { name: name, on: on } }
+}
+
+pub fn key[M](id: Str) -> Attr[M] {
+    Attr { prop: KeyProp { id: id } }
+}
+
+pub fn on_click[M](msg: M) -> Attr[M] {
+    Attr { prop: HandlerProp { event: "click", handle: fn(e) { Some(msg) } } }
+}
+
+pub fn on_input[M](make: fn(Str) -> M) -> Attr[M] {
+    Attr { prop: HandlerProp { event: "input", handle: fn(e) { Some(make(e.value)) } } }
+}
+
+pub fn on_submit[M](msg: M) -> Attr[M] {
+    Attr { prop: HandlerProp { event: "submit", handle: fn(e) { Some(msg) } } }
+}
+
+pub fn on[M](event: Str, handle: fn(Event) -> Option[M]) -> Attr[M] {
+    Attr { prop: HandlerProp { event: event, handle: handle } }
+}
+
+pub fn map_msg[A, B](html: Html[A], wrap: fn(A) -> B) -> Html[B] {
+    match html.node {
+        TextNode { content } => Html { node: TextNode { content: content } },
+        ElementNode { tag, attrs, children } => Html { node: ElementNode {
+            tag: tag,
+            attrs: attrs.map(fn(a) { wrap_attr(a, wrap) }),
+            children: children.map(fn(child) { map_msg(child, wrap) }),
+        } },
+        LazyNode { .. } => map_msg(resolve(html), wrap),
+    }
+}
+
+fn wrap_attr[A, B](attribute: Attr[A], wrap: fn(A) -> B) -> Attr[B] {
+    match attribute.prop {
+        PlainProp { name, value } => Attr { prop: PlainProp { name: name, value: value } },
+        FlagProp { name, on } => Attr { prop: FlagProp { name: name, on: on } },
+        KeyProp { id } => Attr { prop: KeyProp { id: id } },
+        HandlerProp { event, handle } => Attr { prop: HandlerProp { event: event, handle: fn(e) { handle(e).map(wrap) } } },
+        NoProp => Attr { prop: NoProp },
+    }
+}
+
+pub fn step[S, M](model: S) -> Step[S, M] {
+    Step { model: model, commands: [] }
+}
+
+pub fn app[S, M](first: Step[S, M], update: fn(S, M) -> Step[S, M], view: fn(S) -> Html[M]) -> App[S, M] {
+    App { first: first, update: update, view: view, listeners: [] }
+}
+
+pub fn listen[S, M](app: App[S, M], event: Str, handle: fn(Event) -> Option[M]) -> App[S, M] {
+    let mut next = app
+    next.listeners = next.listeners.push(Listener { event: event, handle: handle })
+    next
+}
+
+pub fn fetch[M](url: Str, done: fn(Result[HttpResponse, NetError]) -> M) -> Cmd[M] uses net {
+    Cmd { command: FetchCommand { method: "GET", url: url, headers: [], body: "", done: done } }
+}
+
+pub fn fetch_with[M](method: Str, url: Str, headers: List[Str], body: Str, done: fn(Result[HttpResponse, NetError]) -> M) -> Cmd[M] uses net {
+    Cmd { command: FetchCommand { method: method.upper(), url: url, headers: headers, body: body, done: done } }
+}
+
+pub fn after[M](millis: Int, msg: M) -> Cmd[M] uses time {
+    Cmd { command: TimerCommand { millis: max(millis, 0), msg: msg } }
+}
+
+pub fn focus[M](id: Str) -> Cmd[M] uses web {
+    Cmd { command: FocusCommand { id: id } }
+}
+
+const ORIGIN_SLOT: Int = 0
+const NO_ORIGIN: Int = 0
+const HOSTED_OPS_PER_APPLY: Int = 8192
+
+fn take_origin() -> Origin {
+    let slots = web_slots()
+    if slots[ORIGIN_SLOT] == NO_ORIGIN {
+        return Origin { keys: [], values: [], path: "/", title: "", session: false }
+    }
+    let origin: Origin = take_object(slots[ORIGIN_SLOT])
+    poke(slots, ORIGIN_SLOT, NO_ORIGIN)
+    origin
+}
+
+fn put_origin(origin: Origin) -> Unit {
+    poke(web_slots(), ORIGIN_SLOT, keep_object(origin))
+}
+
+fn announce(line: Str) -> Unit {
+    let origin = take_origin()
+    if origin.session {
+        web_print(line)
+    }
+    put_origin(origin)
+}
+
+pub fn load_item(key: Str) -> Option[Str] uses web {
+    if web_hosted() { hosted_item(key) } else { session_item(key) }
+}
+
+fn session_item(key: Str) -> Option[Str] {
+    let origin = take_origin()
+    let at = position(origin.keys, key)
+    let found = if at < 0 { None } else { Some(origin.values[at]) }
+    put_origin(origin)
+    found
+}
+
+pub fn save_item(key: Str, value: Str) -> Unit uses web {
+    if web_hosted() { web_item_set(key, value) } else { session_save_item(key, value) }
+}
+
+fn session_save_item(key: Str, value: Str) -> Unit {
+    let mut origin = take_origin()
+    let at = position(origin.keys, key)
+    if at < 0 {
+        origin.keys = origin.keys.push(key)
+        origin.values = origin.values.push(value)
+    } else {
+        origin.values[at] = value
+    }
+    put_origin(origin)
+}
+
+pub fn remove_item(key: Str) -> Unit uses web {
+    if web_hosted() { web_item_remove(key) } else { session_remove_item(key) }
+}
+
+fn session_remove_item(key: Str) -> Unit {
+    let mut origin = take_origin()
+    let at = position(origin.keys, key)
+    if at >= 0 {
+        origin.keys = without(origin.keys, at)
+        origin.values = without(origin.values, at)
+    }
+    put_origin(origin)
+}
+
+pub fn path() -> Str uses web {
+    if web_hosted() { answer_text(web_path()) } else { session_path() }
+}
+
+fn session_path() -> Str {
+    let origin = take_origin()
+    let current = origin.path
+    put_origin(origin)
+    current
+}
+
+pub fn go(path: Str) -> Unit uses web {
+    if web_hosted() { web_go(path) } else { session_go(path) }
+}
+
+fn session_go(path: Str) -> Unit {
+    let mut origin = take_origin()
+    origin.path = path
+    put_origin(origin)
+    announce("go ${path}")
+}
+
+pub fn set_title(text: Str) -> Unit uses web {
+    if web_hosted() { web_title(text) } else { session_title(text) }
+}
+
+fn session_title(text: Str) -> Unit {
+    let mut origin = take_origin()
+    origin.title = text
+    put_origin(origin)
+    announce("title ${text}")
+}
+
+pub fn to_html[M](html: Html[M]) -> Str {
+    let mut out = ""
+    write_html(html, mut out)
+    out
+}
+
+fn write_html[M](html: Html[M], out: mut Str) -> Unit {
+    match html.node {
+        TextNode { content } => out += escape_text(content),
+        ElementNode { tag, attrs, children } => {
+            let props = props_of(attrs)
+            out += open_tag(tag, props.names, props.values, props.flags)
+            if is_void(tag) {
+                return
+            }
+            for child in children {
+                write_html(child, mut out)
+            }
+            out += "</" + tag + ">"
+        }
+        LazyNode { .. } => write_html(resolve(html), mut out),
+    }
+}
+
+fn report_refusal(what: Str) -> Unit {
+    let line = "zontan: refused " + what + "\n"
+    let written = sys_write(2, line, 0, line.byte_len())
+}
+
+const TAG_TAIL_LOW: Int = 287984085547089920
+const LETTERS_HIGH: Int = 576460743847706622
+const NAME_START_LOW: Int = 288230376151711744
+const NAME_TAIL_LOW: Int = 576284830442979328
+const NAME_HIGH: Int = 576460745995190270
+
+fn in_class(b: Int, low: Int, high: Int) -> Bool {
+    if b < 64 {
+        return band(ushr(low, b), 1) == 1
+    }
+    b < 128 && band(ushr(high, b - 64), 1) == 1
+}
+
+fn is_name(name: Str, start_low: Int, start_high: Int, tail_low: Int, tail_high: Int) -> Bool {
+    let size = name.byte_len()
+    if size == 0 || !in_class(name.byte_at(0), start_low, start_high) {
+        return false
+    }
+    for i in range(1, size) {
+        if !in_class(name.byte_at(i), tail_low, tail_high) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_tag_name(name: Str) -> Bool {
+    is_name(name, 0, LETTERS_HIGH, TAG_TAIL_LOW, LETTERS_HIGH)
+}
+
+fn is_attribute_name(name: Str) -> Bool {
+    is_name(name, NAME_START_LOW, NAME_HIGH, NAME_TAIL_LOW, NAME_HIGH)
+}
+
+fn is_risky_tag(tag: Str) -> Bool {
+    let size = tag.byte_len()
+    let first = bor(tag.byte_at(0), 32)
+    (first == 115 && (size == 6 || size == 3)) || (first == 97 && size == 7)
+}
+
+fn is_event_attribute(name: Str) -> Bool {
+    name.byte_len() >= 2 && bor(name.byte_at(0), 32) == 111 && bor(name.byte_at(1), 32) == 110
+}
+
+fn is_risky_attribute(name: Str) -> Bool {
+    is_event_attribute(name) || is_url_attribute(name) || same_letters(name, "srcdoc")
+}
+
+fn element_refusal[M](tag: Str, attrs: List[Attr[M]]) -> Str {
+    if !is_tag_name(tag) {
+        return "element name \"${tag}\""
+    }
+    if same_letters(tag, "script") {
+        return "<script>"
+    }
+    if same_letters(tag, "animate") || same_letters(tag, "set") {
+        for a in attrs {
+            match a.prop {
+                PlainProp { name, value } if same_letters(name, "attributename") && is_url_attribute(value) => return "<${tag.lower()}> of ${value}",
+                _ => {}
+            }
+        }
+    }
+    ""
+}
+
+fn attribute_refusal(name: Str, value: Str) -> Str {
+    if !is_attribute_name(name) {
+        return "attribute name \"${name}\""
+    }
+    if is_event_attribute(name) || same_letters(name, "srcdoc") {
+        return "attribute ${name}"
+    }
+    if is_url_attribute(name) {
+        if starts_with_scheme(value, "javascript:") {
+            return "${name}=\"javascript:...\""
+        }
+        if starts_with_scheme(value, "data:text/html") {
+            return "${name}=\"data:text/html...\""
+        }
+    }
+    ""
+}
+
+fn same_letters(text: Str, lower_word: Str) -> Bool {
+    if text.byte_len() != lower_word.byte_len() {
+        return false
+    }
+    for i in range(0, text.byte_len()) {
+        let b = text.byte_at(i)
+        let w = lower_word.byte_at(i)
+        if b != w && !(b >= 65 && b <= 90 && b + 32 == w) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_url_attribute(name: Str) -> Bool {
+    let size = name.byte_len()
+    if size != 3 && size != 4 && size != 6 && size != 10 {
+        return false
+    }
+    same_letters(name, "href") || same_letters(name, "src") || same_letters(name, "action") || same_letters(name, "formaction") || same_letters(name, "xlink:href") || same_letters(name, "data")
+}
+
+fn starts_with_scheme(value: Str, lower_scheme: Str) -> Bool {
+    let mut matched = 0
+    for i in range(0, value.byte_len()) {
+        let b = value.byte_at(i)
+        if b == 9 || b == 10 || b == 13 || (matched == 0 && b <= 32) {
+            continue
+        }
+        let w = lower_scheme.byte_at(matched)
+        if b != w && !(b >= 65 && b <= 90 && b + 32 == w) {
+            return false
+        }
+        matched += 1
+        if matched == lower_scheme.byte_len() {
+            return true
+        }
+    }
+    false
+}
+
+fn position(names: List[Str], name: Str) -> Int {
+    for i in range(0, names.len()) {
+        if names[i] == name {
+            return i
+        }
+    }
+    -1
+}
+
+fn without[T](items: List[T], index: Int) -> List[T] {
+    items.take(index) + items.drop(index + 1)
+}
+
+fn props_of[M](attrs: List[Attr[M]]) -> Props[M] {
+    let mut props: Props[M] = Props { names: [], values: [], flags: [], events: [], handles: [] }
+    for a in attrs {
+        match a.prop {
+            PlainProp { name, value } => {
+                let at = position(props.names, name)
+                if at >= 0 {
+                    props.values[at] = value
+                } else {
+                    props.names = props.names.push(name)
+                    props.values = props.values.push(value)
+                }
+            }
+            FlagProp { name, on } => {
+                let at = position(props.flags, name)
+                if on && at < 0 {
+                    props.flags = props.flags.push(name)
+                } else if !on && at >= 0 {
+                    props.flags = without(props.flags, at)
+                }
+            }
+            HandlerProp { event, handle } => {
+                let at = position(props.events, event)
+                if at >= 0 {
+                    props.handles[at] = handle
+                } else {
+                    props.events = props.events.push(event)
+                    props.handles = props.handles.push(handle)
+                }
+            }
+            KeyProp { .. } => {}
+            NoProp => {}
+        }
+    }
+    props
+}
+
+fn new_differ[M]() -> Differ[M] {
+    Differ { ops: [], held: [], next_node: 1, free_nodes: [], next_handler: 1, free_handlers: [], typed: [], toggled: [], rendered: [] }
+}
+
+fn emit2[M](differ: mut Differ[M], op: Int, a: Int) -> Unit {
+    differ.ops = differ.ops.push(op).push(a)
+    flush_long_ops(mut differ)
+}
+
+fn emit3[M](differ: mut Differ[M], op: Int, a: Int, b: Int) -> Unit {
+    differ.ops = differ.ops.push(op).push(a).push(b)
+    flush_long_ops(mut differ)
+}
+
+fn emit4[M](differ: mut Differ[M], op: Int, a: Int, b: Int, c: Int) -> Unit {
+    differ.ops = differ.ops.push(op).push(a).push(b).push(c)
+    flush_long_ops(mut differ)
+}
+
+fn flush_long_ops[M](differ: mut Differ[M]) -> Unit {
+    if web_hosted() {
+        if differ.ops.len() >= HOSTED_OPS_PER_APPLY {
+            web_apply(differ.ops)
+            differ.ops = []
+            differ.held = []
+        }
+    }
+}
+
+fn hold[M](differ: mut Differ[M], name: Str) -> Int {
+    differ.held = differ.held.push(name)
+    object_address(name)
+}
+
+fn new_node_id[M](differ: mut Differ[M]) -> Int {
+    let free = differ.free_nodes.len()
+    if free > 0 {
+        let id = differ.free_nodes[free - 1]
+        differ.free_nodes = differ.free_nodes.take(free - 1)
+        return id
+    }
+    let id = differ.next_node
+    differ.next_node += 1
+    id
+}
+
+fn new_handler_id[M](differ: mut Differ[M]) -> Int {
+    let free = differ.free_handlers.len()
+    if free > 0 {
+        let id = differ.free_handlers[free - 1]
+        differ.free_handlers = differ.free_handlers.take(free - 1)
+        return id
+    }
+    let id = differ.next_handler
+    differ.next_handler += 1
+    id
+}
+
+fn release[M](differ: mut Differ[M], shape: Shape) -> Unit {
+    differ.free_nodes = differ.free_nodes.push(shape.id)
+    if shape.id < differ.rendered.len() {
+        differ.rendered[shape.id] = differ.rendered[0]
+    }
+    for handler in shape.handlers {
+        differ.free_handlers = differ.free_handlers.push(handler)
+    }
+    for child in shape.children {
+        release(mut differ, child)
+    }
+}
+
+fn create[M](differ: mut Differ[M], html: Html[M]) -> Shape {
+    create_fresh(mut differ, html, resolve(html))
+}
+
+fn create_fresh[M](differ: mut Differ[M], html: Html[M], fresh: Html[M]) -> Shape {
+    let shape = build(mut differ, fresh)
+    if is_lazy(html) {
+        remember(mut differ, shape.id, fresh)
+    }
+    shape
+}
+
+fn any_lazy[M](children: List[Html[M]]) -> Bool {
+    for child in children {
+        if is_lazy(child) {
+            return true
+        }
+    }
+    false
+}
+
+fn build[M](differ: mut Differ[M], html: Html[M]) -> Shape {
+    match html.node {
+        ElementNode { tag, attrs, children } => {
+            let id = new_node_id(mut differ)
+            emit3(mut differ, CREATE_ELEMENT, id, object_address(tag))
+            let props = props_of(attrs)
+            for i in range(0, props.names.len()) {
+                emit4(mut differ, SET_ATTR, id, object_address(props.names[i]), object_address(props.values[i]))
+            }
+            for name in props.flags {
+                emit4(mut differ, SET_FLAG, id, object_address(name), 1)
+            }
+            let mut handlers: List[Int] = []
+            for i in range(0, props.events.len()) {
+                let handler = new_handler_id(mut differ)
+                emit4(mut differ, LISTEN, id, handler, object_address(props.events[i]))
+                handlers = handlers.push(handler)
+            }
+            let fresh = if any_lazy(children) { children.map(fn(child) { resolve(child) }) } else { children }
+            let keyed = has_keyed_children(fresh)
+            if keyed {
+                check_keys(fresh)
+            }
+            let mut shapes: List[Shape] = []
+            for i in range(0, children.len()) {
+                let shape = create_fresh(mut differ, children[i], fresh[i])
+                emit4(mut differ, INSERT, id, shape.id, APPEND)
+                shapes = shapes.push(shape)
+            }
+            Shape { id: id, children: shapes, events: props.events, handlers: handlers, keyed: keyed }
+        }
+        TextNode { content } => {
+            let id = new_node_id(mut differ)
+            emit3(mut differ, CREATE_TEXT, id, object_address(content))
+            Shape { id: id, children: [], events: [], handlers: [], keyed: false }
+        }
+        LazyNode { .. } => create(mut differ, html),
+    }
+}
+
+fn replace_node[M](differ: mut Differ[M], parent: Int, old: Shape, after: Html[M]) -> Shape {
+    let shape = create(mut differ, after)
+    emit4(mut differ, INSERT, parent, shape.id, old.id)
+    emit2(mut differ, REMOVE, old.id)
+    release(mut differ, old)
+    shape
+}
+
+fn patch[M](differ: mut Differ[M], parent: Int, old: Shape, before: Html[M], after: Html[M]) -> Shape {
+    let fresh = fresh_of(differ, old, before, after)
+    patch_fresh(mut differ, parent, old, before, after, fresh)
+}
+
+fn patch_fresh[M](differ: mut Differ[M], parent: Int, old: Shape, before: Html[M], after: Html[M], now: Html[M]) -> Shape {
+    let was = shown(differ.rendered, old, before)
+    if object_address(was) == object_address(now) && differ.typed.len() == 0 && differ.toggled.len() == 0 {
+        return old
+    }
+    let shape = patch_plain(mut differ, parent, old, was, now)
+    if is_lazy(after) {
+        remember(mut differ, shape.id, now)
+    }
+    shape
+}
+
+fn patch_plain[M](differ: mut Differ[M], parent: Int, old: Shape, before: Html[M], after: Html[M]) -> Shape {
+    match before.node {
+        TextNode { content: was } => match after.node {
+            TextNode { content: now } => {
+                if was != now {
+                    emit3(mut differ, SET_TEXT, old.id, object_address(now))
+                }
+                return old
+            }
+            _ => {}
+        },
+        ElementNode { tag: was_tag, attrs: was_attrs, children: was_children } => match after.node {
+            ElementNode { tag, attrs, children } if tag == was_tag => {
+                if same_attrs(was_attrs, attrs) && !differ.typed.contains(old.id) && !differ.toggled.contains(old.id) {
+                    let kids = patch_children(mut differ, old, was_children, children)
+                    if object_address(kids.shapes) == object_address(old.children) && kids.keyed == old.keyed {
+                        return old
+                    }
+                    return Shape { id: old.id, children: kids.shapes, events: old.events, handlers: old.handlers, keyed: kids.keyed }
+                }
+                patch_props(mut differ, old.id, was_attrs, attrs)
+                let props = props_of(attrs)
+                let handlers = patch_events(mut differ, old, props)
+                let kids = patch_children(mut differ, old, was_children, children)
+                return Shape { id: old.id, children: kids.shapes, events: props.events, handlers: handlers, keyed: kids.keyed }
+            }
+            _ => {}
+        },
+        LazyNode { .. } => {}
+    }
+    replace_node(mut differ, parent, old, after)
+}
+
+fn same_attrs[M](was: List[Attr[M]], now: List[Attr[M]]) -> Bool {
+    if was.len() != now.len() {
+        return false
+    }
+    for i in range(0, now.len()) {
+        if !same_attr(was[i], now[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn same_attr[M](was: Attr[M], now: Attr[M]) -> Bool {
+    match was.prop {
+        PlainProp { name, value } => match now.prop {
+            PlainProp { name: now_name, value: now_value } => name == now_name && value == now_value,
+            _ => false,
+        },
+        FlagProp { name, on } => match now.prop {
+            FlagProp { name: now_name, on: now_on } => name == now_name && on == now_on,
+            _ => false,
+        },
+        KeyProp { .. } => match now.prop {
+            KeyProp { .. } => true,
+            _ => false,
+        },
+        HandlerProp { event, .. } => match now.prop {
+            HandlerProp { event: now_event, .. } => event == now_event,
+            _ => false,
+        },
+        NoProp => match now.prop {
+            NoProp => true,
+            _ => false,
+        },
+    }
+}
+
+fn patch_props[M](differ: mut Differ[M], id: Int, was_attrs: List[Attr[M]], attrs: List[Attr[M]]) -> Unit {
+    let was = props_of(was_attrs)
+    let now = props_of(attrs)
+    let typed = differ.typed.contains(id)
+    for i in range(0, now.names.len()) {
+        let name = now.names[i]
+        let at = position(was.names, name)
+        if at < 0 || was.values[at] != now.values[i] || (typed && name == "value") {
+            emit4(mut differ, SET_ATTR, id, object_address(name), object_address(now.values[i]))
+        }
+    }
+    for name in was.names {
+        if position(now.names, name) < 0 {
+            let address = hold(mut differ, name)
+            emit3(mut differ, REMOVE_ATTR, id, address)
+        }
+    }
+    if typed && position(now.names, "value") < 0 && position(was.names, "value") < 0 {
+        emit3(mut differ, REMOVE_ATTR, id, object_address("value"))
+    }
+    for name in now.flags {
+        if position(was.flags, name) < 0 {
+            emit4(mut differ, SET_FLAG, id, object_address(name), 1)
+        }
+    }
+    for name in was.flags {
+        if position(now.flags, name) < 0 {
+            let address = hold(mut differ, name)
+            emit4(mut differ, SET_FLAG, id, address, 0)
+        }
+    }
+    if differ.toggled.contains(id) {
+        emit4(mut differ, SET_FLAG, id, object_address("checked"), if position(now.flags, "checked") >= 0 { 1 } else { 0 })
+    }
+}
+
+fn patch_events[M](differ: mut Differ[M], old: Shape, props: Props[M]) -> List[Int] {
+    let mut handlers: List[Int] = []
+    for i in range(0, props.events.len()) {
+        let at = position(old.events, props.events[i])
+        let handler = if at >= 0 { old.handlers[at] } else { new_handler_id(mut differ) }
+        if at < 0 {
+            emit4(mut differ, LISTEN, old.id, handler, object_address(props.events[i]))
+        }
+        handlers = handlers.push(handler)
+    }
+    for i in range(0, old.events.len()) {
+        if position(props.events, old.events[i]) < 0 {
+            let handler = old.handlers[i]
+            let address = hold(mut differ, old.events[i])
+            emit4(mut differ, UNLISTEN, old.id, handler, address)
+            differ.free_handlers = differ.free_handlers.push(handler)
+        }
+    }
+    handlers
+}
+
+fn has_keyed_children[M](children: List[Html[M]]) -> Bool {
+    if children.len() == 0 || !carries_key(children[0]) {
+        return false
+    }
+    for child in children {
+        if !carries_key(child) {
+            return false
+        }
+    }
+    true
+}
+
+fn carries_key[M](html: Html[M]) -> Bool {
+    match html.node {
+        TextNode { .. } => false,
+        LazyNode { .. } => carries_key(resolve(html)),
+        ElementNode { attrs, .. } => {
+            for a in attrs {
+                match a.prop {
+                    KeyProp { .. } => return true,
+                    _ => {}
+                }
+            }
+            false
+        }
+    }
+}
+
+fn key_text[M](html: Html[M]) -> Str {
+    match html.node {
+        TextNode { .. } => "",
+        LazyNode { .. } => key_text(resolve(html)),
+        ElementNode { attrs, .. } => {
+            let mut found = ""
+            for a in attrs {
+                match a.prop {
+                    KeyProp { id } => found = id,
+                    _ => {}
+                }
+            }
+            found
+        }
+    }
+}
+
+fn keys_of[M](children: List[Html[M]]) -> List[Str] {
+    children.map(fn(child) { key_text(child) })
+}
+
+fn same_shape(now: Shape, was: Shape) -> Bool {
+    now.id == was.id && now.keyed == was.keyed && object_address(now.children) == object_address(was.children) && object_address(now.events) == object_address(was.events) && object_address(now.handlers) == object_address(was.handlers)
+}
+
+fn check_keys[M](children: List[Html[M]]) -> Unit {
+    let mut seen: Map[Str, Int] = empty_map()
+    let keys = keys_of(children)
+    for i in range(0, keys.len()) {
+        match seen.get(keys[i]) {
+            Some(first) => unreachable("two children of one element have the key `${keys[i]}`: positions ${first} and ${i}"),
+            None => seen = seen.insert(keys[i], i),
+        }
+    }
+}
+
+fn aligned[M](was: List[Html[M]], at: Int, after: Html[M]) -> Bool {
+    at >= 0 && at < was.len() && same_lazy(was[at], after)
+}
+
+fn fresh_children[M](differ: Differ[M], olds: List[Shape], was: List[Html[M]], now: List[Html[M]]) -> List[Html[M]] {
+    if !any_lazy(now) {
+        return now
+    }
+    let shift = was.len() - now.len()
+    let mut fresh: List[Html[M]] = []
+    for j in range(0, now.len()) {
+        let after = now[j]
+        let html = if aligned(was, j, after) {
+            differ.rendered[olds[j].id]
+        } else if shift != 0 && aligned(was, j + shift, after) {
+            differ.rendered[olds[j + shift].id]
+        } else {
+            resolve(after)
+        }
+        fresh = fresh.push(html)
+    }
+    fresh
+}
+
+fn shown_keys[M](rendered: List[Html[M]], olds: List[Shape], was: List[Html[M]]) -> List[Str] {
+    let mut keys: List[Str] = []
+    for i in range(0, olds.len()) {
+        keys = keys.push(key_text(shown(rendered, olds[i], was[i])))
+    }
+    keys
+}
+
+fn same_key[M](was: Html[M], now: Html[M]) -> Bool {
+    object_address(was) == object_address(now) || key_text(was) == key_text(now)
+}
+
+fn patch_children[M](differ: mut Differ[M], owner: Shape, was: List[Html[M]], now: List[Html[M]]) -> Kids {
+    let parent = owner.id
+    let olds = owner.children
+    if now.len() == 0 && olds.len() > 1 {
+        emit2(mut differ, CLEAR, parent)
+        for old in olds {
+            release(mut differ, old)
+        }
+        return Kids { shapes: [], keyed: false }
+    }
+    let fresh = fresh_children(differ, olds, was, now)
+    let keyed = has_keyed_children(fresh)
+    if owner.keyed && keyed {
+        return Kids { shapes: patch_keyed(mut differ, parent, olds, was, now, fresh), keyed: true }
+    }
+    let common = min(olds.len(), now.len())
+    let mut shapes = olds
+    for i in range(0, common) {
+        let shape = patch_fresh(mut differ, parent, olds[i], was[i], now[i], fresh[i])
+        if !same_shape(shape, olds[i]) {
+            shapes[i] = shape
+        }
+    }
+    if olds.len() > common {
+        for i in range(common, olds.len()) {
+            emit2(mut differ, REMOVE, olds[i].id)
+            release(mut differ, olds[i])
+        }
+        shapes = shapes.take(common)
+    }
+    if now.len() > common {
+        for i in range(common, now.len()) {
+            let shape = create_fresh(mut differ, now[i], fresh[i])
+            emit4(mut differ, INSERT, parent, shape.id, APPEND)
+            shapes = shapes.push(shape)
+        }
+    }
+    Kids { shapes: shapes, keyed: keyed }
+}
+
+fn patch_keyed[M](differ: mut Differ[M], parent: Int, olds: List[Shape], was: List[Html[M]], now: List[Html[M]], fresh: List[Html[M]]) -> List[Shape] {
+    let mut shapes = olds
+    let mut start = 0
+    while start < olds.len() && start < now.len() && same_key(shown(differ.rendered, olds[start], was[start]), fresh[start]) {
+        let shape = patch_fresh(mut differ, parent, olds[start], was[start], now[start], fresh[start])
+        if !same_shape(shape, olds[start]) {
+            shapes[start] = shape
+        }
+        start += 1
+    }
+    if start == olds.len() && start == now.len() {
+        return shapes
+    }
+    let head = shapes.take(start)
+    let old_keys = shown_keys(differ.rendered, olds, was)
+    let new_keys = keys_of(fresh)
+    let mut old_end = olds.len()
+    let mut new_end = now.len()
+    let mut tail: List[Shape] = []
+    while old_end > start && new_end > start && old_keys[old_end - 1] == new_keys[new_end - 1] {
+        tail = tail.push(patch_fresh(mut differ, parent, olds[old_end - 1], was[old_end - 1], now[new_end - 1], fresh[new_end - 1]))
+        old_end -= 1
+        new_end -= 1
+    }
+    tail = tail.reverse()
+    if start < new_end {
+        check_keys(fresh)
+    }
+    let mut old_at: Map[Str, Int] = empty_map()
+    for i in range(start, old_end) {
+        old_at = old_at.insert(old_keys[i], i)
+    }
+    let mut sources: List[Int] = []
+    let mut reused = range(start, old_end).map(fn(i) { false })
+    for j in range(start, new_end) {
+        match old_at.get(new_keys[j]) {
+            Some(i) => {
+                sources = sources.push(i)
+                reused[i - start] = true
+            }
+            None => sources = sources.push(-1),
+        }
+    }
+    for i in range(start, old_end) {
+        if !reused[i - start] {
+            emit2(mut differ, REMOVE, olds[i].id)
+            release(mut differ, olds[i])
+        }
+    }
+    let stable = increasing_run(sources)
+    let mut next = if tail.len() > 0 { tail[0].id } else { APPEND }
+    let mut middle: List[Shape] = []
+    let mut j = new_end - 1
+    while j >= start {
+        let source = sources[j - start]
+        let shape = if source < 0 {
+            let created = create_fresh(mut differ, now[j], fresh[j])
+            emit4(mut differ, INSERT, parent, created.id, next)
+            created
+        } else {
+            let patched = patch_fresh(mut differ, parent, olds[source], was[source], now[j], fresh[j])
+            if !stable[j - start] || patched.id != olds[source].id {
+                emit4(mut differ, INSERT, parent, patched.id, next)
+            }
+            patched
+        }
+        next = shape.id
+        middle = middle.push(shape)
+        j -= 1
+    }
+    head + middle.reverse() + tail
+}
+
+fn increasing_run(sources: List[Int]) -> List[Bool] {
+    let mut tails: List[Int] = []
+    let mut previous: List[Int] = []
+    for i in range(0, sources.len()) {
+        previous = previous.push(-1)
+        let value = sources[i]
+        if value < 0 {
+            continue
+        }
+        let mut low = 0
+        let mut high = tails.len()
+        while low < high {
+            let middle = (low + high) / 2
+            if sources[tails[middle]] < value {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+        if low > 0 {
+            previous[i] = tails[low - 1]
+        }
+        if low == tails.len() {
+            tails = tails.push(i)
+        } else {
+            tails[low] = i
+        }
+    }
+    let mut stable = sources.map(fn(s) { false })
+    let mut at = if tails.len() > 0 { tails[tails.len() - 1] } else { -1 }
+    while at >= 0 {
+        stable[at] = true
+        at = previous[at]
+    }
+    stable
+}
+
+fn mount[M](tree: Html[M]) -> Screen[M] {
+    let mut differ: Differ[M] = new_differ()
+    let shape = create(mut differ, tree)
+    emit4(mut differ, INSERT, MOUNT, shape.id, APPEND)
+    let mut screen = Screen { dom: new_dom(), tree: tree, shape: shape, differ: differ }
+    apply(mut screen.dom, screen.differ.ops)
+    check_frame(screen)
+    screen
+}
+
+fn redraw[M](screen: mut Screen[M], tree: Html[M]) -> Unit {
+    let old_tree = screen.tree
+    let old_shape = screen.shape
+    screen.tree = tree
+    screen.differ.ops = []
+    screen.differ.held = []
+    let shape = patch(mut screen.differ, MOUNT, old_shape, old_tree, screen.tree)
+    screen.differ.typed = []
+    screen.differ.toggled = []
+    screen.shape = shape
+    apply(mut screen.dom, screen.differ.ops)
+    check_frame(screen)
+}
+
+fn check_frame[M](screen: Screen[M]) -> Unit {
+    let expected = to_html(screen.tree)
+    let shown = dom_html(screen.dom)
+    if shown != expected {
+        unreachable("std.web: the page differs from its view after a frame (a `lazy` view function that captures a changed value is skipped: pass that value in the argument)\npage: ${shown}\nview: ${expected}")
+    }
+}
+
+fn plain_event(value: Str, checked: Bool) -> Event {
+    Event { value: value, checked: checked, key: "", shift: false, ctrl: false, alt: false, meta: false, x: 0.0, y: 0.0, button: 0 }
+}
+
+fn event_at(dom: Dom, target: Int) -> Event {
+    plain_event(attr_of(dom, target, "value").unwrap_or(""), has_flag(dom, target, "checked"))
+}
+
+pub fn open[S, M](app: App[S, M]) -> Page[S, M] {
+    let view = app.view
+    let screen = mount(view(app.first.model))
+    let page = Page { model: app.first.model, app: app, screen: screen, waiting: [], timers: [], clock: 0, issued: 0 }
+    issue(page, app.first.commands)
+}
+
+fn issue[S, M](page: Page[S, M], commands: List[Cmd[M]]) -> Page[S, M] {
+    let mut next = page
+    for cmd in commands {
+        match cmd.command {
+            FetchCommand { method, url, done, .. } => {
+                next.waiting = next.waiting.push(Waiting { method: method, url: url, done: done })
+                announce("request ${method} ${url}")
+            },
+            TimerCommand { millis, msg } => {
+                next.timers = next.timers.push(Timer { due: next.clock + millis, order: next.issued, msg: msg })
+                next.issued += 1
+            },
+            FocusCommand { .. } => {},
+        }
+    }
+    next
+}
+
+fn deliver[S, M](page: Page[S, M], messages: List[M]) -> Page[S, M] {
+    if messages.len() == 0 {
+        return page
+    }
+    let mut next = page
+    let mut commands: List[Cmd[M]] = []
+    let update = next.app.update
+    for message in messages {
+        let result = update(next.model, message)
+        next.model = result.model
+        if result.commands.len() > 0 {
+            commands = commands + result.commands
+        }
+    }
+    let view = next.app.view
+    let tree = view(next.model)
+    redraw(mut next.screen, tree)
+    issue(next, commands)
+}
+
+fn window_messages[S, M](page: Page[S, M], event: Str, data: Event) -> List[M] {
+    let mut messages: List[M] = []
+    for listener in page.app.listeners {
+        if listener.event == event {
+            let handle = listener.handle
+            match handle(data) {
+                Some(message) => messages = messages.push(message),
+                None => {}
+            }
+        }
+    }
+    messages
+}
+
+struct Stop[M] {
+    id: Int,
+    html: Html[M],
+}
+
+fn trail[M](rendered: List[Html[M]], shape: Shape, html: Html[M], target: Int) -> List[Stop[M]] {
+    let seen = shown(rendered, shape, html)
+    if shape.id == target {
+        return [Stop { id: shape.id, html: seen }]
+    }
+    match seen.node {
+        ElementNode { children, .. } => {
+            for i in range(0, children.len()) {
+                let below = trail(rendered, shape.children[i], children[i], target)
+                if below.len() > 0 {
+                    return below.push(Stop { id: shape.id, html: seen })
+                }
+            }
+            []
+        }
+        _ => [],
+    }
+}
+
+fn handler_for[M](html: Html[M], event: Str) -> Option[fn(Event) -> Option[M]] {
+    match html.node {
+        ElementNode { attrs, .. } => {
+            let props = props_of(attrs)
+            let at = position(props.events, event)
+            if at < 0 {
+                return None
+            }
+            Some(props.handles[at])
+        }
+        _ => None,
+    }
+}
+
+fn dispatch[S, M](page: Page[S, M], target: Int, event: Str, data: Event) -> Page[S, M] {
+    let mut next = page
+    let mut messages: List[M] = []
+    for stop in trail(next.screen.differ.rendered, next.screen.shape, next.screen.tree, target) {
+        let listening = listens(next.screen.dom, stop.id, event)
+        match handler_for(stop.html, event) {
+            Some(handle) if listening => match handle(data) {
+                Some(message) => messages = messages.push(message),
+                None => {}
+            },
+            None if !listening => {}
+            _ => unreachable("std.web: node ${stop.id} and its view disagree on a `${event}` listener"),
+        }
+    }
+    let outside = window_messages(next, event, data)
+    if outside.len() > 0 {
+        messages = messages + outside
+    }
+    deliver(next, messages)
+}
+
+pub fn click[S, M](page: Page[S, M], selector: Str) -> Page[S, M] {
+    let mut next = page
+    let target = select(next.screen.dom, selector)
+    if tag_of(next.screen.dom, target).lower() == "input" && attr_of(next.screen.dom, target, "type") == Some("checkbox") {
+        let checked = has_flag(next.screen.dom, target, "checked")
+        set_flag(mut next.screen.dom, target, "checked", !checked)
+        next.screen.differ.toggled = next.screen.differ.toggled.push(target)
+    }
+    let data = event_at(next.screen.dom, target)
+    dispatch(next, target, "click", data)
+}
+
+pub fn input[S, M](page: Page[S, M], selector: Str, value: Str) -> Page[S, M] {
+    let mut next = page
+    let target = select(next.screen.dom, selector)
+    set_attr(mut next.screen.dom, target, "value", value)
+    next.screen.differ.typed = next.screen.differ.typed.push(target)
+    let data = event_at(next.screen.dom, target)
+    dispatch(next, target, "input", data)
+}
+
+pub fn submit[S, M](page: Page[S, M], selector: Str) -> Page[S, M] {
+    let target = select(page.screen.dom, selector)
+    let data = event_at(page.screen.dom, target)
+    dispatch(page, target, "submit", data)
+}
+
+pub fn fire[S, M](page: Page[S, M], selector: Str, event: Str, data: Event) -> Page[S, M] {
+    let target = select(page.screen.dom, selector)
+    dispatch(page, target, event, data)
+}
+
+pub fn html[S, M](page: Page[S, M]) -> Str {
+    dom_html(page.screen.dom)
+}
+
+pub fn text_of[S, M](page: Page[S, M], selector: Str) -> Str {
+    text_content(page.screen.dom, select(page.screen.dom, selector))
+}
+
+pub fn window[S, M](page: Page[S, M], event: Str, data: Event) -> Page[S, M] {
+    deliver(page, window_messages(page, event, data))
+}
+
+pub fn visit[S, M](page: Page[S, M], path: Str) -> Page[S, M] uses web {
+    let mut origin = take_origin()
+    origin.path = path
+    put_origin(origin)
+    window(page, "popstate", plain_event("", false))
+}
+
+pub fn requests[S, M](page: Page[S, M]) -> List[Str] {
+    page.waiting.map(fn(waiting) { "${waiting.method} ${waiting.url}" })
+}
+
+fn answer[S, M](page: Page[S, M], result: Result[HttpResponse, NetError]) -> Page[S, M] {
+    if page.waiting.len() == 0 {
+        unreachable("std.web: no request is waiting for an answer")
+    }
+    let mut next = page
+    let done = next.waiting[0].done
+    next.waiting = next.waiting.drop(1)
+    deliver(next, [done(result)])
+}
+
+pub fn respond[S, M](page: Page[S, M], status: Int, body: Str) -> Page[S, M] {
+    answer(page, Ok(HttpResponse { status: status, headers: empty_map(), body: body }))
+}
+
+pub fn respond_error[S, M](page: Page[S, M], error: NetError) -> Page[S, M] {
+    answer(page, Err(error))
+}
+
+fn next_timer[M](timers: List[Timer[M]], until: Int) -> Int {
+    let mut best = -1
+    for i in range(0, timers.len()) {
+        let timer = timers[i]
+        if timer.due <= until && (best < 0 || timer.due < timers[best].due || (timer.due == timers[best].due && timer.order < timers[best].order)) {
+            best = i
+        }
+    }
+    best
+}
+
+pub fn advance[S, M](page: Page[S, M], millis: Int) -> Page[S, M] {
+    if millis < 0 {
+        unreachable("std.web: advance by ${millis} ms; time only moves forward")
+    }
+    let mut next = page
+    let until = next.clock + millis
+    let mut at = next_timer(next.timers, until)
+    while at >= 0 {
+        let timer = next.timers[at]
+        next.timers = without(next.timers, at)
+        next.clock = timer.due
+        next = deliver(next, [timer.msg])
+        at = next_timer(next.timers, until)
+    }
+    next.clock = until
+    next
+}
+
+struct Played[S, M] {
+    page: Page[S, M],
+    shown: Bool,
+}
+
+pub fn start[S, M](app: App[S, M]) -> Result[Unit, Str] uses web {
+    if web_hosted() { start_hosted(app) } else { start_session(app) }
+}
+
+fn start_session[S, M](app: App[S, M]) -> Result[Unit, Str] {
+    let mut origin = take_origin()
+    origin.session = true
+    put_origin(origin)
+    let mut page = open(app)
+    let mut shown = false
+    let mut number = 0
+    for line in stdin_lines() {
+        number += 1
+        match play(page, line) {
+            Ok(played) => {
+                page = played.page
+                shown = shown || played.shown
+            },
+            Err(problem) => {
+                let ended = take_origin()
+                return Err("script line ${number}: ${problem}")
+            },
+        }
+    }
+    if !shown {
+        web_print(html(page))
+    }
+    let ended = take_origin()
+    Ok(())
+}
+
+const PAGE_SLOT: Int = 1
+const ENTRIES_SLOT: Int = 2
+const CHECKED_BIT: Int = 1
+const SHIFT_BIT: Int = 2
+const CTRL_BIT: Int = 4
+const ALT_BIT: Int = 8
+const META_BIT: Int = 16
+const TYPED_BIT: Int = 32
+const TOGGLED_BIT: Int = 64
+const BUTTON_SHIFT: Int = 8
+const MESSAGE_FLAG: Int = 1
+const FRAME_FLAG: Int = 2
+const NOTICE: Int = 0
+const UNREACHABLE_FAILURE: Int = 1
+
+struct Hosted[S, M] {
+    model: S,
+    app: App[S, M],
+    tree: Html[M],
+    shape: Shape,
+    differ: Differ[M],
+    commands: List[Cmd[M]],
+    requests: List[HostedRequest[M]],
+    timers: List[HostedTimer[M]],
+    next_id: Int,
+    dirty: Bool,
+}
+
+struct HostedRequest[M] {
+    id: Int,
+    url: Str,
+    done: fn(Result[HttpResponse, NetError]) -> M,
+}
+
+struct HostedTimer[M] {
+    id: Int,
+    msg: M,
+}
+
+struct Entries {
+    event: fn(Int, Int, Int, Event) -> Int,
+    frame: fn() -> Int,
+    timer: fn(Int) -> Int,
+    response: fn(Int, Int, Str, Int) -> Int,
+}
+
+fn answer_text(length: Int) -> Str {
+    let text = new_str(length)
+    web_read(text)
+    text
+}
+
+fn hosted_item(key: Str) -> Option[Str] {
+    let length = web_item_get(key)
+    if length < 0 { None } else { Some(answer_text(length)) }
+}
+
+fn take_hosted[S, M]() -> Hosted[S, M] {
+    let slots = web_slots()
+    let page: Hosted[S, M] = take_object(slots[PAGE_SLOT])
+    poke(slots, PAGE_SLOT, 0)
+    page
+}
+
+fn put_hosted[S, M](page: Hosted[S, M]) -> Unit {
+    poke(web_slots(), PAGE_SLOT, keep_object(page))
+}
+
+fn start_hosted[S, M](app: App[S, M]) -> Result[Unit, Str] {
+    let view = app.view
+    let tree = view(app.first.model)
+    let mut differ: Differ[M] = new_differ()
+    let shape = create(mut differ, tree)
+    emit4(mut differ, INSERT, MOUNT, shape.id, APPEND)
+    web_apply(differ.ops)
+    differ.ops = []
+    for i in range(0, app.listeners.len()) {
+        web_listen(0 - i - 1, app.listeners[i].event)
+    }
+    let mut page = Hosted { model: app.first.model, app: app, tree: tree, shape: shape, differ: differ, commands: app.first.commands, requests: [], timers: [], next_id: 1, dirty: false }
+    issue_hosted(mut page)
+    put_hosted(page)
+    let entries = Entries {
+        event: fn(target: Int, handler: Int, bits: Int, data: Event) -> Int {
+            let mut page: Hosted[S, M] = take_hosted()
+            let flags = hosted_event(mut page, target, handler, bits, data)
+            put_hosted(page)
+            flags
+        },
+        frame: fn() -> Int {
+            let mut page: Hosted[S, M] = take_hosted()
+            hosted_frame(mut page)
+            put_hosted(page)
+            0
+        },
+        timer: fn(id: Int) -> Int {
+            let mut page: Hosted[S, M] = take_hosted()
+            let flags = hosted_timer(mut page, id)
+            put_hosted(page)
+            flags
+        },
+        response: fn(id: Int, status: Int, body: Str, failure: Int) -> Int {
+            let mut page: Hosted[S, M] = take_hosted()
+            let flags = hosted_response(mut page, id, status, body, failure)
+            put_hosted(page)
+            flags
+        },
+    }
+    poke(web_slots(), ENTRIES_SLOT, keep_object(entries))
+    web_park()
+    Ok(())
+}
+
+fn hosted_deliver[S, M](page: mut Hosted[S, M], message: M) -> Int {
+    let update = page.app.update
+    let result = update(page.model, message)
+    page.model = result.model
+    if result.commands.len() > 0 {
+        page.commands = page.commands + result.commands
+    }
+    page.dirty = true
+    MESSAGE_FLAG + FRAME_FLAG
+}
+
+fn hosted_event[S, M](page: mut Hosted[S, M], target: Int, handler: Int, bits: Int, data: Event) -> Int {
+    if band(bits, TYPED_BIT) != 0 && !page.differ.typed.contains(target) {
+        page.differ.typed = page.differ.typed.push(target)
+    }
+    if band(bits, TOGGLED_BIT) != 0 && !page.differ.toggled.contains(target) {
+        page.differ.toggled = page.differ.toggled.push(target)
+    }
+    if handler == NOTICE {
+        return 0
+    }
+    let handle = if handler < 0 { Some(page.app.listeners[0 - handler - 1].handle) } else { handler_by_id(page.differ.rendered, page.shape, page.tree, handler) }
+    match handle {
+        Some(found) => match found(data) {
+            Some(message) => hosted_deliver(mut page, message),
+            None => 0,
+        },
+        None => unreachable("std.web: the host names handler ${handler}, which no element has"),
+    }
+}
+
+fn handler_by_id[M](rendered: List[Html[M]], shape: Shape, html: Html[M], handler: Int) -> Option[fn(Event) -> Option[M]] {
+    let seen = shown(rendered, shape, html)
+    let at = int_position(shape.handlers, handler)
+    if at >= 0 {
+        return handler_for(seen, shape.events[at])
+    }
+    match seen.node {
+        ElementNode { children, .. } => {
+            for i in range(0, children.len()) {
+                match handler_by_id(rendered, shape.children[i], children[i], handler) {
+                    Some(found) => return Some(found),
+                    None => {}
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn node_with_id[M](rendered: List[Html[M]], shape: Shape, html: Html[M], id: Str) -> Int {
+    match shown(rendered, shape, html).node {
+        ElementNode { attrs, children, .. } => {
+            let props = props_of(attrs)
+            let at = position(props.names, "id")
+            if at >= 0 && props.values[at] == id {
+                return shape.id
+            }
+            for i in range(0, children.len()) {
+                let found = node_with_id(rendered, shape.children[i], children[i], id)
+                if found > 0 {
+                    return found
+                }
+            }
+            0
+        }
+        _ => 0,
+    }
+}
+
+fn hosted_frame[S, M](page: mut Hosted[S, M]) -> Unit {
+    if !page.dirty {
+        return
+    }
+    page.dirty = false
+    let view = page.app.view
+    let tree = view(page.model)
+    let old_tree = page.tree
+    let old_shape = page.shape
+    page.tree = tree
+    page.differ.ops = []
+    page.differ.held = []
+    let shape = patch(mut page.differ, MOUNT, old_shape, old_tree, page.tree)
+    page.differ.typed = []
+    page.differ.toggled = []
+    page.shape = shape
+    web_apply(page.differ.ops)
+    page.differ.ops = []
+    page.differ.held = []
+    issue_hosted(mut page)
+}
+
+fn issue_hosted[S, M](page: mut Hosted[S, M]) -> Unit {
+    let commands = page.commands
+    page.commands = []
+    for cmd in commands {
+        match cmd.command {
+            FetchCommand { method, url, headers, body, done } => {
+                let id = page.next_id
+                page.next_id += 1
+                page.requests = page.requests.push(HostedRequest { id: id, url: url, done: done })
+                web_fetch(id, method, url, headers.join("\n"), body)
+            },
+            TimerCommand { millis, msg } => {
+                let id = page.next_id
+                page.next_id += 1
+                page.timers = page.timers.push(HostedTimer { id: id, msg: msg })
+                web_timer(id, if millis < 0 { 0 } else { millis })
+            },
+            FocusCommand { id } => {
+                let node = node_with_id(page.differ.rendered, page.shape, page.tree, id)
+                if node > 0 {
+                    web_focus(node)
+                }
+            },
+        }
+    }
+}
+
+fn hosted_timer[S, M](page: mut Hosted[S, M], id: Int) -> Int {
+    for i in range(0, page.timers.len()) {
+        if page.timers[i].id == id {
+            let msg = page.timers[i].msg
+            page.timers = without(page.timers, i)
+            return hosted_deliver(mut page, msg)
+        }
+    }
+    0
+}
+
+fn hosted_response[S, M](page: mut Hosted[S, M], id: Int, status: Int, body: Str, failure: Int) -> Int {
+    for i in range(0, page.requests.len()) {
+        if page.requests[i].id == id {
+            let request = page.requests[i]
+            page.requests = without(page.requests, i)
+            let done = request.done
+            let result = if failure == UNREACHABLE_FAILURE { Err(Unreachable(request.url)) } else { Ok(HttpResponse { status: status, headers: empty_map(), body: body }) }
+            return hosted_deliver(mut page, done(result))
+        }
+    }
+    0
+}
+
+fn int_position(items: List[Int], wanted: Int) -> Int {
+    for i in range(0, items.len()) {
+        if items[i] == wanted {
+            return i
+        }
+    }
+    -1
+}
+
+fn host_entries() -> Entries {
+    object_at(web_slots()[ENTRIES_SLOT])
+}
+
+fn web_text_entry(length: Int) -> Int {
+    keep_object(new_str(length))
+}
+
+fn web_event_entry(target: Int, handler: Int, value: Int, key: Int, bits: Int, x: Float, y: Float) -> Int {
+    let value_text: Str = take_object(value)
+    let key_text: Str = take_object(key)
+    let data = Event { value: value_text, checked: band(bits, CHECKED_BIT) != 0, key: key_text, shift: band(bits, SHIFT_BIT) != 0, ctrl: band(bits, CTRL_BIT) != 0, alt: band(bits, ALT_BIT) != 0, meta: band(bits, META_BIT) != 0, x: x, y: y, button: shr(bits, BUTTON_SHIFT) }
+    let handle = host_entries().event
+    handle(target, handler, bits, data)
+}
+
+fn web_frame_entry() -> Int {
+    let frame = host_entries().frame
+    frame()
+}
+
+fn web_timer_entry(id: Int) -> Int {
+    let timer = host_entries().timer
+    timer(id)
+}
+
+fn web_response_entry(id: Int, status: Int, headers: Int, body: Int, failure: Int) -> Int {
+    let header_text: Str = take_object(headers)
+    let body_text: Str = take_object(body)
+    let response = host_entries().response
+    response(id, status, body_text, failure)
+}
+
+fn key_event(key: Str) -> Event {
+    let mut event = plain_event("", false)
+    event.key = key
+    event
+}
+
+fn play[S, M](page: Page[S, M], line: Str) -> Result[Played[S, M], Str] {
+    if line.trim() == "" || line.starts_with("#") {
+        return Ok(Played { page: page, shown: false })
+    }
+    let parts = split_word(line)
+    let word = parts[0]
+    let rest = parts[1]
+    let args = split_word(rest)
+    if word == "click" {
+        return Ok(Played { page: click(page, needs(word, "a selector", rest)?), shown: false })
+    }
+    if word == "input" {
+        return Ok(Played { page: input(page, needs(word, "a selector", args[0])?, unescape(args[1])?), shown: false })
+    }
+    if word == "submit" {
+        return Ok(Played { page: submit(page, needs(word, "a selector", rest)?), shown: false })
+    }
+    if word == "key" {
+        let selector = needs(word, "a selector", args[0])?
+        return Ok(Played { page: fire(page, selector, "keydown", key_event(needs(word, "a key", args[1])?)), shown: false })
+    }
+    if word == "fire" {
+        let selector = needs(word, "a selector", args[0])?
+        return Ok(Played { page: fire(page, selector, needs(word, "an event name", args[1])?, plain_event("", false)), shown: false })
+    }
+    if word == "window" {
+        return Ok(Played { page: window(page, needs(word, "an event name", args[0])?, key_event(args[1])), shown: false })
+    }
+    if word == "visit" {
+        return Ok(Played { page: visit(page, needs(word, "a path", rest)?), shown: false })
+    }
+    if word == "respond" {
+        let status = whole_number(word, args[0])?
+        return Ok(Played { page: respond(page, status, unescape(args[1])?), shown: false })
+    }
+    if word == "drop" {
+        let url = if page.waiting.len() > 0 { page.waiting[0].url } else { "" }
+        return Ok(Played { page: respond_error(page, Unreachable(url)), shown: false })
+    }
+    if word == "wait" {
+        return Ok(Played { page: advance(page, whole_number(word, rest)?), shown: false })
+    }
+    if word == "item" {
+        save_item(needs(word, "a key", args[0])?, unescape(args[1])?)
+        return Ok(Played { page: page, shown: false })
+    }
+    if word == "show" {
+        let shown = if rest == "" { html(page) } else { element_html(page.screen.dom, select(page.screen.dom, rest)) }
+        web_print(shown)
+        return Ok(Played { page: page, shown: true })
+    }
+    Err("unknown command `${word}`; use ${SCRIPT_COMMANDS}")
+}
+
+struct Counter {
+    count: Int,
+    name: Str,
+    done: Bool,
+}
+
+enum CounterMsg {
+    Inc,
+    Dec,
+    Named(Str),
+    Toggled(Bool),
+}
+
+fn counter_update(model: Counter, msg: CounterMsg) -> Step[Counter, CounterMsg] {
+    let mut next = model
+    match msg {
+        Inc => next.count += 1,
+        Dec => next.count -= 1,
+        Named(name) => next.name = name.upper(),
+        Toggled(on) => next.done = on,
+    }
+    step(next)
+}
+
+fn counter_view(model: Counter) -> Html[CounterMsg] {
+    el("main", [attr("class", "app")], [
+        el("button", [attr("id", "dec"), on_click(Dec)], [text("-")]),
+        el("span", [attr("id", "count")], [text("${model.count}")]),
+        el("button", [attr("id", "inc"), on_click(Inc)], [text("+")]),
+        el("input", [attr("id", "name"), attr("value", model.name), on_input(fn(s) { Named(s) })], []),
+        el("input", [attr("id", "done"), attr("type", "checkbox"), flag("checked", model.done), on("click", fn(e) { Some(Toggled(e.checked)) })], []),
+        if model.count > 1 { el("p", [attr("id", "many")], [text("many & more")]) } else { text("") },
+    ])
+}
+
+fn counter_app() -> App[Counter, CounterMsg] {
+    app(step(Counter { count: 0, name: "", done: false }), counter_update, counter_view)
+}
+
+test "to_html prints sorted attributes, flags, void elements and escapes" {
+    let tree: Html[Int] = el("div", [attr("title", "a\"b"), attr("class", "x"), flag("hidden", true), flag("checked", false), on_click(1), key("k")], [
+        text("1 < 2 & 3"),
+        el("br", [], [text("dropped")]),
+        el("img", [attr("src", "a.png"), attr("alt", "")], []),
+    ])
+    assert to_html(tree) == "<div class=\"x\" title=\"a&quot;b\" hidden>1 &lt; 2 &amp; 3<br><img alt=\"\" src=\"a.png\"></div>"
+}
+
+test "duplicate attributes and flags: the last one wins" {
+    let tree: Html[Int] = el("p", [attr("id", "a"), attr("id", "b"), flag("hidden", true), flag("hidden", false)], [])
+    assert to_html(tree) == "<p id=\"b\"></p>"
+}
+
+test "refused content is dropped" {
+    let tree: Html[Int] = el("div", [
+        attr("onclick", "alert(1)"),
+        attr("OnLoad", "x"),
+        attr("href", " \tjava\nscript:alert(1)"),
+        attr("src", "DATA:text/html,<b>"),
+        attr("srcdoc", "<script></script>"),
+        attr("bad name", "x"),
+        flag("onerror", true),
+        attr("href", "/fine"),
+    ], [el("script", [], [text("alert(1)")]), el("svg:x", [], []), el("animate", [attr("attributeName", "href")], [])])
+    assert to_html(tree) == "<div href=\"/fine\"></div>"
+}
+
+test "map_msg wraps the messages of every handler" {
+    let inner: Html[Int] = el("button", [attr("id", "b"), on_click(41)], [text("go")])
+    let outer: Html[Str] = el("div", [], [map_msg(inner, fn(n) { "got ${n + 1}" })])
+    let page = open(app(step(""), fn(model, msg) { step(msg) }, fn(model) { outer }))
+    assert page.click("#b").model == "got 42"
+}
+
+test "a page clicks, types, toggles and redraws" {
+    let page = open(counter_app())
+    assert page.html() == "<main class=\"app\"><button id=\"dec\">-</button><span id=\"count\">0</span><button id=\"inc\">+</button><input id=\"name\" value=\"\"><input id=\"done\" type=\"checkbox\"></main>"
+    let page = page.click("#inc").click("#inc").click("#inc").click("#dec")
+    assert page.model.count == 2
+    assert page.text_of("#count") == "2"
+    assert page.text_of("#many") == "many & more"
+    let page = page.input("#name", "ada")
+    assert page.model.name == "ADA"
+    assert page.html().contains("value=\"ADA\"")
+    let page = page.click("#done")
+    assert page.model.done
+    assert page.html().contains("type=\"checkbox\" checked")
+    let page = page.click("#dec")
+    assert page.text_of("main") == "-1+"
+}
+
+test "the model wins over typed text" {
+    let view = fn(model: Str) -> Html[Str] { el("input", [attr("id", "f"), attr("value", model), on_input(fn(s) { s })], []) }
+    let page = open(app(step("fixed"), fn(model, msg) { step(model) }, view))
+    assert page.input("#f", "typed").html() == "<input id=\"f\" value=\"fixed\">"
+}
+
+test "handlers bubble from the target to the root, target first" {
+    let view = fn(model: List[Str]) -> Html[Str] {
+        el("div", [attr("id", "outer"), on_click("outer")], [el("p", [], [el("b", [attr("id", "inner"), on_click("inner")], [text("x")])])])
+    }
+    let page = open(app(step([]), fn(model, msg) { step(model.push(msg)) }, view))
+    assert page.click("#inner").model == ["inner", "outer"]
+    assert page.click("p").model == ["outer"]
+}
+
+enum Wire {
+    Ask(Str),
+    Got(Str),
+    Tick(Int),
+    Pressed(Str),
+    Moved,
+}
+
+struct Log {
+    lines: List[Str],
+}
+
+fn wire_text(result: Result[HttpResponse, NetError]) -> Str {
+    match result {
+        Ok(response) => "${response.status} ${response.body}",
+        Err(error) => "failed ${error}",
+    }
+}
+
+fn wire_update(model: Log, msg: Wire) -> Step[Log, Wire] {
+    let mut next = model
+    match msg {
+        Ask(url) => {
+            next.lines = next.lines.push("ask ${url}")
+            let post: Cmd[Wire] = fetch_with("post", url, ["Content-Type: text/plain"], "body", fn(r) { Got(wire_text(r)) })
+            return Step { model: next, commands: [fetch(url, fn(r) { Got(wire_text(r)) }), post, after(30, Tick(30)), after(10, Tick(10)), after(10, Tick(11)), focus("log")] }
+        },
+        Got(text) => next.lines = next.lines.push(text),
+        Tick(n) => {
+            next.lines = next.lines.push("tick ${n}")
+            if n == 10 {
+                return Step { model: next, commands: [after(5, Tick(15))] }
+            }
+        },
+        Pressed(key) => next.lines = next.lines.push("key ${key}"),
+        Moved => next.lines = next.lines.push("moved to ${path()}"),
+    }
+    step(next)
+}
+
+fn wire_view(model: Log) -> Html[Wire] {
+    el("div", [attr("id", "log"), on("keydown", fn(e) { if e.key == "x" { Some(Pressed("div ${e.key}")) } else { None } })], [
+        el("button", [attr("id", "ask"), on_click(Ask("/a"))], [text("ask")]),
+        el("ul", [], model.lines.map(fn(line) { el("li", [], [text(line)]) })),
+    ])
+}
+
+fn wire_app() -> App[Log, Wire] {
+    let first = app(Step { model: Log { lines: [] }, commands: [after(1, Tick(1))] }, wire_update, wire_view)
+    first.listen("keydown", fn(e) { Some(Pressed("window ${e.key}")) }).listen("popstate", fn(e) { Some(Moved) })
+}
+
+test "commands: requests are answered oldest first, timers fire in due order" uses net, time, web {
+    let page = open(wire_app()).click("#ask")
+    assert page.requests() == ["GET /a", "POST /a"]
+    let page = page.respond(404, "missing").respond_error(Unreachable("/a"))
+    assert page.requests() == []
+    let page = page.advance(1)
+    assert page.model.lines == ["ask /a", "404 missing", "failed Unreachable(\"/a\")", "tick 1"]
+    let page = page.advance(14)
+    assert page.model.lines.drop(4) == ["tick 10", "tick 11", "tick 15"]
+    let page = page.advance(15)
+    assert page.model.lines.drop(7) == ["tick 30"]
+    assert page.text_of("ul").ends_with("tick 30")
+}
+
+test "window listeners see window events and events that bubble up" uses net, time, web {
+    let page = open(wire_app()).fire("#ask", "keydown", Event { value: "", checked: false, key: "x", shift: false, ctrl: false, alt: false, meta: false, x: 0.0, y: 0.0, button: 0 })
+    assert page.model.lines == ["key div x", "key window x"]
+    let page = page.window("keydown", Event { value: "", checked: false, key: "y", shift: false, ctrl: false, alt: false, meta: false, x: 0.0, y: 0.0, button: 0 })
+    assert page.model.lines.drop(2) == ["key window y"]
+    let page = page.visit("/b?c#d")
+    assert page.model.lines.drop(3) == ["moved to /b?c#d"]
+    go("/")
+}
+
+test "storage, path and title" uses web {
+    assert load_item("k") == None
+    save_item("k", "one")
+    save_item("j", "two")
+    save_item("k", "three")
+    assert load_item("k") == Some("three")
+    remove_item("k")
+    remove_item("missing")
+    assert load_item("k") == None
+    assert load_item("j") == Some("two")
+    remove_item("j")
+    go("/x?y")
+    assert path() == "/x?y"
+    go("/")
+    set_title("t")
+}
+
+test "script lines: escapes and malformed lines" uses web {
+    assert unescape("a\\nb\\tc\\\\d") == Ok("a\nb\tc\\d")
+    assert unescape("a\\q").is_err()
+    assert split_word("input #name Ada Lovelace") == ["input", "#name Ada Lovelace"]
+    assert split_word("drop") == ["drop", ""]
+    let page = open(counter_app())
+    let played = play(page, "clik #inc")
+    assert played.is_err()
+    match play(page, "wait soon") {
+        Err(problem) => assert problem == "`wait` needs a whole number, not `soon`",
+        Ok(_) => assert false,
+    }
+    match play(page, "click #inc") {
+        Ok(played) => assert played.page.model.count == 1 && !played.shown,
+        Err(_) => assert false,
+    }
+}
+
+fn row_view(ids: List[Int]) -> Html[Int] {
+    el("ul", [], ids.map(fn(id) { el("li", [key("${id}"), on_click(id)], [text("row ${id}")]) }))
+}
+
+fn count_op(ops: List[Int], wanted: Int) -> Int {
+    let mut count = 0
+    let mut at = 0
+    while at < ops.len() {
+        let op = ops[at]
+        if op == wanted {
+            count += 1
+        }
+        at += if op == REMOVE || op == CLEAR { 2 } else if op == CREATE_ELEMENT || op == CREATE_TEXT || op == SET_TEXT || op == REMOVE_ATTR { 3 } else { 4 }
+    }
+    count
+}
+
+test "keyed children move instead of being rewritten" {
+    let mut screen = mount(row_view(range(0, 10)))
+    redraw(mut screen, row_view([0, 8, 2, 3, 4, 5, 6, 7, 1, 9]))
+    assert count_op(screen.differ.ops, INSERT) == 2
+    assert count_op(screen.differ.ops, CREATE_ELEMENT) == 0
+    redraw(mut screen, row_view([10, 0, 8, 2, 3, 5, 6, 7, 1, 9]))
+    assert count_op(screen.differ.ops, INSERT) == 2
+    assert count_op(screen.differ.ops, CREATE_ELEMENT) == 1
+    assert count_op(screen.differ.ops, REMOVE) == 1
+    redraw(mut screen, row_view(range(0, 10).reverse()))
+    assert count_op(screen.differ.ops, CREATE_ELEMENT) == 1
+    assert count_op(screen.differ.ops, REMOVE) == 1
+    assert live_count(screen.dom) == 1 + 1 + 20
+    redraw(mut screen, row_view([]))
+    assert count_op(screen.differ.ops, CLEAR) == 1
+    assert count_op(screen.differ.ops, REMOVE) == 0
+    assert live_count(screen.dom) == 1 + 1
+    redraw(mut screen, row_view(range(0, 3)))
+    assert live_count(screen.dom) == 1 + 1 + 6
+}
+
+test "unchanged frames write no patch and recycle no id" {
+    let mut screen = mount(counter_view(Counter { count: 3, name: "x", done: true }))
+    redraw(mut screen, counter_view(Counter { count: 3, name: "x", done: true }))
+    assert screen.differ.ops == []
+    let nodes = screen.differ.next_node
+    for round in range(0, 50) {
+        redraw(mut screen, counter_view(Counter { count: round % 3, name: "x", done: round % 2 == 0 }))
+    }
+    assert screen.differ.next_node <= nodes + 2
+}
+
+struct Rng {
+    state: Int,
+}
+
+fn next_below(rng: mut Rng, bound: Int) -> Int {
+    let mut x = rng.state
+    x = bxor(x, shl(x, 13))
+    x = bxor(x, ushr(x, 7))
+    x = bxor(x, shl(x, 17))
+    rng.state = x
+    band(ushr(x, 1), 1073741823) % bound
+}
+
+fn random_tree(rng: mut Rng, depth: Int) -> Html[Int] {
+    let tags = ["div", "p", "span", "input", "ul"]
+    let words = ["", "a", "b", "long text node", "x<y"]
+    if depth == 0 || next_below(mut rng, 4) == 0 {
+        return text(words[next_below(mut rng, words.len())])
+    }
+    let mut attrs: List[Attr[Int]] = []
+    for i in range(0, next_below(mut rng, 4)) {
+        let pick = next_below(mut rng, 6)
+        if pick == 0 {
+            attrs = attrs.push(attr("class", words[next_below(mut rng, words.len())]))
+        } else if pick == 1 {
+            attrs = attrs.push(attr("title", words[next_below(mut rng, words.len())]))
+        } else if pick == 2 {
+            attrs = attrs.push(flag("hidden", next_below(mut rng, 2) == 0))
+        } else if pick == 3 {
+            attrs = attrs.push(on_click(i))
+        } else if pick == 4 {
+            attrs = attrs.push(on("input", fn(e) { None }))
+        } else {
+            attrs = attrs.push(attr("value", words[next_below(mut rng, words.len())]))
+        }
+    }
+    let count = next_below(mut rng, 5)
+    let keyed = next_below(mut rng, 2) == 0
+    let mut children: List[Html[Int]] = []
+    let mut used: List[Int] = []
+    for i in range(0, count) {
+        let child = random_tree(mut rng, depth - 1)
+        let k = next_below(mut rng, 8)
+        if keyed && !used.contains(k) {
+            used = used.push(k)
+            children = children.push(with_key(child, "${k}"))
+        } else {
+            children = children.push(child)
+        }
+    }
+    el(tags[next_below(mut rng, tags.len())], attrs, children)
+}
+
+fn with_key(html: Html[Int], id: Str) -> Html[Int] {
+    match html.node {
+        TextNode { .. } => el("i", [key(id)], [html]),
+        ElementNode { tag, attrs, children } => el(tag, attrs.push(key(id)), children),
+        LazyNode { .. } => with_key(resolve(html), id),
+    }
+}
+
+fn node_count[M](html: Html[M]) -> Int {
+    match html.node {
+        TextNode { .. } => 1,
+        ElementNode { children, .. } => 1 + children.map(fn(child) { node_count(child) }).sum(),
+        LazyNode { .. } => node_count(resolve(html)),
+    }
+}
+
+struct Item {
+    id: Int,
+    word: Str,
+    marked: Bool,
+}
+
+fn item_view(item: Item) -> Html[Int] {
+    el("li", [key("${item.id}"), attr("class", if item.marked { "on" } else { "" })], [
+        el("a", [on_click(item.id)], [text(item.word)]),
+        if item.id % 3 == 0 { text("!") } else { el("b", [], [text("${item.id}")]) },
+    ])
+}
+
+fn plain_item_view(item: Item) -> Html[Int] {
+    el("span", [], [text(item.word)])
+}
+
+fn items_view(items: List[Item]) -> Html[Int] {
+    el("ul", [], items.map(fn(item) { lazy(item_view, item) }))
+}
+
+fn lazy_page(items: List[Item], plain: Bool) -> Html[Int] {
+    el("div", [], [
+        lazy(items_view, items),
+        el("p", [], items.map(fn(item) { if plain { lazy(plain_item_view, item) } else { lazy(item_view, item) } })),
+    ])
+}
+
+fn mutated(rng: mut Rng, items: List[Item], next_id: mut Int) -> List[Item] {
+    let words = ["a", "b", "long text node"]
+    let pick = next_below(mut rng, 6)
+    let at = if items.len() > 0 { next_below(mut rng, items.len()) } else { 0 }
+    if pick == 0 || items.len() == 0 {
+        next_id += 1
+        let item = Item { id: next_id, word: words[next_below(mut rng, 3)], marked: false }
+        return items.take(at) + [item] + items.drop(at)
+    }
+    if pick == 1 {
+        return items.take(at) + items.drop(at + 1)
+    }
+    if pick == 2 {
+        let other = next_below(mut rng, items.len())
+        let mut next = items
+        next[at] = items[other]
+        next[other] = items[at]
+        return next
+    }
+    if pick == 3 {
+        let mut next = items
+        next[at] = Item { id: items[at].id, word: words[next_below(mut rng, 3)], marked: !items[at].marked }
+        return next
+    }
+    if pick == 4 {
+        return items.reverse()
+    }
+    items
+}
+
+test "lazy views: skipped, moved and changed rows keep the page equal to the view" {
+    let mut rng = Rng { state: 2463534242 }
+    let mut next_id = 0
+    let mut items: List[Item] = []
+    let mut screen = mount(lazy_page(items, false))
+    for round in range(0, 3000) {
+        items = mutated(mut rng, items, mut next_id)
+        let tree = lazy_page(items, round % 7 == 0)
+        redraw(mut screen, tree)
+        assert live_count(screen.dom) == node_count(tree) + 1
+    }
+    redraw(mut screen, lazy_page(items, false))
+    redraw(mut screen, lazy_page(items, false))
+    assert screen.differ.ops == []
+    let page = open(app(step(0), fn(model, msg) { step(model + msg) }, fn(model) { lazy(items_view, [Item { id: model + 1, word: "w", marked: false }]) }))
+    let page = page.click("a").click("a")
+    assert page.model == 3
+    assert page.text_of("a") == "w"
+}
+
+test "diff property: patching the page of one tree gives the page of the next" {
+    let mut rng = Rng { state: 88172645463325252 }
+    let mut screen = mount(random_tree(mut rng, 4))
+    for round in range(0, 10000) {
+        let tree = random_tree(mut rng, 4)
+        let nodes = node_count(tree)
+        redraw(mut screen, tree)
+        assert live_count(screen.dom) == nodes + 1
+        assert screen.differ.next_node - screen.differ.free_nodes.len() == nodes + 1
+    }
+}

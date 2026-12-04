@@ -1,0 +1,438 @@
+module unmade_variants
+
+import ast (BinaryOp)
+import ir (Op, Target, Term, Inst, IrBlock, Func, IrProgram, Edge, entry_funcs, term_edges, web_entry_names)
+import types (Ty, AdtDef, AdtKind, FnSig, Origin, variants_of, payload_types)
+import unroll (predecessors)
+import dominance (Dominators, dominators_of, dominates)
+import merge (drop_unreachable_blocks, bool_constants)
+
+const NOT_A_TAG: Int = -1
+const MAX_ANSWER_ROUNDS: Int = 8
+
+struct Kinds {
+    made: List[List[Bool]],
+    open: List[Bool],
+}
+
+struct TagTest {
+    base: Int,
+    variant: Int,
+    equal: Bool,
+}
+
+struct Fact {
+    target: Int,
+    base: Int,
+    variant: Int,
+    holds: Bool,
+}
+
+pub fn fold_unmade_variant_tests(program: mut IrProgram, sigs: List[FnSig]) -> Unit {
+    let kinds = made_kinds(program, sigs)
+    drop_idle_web_entries(mut program, kinds)
+    program.funcs = program.funcs.map(fn(func) { folded(func, kinds) })
+    fold_constant_answers(mut program)
+}
+
+fn drop_idle_web_entries(program: mut IrProgram, kinds: Kinds) -> Unit {
+    let command = match command_adt(program) {
+        Some(found) => found,
+        None => return,
+    }
+    let variant_names = variants_of(program.adts[command]).map(fn(variant) { variant.name })
+    let entry_names = web_entry_names()
+    for pair in [["web_timer_entry", "TimerCommand"], ["web_response_entry", "FetchCommand"]] {
+        let entry = name_position(entry_names, pair[0])
+        let variant = name_position(variant_names, pair[1])
+        if entry >= 0 && entry < program.web_entries.len() && variant >= 0 && !kinds.made[command][variant] {
+            let idle = program.web_entries[entry]
+            program.web_entries[entry] = -1
+            program.called_from_outside = program.called_from_outside.filter(fn(func) { func != idle })
+        }
+    }
+}
+
+fn command_adt(program: IrProgram) -> Option[Int] {
+    for adt in program.builtins.web {
+        if program.adts[adt].name == "Cmd" {
+            for ty in declared_field_types(program.adts[adt]) {
+                match ty {
+                    TyAdt(command, _) => return Some(command),
+                    _ => {}
+                }
+            }
+        }
+    }
+    None
+}
+
+fn name_position(names: List[Str], name: Str) -> Int {
+    for i in range(0, names.len()) {
+        if names[i] == name {
+            return i
+        }
+    }
+    -1
+}
+
+fn fold_constant_answers(program: mut IrProgram) -> Unit {
+    let mut known: Map[Int, Bool] = empty_map()
+    for _ in range(0, MAX_ANSWER_ROUNDS) {
+        let answers = constant_answers(program)
+        if answers.len() == known.len() {
+            return
+        }
+        known = answers
+        program.funcs = program.funcs.map(fn(func) { answered(func, answers) })
+    }
+}
+
+fn constant_answers(program: IrProgram) -> Map[Int, Bool] {
+    let mut answers: Map[Int, Bool] = empty_map()
+    for f in range(0, program.funcs.len()) {
+        match constant_answer(program.funcs[f]) {
+            Some(answer) => answers[f] = answer,
+            None => {}
+        }
+    }
+    answers
+}
+
+fn constant_answer(func: Func) -> Option[Bool] {
+    let constants = known_bools(func)
+    let mut answer: Option[Bool] = None
+    for block in func.blocks {
+        match block.term {
+            TReturn(values) => {
+                if values.len() != 1 {
+                    return None
+                }
+                let value = constants.get(values[0])?
+                if answer != None && answer != Some(value) {
+                    return None
+                }
+                answer = Some(value)
+            }
+            _ => {}
+        }
+    }
+    answer
+}
+
+fn answered(start: Func, answers: Map[Int, Bool]) -> Func {
+    let mut func = start
+    let mut changed = false
+    for b in range(0, start.blocks.len()) {
+        let mut insts: List[Inst] = []
+        for inst in start.blocks[b].insts {
+            let answer = match inst.op {
+                OCall { func: callee, .. } if inst.results.len() == 1 => answers.get(callee),
+                _ => None,
+            }
+            match answer {
+                Some(value) => {
+                    let ignored = func.value_types.len()
+                    func.value_types = func.value_types.push(start.value_types[inst.results[0]])
+                    insts = insts.push(Inst { results: [ignored], op: inst.op }).push(Inst { results: inst.results, op: OBool(value) })
+                    changed = true
+                }
+                None => insts = insts.push(inst),
+            }
+        }
+        func.blocks[b].insts = insts
+    }
+    if changed { settled(func) } else { start }
+}
+
+fn settled(start: Func) -> Func {
+    let mut func = start
+    let mut blocks = func.blocks.len() + 1
+    while func.blocks.len() < blocks {
+        blocks = func.blocks.len()
+        func = drop_unreachable_blocks(known_branches_folded(with_negations_folded(func)))
+    }
+    func
+}
+
+fn known_branches_folded(start: Func) -> Func {
+    let mut func = start
+    let constants = known_bools(func)
+    for b in range(0, func.blocks.len()) {
+        match func.blocks[b].term {
+            TBranch { cond, then_edge, else_edge } => match constants.get(cond) {
+                Some(holds) => func.blocks[b].term = TJump(if holds { then_edge } else { else_edge }),
+                None => {}
+            },
+            _ => {}
+        }
+    }
+    func
+}
+
+fn known_bools(func: Func) -> Map[Int, Bool] {
+    let mut constants = bool_constants(func)
+    let incoming = incoming_args(func)
+    let mut grew = true
+    while grew {
+        grew = false
+        for b in range(0, func.blocks.len()) {
+            let params = func.blocks[b].params
+            for p in range(0, params.len()) {
+                if constants.has_key(params[p]) {
+                    continue
+                }
+                match agreed_constant(constants, incoming[b].map(fn(args) { args[p] })) {
+                    Some(value) => {
+                        constants[params[p]] = value
+                        grew = true
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    constants
+}
+
+fn incoming_args(func: Func) -> List[List[List[Int]]] {
+    let mut incoming: List[List[List[Int]]] = func.blocks.map(fn(_) { [] })
+    for block in func.blocks {
+        for edge in term_edges(block.term) {
+            incoming[edge.target] = incoming[edge.target].push(edge.args)
+        }
+    }
+    incoming
+}
+
+fn agreed_constant(constants: Map[Int, Bool], values: List[Int]) -> Option[Bool] {
+    if values.len() == 0 {
+        return None
+    }
+    let first = constants.get(values[0])?
+    if values.all(fn(value) { constants.get(value) == Some(first) }) { Some(first) } else { None }
+}
+
+fn with_negations_folded(start: Func) -> Func {
+    let mut func = start
+    let constants = known_bools(func)
+    for b in range(0, func.blocks.len()) {
+        for i in range(0, func.blocks[b].insts.len()) {
+            match func.blocks[b].insts[i].op {
+                ONot(value) if constants.has_key(value) => func.blocks[b].insts[i].op = OBool(!constants[value]),
+                _ => {}
+            }
+        }
+    }
+    func
+}
+
+fn made_kinds(program: IrProgram, sigs: List[FnSig]) -> Kinds {
+    let adts = program.adts
+    let mut open = adts.map(fn(_) { false })
+    for passes_make in [program.builtins.option, program.builtins.result] {
+        open[passes_make] = true
+    }
+    for sig in sigs {
+        if is_builtin(sig) {
+            for ty in sig.params.push(sig.ret) {
+                open_type(adts, mut open, ty)
+            }
+        }
+    }
+    let mut made = adts.map(fn(def) { variants_of(def).map(fn(_) { false }) })
+    for func in program.funcs {
+        for block in func.blocks {
+            for inst in block.insts {
+                match inst.op {
+                    OMake { adt, variant, .. } => mark_made(mut made, adt, variant),
+                    OClosure { target, .. } => match target {
+                        TargetVariant { adt, variant } => mark_made(mut made, adt, variant),
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+        }
+    }
+    for entry in entry_funcs(program) {
+        let func = program.funcs[entry]
+        for param in func.blocks[0].params {
+            open_type(adts, mut open, func.value_types[param])
+        }
+    }
+    Kinds { made: made, open: open }
+}
+
+fn is_builtin(sig: FnSig) -> Bool {
+    match sig.origin {
+        OriginBuiltin => true,
+        _ => false,
+    }
+}
+
+fn open_type(adts: List[AdtDef], open: mut List[Bool], ty: Ty) -> Unit {
+    match ty {
+        TyAdt(adt, args) => {
+            for arg in args {
+                open_type(adts, mut open, arg)
+            }
+            if open[adt] {
+                return
+            }
+            open[adt] = true
+            for inner in declared_field_types(adts[adt]) {
+                open_type(adts, mut open, inner)
+            }
+        }
+        TyList(inner) => open_type(adts, mut open, inner),
+        TyMap(key, value) => {
+            open_type(adts, mut open, key)
+            open_type(adts, mut open, value)
+        }
+        TyFn(params, ret) => {
+            for param in params {
+                open_type(adts, mut open, param)
+            }
+            open_type(adts, mut open, ret)
+        }
+        TyTuple(items) => {
+            for item in items {
+                open_type(adts, mut open, item)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn declared_field_types(def: AdtDef) -> List[Ty] {
+    match def.kind {
+        AdtStruct(fields) => fields.map(fn(field) { field.ty }),
+        AdtEnum(variants) => variants.fold([], fn(acc: List[Ty], variant) { acc.concat(payload_types(variant.payload)) }),
+    }
+}
+
+fn mark_made(made: mut List[List[Bool]], adt: Int, variant: Int) -> Unit {
+    if variant < made[adt].len() {
+        made[adt][variant] = true
+    }
+}
+
+fn folded(start: Func, kinds: Kinds) -> Func {
+    let tests = tag_tests(start, kinds)
+    if tests.len() == 0 {
+        return start
+    }
+    let preds = predecessors(start)
+    let doms = dominators_of(start, preds)
+    let facts = edge_facts(start, preds, tests)
+    let mut func = start
+    let mut changed = false
+    for b in range(0, start.blocks.len()) {
+        let insts = start.blocks[b].insts
+        for i in range(0, insts.len()) {
+            let test = match tests.get(insts[i].results.get(0).unwrap_or(NOT_A_TAG)) {
+                Some(found) => found,
+                None => continue,
+            }
+            let possible = possible_variants(kinds, start.value_types[test.base], test.base, b, facts, doms)
+            let count = possible.filter(fn(flag) { flag }).len()
+            if count == 0 {
+                func.blocks[b].insts = func.blocks[b].insts.take(i)
+                func.blocks[b].term = TUnreachable
+                changed = true
+                break
+            }
+            let known = if !possible[test.variant] { Some(false) } else if count == 1 { Some(true) } else { None }
+            match known {
+                Some(same) => {
+                    func.blocks[b].insts[i] = Inst { results: insts[i].results, op: OBool(same == test.equal) }
+                    changed = true
+                }
+                None => {}
+            }
+        }
+    }
+    if changed { settled(func) } else { func }
+}
+
+fn tag_tests(func: Func, kinds: Kinds) -> Map[Int, TagTest] {
+    let mut bases: Map[Int, Int] = empty_map()
+    let mut ints: Map[Int, Int] = empty_map()
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OTag(value) if is_closed_enum(kinds, func.value_types[value]) => bases[inst.results[0]] = value,
+                OInt(n) => ints[inst.results[0]] = n,
+                _ => {}
+            }
+        }
+    }
+    let mut tests: Map[Int, TagTest] = empty_map()
+    if bases.len() == 0 {
+        return tests
+    }
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OCompare { op, lhs, rhs } if op == OpEq || op == OpNotEq => {
+                    let pair = if bases.has_key(lhs) && ints.has_key(rhs) { Some([lhs, rhs]) } else if bases.has_key(rhs) && ints.has_key(lhs) { Some([rhs, lhs]) } else { None }
+                    match pair {
+                        Some(found) => tests[inst.results[0]] = TagTest { base: bases[found[0]], variant: ints[found[1]], equal: op == OpEq },
+                        None => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    tests
+}
+
+fn is_closed_enum(kinds: Kinds, ty: Ty) -> Bool {
+    match ty {
+        TyAdt(adt, _) => !kinds.open[adt] && kinds.made[adt].len() >= 2,
+        _ => false,
+    }
+}
+
+fn edge_facts(func: Func, preds: List[List[Int]], tests: Map[Int, TagTest]) -> List[Fact] {
+    let mut facts: List[Fact] = []
+    for b in range(0, func.blocks.len()) {
+        match func.blocks[b].term {
+            TBranch { cond, then_edge, else_edge } => match tests.get(cond) {
+                Some(test) => {
+                    if preds[then_edge.target] == [b] {
+                        facts = facts.push(Fact { target: then_edge.target, base: test.base, variant: test.variant, holds: test.equal })
+                    }
+                    if preds[else_edge.target] == [b] {
+                        facts = facts.push(Fact { target: else_edge.target, base: test.base, variant: test.variant, holds: !test.equal })
+                    }
+                }
+                None => {}
+            },
+            _ => {}
+        }
+    }
+    facts
+}
+
+fn possible_variants(kinds: Kinds, ty: Ty, base: Int, block: Int, facts: List[Fact], doms: Dominators) -> List[Bool] {
+    let mut possible = match ty {
+        TyAdt(adt, _) => kinds.made[adt],
+        _ => unreachable("tag tests are only kept for closed enums"),
+    }
+    for fact in facts {
+        if fact.base != base || fact.variant >= possible.len() || !dominates(doms, fact.target, block) {
+            continue
+        }
+        if fact.holds {
+            let only = possible[fact.variant]
+            possible = possible.map(fn(_) { false })
+            possible[fact.variant] = only
+        } else {
+            possible[fact.variant] = false
+        }
+    }
+    possible
+}

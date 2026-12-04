@@ -1,0 +1,727 @@
+module closures
+
+import ast (BinaryOp)
+import types (Ty, AdtDef, type_key)
+import ir (Site, Target, Op, Edge, Term, Inst, Func, IrProgram, runtime_routine, is_list_helper, is_variant_helper, inline_item_words)
+import legalize (Builder, no_site, new_builder, reserved_body, add_block, switch_to, add_inst, add_builtin, append_text, increment, finish)
+
+const SUCCESS: Int = 0
+const FAILURE: Int = 1
+const INT_MAX: Int = 9223372036854775807
+
+struct Lowering {
+    option: Int,
+    adts: List[AdtDef],
+    first_new: Int,
+    made: Map[Str, Int],
+    funcs: List[Option[Func]],
+}
+
+struct Calls {
+    site: Site,
+    values: List[Int],
+}
+
+pub struct Walk {
+    index: Int,
+    item: Int,
+    state: List[Int],
+    head: Int,
+    done: Int,
+    done_state: List[Int],
+}
+
+pub struct StateSlot {
+    value: Int,
+    ty: Ty,
+}
+
+enum WrapperBody {
+    WrapBuiltin(Str),
+    WrapVariant(Int, Int),
+}
+
+pub fn lower_closure_builtins(program: mut IrProgram) -> Unit {
+    let mut lowering = Lowering { option: program.builtins.option, adts: program.adts, first_new: program.funcs.len(), made: empty_map(), funcs: [] }
+    for f in range(0, program.funcs.len()) {
+        program.funcs[f] = rewrite(mut lowering, program.funcs[f])
+    }
+    program.funcs = program.funcs + lowering.funcs.map(reserved_body)
+}
+
+fn list_element(ty: Ty) -> Option[Ty] {
+    match ty {
+        TyList(element) => Some(element),
+        _ => None,
+    }
+}
+
+fn lowered_scalar(name: Str, first: Ty) -> Bool {
+    (name == "sort" && first == TyList(TyFloat)) || (name == "abs" && first == TyInt) ||
+        ((name == "min" || name == "max" || name == "slice" || name == "pad_left" || name == "pad_right") && first == TyStr) ||
+        (name == "to_fixed" && first == TyFloat)
+}
+
+fn reports_aborts(name: Str) -> Bool {
+    !["get", "last", "reverse", "sort", "min", "max"].contains(name)
+}
+
+fn is_adt(ty: Ty) -> Bool {
+    match ty {
+        TyAdt(_, _) => true,
+        _ => false,
+    }
+}
+
+fn rewrite(lowering: mut Lowering, start: Func) -> Func {
+    let mut func = start
+    for b in range(0, func.blocks.len()) {
+        for at in range(0, func.blocks[b].insts.len()) {
+            match replacement(mut lowering, func.value_types, func.blocks[b].insts[at]) {
+                Some(op) => func.blocks[b].insts[at].op = op,
+                None => {}
+            }
+        }
+    }
+    func
+}
+
+fn replacement(lowering: mut Lowering, types: List[Ty], inst: Inst) -> Option[Op] {
+    match inst.op {
+        OBuiltin { name, args, site } => {
+            if args.len() == 0 {
+                return None
+            }
+            let first = types[args[0]]
+            match runtime_routine(name, first) {
+                Some(routine) => return Some(OBuiltin { name: routine, args: args, site: site }),
+                None => {}
+            }
+            let wanted = ((is_list_helper(name) && name != "sort_by") || name == "enumerate" || name == "get" || name == "last" || name == "reverse" || name == "slice") &&
+                list_element(first).is_some() || (is_variant_helper(name) && is_adt(first)) || lowered_scalar(name, first) ||
+                maps_inline_items(lowering.adts, name, first, types[inst.results[0]])
+            if !wanted {
+                return None
+            }
+            let signature = args.map(fn(arg) { types[arg] }).push(types[inst.results[0]])
+            let callee = helper(mut lowering, name, signature, site)
+            Some(OCall { func: callee, args: args, site: site })
+        }
+        OClosure { target: TargetBuiltin(name), captures } if captures.len() == 0 => {
+            let fn_ty = types[inst.results[0]]
+            let wrapped = wrapper(mut lowering, "b:${name}:${type_key(fn_ty)}", fn_ty, WrapBuiltin(name))
+            Some(OClosure { target: TargetFunc(wrapped), captures: [] })
+        }
+        OClosure { target: TargetVariant { adt, variant }, captures } if captures.len() == 0 => {
+            let fn_ty = types[inst.results[0]]
+            let wrapped = wrapper(mut lowering, "v:${adt}:${variant}:${type_key(fn_ty)}", fn_ty, WrapVariant(adt, variant))
+            Some(OClosure { target: TargetFunc(wrapped), captures: [] })
+        }
+        _ => None,
+    }
+}
+
+fn maps_inline_items(adts: List[AdtDef], name: Str, first: Ty, result: Ty) -> Bool {
+    name == "map" && (inline_item_words(adts, first) > 0 || inline_item_words(adts, result) > 0)
+}
+
+fn reserve(lowering: mut Lowering, key: Str) -> Option[Int] {
+    if lowering.made.has_key(key) {
+        return None
+    }
+    let id = lowering.first_new + lowering.funcs.len()
+    lowering.made = lowering.made.insert(key, id)
+    lowering.funcs = lowering.funcs.push(None)
+    Some(id)
+}
+
+fn wrapper(lowering: mut Lowering, key: Str, fn_ty: Ty, body: WrapperBody) -> Int {
+    let id = match reserve(mut lowering, key) {
+        Some(id) => id,
+        None => return lowering.made[key],
+    }
+    let params = match fn_ty {
+        TyFn(params, _) => params,
+        _ => unreachable("a function value has a function type"),
+    }
+    let result = match fn_ty {
+        TyFn(_, result) => result,
+        _ => unreachable("a function value has a function type"),
+    }
+    let mut b = new_builder("function_value", params, result)
+    let values = b.func.blocks[0].params
+    let made = match body {
+        WrapBuiltin(name) => b.add_inst(OBuiltin { name: name, args: values, site: no_site() }, result),
+        WrapVariant(adt, variant) => b.add_inst(OMake { adt: adt, variant: variant, fields: values }, result),
+    }
+    b.finish(TReturn([made]))
+    lowering.funcs[id - lowering.first_new] = Some(b.func)
+    id
+}
+
+fn helper(lowering: mut Lowering, name: Str, signature: List[Ty], site: Site) -> Int {
+    let key = "h:${name}:${signature.map(type_key).join(",")}:${site.module_index}:${site.at.start}:${site.at.end}"
+    let id = match reserve(mut lowering, key) {
+        Some(id) => id,
+        None => return lowering.made[key],
+    }
+    let params = signature.take(signature.len() - 1)
+    let result = signature[signature.len() - 1]
+    let mut b = new_builder(name, params, result)
+    b.func.transparent = reports_aborts(name)
+    let calls = Calls { site: site, values: b.func.blocks[0].params }
+    if name == "filter" {
+        filter_helper(mut b, calls, params)
+    } else if name == "fold" {
+        fold_helper(mut b, calls, params)
+    } else if name == "any" || name == "all" {
+        any_all(mut b, calls, params, name == "any")
+    } else if name == "find" {
+        find_helper(mut b, calls, params, lowering.option)
+    } else if name == "sum" && list_element(params[0]) == Some(TyFloat) {
+        float_sum(mut b, calls)
+    } else if name == "sum" {
+        int_sum(mut b, calls)
+    } else if name == "enumerate" {
+        enumerate_helper(mut b, calls, params, result)
+    } else if name == "map" && list_element(params[0]).is_some() {
+        map_helper(mut b, calls, params, result)
+    } else if name == "get" {
+        get_helper(mut b, calls, params, lowering.option)
+    } else if name == "last" {
+        last_helper(mut b, calls, params, lowering.option)
+    } else if name == "reverse" {
+        reverse_helper(mut b, calls, params)
+    } else if name == "sort" {
+        let less = float_total_less(mut lowering)
+        let closure = b.add_inst(OClosure { target: TargetFunc(less), captures: [] }, TyFn([TyFloat, TyFloat], TyBool))
+        let sorted = b.add_builtin("sort_by", [calls.values[0], closure], result)
+        returns(mut b, sorted)
+    } else if name == "abs" {
+        int_abs(mut b, calls)
+    } else if name == "min" || name == "max" {
+        text_extreme(mut b, calls, name == "max")
+    } else if name == "slice" {
+        bounded_slice(mut b, calls, params[0])
+    } else if name == "to_fixed" {
+        guarded_routine(mut b, calls, "to_fixed_problem", calls.values, "to_fixed_text")
+    } else if name == "pad_left" || name == "pad_right" {
+        guarded_routine(mut b, calls, "pad_problem", [calls.values[2]], "${name}_text")
+    } else {
+        variant_builtin(mut b, calls, params, result, name, lowering.option)
+    }
+    lowering.funcs[id - lowering.first_new] = Some(b.func)
+    id
+}
+
+fn call_back(b: mut Builder, calls: Calls, args: List[Int], ty: Ty) -> Int {
+    b.add_inst(OCallClosure { callee: calls.values[calls.values.len() - 1], args: args, site: calls.site }, ty)
+}
+
+fn int_value(b: mut Builder, n: Int) -> Int {
+    b.add_inst(OInt(n), TyInt)
+}
+
+fn compare(b: mut Builder, op: BinaryOp, lhs: Int, rhs: Int) -> Int {
+    b.add_inst(OCompare { op: op, lhs: lhs, rhs: rhs }, TyBool)
+}
+
+fn jump_to(b: mut Builder, target: Int, args: List[Int]) -> Unit {
+    b.finish(TJump(Edge { target: target, args: args }))
+}
+
+fn split_to(b: mut Builder, cond: Int, then_edge: Edge, else_edge: Edge) -> Unit {
+    b.finish(TBranch { cond: cond, then_edge: then_edge, else_edge: else_edge })
+}
+
+fn bare(target: Int) -> Edge {
+    Edge { target: target, args: [] }
+}
+
+fn returns(b: mut Builder, value: Int) -> Unit {
+    b.finish(TReturn([value]))
+}
+
+pub fn walk(b: mut Builder, list: Int, element: Ty, state: List[StateSlot]) -> Walk {
+    let zero = int_value(mut b, 0)
+    walk_from(mut b, list, element, zero, state)
+}
+
+pub fn walk_from(b: mut Builder, list: Int, element: Ty, start: Int, state: List[StateSlot]) -> Walk {
+    let count = b.add_builtin("len", [list], TyInt)
+    let counted = count_up(mut b, count, start, state)
+    let item = b.add_inst(OIndex { base: list, index: counted.index, site: no_site() }, element)
+    Walk { index: counted.index, item: item, state: counted.state, head: counted.head, done: counted.done, done_state: counted.done_state }
+}
+
+pub fn count_up(b: mut Builder, count: Int, start: Int, state: List[StateSlot]) -> Walk {
+    let state_types = state.map(fn(slot) { slot.ty })
+    let head = b.add_block([TyInt] + state_types)
+    jump_to(mut b, head, [start] + state.map(fn(slot) { slot.value }))
+    let body = b.add_block([])
+    let done = b.add_block(state_types)
+    b.switch_to(head)
+    let head_params = b.func.blocks[head].params
+    let index = head_params[0]
+    let current = head_params.drop(1)
+    let more = compare(mut b, OpLt, index, count)
+    split_to(mut b, more, bare(body), Edge { target: done, args: current })
+    b.switch_to(body)
+    Walk { index: index, item: index, state: current, head: head, done: done, done_state: b.func.blocks[done].params }
+}
+
+pub fn step(b: mut Builder, walked: Walk, state: List[Int]) -> Unit {
+    let next = b.increment(walked.index)
+    jump_to(mut b, walked.head, [next] + state)
+}
+
+fn element_of(params: List[Ty]) -> Ty {
+    match list_element(params[0]) {
+        Some(element) => element,
+        None => unreachable("list helpers take a list"),
+    }
+}
+
+fn filter_helper(b: mut Builder, calls: Calls, params: List[Ty]) -> Unit {
+    let element = element_of(params)
+    let empty = b.add_inst(OList([]), params[0])
+    let walked = walk(mut b, calls.values[0], element, [StateSlot { value: empty, ty: params[0] }])
+    let keep = call_back(mut b, calls, [walked.item], TyBool)
+    let kept = b.add_block([])
+    let skipped = b.add_block([])
+    split_to(mut b, keep, bare(kept), bare(skipped))
+    b.switch_to(kept)
+    let grown = b.add_builtin("push", [walked.state[0], walked.item], params[0])
+    step(mut b, walked, [grown])
+    b.switch_to(skipped)
+    step(mut b, walked, walked.state)
+    b.switch_to(walked.done)
+    returns(mut b, walked.done_state[0])
+}
+
+fn map_helper(b: mut Builder, calls: Calls, params: List[Ty], result: Ty) -> Unit {
+    let element = element_of(params)
+    let mapped_ty = match list_element(result) {
+        Some(found) => found,
+        None => unreachable("map of a list returns a list"),
+    }
+    let empty = b.add_inst(OList([]), result)
+    let walked = walk(mut b, calls.values[0], element, [StateSlot { value: empty, ty: result }])
+    let mapped = call_back(mut b, calls, [walked.item], mapped_ty)
+    let grown = b.add_builtin("push", [walked.state[0], mapped], result)
+    step(mut b, walked, [grown])
+    b.switch_to(walked.done)
+    returns(mut b, walked.done_state[0])
+}
+
+fn enumerate_helper(b: mut Builder, calls: Calls, params: List[Ty], result: Ty) -> Unit {
+    let element = element_of(params)
+    let pair_ty = match list_element(result) {
+        Some(found) => found,
+        None => unreachable("enumerate returns a list of Indexed"),
+    }
+    let pair_adt = match pair_ty {
+        TyAdt(id, _) => id,
+        _ => unreachable("enumerate returns a list of Indexed"),
+    }
+    let empty = b.add_inst(OList([]), result)
+    let walked = walk(mut b, calls.values[0], element, [StateSlot { value: empty, ty: result }])
+    let pair = b.add_inst(OMake { adt: pair_adt, variant: 0, fields: [walked.index, walked.item] }, pair_ty)
+    let grown = b.add_builtin("push", [walked.state[0], pair], result)
+    step(mut b, walked, [grown])
+    b.switch_to(walked.done)
+    returns(mut b, walked.done_state[0])
+}
+
+fn fold_helper(b: mut Builder, calls: Calls, params: List[Ty]) -> Unit {
+    let element = element_of(params)
+    let acc_ty = params[1]
+    let walked = walk(mut b, calls.values[0], element, [StateSlot { value: calls.values[1], ty: acc_ty }])
+    let next = call_back(mut b, calls, [walked.state[0], walked.item], acc_ty)
+    step(mut b, walked, [next])
+    b.switch_to(walked.done)
+    returns(mut b, walked.done_state[0])
+}
+
+fn exit_with(b: mut Builder, op: Op, ty: Ty) -> Int {
+    let back = b.current
+    let block = b.add_block([])
+    b.switch_to(block)
+    let value = b.add_inst(op, ty)
+    returns(mut b, value)
+    b.switch_to(back)
+    block
+}
+
+fn any_all(b: mut Builder, calls: Calls, params: List[Ty], any: Bool) -> Unit {
+    let element = element_of(params)
+    let walked = walk(mut b, calls.values[0], element, [])
+    let matched = call_back(mut b, calls, [walked.item], TyBool)
+    let decided = exit_with(mut b, OBool(any), TyBool)
+    let next = b.add_block([])
+    if any {
+        split_to(mut b, matched, bare(decided), bare(next))
+    } else {
+        split_to(mut b, matched, bare(next), bare(decided))
+    }
+    b.switch_to(next)
+    step(mut b, walked, [])
+    b.switch_to(walked.done)
+    let fallback = b.add_inst(OBool(!any), TyBool)
+    returns(mut b, fallback)
+}
+
+fn find_helper(b: mut Builder, calls: Calls, params: List[Ty], option: Int) -> Unit {
+    let element = element_of(params)
+    let result = TyAdt(option, [element])
+    let walked = walk(mut b, calls.values[0], element, [])
+    let matched = call_back(mut b, calls, [walked.item], TyBool)
+    let found = exit_with(mut b, OMake { adt: option, variant: SUCCESS, fields: [walked.item] }, result)
+    let next = b.add_block([])
+    split_to(mut b, matched, bare(found), bare(next))
+    b.switch_to(next)
+    step(mut b, walked, [])
+    b.switch_to(walked.done)
+    let none = b.add_inst(OMake { adt: option, variant: FAILURE, fields: [] }, result)
+    returns(mut b, none)
+}
+
+fn float_sum(b: mut Builder, calls: Calls) -> Unit {
+    let start = b.add_inst(OFloat(-0.0), TyFloat)
+    let walked = walk(mut b, calls.values[0], TyFloat, [StateSlot { value: start, ty: TyFloat }])
+    let added = b.add_inst(OArith { op: OpAdd, lhs: walked.state[0], rhs: walked.item, site: no_site() }, TyFloat)
+    step(mut b, walked, [added])
+    b.switch_to(walked.done)
+    returns(mut b, walked.done_state[0])
+}
+
+fn int_sum(b: mut Builder, calls: Calls) -> Unit {
+    let start = int_value(mut b, 0)
+    let walked = walk(mut b, calls.values[0], TyInt, [StateSlot { value: start, ty: TyInt }])
+    let added = add_to_sum(mut b, walked.state[0], walked.item, calls.site)
+    step(mut b, walked, [added])
+    b.switch_to(walked.done)
+    returns(mut b, walked.done_state[0])
+}
+
+pub fn add_to_sum(b: mut Builder, total: Int, item: Int, site: Site) -> Int {
+    let overflow = b.add_block([])
+    let adding = b.current
+    b.switch_to(overflow)
+    abort_sum_overflow(mut b, total, item, site)
+    b.switch_to(adding)
+    checked_sum(mut b, total, item, overflow)
+}
+
+pub fn abort_sum_overflow(b: mut Builder, total: Int, item: Int, site: Site) -> Unit {
+    let prefix = b.add_inst(OStr("integer overflow: sum exceeds Int range at "), TyStr)
+    let total_text = b.add_builtin("to_str", [total], TyStr)
+    let text = b.add_inst(OConcat { lhs: prefix, rhs: total_text }, TyStr)
+    let text = b.append_text(Some(text), " + ")
+    let item_text = b.add_builtin("to_str", [item], TyStr)
+    let message = b.add_inst(OConcat { lhs: text, rhs: item_text }, TyStr)
+    b.finish(TAbort { site: site, message: message })
+}
+
+pub fn checked_sum(b: mut Builder, total: Int, item: Int, overflow: Int) -> Int {
+    let add = b.add_block([])
+    let overflows = b.add_inst(OAddOverflows { lhs: total, rhs: item }, TyBool)
+    split_to(mut b, overflows, bare(overflow), bare(add))
+    b.switch_to(add)
+    b.add_builtin("wrapping_add", [total, item], TyInt)
+}
+
+fn payload(b: mut Builder, value: Int, args: List[Ty], variant: Int) -> Int {
+    b.add_inst(OVariantField { base: value, variant: variant, index: 0 }, args[variant])
+}
+
+fn rebuild(b: mut Builder, value: Int, args: List[Ty], adt: Int, option: Int, variant: Int, result: Ty) -> Int {
+    let fields = if variant == FAILURE && adt == option { [] } else { [payload(mut b, value, args, variant)] }
+    b.add_inst(OMake { adt: adt, variant: variant, fields: fields }, result)
+}
+
+fn mapped(b: mut Builder, calls: Calls, args: List[Ty], adt: Int, variant: Int, result: Ty, result_args: List[Ty]) -> Int {
+    let inner = payload(mut b, calls.values[0], args, variant)
+    let out = call_back(mut b, calls, [inner], result_args[variant])
+    b.add_inst(OMake { adt: adt, variant: variant, fields: [out] }, result)
+}
+
+fn variant_builtin(b: mut Builder, calls: Calls, params: List[Ty], result: Ty, name: Str, option: Int) -> Unit {
+    let adt = match params[0] {
+        TyAdt(id, _) => id,
+        _ => unreachable("variant helpers take an Option or a Result"),
+    }
+    let args = match params[0] {
+        TyAdt(_, args) => args,
+        _ => [],
+    }
+    let result_args = match result {
+        TyAdt(_, args) => args,
+        _ => unreachable("variant helpers return an Option or a Result"),
+    }
+    let value = calls.values[0]
+    let tag = b.add_inst(OTag(value), TyInt)
+    let success_tag = int_value(mut b, SUCCESS)
+    let succeeded = compare(mut b, OpEq, tag, success_tag)
+    let success = b.add_block([])
+    let failure = b.add_block([])
+    split_to(mut b, succeeded, bare(success), bare(failure))
+    b.switch_to(success)
+    let made = if name == "map" {
+        mapped(mut b, calls, args, adt, SUCCESS, result, result_args)
+    } else if name == "and_then" {
+        let inner = payload(mut b, value, args, SUCCESS)
+        call_back(mut b, calls, [inner], result)
+    } else {
+        rebuild(mut b, value, args, adt, option, SUCCESS, result)
+    }
+    returns(mut b, made)
+    b.switch_to(failure)
+    let made = if name == "map_err" {
+        mapped(mut b, calls, args, adt, FAILURE, result, result_args)
+    } else {
+        rebuild(mut b, value, args, adt, option, FAILURE, result)
+    }
+    returns(mut b, made)
+}
+
+fn get_helper(b: mut Builder, calls: Calls, params: List[Ty], option: Int) -> Unit {
+    let element = element_of(params)
+    let result = TyAdt(option, [element])
+    let list = calls.values[0]
+    let index = calls.values[1]
+    let missing = exit_with(mut b, OMake { adt: option, variant: FAILURE, fields: [] }, result)
+    let zero = int_value(mut b, 0)
+    let not_negative = compare(mut b, OpGtEq, index, zero)
+    let below_end = b.add_block([])
+    split_to(mut b, not_negative, bare(below_end), bare(missing))
+    b.switch_to(below_end)
+    let count = b.add_builtin("len", [list], TyInt)
+    let inside = compare(mut b, OpLt, index, count)
+    let found = b.add_block([])
+    split_to(mut b, inside, bare(found), bare(missing))
+    b.switch_to(found)
+    let item = b.add_inst(OIndex { base: list, index: index, site: no_site() }, element)
+    let some = b.add_inst(OMake { adt: option, variant: SUCCESS, fields: [item] }, result)
+    returns(mut b, some)
+}
+
+fn last_helper(b: mut Builder, calls: Calls, params: List[Ty], option: Int) -> Unit {
+    let element = element_of(params)
+    let result = TyAdt(option, [element])
+    let list = calls.values[0]
+    let count = b.add_builtin("len", [list], TyInt)
+    let zero = int_value(mut b, 0)
+    let empty = compare(mut b, OpEq, count, zero)
+    let missing = exit_with(mut b, OMake { adt: option, variant: FAILURE, fields: [] }, result)
+    let found = b.add_block([])
+    split_to(mut b, empty, bare(missing), bare(found))
+    b.switch_to(found)
+    let one = int_value(mut b, 1)
+    let at = b.add_inst(OArith { op: OpSub, lhs: count, rhs: one, site: no_site() }, TyInt)
+    let item = b.add_inst(OIndex { base: list, index: at, site: no_site() }, element)
+    let some = b.add_inst(OMake { adt: option, variant: SUCCESS, fields: [item] }, result)
+    returns(mut b, some)
+}
+
+fn reverse_helper(b: mut Builder, calls: Calls, params: List[Ty]) -> Unit {
+    let element = element_of(params)
+    let list = calls.values[0]
+    let count = b.add_builtin("len", [list], TyInt)
+    let empty = b.add_inst(OList([]), params[0])
+    let head = b.add_block([TyInt, params[0]])
+    jump_to(mut b, head, [count, empty])
+    let body = b.add_block([])
+    let done = b.add_block([params[0]])
+    b.switch_to(head)
+    let left = b.func.blocks[head].params[0]
+    let reversed = b.func.blocks[head].params[1]
+    let zero = int_value(mut b, 0)
+    let more = compare(mut b, OpGt, left, zero)
+    split_to(mut b, more, bare(body), Edge { target: done, args: [reversed] })
+    b.switch_to(body)
+    let one = int_value(mut b, 1)
+    let at = b.add_inst(OArith { op: OpSub, lhs: left, rhs: one, site: no_site() }, TyInt)
+    let item = b.add_inst(OIndex { base: list, index: at, site: no_site() }, element)
+    let grown = b.add_builtin("push", [reversed, item], params[0])
+    jump_to(mut b, head, [at, grown])
+    b.switch_to(done)
+    let finished = b.func.blocks[done].params[0]
+    returns(mut b, finished)
+}
+
+fn total_order_key(b: mut Builder, value: Int) -> Int {
+    let bits = b.add_builtin("float_bits", [value], TyInt)
+    let sign_width = int_value(mut b, 63)
+    let sign = b.add_builtin("shr", [bits, sign_width], TyInt)
+    let magnitude = int_value(mut b, INT_MAX)
+    let flip = b.add_builtin("band", [sign, magnitude], TyInt)
+    b.add_builtin("bxor", [bits, flip], TyInt)
+}
+
+fn float_total_less(lowering: mut Lowering) -> Int {
+    let key = "float_total_less"
+    let id = match reserve(mut lowering, key) {
+        Some(id) => id,
+        None => return lowering.made[key],
+    }
+    let mut b = new_builder("float_total_less", [TyFloat, TyFloat], TyBool)
+    let lhs = total_order_key(mut b, b.func.blocks[0].params[0])
+    let rhs = total_order_key(mut b, b.func.blocks[0].params[1])
+    let less = compare(mut b, OpLt, lhs, rhs)
+    returns(mut b, less)
+    lowering.funcs[id - lowering.first_new] = Some(b.func)
+    id
+}
+
+fn int_abs(b: mut Builder, calls: Calls) -> Unit {
+    let n = calls.values[0]
+    let smallest = int_value(mut b, -INT_MAX - 1)
+    let at_min = compare(mut b, OpEq, n, smallest)
+    let overflow = b.add_block([])
+    let fine = b.add_block([])
+    split_to(mut b, at_min, bare(overflow), bare(fine))
+    b.switch_to(fine)
+    let zero = int_value(mut b, 0)
+    let negative = compare(mut b, OpLt, n, zero)
+    let flip = b.add_block([])
+    let same = b.add_block([])
+    split_to(mut b, negative, bare(flip), bare(same))
+    b.switch_to(flip)
+    let negated = b.add_inst(ONeg { value: n, site: no_site() }, TyInt)
+    returns(mut b, negated)
+    b.switch_to(same)
+    returns(mut b, n)
+    b.switch_to(overflow)
+    let prefix = b.add_inst(OStr("integer overflow: abs("), TyStr)
+    let shown = b.add_builtin("to_str", [n], TyStr)
+    let text = b.add_inst(OConcat { lhs: prefix, rhs: shown }, TyStr)
+    let message = b.append_text(Some(text), ")")
+    b.finish(TAbort { site: calls.site, message: message })
+}
+
+fn text_extreme(b: mut Builder, calls: Calls, max: Bool) -> Unit {
+    let first = calls.values[0]
+    let second = calls.values[1]
+    let replaces = compare(mut b, if max { OpGt } else { OpLt }, second, first)
+    let pick_second = b.add_block([])
+    let pick_first = b.add_block([])
+    split_to(mut b, replaces, bare(pick_second), bare(pick_first))
+    b.switch_to(pick_second)
+    returns(mut b, second)
+    b.switch_to(pick_first)
+    returns(mut b, first)
+}
+
+fn guarded_routine(b: mut Builder, calls: Calls, problem_routine: Str, problem_args: List[Int], routine: Str) -> Unit {
+    let problem = b.add_builtin(problem_routine, problem_args, TyStr)
+    let size = b.add_builtin("byte_len", [problem], TyInt)
+    let zero = int_value(mut b, 0)
+    let fine = compare(mut b, OpEq, size, zero)
+    let bad = b.add_block([])
+    let run = b.add_block([])
+    split_to(mut b, fine, bare(run), bare(bad))
+    b.switch_to(run)
+    let made = b.add_builtin(routine, calls.values, TyStr)
+    returns(mut b, made)
+    b.switch_to(bad)
+    b.finish(TAbort { site: calls.site, message: problem })
+}
+
+const SEEK_UNKNOWN: Int = -1
+
+fn bounded_slice(b: mut Builder, calls: Calls, sequence: Ty) -> Unit {
+    if sequence == TyStr {
+        bounded_text_slice(mut b, calls)
+        return
+    }
+    let whole = calls.values[0]
+    let start = calls.values[1]
+    let end = calls.values[2]
+    let count = b.add_builtin("len", [whole], TyInt)
+    let bad = b.add_block([])
+    let zero = int_value(mut b, 0)
+    continue_if(mut b, start, OpGtEq, zero, bad)
+    continue_if(mut b, start, OpLtEq, end, bad)
+    continue_if(mut b, end, OpLtEq, count, bad)
+    let front = b.add_builtin("take", [whole, end], sequence)
+    returns(mut b, b.add_builtin("drop", [front, start], sequence))
+    b.switch_to(bad)
+    abort_out_of_bounds(mut b, calls, "a list", count)
+}
+
+fn bounded_text_slice(b: mut Builder, calls: Calls) -> Unit {
+    let whole = calls.values[0]
+    let start = calls.values[1]
+    let end = calls.values[2]
+    let bad = b.add_block([])
+    let zero = int_value(mut b, 0)
+    continue_if(mut b, start, OpGtEq, zero, bad)
+    continue_if(mut b, start, OpLtEq, end, bad)
+    let ascii = b.add_builtin("text_is_ascii", [whole], TyBool)
+    let by_bytes = b.add_block([])
+    let by_chars = b.add_block([])
+    split_to(mut b, ascii, bare(by_bytes), bare(by_chars))
+    b.switch_to(by_bytes)
+    let size = b.add_builtin("byte_len", [whole], TyInt)
+    continue_if(mut b, end, OpLtEq, size, bad)
+    returns(mut b, b.add_builtin("raw_byte_slice", [whole, start, end], TyStr))
+    b.switch_to(by_chars)
+    let first = b.add_builtin("seek_char", [whole, start], TyInt)
+    let unknown = int_value(mut b, SEEK_UNKNOWN)
+    let by_offsets = b.add_block([])
+    let by_walk = b.add_block([])
+    split_to(mut b, compare(mut b, OpEq, first, unknown), bare(by_walk), bare(by_offsets))
+    b.switch_to(by_offsets)
+    continue_if(mut b, first, OpGtEq, zero, bad)
+    let span = b.add_inst(OArith { op: OpSub, lhs: end, rhs: start, site: no_site() }, TyInt)
+    let one_char = b.add_block([])
+    let by_second_seek = b.add_block([])
+    split_to(mut b, compare(mut b, OpEq, span, int_value(mut b, 1)), bare(one_char), bare(by_second_seek))
+    b.switch_to(one_char)
+    let size = b.add_builtin("byte_len", [whole], TyInt)
+    continue_if(mut b, first, OpLt, size, bad)
+    returns(mut b, b.add_builtin("raw_byte_slice", [whole, first, char_end_from_lead_byte(mut b, whole, first)], TyStr))
+    b.switch_to(by_second_seek)
+    let last =b.add_builtin("seek_char_from", [whole, end, start, first], TyInt)
+    continue_if(mut b, last, OpGtEq, zero, bad)
+    returns(mut b, b.add_builtin("raw_byte_slice", [whole, first, last], TyStr))
+    b.switch_to(by_walk)
+    let count = b.add_builtin("len", [whole], TyInt)
+    continue_if(mut b, end, OpLtEq, count, bad)
+    returns(mut b, b.add_builtin("slice_chars", [whole, start, end], TyStr))
+    b.switch_to(bad)
+    let count = b.add_builtin("len", [whole], TyInt)
+    abort_out_of_bounds(mut b, calls, "a string", count)
+}
+
+const LEAD_NIBBLE_EXTRA_BYTES: Int = 3841982464
+
+fn char_end_from_lead_byte(b: mut Builder, whole: Int, at: Int) -> Int {
+    let lead = b.add_builtin("raw_byte_at", [whole, at], TyInt)
+    let shifted = b.add_builtin("shr", [lead, int_value(mut b, 3)], TyInt)
+    let field = b.add_builtin("band", [shifted, int_value(mut b, 30)], TyInt)
+    let fields = b.add_builtin("shr", [int_value(mut b, LEAD_NIBBLE_EXTRA_BYTES), field], TyInt)
+    let extra = b.add_builtin("band", [fields, int_value(mut b, 3)], TyInt)
+    let width = b.add_inst(OArith { op: OpAdd, lhs: extra, rhs: int_value(mut b, 1), site: no_site() }, TyInt)
+    b.add_inst(OArith { op: OpAdd, lhs: at, rhs: width, site: no_site() }, TyInt)
+}
+
+fn continue_if(b: mut Builder, lhs: Int, op: BinaryOp, rhs: Int, otherwise: Int) -> Unit {
+    let next = b.add_block([])
+    split_to(mut b, compare(mut b, op, lhs, rhs), bare(next), bare(otherwise))
+    b.switch_to(next)
+}
+
+fn abort_out_of_bounds(b: mut Builder, calls: Calls, kind: Str, count: Int) -> Unit {
+    let prefix = b.add_inst(OStr("slice("), TyStr)
+    let start_text = b.add_builtin("to_str", [calls.values[1]], TyStr)
+    let message = b.add_inst(OConcat { lhs: prefix, rhs: start_text }, TyStr)
+    let message = b.append_text(Some(message), ", ")
+    let end_text = b.add_builtin("to_str", [calls.values[2]], TyStr)
+    let message = b.add_inst(OConcat { lhs: message, rhs: end_text }, TyStr)
+    let message = b.append_text(Some(message), ") is out of bounds for ${kind} of length ")
+    let count_text = b.add_builtin("to_str", [count], TyStr)
+    let message = b.add_inst(OConcat { lhs: message, rhs: count_text }, TyStr)
+    b.finish(TAbort { site: calls.site, message: message })
+}

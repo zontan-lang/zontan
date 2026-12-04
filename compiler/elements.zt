@@ -1,0 +1,634 @@
+module elements
+
+import types (Ty, AdtDef, AdtKind, substitute, substitution)
+import ir (Site, Op, Inst, Func, IrProgram, term_uses, op_operands, with_operands, map_operands, map_term_uses)
+import unroll (IntConstants, int_constants, constant_of)
+
+const TERM: Int = 9223372036854775807
+const STRUCT_VARIANT: Int = 0
+
+enum Shape {
+    ShapeScalar,
+    ShapeStruct { adt: Int, fields: List[Ty] },
+}
+
+struct Uses {
+    at: Map[Int, List[Int]],
+    outside: Map[Int, Bool],
+}
+
+struct Plan {
+    chain_of: Map[Int, Int],
+    roots: List[Int],
+    shapes: List[Shape],
+    constant_at: Map[Int, Int],
+    virtual_values: Map[Int, Bool],
+}
+
+enum Src {
+    SrcOrig { chain: Int, element: Int, field: Int },
+    SrcVal(Int),
+}
+
+enum Written {
+    WrittenScalar(Int),
+    WrittenFields(List[Src]),
+}
+
+struct Touch {
+    item: Int,
+    index: Int,
+    site: Site,
+}
+
+struct Chain {
+    shape: Shape,
+    list_ty: Ty,
+    current: Int,
+    latest: Int,
+    touched: Map[Int, Touch],
+    written: Map[Int, Written],
+    loads: Map[Str, Int],
+}
+
+struct Forwarder {
+    types: List[Ty],
+    out: List[Inst],
+    chains: List[Chain],
+    chain_of: Map[Int, Int],
+    virtuals: Map[Int, List[Src]],
+    alias: Map[Int, Int],
+}
+
+struct Pending {
+    element: Int,
+    write: Written,
+    dirty: List[Int],
+}
+
+pub fn forward_list_elements(program: mut IrProgram) -> Unit {
+    for f in range(0, program.funcs.len()) {
+        let mut func = program.funcs[f]
+        for block in range(0, func.blocks.len()) {
+            func = forward_in_block(program.adts, func, block)
+        }
+        program.funcs[f] = func
+    }
+}
+
+pub fn is_scalar(ty: Ty) -> Bool {
+    ty == TyInt || ty == TyFloat || ty == TyBool
+}
+
+fn element_shape(adts: List[AdtDef], list: Ty) -> Option[Shape] {
+    let element = match list {
+        TyList(element) => element,
+        _ => return None,
+    }
+    if is_scalar(element) {
+        return Some(ShapeScalar)
+    }
+    match element {
+        TyAdt(id, args) => {
+            let def = adts[id]
+            let bindings = substitution(def, args)
+            match def.kind {
+                AdtStruct(fields) => {
+                    let types = fields.map(fn(field) { substitute(field.ty, bindings) })
+                    if types.all(is_scalar) { Some(ShapeStruct { adt: id, fields: types }) } else { None }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn uses_of(func: Func, block: Int) -> Uses {
+    let mut seen = Uses { at: empty_map(), outside: empty_map() }
+    for index in range(0, func.blocks.len()) {
+        let other = func.blocks[index]
+        let mut found: List[Int] = []
+        let mut places: List[Int] = []
+        for at in range(0, other.insts.len()) {
+            for value in op_operands(other.insts[at].op) {
+                found = found.push(value)
+                places = places.push(at)
+            }
+        }
+        for value in term_uses(other.term) {
+            found = found.push(value)
+            places = places.push(TERM)
+        }
+        for position in range(0, found.len()) {
+            let value = found[position]
+            if index == block {
+                seen.at = seen.at.insert(value, seen.at.get(value).unwrap_or([]).push(places[position]))
+            } else {
+                seen.outside = seen.outside.insert(value, true)
+            }
+        }
+    }
+    seen
+}
+
+fn positions(seen: Uses, value: Int) -> List[Int] {
+    seen.at.get(value).unwrap_or([])
+}
+
+fn used_outside(seen: Uses, value: Int) -> Bool {
+    seen.outside.has_key(value)
+}
+
+fn chain_base(op: Op) -> Option[Int] {
+    match op {
+        OIndex { base, .. } => Some(base),
+        OSetIndex { base, .. } => Some(base),
+        OBuiltin { name, args, .. } if name == "len" && args.len() == 1 => Some(args[0]),
+        _ => None,
+    }
+}
+
+fn indexed_by(op: Op) -> Option[Int] {
+    match op {
+        OIndex { index, .. } => Some(index),
+        OSetIndex { index, .. } => Some(index),
+        _ => None,
+    }
+}
+
+fn is_set_index(op: Op) -> Bool {
+    match op {
+        OSetIndex { .. } => true,
+        _ => false,
+    }
+}
+
+fn plan(adts: List[AdtDef], func: Func, block: Int, seen: Uses) -> Plan {
+    let insts = func.blocks[block].insts
+    let mut constants = int_constants(func)
+    let mut chain_of: Map[Int, Int] = empty_map()
+    let mut roots: List[Int] = []
+    let mut shapes: List[Shape] = []
+    let mut members: List[List[Int]] = []
+    let mut superseded_at: Map[Int, Int] = empty_map()
+    let mut broken: List[Int] = []
+    let mut constant_at: Map[Int, Int] = empty_map()
+    for at in range(0, insts.len()) {
+        let inst = insts[at]
+        let base = match chain_base(inst.op) {
+            Some(found) => found,
+            None => continue,
+        }
+        match indexed_by(inst.op) {
+            Some(index) => match constant_of(mut constants, index) {
+                Some(k) => constant_at = constant_at.insert(at, k),
+                None => {}
+            },
+            None => {}
+        }
+        let chain = match chain_of.get(base) {
+            Some(found) => found,
+            None => match element_shape(adts, func.value_types[base]) {
+                Some(shape) => {
+                    chain_of = chain_of.insert(base, roots.len())
+                    roots = roots.push(base)
+                    shapes = shapes.push(shape)
+                    members = members.push([base])
+                    roots.len() - 1
+                }
+                None => continue,
+            },
+        }
+        if is_set_index(inst.op) {
+            if superseded_at.has_key(base) {
+                broken = broken.push(chain)
+            }
+            superseded_at = superseded_at.insert(base, at)
+            chain_of = chain_of.insert(inst.results[0], chain)
+            members[chain] = members[chain].push(inst.results[0])
+        }
+    }
+    for chain in range(0, members.len()) {
+        for value in members[chain] {
+            let at = match superseded_at.get(value) {
+                Some(found) => found,
+                None => continue,
+            }
+            let used_later = positions(seen, value).any(fn(position) { position > at })
+            if used_later || (value != roots[chain] && used_outside(seen, value)) {
+                broken = broken.push(chain)
+            }
+        }
+    }
+    let mut kept: Map[Int, Int] = empty_map()
+    for entry in chain_of {
+        if !broken.contains(entry.value) {
+            kept = kept.insert(entry.key, entry.value)
+        }
+    }
+    let virtual_values = virtualizable(func, block, seen, kept, shapes, constant_at)
+    Plan { chain_of: kept, roots: roots, shapes: shapes, constant_at: constant_at, virtual_values: virtual_values }
+}
+
+fn is_struct_chain(chain_of: Map[Int, Int], shapes: List[Shape], base: Int) -> Bool {
+    match chain_of.get(base) {
+        Some(chain) => match shapes[chain] {
+            ShapeStruct { .. } => true,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+fn virtualizable(func: Func, block: Int, seen: Uses, chain_of: Map[Int, Int], shapes: List[Shape], constant_at: Map[Int, Int]) -> Map[Int, Bool] {
+    let insts = func.blocks[block].insts
+    let mut candidates: Map[Int, Bool] = empty_map()
+    for at in range(0, insts.len()) {
+        let inst = insts[at]
+        match inst.op {
+            OIndex { base, .. } if is_struct_chain(chain_of, shapes, base) && constant_at.has_key(at) => candidates = candidates.insert(inst.results[0], true),
+            OSetField { base, .. } if candidates.has_key(base) => candidates = candidates.insert(inst.results[0], true),
+            _ => {}
+        }
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        let mut rejected: List[Int] = []
+        for entry in candidates {
+            let value = entry.key
+            let rejects = used_outside(seen, value) || positions(seen, value).any(fn(at) {
+                if at == TERM {
+                    return true
+                }
+                match insts[at].op {
+                    OField { .. } => false,
+                    OSetField { base, value: field, .. } => field == value || base != value || !candidates.has_key(insts[at].results[0]),
+                    OSetIndex { base, value: stored, index, .. } => stored != value || base == value || index == value ||
+                        !is_struct_chain(chain_of, shapes, base) || !constant_at.has_key(at),
+                    _ => true,
+                }
+            })
+            if rejects {
+                rejected = rejected.push(value)
+            }
+        }
+        for value in rejected {
+            if candidates.has_key(value) {
+                candidates = candidates.remove(value)
+                changed = true
+            }
+        }
+    }
+    candidates
+}
+
+fn element_ty(chain: Chain) -> Ty {
+    match chain.list_ty {
+        TyList(element) => element,
+        _ => unreachable("a forwarded chain is a list"),
+    }
+}
+
+fn fresh_value(fw: mut Forwarder, ty: Ty) -> Int {
+    fw.types = fw.types.push(ty)
+    fw.types.len() - 1
+}
+
+fn emit(fw: mut Forwarder, op: Op, ty: Ty) -> Int {
+    let result = fresh_value(mut fw, ty)
+    fw.out = fw.out.push(Inst { results: [result], op: op })
+    result
+}
+
+fn resolve(fw: Forwarder, start: Int) -> Int {
+    let mut value = start
+    let mut following = true
+    while following {
+        match fw.alias.get(value) {
+            Some(next) => value = next,
+            None => following = false,
+        }
+    }
+    value
+}
+
+fn touch(fw: mut Forwarder, chain: Int, element: Int, index: Int, site: Site) -> Int {
+    match fw.chains[chain].touched.get(element) {
+        Some(found) => return found.item,
+        None => {}
+    }
+    let base = fw.chains[chain].current
+    let item = emit(mut fw, OIndex { base: base, index: index, site: site }, element_ty(fw.chains[chain]))
+    fw.chains[chain].touched = fw.chains[chain].touched.insert(element, Touch { item: item, index: index, site: site })
+    item
+}
+
+fn field_count(fw: Forwarder, chain: Int) -> Int {
+    match fw.chains[chain].shape {
+        ShapeStruct { fields, .. } => fields.len(),
+        ShapeScalar => 0,
+    }
+}
+
+fn fields_of(fw: Forwarder, chain: Int, element: Int) -> List[Src] {
+    match fw.chains[chain].written.get(element) {
+        Some(WrittenFields(fields)) => fields,
+        _ => range(0, field_count(fw, chain)).map(fn(field) { SrcOrig { chain: chain, element: element, field: field } }),
+    }
+}
+
+fn load(fw: mut Forwarder, chain: Int, element: Int, field: Int, into: Option[Int]) -> Int {
+    let key = "${element}:${field}"
+    match fw.chains[chain].loads.get(key) {
+        Some(loaded) => {
+            match into {
+                Some(result) => fw.alias = fw.alias.insert(result, loaded),
+                None => {}
+            }
+            return loaded
+        }
+        None => {}
+    }
+    let base = fw.chains[chain].touched[element].item
+    let ty = match fw.chains[chain].shape {
+        ShapeStruct { fields, .. } => fields[field],
+        ShapeScalar => unreachable("fields of a struct chain"),
+    }
+    let loaded = match into {
+        Some(result) => {
+            fw.out = fw.out.push(Inst { results: [result], op: OField { base: base, index: field } })
+            result
+        }
+        None => emit(mut fw, OField { base: base, index: field }, ty),
+    }
+    fw.chains[chain].loads = fw.chains[chain].loads.insert(key, loaded)
+    loaded
+}
+
+fn value_of(fw: mut Forwarder, src: Src) -> Int {
+    match src {
+        SrcVal(value) => value,
+        SrcOrig { chain, element, field } => load(mut fw, chain, element, field, None),
+    }
+}
+
+fn settle(fw: mut Forwarder, sources: List[Src], keep: Option[Int]) -> List[Src] {
+    let mut settled: List[Src] = []
+    for src in sources {
+        let next = match src {
+            SrcOrig { chain, .. } if Some(chain) != keep => SrcVal(value_of(mut fw, src)),
+            _ => src,
+        }
+        settled = settled.push(next)
+    }
+    settled
+}
+
+fn flush(fw: mut Forwarder, chain: Int, live_virtuals: List[Int]) -> Int {
+    let written = fw.chains[chain].written
+    fw.chains[chain].written = empty_map()
+    let mut pending: List[Pending] = []
+    for entry in written {
+        let element = entry.key
+        let write = entry.value
+        let dirty = match write {
+            WrittenScalar(_) => [],
+            WrittenFields(fields) => range(0, fields.len()).filter(fn(field) { fields[field] != SrcOrig { chain: chain, element: element, field: field } }),
+        }
+        let scalar = match write {
+            WrittenScalar(_) => true,
+            _ => false,
+        }
+        if scalar || dirty.len() > 0 {
+            pending = pending.push(Pending { element: element, write: write, dirty: dirty })
+        }
+    }
+    for value in live_virtuals {
+        let settled = settle(mut fw, fw.virtuals[value], None)
+        fw.virtuals = fw.virtuals.insert(value, settled)
+    }
+    for p in range(0, pending.len()) {
+        match pending[p].write {
+            WrittenFields(fields) => pending[p].write = WrittenFields(settle(mut fw, fields, None)),
+            _ => {}
+        }
+    }
+    let list_ty = fw.chains[chain].list_ty
+    let item_ty = element_ty(fw.chains[chain])
+    let mut current = fw.chains[chain].current
+    for item in pending {
+        let touched = fw.chains[chain].touched[item.element]
+        let value = match item.write {
+            WrittenScalar(value) => value,
+            WrittenFields(fields) => {
+                let mut rebuilt = emit(mut fw, OIndex { base: current, index: touched.index, site: touched.site }, item_ty)
+                for field in item.dirty {
+                    let stored = match fields[field] {
+                        SrcVal(value) => value,
+                        _ => unreachable("settled before writing"),
+                    }
+                    rebuilt = emit(mut fw, OSetField { base: rebuilt, index: field, value: stored }, item_ty)
+                }
+                rebuilt
+            }
+        }
+        current = emit(mut fw, OSetIndex { base: current, index: touched.index, value: value, site: touched.site }, list_ty)
+    }
+    fw.chains[chain].current = current
+    fw.chains[chain].latest = current
+    fw.chains[chain].touched = empty_map()
+    fw.chains[chain].loads = empty_map()
+    fw.chain_of = fw.chain_of.insert(current, chain)
+    current
+}
+
+fn has_candidates(adts: List[AdtDef], func: Func, block: Int) -> Bool {
+    func.blocks[block].insts.any(fn(inst) {
+        match chain_base(inst.op) {
+            Some(base) => element_shape(adts, func.value_types[base]).is_some(),
+            None => false,
+        }
+    })
+}
+
+fn forward_in_block(adts: List[AdtDef], start: Func, block: Int) -> Func {
+    if !has_candidates(adts, start, block) {
+        return start
+    }
+    let seen = uses_of(start, block)
+    let planned = plan(adts, start, block, seen)
+    if planned.chain_of.len() == 0 {
+        return start
+    }
+    let mut func = start
+    let insts = func.blocks[block].insts
+    let mut chains: List[Chain] = []
+    for c in range(0, planned.roots.len()) {
+        let root = planned.roots[c]
+        chains = chains.push(Chain { shape: planned.shapes[c], list_ty: func.value_types[root], current: root, latest: root, touched: empty_map(), written: empty_map(), loads: empty_map() })
+    }
+    let mut fw = Forwarder { types: func.value_types, out: [], chains: chains, chain_of: planned.chain_of, virtuals: empty_map(), alias: empty_map() }
+    for at in range(0, insts.len()) {
+        let mut inst = insts[at]
+        let mut resolved: List[Int] = []
+        for value in op_operands(inst.op) {
+            resolved = resolved.push(resolve(fw, value))
+        }
+        inst.op = with_operands(inst.op, resolved)
+        let chain = match chain_base(inst.op) {
+            Some(base) => fw.chain_of.get(base),
+            None => None,
+        }
+        let constant = planned.constant_at.get(at)
+        match inst.op {
+            OIndex { index, site, .. } if chain.is_some() && constant.is_some() => forward_read(mut fw, planned, chain.unwrap_or(0), constant.unwrap_or(0), index, site, inst.results[0]),
+            OSetIndex { index, value, site, .. } if chain.is_some() && constant.is_some() => {
+                let c = chain.unwrap_or(0)
+                forward_write(mut fw, c, constant.unwrap_or(0), index, site, value)
+                fw.chains[c].latest = inst.results[0]
+            }
+            OBuiltin { name, args, site } if chain.is_some() => {
+                let current = fw.chains[chain.unwrap_or(0)].current
+                fw.out = fw.out.push(Inst { results: inst.results, op: OBuiltin { name: name, args: [current] + args.drop(1), site: site } })
+            }
+            OField { base, index } if fw.virtuals.has_key(base) => {
+                let result = inst.results[0]
+                match fw.virtuals[base][index] {
+                    SrcVal(value) => fw.alias = fw.alias.insert(result, value),
+                    SrcOrig { chain, element, field } => {
+                        let _ = load(mut fw, chain, element, field, Some(result))
+                    }
+                }
+            }
+            OSetField { base, index, value } if fw.virtuals.has_key(base) => {
+                let mut sources = fw.virtuals[base]
+                sources[index] = SrcVal(value)
+                fw.virtuals = fw.virtuals.insert(inst.results[0], sources)
+            }
+            _ => {
+                let live = live_virtuals(fw, seen, at)
+                let operands = op_operands(inst.op)
+                let mut flushed: List[Int] = []
+                for operand in operands {
+                    match flush_use(mut fw, operand, live) {
+                        Some(current) => flushed = flushed.push(current),
+                        None => flushed = flushed.push(operand),
+                    }
+                }
+                inst.op = with_operands(inst.op, flushed)
+                for result in inst.results {
+                    match fw.chain_of.get(result) {
+                        Some(c) => {
+                            fw.chains[c].current = result
+                            fw.chains[c].latest = result
+                        }
+                        None => {}
+                    }
+                }
+                fw.out = fw.out.push(inst)
+            }
+        }
+    }
+    for chain in fw.chains {
+        let latest = chain.latest
+        if used_outside(seen, latest) || positions(seen, latest).contains(TERM) {
+            let _ = flush_use(mut fw, latest, [])
+        }
+    }
+    func.value_types = fw.types
+    func.blocks[block].insts = fw.out
+    substitute_aliases(func, fw.alias)
+}
+
+fn forward_read(fw: mut Forwarder, planned: Plan, chain: Int, element: Int, index: Int, site: Site, result: Int) -> Unit {
+    let item = touch(mut fw, chain, element, index, site)
+    match fw.chains[chain].shape {
+        ShapeScalar => {
+            let value = match fw.chains[chain].written.get(element) {
+                Some(WrittenScalar(value)) => value,
+                _ => item,
+            }
+            fw.alias = fw.alias.insert(result, value)
+        }
+        ShapeStruct { adt, .. } => {
+            let fields = fields_of(fw, chain, element)
+            if planned.virtual_values.has_key(result) {
+                fw.virtuals = fw.virtuals.insert(result, fields)
+            } else if fw.chains[chain].written.has_key(element) {
+                let mut values: List[Int] = []
+                for src in fields {
+                    values = values.push(value_of(mut fw, src))
+                }
+                fw.out = fw.out.push(Inst { results: [result], op: OMake { adt: adt, variant: STRUCT_VARIANT, fields: values } })
+            } else {
+                fw.alias = fw.alias.insert(result, item)
+            }
+        }
+    }
+}
+
+fn forward_write(fw: mut Forwarder, chain: Int, element: Int, index: Int, site: Site, value: Int) -> Unit {
+    let _ = touch(mut fw, chain, element, index, site)
+    let write = match fw.chains[chain].shape {
+        ShapeScalar => WrittenScalar(value),
+        ShapeStruct { fields, .. } => match fw.virtuals.get(value) {
+            Some(sources) => WrittenFields(settle(mut fw, sources, Some(chain))),
+            None => {
+                let mut loaded: List[Src] = []
+                for field in range(0, fields.len()) {
+                    loaded = loaded.push(SrcVal(emit(mut fw, OField { base: value, index: field }, fields[field])))
+                }
+                WrittenFields(loaded)
+            }
+        },
+    }
+    fw.chains[chain].written = fw.chains[chain].written.insert(element, write)
+}
+
+fn flush_use(fw: mut Forwarder, value: Int, live: List[Int]) -> Option[Int] {
+    let chain = fw.chain_of.get(value)?
+    let state = fw.chains[chain]
+    if state.written.len() == 0 && state.latest == state.current {
+        return None
+    }
+    let current = flush(mut fw, chain, live)
+    fw.alias = fw.alias.insert(value, current)
+    Some(current)
+}
+
+fn live_virtuals(fw: Forwarder, seen: Uses, at: Int) -> List[Int] {
+    let mut live: List[Int] = []
+    for entry in fw.virtuals {
+        let places = positions(seen, entry.key)
+        if places.len() > 0 && places.fold(0, fn(most, place) { max(most, place) }) > at {
+            live = live.push(entry.key)
+        }
+    }
+    live
+}
+
+pub fn substitute_aliases(start: Func, alias: Map[Int, Int]) -> Func {
+    if alias.len() == 0 {
+        return start
+    }
+    let resolved = fn(first: Int) -> Int {
+        let mut value = first
+        let mut following = true
+        while following {
+            match alias.get(value) {
+                Some(next) => value = next,
+                None => following = false,
+            }
+        }
+        value
+    }
+    let mut func = start
+    for b in range(0, func.blocks.len()) {
+        let block = func.blocks[b]
+        func.blocks[b].insts = block.insts.map(fn(inst) { Inst { results: inst.results, op: map_operands(inst.op, resolved) } })
+        func.blocks[b].term = map_term_uses(block.term, resolved)
+    }
+    func
+}

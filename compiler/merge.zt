@@ -1,0 +1,298 @@
+module merge
+
+import ir (Op, Edge, Term, Inst, IrBlock, Func, IrProgram, term_edges, with_edges, term_uses, map_term_uses, map_operands, op_operands)
+
+struct JumpPair {
+    source: Int,
+    target: Int,
+}
+
+pub fn merge_straight_jumps(program: mut IrProgram) -> Unit {
+    program.funcs = program.funcs.map(merge_func)
+}
+
+pub fn merge_func(start: Func) -> Func {
+    let threaded = thread_bool_tests(fold_constant_branches(start))
+    let mut func = threaded
+    let mut predecessors = predecessor_counts(func)
+    let mut renamed: Map[Int, Int] = empty_map()
+    let mut rename_count = 0
+    let mut merging = true
+    while merging {
+        match mergeable_jump(func, predecessors) {
+            Some(pair) => {
+                let args = jump_args(func, pair)
+                let params = func.blocks[pair.target].params
+                for position in range(0, min(params.len(), args.len())) {
+                    renamed = renamed.insert(params[position], args[position])
+                    rename_count += 1
+                }
+                func = absorb_target(func, pair)
+                predecessors[pair.target] = 0
+            }
+            None => merging = false,
+        }
+    }
+    let resolved = if renamed.len() == rename_count { resolved_renames(renamed) } else { None }
+    match resolved {
+        Some(final_names) => drop_unreachable_blocks(rename_all(func, final_names)),
+        None => drop_unreachable_blocks(merge_one_rename_at_a_time(threaded)),
+    }
+}
+
+fn merge_one_rename_at_a_time(start: Func) -> Func {
+    let mut func = start
+    let mut merging = true
+    while merging {
+        match mergeable_jump(func, predecessor_counts(func)) {
+            Some(pair) => func = merge_pair(func, pair),
+            None => merging = false,
+        }
+    }
+    func
+}
+
+fn resolved_renames(renamed: Map[Int, Int]) -> Option[Map[Int, Int]] {
+    let mut resolved: Map[Int, Int] = empty_map()
+    for entry in renamed {
+        let mut value = entry.value
+        let mut steps = 0
+        while renamed.has_key(value) {
+            if steps == renamed.len() {
+                return None
+            }
+            value = renamed[value]
+            steps += 1
+        }
+        resolved = resolved.insert(entry.key, value)
+    }
+    Some(resolved)
+}
+
+fn jump_args(func: Func, pair: JumpPair) -> List[Int] {
+    match func.blocks[pair.source].term {
+        TJump(edge) => edge.args,
+        _ => unreachable("a mergeable jump"),
+    }
+}
+
+fn absorb_target(start: Func, pair: JumpPair) -> Func {
+    let mut func = start
+    let absorbed = func.blocks[pair.target]
+    func.blocks[pair.target] = IrBlock { params: [], insts: [], term: TUnreachable }
+    func.blocks[pair.source].term = absorbed.term
+    func.blocks[pair.source].insts = func.blocks[pair.source].insts + absorbed.insts
+    func
+}
+
+fn rename_all(start: Func, renamed: Map[Int, Int]) -> Func {
+    if renamed.len() == 0 {
+        return start
+    }
+    let mut func = start
+    let rename = fn(value: Int) -> Int { renamed.get(value).unwrap_or(value) }
+    func.blocks = func.blocks.map(fn(block) {
+        IrBlock { params: block.params, insts: block.insts.map(fn(inst) { Inst { results: inst.results, op: map_operands(inst.op, rename) } }), term: map_term_uses(block.term, rename) }
+    })
+    func
+}
+
+pub fn predecessor_counts(func: Func) -> List[Int] {
+    let mut counts = func.blocks.map(fn(_) { 0 })
+    for block in func.blocks {
+        for edge in term_edges(block.term) {
+            counts[edge.target] += 1
+        }
+    }
+    counts
+}
+
+fn mergeable_jump(func: Func, predecessors: List[Int]) -> Option[JumpPair] {
+    for source in range(0, func.blocks.len()) {
+        match func.blocks[source].term {
+            TJump(edge) if edge.target != 0 && edge.target != source && predecessors[edge.target] == 1 => return Some(JumpPair { source: source, target: edge.target }),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn merge_pair(start: Func, pair: JumpPair) -> Func {
+    let params = start.blocks[pair.target].params
+    let args = jump_args(start, pair)
+    let mut renamed: Map[Int, Int] = empty_map()
+    for position in range(0, min(params.len(), args.len())) {
+        renamed = renamed.insert(params[position], args[position])
+    }
+    rename_all(absorb_target(start, pair), renamed)
+}
+
+pub fn drop_unreachable_blocks(start: Func) -> Func {
+    let mut func = start
+    let mut reachable = func.blocks.map(fn(_) { false })
+    let mut pending = [0]
+    while pending.len() > 0 {
+        let block = pending[pending.len() - 1]
+        pending = pending.take(pending.len() - 1)
+        if !reachable[block] {
+            reachable[block] = true
+            pending = pending + term_edges(func.blocks[block].term).map(fn(edge) { edge.target })
+        }
+    }
+    let mut renumbered: List[Int] = []
+    let mut next = 0
+    for kept in reachable {
+        renumbered = renumbered.push(next)
+        if kept {
+            next += 1
+        }
+    }
+    let mut kept_blocks: List[IrBlock] = []
+    for b in range(0, func.blocks.len()) {
+        if reachable[b] {
+            kept_blocks = kept_blocks.push(func.blocks[b])
+        }
+    }
+    func.blocks = kept_blocks.map(fn(block) {
+        IrBlock { params: block.params, insts: block.insts, term: with_edges(block.term, term_edges(block.term).map(fn(edge) { Edge { target: renumbered[edge.target], args: edge.args } })) }
+    })
+    func
+}
+
+pub fn bool_constants(func: Func) -> Map[Int, Bool] {
+    let mut constants: Map[Int, Bool] = empty_map()
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OBool(value) => constants = constants.insert(inst.results[0], value),
+                _ => {}
+            }
+        }
+    }
+    constants
+}
+
+fn fold_constant_branches(start: Func) -> Func {
+    let mut func = start
+    let constants = bool_constants(func)
+    for b in range(0, func.blocks.len()) {
+        match func.blocks[b].term {
+            TBranch { cond, then_edge, else_edge } => match constants.get(cond) {
+                Some(holds) => func.blocks[b].term = TJump(if holds { then_edge } else { else_edge }),
+                None => {}
+            },
+            _ => {}
+        }
+    }
+    func
+}
+
+fn tested_param(block: IrBlock) -> Option[Int] {
+    let cond = match block.term {
+        TBranch { cond, .. } => cond,
+        _ => return None,
+    }
+    if block.insts.len() > 0 {
+        return None
+    }
+    for position in range(0, block.params.len()) {
+        if block.params[position] == cond {
+            return Some(position)
+        }
+    }
+    None
+}
+
+fn params_escape(func: Func, test: Int) -> Bool {
+    let params = func.blocks[test].params
+    for id in range(0, func.blocks.len()) {
+        let block = func.blocks[id]
+        for inst in block.insts {
+            if op_operands(inst.op).any(fn(value) { params.contains(value) }) {
+                return true
+            }
+        }
+        if id != test && term_uses(block.term).any(fn(value) { params.contains(value) }) {
+            return true
+        }
+    }
+    false
+}
+
+fn renamed_edge(edge: Edge, params: List[Int], args: List[Int]) -> Edge {
+    Edge { target: edge.target, args: edge.args.map(fn(value) {
+        let mut found = value
+        for at in range(0, params.len()) {
+            if params[at] == value {
+                found = args[at]
+                break
+            }
+        }
+        found
+    }) }
+}
+
+fn threaded(func: Func, edge: Edge, constants: Map[Int, Bool]) -> Option[Term] {
+    let test = func.blocks[edge.target]
+    let at = tested_param(test)?
+    if edge.target == 0 || params_escape(func, edge.target) {
+        return None
+    }
+    let then_edge = match test.term {
+        TBranch { then_edge, .. } => renamed_edge(then_edge, test.params, edge.args),
+        _ => return None,
+    }
+    let else_edge = match test.term {
+        TBranch { else_edge, .. } => renamed_edge(else_edge, test.params, edge.args),
+        _ => return None,
+    }
+    let cond = edge.args[at]
+    Some(match constants.get(cond) {
+        Some(true) => TJump(then_edge),
+        Some(false) => TJump(else_edge),
+        None => TBranch { cond: cond, then_edge: then_edge, else_edge: else_edge },
+    })
+}
+
+fn direct(func: Func, edge: Edge, constants: Map[Int, Bool]) -> Option[Edge] {
+    match threaded(func, edge, constants) {
+        Some(TJump(found)) => Some(found),
+        _ => None,
+    }
+}
+
+fn threaded_term(func: Func, term: Term, constants: Map[Int, Bool]) -> Option[Term] {
+    match term {
+        TJump(edge) => threaded(func, edge, constants),
+        TBranch { cond, then_edge, else_edge } => {
+            let direct_then = direct(func, then_edge, constants)
+            let direct_else = direct(func, else_edge, constants)
+            if direct_then.is_none() && direct_else.is_none() {
+                return None
+            }
+            Some(TBranch { cond: cond, then_edge: direct_then.unwrap_or(then_edge), else_edge: direct_else.unwrap_or(else_edge) })
+        }
+        _ => None,
+    }
+}
+
+fn thread_bool_tests(start: Func) -> Func {
+    let mut func = start
+    let constants = bool_constants(func)
+    for _ in range(0, func.blocks.len()) {
+        let mut changed = false
+        for source in range(0, func.blocks.len()) {
+            match threaded_term(func, func.blocks[source].term, constants) {
+                Some(term) => {
+                    func.blocks[source].term = term
+                    changed = true
+                }
+                None => {}
+            }
+        }
+        if !changed {
+            return func
+        }
+    }
+    func
+}

@@ -1,0 +1,117 @@
+module nesting
+
+import diag (Diagnostic, make_error)
+import ast (Ast, Block, ExprKind, StmtKind, Place, PlaceStep, operands)
+import parser (TOO_DEEP, parse)
+
+const CHECK_BUDGET: Int = 9000
+const NESTED_COST: Int = 10
+const MATCH_COST: Int = 12
+const LAMBDA_COST: Int = 14
+const LINK_COST: Int = 6
+const METHOD_LINK_COST: Int = 3
+
+pub fn too_deep_to_check(ast: Ast) -> List[Diagnostic] {
+    match first_too_deep(ast) {
+        Some(id) => [make_error(TOO_DEEP, ast.exprs[id].span, "this expression is too deep to check: split its chain of operators, method calls or `else if` arms into `let` parts, or move nested parts into functions (§5)")],
+        None => [],
+    }
+}
+
+fn first_too_deep(ast: Ast) -> Option[Int] {
+    let mut costs: List[Int] = []
+    for id in range(0, ast.exprs.len()) {
+        let cost = own_cost(ast.exprs[id].kind) + deepest(costs, nested_exprs(ast, id))
+        if cost > CHECK_BUDGET {
+            return Some(id)
+        }
+        costs = costs.push(cost)
+    }
+    None
+}
+
+fn deepest(costs: List[Int], ids: List[Int]) -> Int {
+    let mut found = 0
+    for id in ids {
+        if id < costs.len() {
+            found = max(found, costs[id])
+        }
+    }
+    found
+}
+
+fn own_cost(kind: ExprKind) -> Int {
+    match kind {
+        EBinary { .. } => LINK_COST,
+        EUnary { .. } => LINK_COST,
+        EIf { .. } => LINK_COST,
+        EField { .. } => LINK_COST,
+        EIndex { .. } => LINK_COST,
+        ETry(_) => LINK_COST,
+        EMethodCall { .. } => METHOD_LINK_COST,
+        EMatch { .. } => MATCH_COST,
+        ELambda(_) => LAMBDA_COST,
+        _ => NESTED_COST,
+    }
+}
+
+fn nested_exprs(ast: Ast, id: Int) -> List[Int] {
+    match ast.exprs[id].kind {
+        EBlock(block) => block_exprs(block),
+        ELambda(lambda) => [lambda.body],
+        EMutArg(place) => place_indexes(place),
+        _ => operands(ast, id),
+    }
+}
+
+fn block_exprs(block: Block) -> List[Int] {
+    let mut found: List[Int] = []
+    for stmt in block.stmts {
+        found = found.concat(stmt_exprs(stmt.kind))
+    }
+    match block.tail {
+        Some(tail) => found.push(tail),
+        None => found,
+    }
+}
+
+fn stmt_exprs(kind: StmtKind) -> List[Int] {
+    match kind {
+        SLet { value, .. } => [value],
+        SAssign { target, value, .. } => place_indexes(target).push(value),
+        SFor { iterable, body, .. } => [iterable, body],
+        SWhile { cond, body } => [cond, body],
+        SReturn(Some(value)) => [value],
+        SAssert(value) => [value],
+        SExpr(value) => [value],
+        _ => [],
+    }
+}
+
+fn place_indexes(place: Place) -> List[Int] {
+    let mut found: List[Int] = []
+    for step in place.path {
+        match step {
+            StepIndex(index) => found = found.push(index),
+            StepField(_) => {}
+        }
+    }
+    found
+}
+
+fn chain(op: Str, terms: Int) -> Str {
+    "module m\n\nfn f(t: Bool) -> Bool {\n    ${range(0, terms).map(fn(_) { "t" }).join(" ${op} ")}\n}\n"
+}
+
+test "a chain of 1,000 operators fits the budget" {
+    assert first_too_deep(parse(chain("&&", 1000)).ast).is_none()
+}
+
+test "a chain of 1,600 operators is over the budget" {
+    assert first_too_deep(parse(chain("&&", 1600)).ast).is_some()
+}
+
+test "a chain of 3,000 method calls fits the budget" {
+    let source = "module m\n\nfn f(s: Str) -> Str {\n    s${range(0, 2900).map(fn(_) { ".trim()" }).join("")}\n}\n"
+    assert first_too_deep(parse(source).ast).is_none()
+}

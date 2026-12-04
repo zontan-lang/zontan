@@ -1,0 +1,52 @@
+module net_bytes
+
+import std.io (print)
+import std.net (connect, listen, accept, read_bytes, write_bytes, close, close_listener, Conn, Listener, NetError)
+
+fn binary_echo(listener: Listener) -> Result[Unit, NetError] uses net, io {
+    let client = connect("127.0.0.1", listener.port)?
+    let server = accept(listener)?
+    let mut payload = b"\x00\xff\r\n"
+    for i in range(0, 100000) {
+        payload = payload.push(i * 13 % 256)
+    }
+    write_bytes(client, payload)?
+    write_bytes(client, b"")?
+    write_bytes(client, b"\x00end")?
+    let first = read_bytes(server)?
+    print("first read: ${first.len() > 0} ${first.slice(0, 4)}")
+    let rest = drained_until(server, payload.len() + 4 - first.len())?
+    let received = first + rest
+    print("server got ${received.len()} bytes, same ${received == payload + b"\x00end"}")
+    write_bytes(server, b"\xde\xad\xbe\xef")?
+    close(server)
+    let reply = drained_until(client, 1000)?
+    print("client got ${reply} then ${read_bytes(client)?}")
+    close(client)
+    Ok(())
+}
+
+fn drained_until(conn: Conn, wanted: Int) -> Result[Bytes, NetError] uses net {
+    let mut received = b""
+    while received.len() < wanted {
+        let part = read_bytes(conn)?
+        if part.len() == 0 {
+            return Ok(received)
+        }
+        received = received + part
+    }
+    Ok(received)
+}
+
+fn main() -> Result[Unit, Str] uses net, io {
+    let listener = match listen("127.0.0.1", 0) {
+        Ok(found) => found,
+        Err(error) => return Err("listen failed: ${error}"),
+    }
+    match binary_echo(listener) {
+        Ok(_) => print("binary echo: done"),
+        Err(error) => print("binary echo: ${error}"),
+    }
+    close_listener(listener)
+    Ok(())
+}

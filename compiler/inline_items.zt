@@ -1,0 +1,362 @@
+module inline_items
+
+import types (Ty, AdtDef)
+import ir (Op, Inst, IrBlock, Func, IrProgram, Site, func_params, term_uses, op_operands, map_operands, map_term_uses, new_value, inline_words, inline_item_words)
+import legalize (no_site)
+
+struct Rewrite {
+    replaced: Map[Int, List[Inst]],
+    removed: Map[Int, Bool],
+}
+
+struct Chain {
+    fields: List[Int],
+    values: List[Int],
+    positions: List[Int],
+}
+
+fn inline_lists(func: Func, adts: List[AdtDef]) -> List[Bool] {
+    func.value_types.map(fn(ty) { inline_item_words(adts, ty) > 0 })
+}
+
+fn use_counts(func: Func) -> List[Int] {
+    let mut counts = func.value_types.map(fn(_) { 0 })
+    for block in func.blocks {
+        for inst in block.insts {
+            for value in op_operands(inst.op) {
+                counts[value] += 1
+            }
+        }
+        for value in term_uses(block.term) {
+            counts[value] += 1
+        }
+    }
+    counts
+}
+
+fn local_defs(insts: List[Inst]) -> Map[Int, Int] {
+    let mut defs: Map[Int, Int] = empty_map()
+    for at in range(0, insts.len()) {
+        for result in insts[at].results {
+            defs = defs.insert(result, at)
+        }
+    }
+    defs
+}
+
+pub fn rewrite_inline_stores(program: mut IrProgram) -> Unit {
+    let adts = program.adts
+    for f in range(0, program.funcs.len()) {
+        let inline_list = inline_lists(program.funcs[f], adts)
+        if inline_list.any(fn(flag) { flag }) {
+            program.funcs[f] = rewrite_stores_in(program.funcs[f], inline_list)
+        }
+    }
+}
+
+fn rewrite_stores_in(start: Func, inline_list: List[Bool]) -> Func {
+    let mut func = start
+    let counts = use_counts(func)
+    for b in range(0, func.blocks.len()) {
+        let insts = func.blocks[b].insts
+        let defs = local_defs(insts)
+        let mut rewrite = Rewrite { replaced: empty_map(), removed: empty_map() }
+        for at in range(0, insts.len()) {
+            let inst = insts[at]
+            match inst.op {
+                OSetIndex { base, index, value, site } if inline_list[base] => match field_chain(insts, defs, counts, at, base, index, value) {
+                    Some(chain) => {
+                        for position in chain.positions {
+                            rewrite.removed = rewrite.removed.insert(position, true)
+                        }
+                        let op = OSetItemFields { base: base, index: index, fields: chain.fields, values: chain.values, site: site }
+                        rewrite.replaced = rewrite.replaced.insert(at, [Inst { results: inst.results, op: op }])
+                    }
+                    None => match single_use_make(insts, defs, counts, at, value) {
+                        Some(made) => {
+                            rewrite.removed = rewrite.removed.insert(made, true)
+                            let fields = make_fields(insts[made].op)
+                            let op = OSetItemFields { base: base, index: index, fields: range(0, fields.len()), values: fields, site: site }
+                            rewrite.replaced = rewrite.replaced.insert(at, [Inst { results: inst.results, op: op }])
+                        }
+                        None => {}
+                    },
+                },
+                OBuiltin { name, args, site } if name == "push" && inline_list[args[0]] => match single_use_make(insts, defs, counts, at, args[1]) {
+                    Some(made) => {
+                        rewrite.removed = rewrite.removed.insert(made, true)
+                        let op = OBuiltin { name: "push_fields", args: [args[0]] + make_fields(insts[made].op), site: site }
+                        rewrite.replaced = rewrite.replaced.insert(at, [Inst { results: inst.results, op: op }])
+                    }
+                    None => {}
+                },
+                OList(items) if items.len() > 0 && inline_list[inst.results[0]] => {
+                    let mut makes: List[Int] = []
+                    for item in items {
+                        match single_use_make(insts, defs, counts, at, item) {
+                            Some(made) => if !makes.contains(made) {
+                                makes = makes.push(made)
+                            },
+                            None => {}
+                        }
+                    }
+                    if makes.len() == items.len() {
+                        for made in makes {
+                            rewrite.removed = rewrite.removed.insert(made, true)
+                        }
+                        let fields = makes.map(fn(made) { make_fields(insts[made].op) })
+                        rewrite.replaced = rewrite.replaced.insert(at, pushed_literals(mut func, inst.results[0], fields))
+                    }
+                }
+                _ => {}
+            }
+        }
+        if rewrite.replaced.len() > 0 {
+            let mut rebuilt: List[Inst] = []
+            for at in range(0, insts.len()) {
+                if rewrite.removed.has_key(at) {
+                    continue
+                }
+                rebuilt = rebuilt + rewrite.replaced.get(at).unwrap_or([insts[at]])
+            }
+            func.blocks[b].insts = rebuilt
+        }
+    }
+    func
+}
+
+fn make_fields(op: Op) -> List[Int] {
+    match op {
+        OMake { fields, .. } => fields,
+        _ => unreachable("a pushed literal is a struct literal"),
+    }
+}
+
+fn single_use_make(insts: List[Inst], defs: Map[Int, Int], counts: List[Int], at: Int, value: Int) -> Option[Int] {
+    let made = defs.get(value)?
+    if made >= at || counts[value] != 1 {
+        return None
+    }
+    match insts[made].op {
+        OMake { .. } => Some(made),
+        _ => None,
+    }
+}
+
+fn field_chain(insts: List[Inst], defs: Map[Int, Int], counts: List[Int], at: Int, list: Int, index: Int, stored: Int) -> Option[Chain] {
+    let mut fields: List[Int] = []
+    let mut values: List[Int] = []
+    let mut positions: List[Int] = []
+    let mut value = stored
+    while true {
+        let found = defs.get(value)?
+        if found >= at {
+            return None
+        }
+        match insts[found].op {
+            OSetField { base, index: field, value: assigned } if counts[value] == 1 => {
+                fields = [field] + fields
+                values = [assigned] + values
+                positions = positions.push(found)
+                value = base
+            }
+            OIndex { base, index: read, .. } if base == list && read == index && positions.len() > 0 => return Some(Chain { fields: fields, values: values, positions: positions }),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn pushed_literals(func: mut Func, result: Int, fields: List[List[Int]]) -> List[Inst] {
+    let ty = func.value_types[result]
+    let mut list = new_value(mut func, ty)
+    let mut insts = [Inst { results: [list], op: OList([]) }]
+    for at in range(0, fields.len()) {
+        let grown = if at + 1 == fields.len() { result } else { new_value(mut func, ty) }
+        insts = insts.push(Inst { results: [grown], op: OBuiltin { name: "push_fields", args: [list] + fields[at], site: no_site() } })
+        list = grown
+    }
+    insts
+}
+
+fn view_use_allowed(op: Op, results: List[Int], value: Int, view_safe: List[List[Int]], inline_list: List[Bool]) -> Bool {
+    match op {
+        OField { .. } => true,
+        OCopyItem(_) => true,
+        OCall { func, args, .. } => range(0, args.len()).all(fn(position) { args[position] != value || view_safe[func].contains(position) }),
+        OBuiltin { name, args, .. } => name == "push" && args.len() == 2 && args[0] != value && inline_list[args[0]],
+        OSetIndex { base, index, value: stored, .. } => inline_list[base] && base != value && index != value && stored == value,
+        OList(_) => inline_list[results[0]],
+        _ => false,
+    }
+}
+
+fn uses_allowed(func: Func, value: Int, view_safe: List[List[Int]], inline_list: List[Bool]) -> Bool {
+    for block in func.blocks {
+        for inst in block.insts {
+            if op_operands(inst.op).contains(value) && !view_use_allowed(inst.op, inst.results, value, view_safe, inline_list) {
+                return false
+            }
+        }
+        if term_uses(block.term).contains(value) {
+            return false
+        }
+    }
+    true
+}
+
+fn inline_params(func: Func, adts: List[AdtDef]) -> List[Int] {
+    let params = func_params(func)
+    range(0, params.len()).filter(fn(position) { func.borrowed_params.contains(params[position]) && inline_words(adts, func.value_types[params[position]]) > 0 })
+}
+
+fn is_comparator(func: Func, f: Int, closure_targets: List[Int]) -> Bool {
+    func.borrowed_params.len() > 0 && closure_targets.contains(f)
+}
+
+pub fn split_inline_items(program: mut IrProgram, closure_targets: List[Int]) -> List[List[Int]] {
+    let adts = program.adts
+    let lists = program.funcs.map(fn(func) { inline_lists(func, adts) })
+    let mut view_safe = program.funcs.map(fn(func) { inline_params(func, adts) })
+    let mut changed = true
+    while changed {
+        changed = false
+        for f in range(0, program.funcs.len()) {
+            let func = program.funcs[f]
+            if view_safe[f].len() == 0 || is_comparator(func, f, closure_targets) {
+                continue
+            }
+            let params = func_params(func)
+            let safe = view_safe
+            let kept = view_safe[f].filter(fn(position) { uses_allowed(func, params[position], safe, lists[f]) })
+            if kept.len() != view_safe[f].len() {
+                view_safe[f] = kept
+                changed = true
+            }
+        }
+    }
+    for f in range(0, program.funcs.len()) {
+        let mut func = program.funcs[f]
+        if is_comparator(func, f, closure_targets) {
+            for position in view_safe[f] {
+                copy_param_uses(mut func, func_params(func)[position], view_safe, lists[f])
+            }
+        }
+        if lists[f].any(fn(flag) { flag }) {
+            split_index_results(mut func, view_safe, lists[f])
+        }
+        program.funcs[f] = func
+    }
+    view_safe
+}
+
+fn copy_param_uses(func: mut Func, param: Int, view_safe: List[List[Int]], inline_list: List[Bool]) -> Unit {
+    if uses_allowed(func, param, view_safe, inline_list) {
+        return
+    }
+    let copy = new_value(mut func, func.value_types[param])
+    let swap = fn(value: Int) -> Int { if value == param { copy } else { value } }
+    for b in range(0, func.blocks.len()) {
+        let block = func.blocks[b]
+        func.blocks[b].insts = block.insts.map(fn(inst) {
+            if op_operands(inst.op).contains(param) && !view_use_allowed(inst.op, inst.results, param, view_safe, inline_list) {
+                Inst { results: inst.results, op: map_operands(inst.op, swap) }
+            } else {
+                inst
+            }
+        })
+        func.blocks[b].term = map_term_uses(block.term, swap)
+    }
+    func.blocks[0].insts = [Inst { results: [copy], op: OCopyItem(param) }] + func.blocks[0].insts
+}
+
+fn split_index_results(func: mut Func, view_safe: List[List[Int]], inline_list: List[Bool]) -> Unit {
+    for b in range(0, func.blocks.len()) {
+        let insts = func.blocks[b].insts
+        let mut rebuilt: List[Inst] = []
+        let mut split = false
+        for inst in insts {
+            let escapes = match inst.op {
+                OIndex { base, .. } if inline_list[base] => !uses_allowed(func, inst.results[0], view_safe, inline_list),
+                _ => false,
+            }
+            if escapes {
+                let item = inst.results[0]
+                let view = new_value(mut func, func.value_types[item])
+                rebuilt = rebuilt.push(Inst { results: [view], op: inst.op }).push(Inst { results: [item], op: OCopyItem(view) })
+                split = true
+            } else {
+                rebuilt = rebuilt.push(inst)
+            }
+        }
+        if split {
+            func.blocks[b].insts = rebuilt
+        }
+    }
+}
+
+pub fn copy_dup_items(program: mut IrProgram) -> Unit {
+    let adts = program.adts
+    for f in range(0, program.funcs.len()) {
+        let inline_list = inline_lists(program.funcs[f], adts)
+        if inline_list.any(fn(flag) { flag }) {
+            let mut func = program.funcs[f]
+            copy_dup_items_in(mut func, inline_list)
+            program.funcs[f] = func
+        }
+    }
+}
+
+fn duplicated(op: Op, item: Int) -> Bool {
+    match op {
+        ODup(value) => value == item,
+        OTake { value, .. } => value == item,
+        _ => false,
+    }
+}
+
+fn copy_dup_items_in(func: mut Func, inline_list: List[Bool]) -> Unit {
+    for b in range(0, func.blocks.len()) {
+        let mut insts = func.blocks[b].insts
+        let mut changed = false
+        for at in range(0, insts.len() - 1) {
+            let inst = insts[at]
+            match inst.op {
+                OIndex { base, .. } if inline_list[base] && duplicated(insts[at + 1].op, inst.results[0]) => {
+                    let item = inst.results[0]
+                    let view = new_value(mut func, func.value_types[item])
+                    insts[at] = Inst { results: [view], op: inst.op }
+                    insts[at + 1] = Inst { results: [item], op: OCopyItem(view) }
+                    changed = true
+                }
+                _ => {}
+            }
+        }
+        if changed {
+            func.blocks[b].insts = insts
+        }
+    }
+}
+
+pub fn check_views(program: IrProgram, view_safe: List[List[Int]]) -> Unit {
+    let adts = program.adts
+    for f in range(0, program.funcs.len()) {
+        let func = program.funcs[f]
+        let inline_list = inline_lists(func, adts)
+        let params = func_params(func)
+        let mut views = view_safe[f].map(fn(position) { params[position] })
+        for block in func.blocks {
+            for inst in block.insts {
+                match inst.op {
+                    OIndex { base, .. } if inline_list[base] => views = views.push(inst.results[0]),
+                    _ => {}
+                }
+            }
+        }
+        for view in views {
+            if !uses_allowed(func, view, view_safe, inline_list) {
+                unreachable("view escapes: v${view} in `${func.name}`")
+            }
+        }
+    }
+}

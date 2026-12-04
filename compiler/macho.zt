@@ -1,0 +1,426 @@
+module macho
+
+import arm64 (Asm, NO_MANIFEST, Layout, DataReloc, Import, resolve, push_le, next_multiple_of, new_asm, here, emit, ret, adr_data, data_words, data_bytes, import_slot, name_label)
+import elf (ManifestSpan, manifest_span, read_field, name_at, placed_symbols, name_offsets, string_table, pad_to, read_le)
+import sha256 (sha256, push_be)
+import wasm_encode (uleb)
+
+const BASE: Int = 4_294_967_296
+const SEGMENT_PAGE: Int = 16_384
+const SIGNATURE_PAGE: Int = 4_096
+const SIGNATURE_PAGE_SHIFT: Int = 12
+const HEADER_SIZE: Int = 32
+const LOAD_COMMAND_COUNT: Int = 12
+const LOAD_COMMANDS_SIZE: Int = 752
+const SEGMENT_COMMAND_SIZE: Int = 72
+const SECTION_SIZE: Int = 80
+const SYMBOL_SIZE: Int = 16
+const MH_MAGIC_64: Int = 4_277_009_103
+const CPU_TYPE_ARM64: Int = 16_777_228
+const MH_EXECUTE: Int = 2
+const MH_NOUNDEFS_DYLDLINK_TWOLEVEL_PIE: Int = 2_097_285
+const LC_SEGMENT_64: Int = 25
+const LC_SYMTAB: Int = 2
+const LC_DYSYMTAB: Int = 11
+const LC_LOAD_DYLIB: Int = 12
+const LC_LOAD_DYLINKER: Int = 14
+const LC_CODE_SIGNATURE: Int = 29
+const LC_BUILD_VERSION: Int = 50
+const LC_DYLD_INFO_ONLY: Int = 2_147_483_682
+const LC_MAIN: Int = 2_147_483_688
+const PLATFORM_MACOS: Int = 1
+const MACOS_11: Int = 720_896
+const DYLIB_VERSION_1: Int = 65_536
+const PROT_NONE: Int = 0
+const PROT_READ: Int = 1
+const PROT_READ_WRITE: Int = 3
+const PROT_READ_EXECUTE: Int = 5
+const TEXT_SECTION_FLAGS: Int = 2_147_484_672
+const DATA_SEGMENT: Int = 2
+const N_SECT: Int = 14
+const TEXT_SECTION: Int = 1
+const REBASE_TYPE_POINTER: Int = 17
+const REBASE_SEGMENT_AND_OFFSET: Int = 32
+const REBASE_ONCE: Int = 81
+const BIND_DYLIB_ORDINAL_1: Int = 17
+const BIND_TYPE_POINTER: Int = 81
+const BIND_SYMBOL: Int = 64
+const BIND_SEGMENT_AND_OFFSET: Int = 112
+const BIND_DO: Int = 144
+const OPCODES_DONE: Int = 0
+const CSMAGIC_EMBEDDED_SIGNATURE: Int = 4_208_856_256
+const CSMAGIC_CODEDIRECTORY: Int = 4_208_856_066
+const CODE_DIRECTORY_VERSION: Int = 132_096
+const CS_ADHOC_LINKER_SIGNED: Int = 131_074
+const CODE_DIRECTORY_HEADER_SIZE: Int = 88
+const SUPER_BLOB_HEADER_SIZE: Int = 20
+const HASH_SIZE: Int = 32
+const HASH_TYPE_SHA256: Int = 2
+const CS_EXECSEG_MAIN_BINARY: Int = 1
+const SIGNING_IDENTIFIER: Str = "zontan"
+pub const MACHO_MANIFEST_SECTION: Str = "__zt_manifest"
+const DATA_ALIGN_LOG2: Int = 3
+
+struct Plan {
+    manifest: Option[ManifestSpan],
+    entry_offset: Int,
+    text_offset: Int,
+    text_size: Int,
+    text_segment_size: Int,
+    data_offset: Int,
+    data_size: Int,
+    data_file_size: Int,
+    data_vm_size: Int,
+    linkedit_offset: Int,
+    rebase_size: Int,
+    bind_size: Int,
+    symtab_offset: Int,
+    symbol_count: Int,
+    strtab_offset: Int,
+    strtab_size: Int,
+    signature_offset: Int,
+    signature_size: Int,
+}
+
+pub fn write_macho(asm: mut Asm, entry: Int) -> List[Int] {
+    let rebase = padded(rebase_opcodes(asm.data_relocs + asm.code_relocs))
+    let bind = padded(bind_opcodes(asm.imports))
+    if asm.manifest != NO_MANIFEST && asm.manifest != 0 {
+        unreachable("the manifest is the first data of a Mach-O image")
+    }
+    let manifest = if asm.manifest == NO_MANIFEST { None } else { Some(manifest_span(asm.data, asm.manifest)) }
+    let commands_size = if manifest == None { LOAD_COMMANDS_SIZE } else { LOAD_COMMANDS_SIZE + SECTION_SIZE }
+    let text_offset = next_multiple_of(HEADER_SIZE + commands_size, 16)
+    let text_size = 4 * asm.code.len()
+    let text_segment_size = next_multiple_of(text_offset + text_size, SEGMENT_PAGE)
+    let data_size = next_multiple_of(asm.data.len(), 16)
+    let data_file_size = next_multiple_of(data_size, SEGMENT_PAGE)
+    resolve(mut asm, Layout { text_addr: BASE + text_offset, data_addr: BASE + text_segment_size }, data_size)
+
+    let placed = placed_symbols(asm)
+    let names = placed.map(fn(symbol) { symbol.name })
+    let strtab = [32] + string_table(names)
+    let linkedit_offset = text_segment_size + data_file_size
+    let symtab_offset = linkedit_offset + rebase.len() + bind.len()
+    let strtab_offset = symtab_offset + SYMBOL_SIZE * placed.len()
+    let signature_offset = next_multiple_of(strtab_offset + strtab.len(), 16)
+    let plan = Plan {
+        manifest: manifest,
+        entry_offset: text_offset + 4 * asm.labels[entry],
+        text_offset: text_offset,
+        text_size: text_size,
+        text_segment_size: text_segment_size,
+        data_offset: text_segment_size,
+        data_size: data_size,
+        data_file_size: data_file_size,
+        data_vm_size: next_multiple_of(data_size + asm.bss, SEGMENT_PAGE),
+        linkedit_offset: linkedit_offset,
+        rebase_size: rebase.len(),
+        bind_size: bind.len(),
+        symtab_offset: symtab_offset,
+        symbol_count: placed.len(),
+        strtab_offset: strtab_offset,
+        strtab_size: strtab.len(),
+        signature_offset: signature_offset,
+        signature_size: signature_size(signature_offset),
+    }
+
+    let mut out = header(commands_size)
+    out = out + load_commands(plan)
+    if out.len() != HEADER_SIZE + commands_size {
+        unreachable("Mach-O load commands fill their reserved size")
+    }
+    pad_to(mut out, text_offset)
+    for word in asm.code {
+        push_le(mut out, word, 4)
+    }
+    pad_to(mut out, plan.data_offset)
+    out = out + asm.data
+    pad_to(mut out, linkedit_offset)
+    out = out + rebase + bind
+    let name_at = name_offsets(names)
+    for index in range(0, placed.len()) {
+        push_le(mut out, name_at[index] + 1, 4)
+        push_le(mut out, N_SECT, 1)
+        push_le(mut out, TEXT_SECTION, 1)
+        push_le(mut out, 0, 2)
+        push_le(mut out, BASE + text_offset + 4 * placed[index].at, 8)
+    }
+    out = out + strtab
+    pad_to(mut out, signature_offset)
+    out + code_signature(out, text_segment_size)
+}
+
+fn header(commands_size: Int) -> List[Int] {
+    let mut out: List[Int] = []
+    for field in [MH_MAGIC_64, CPU_TYPE_ARM64, 0, MH_EXECUTE, LOAD_COMMAND_COUNT, commands_size, MH_NOUNDEFS_DYLDLINK_TWOLEVEL_PIE, 0] {
+        push_le(mut out, field, 4)
+    }
+    out
+}
+
+fn load_commands(plan: Plan) -> List[Int] {
+    let linkedit_addr = BASE + plan.data_offset + plan.data_vm_size
+    let linkedit_size = plan.signature_offset + plan.signature_size - plan.linkedit_offset
+    let mut out: List[Int] = []
+    push_segment(mut out, "__PAGEZERO", 0, BASE, 0, 0, PROT_NONE, 0)
+    push_segment(mut out, "__TEXT", BASE, plan.text_segment_size, 0, plan.text_segment_size, PROT_READ_EXECUTE, 1)
+    push_section(mut out, "__text", "__TEXT", BASE + plan.text_offset, plan.text_size, plan.text_offset, 2, TEXT_SECTION_FLAGS)
+    match plan.manifest {
+        Some(span) => {
+            push_segment(mut out, "__DATA", BASE + plan.data_offset, plan.data_vm_size, plan.data_offset, plan.data_file_size, PROT_READ_WRITE, 2)
+            push_section(mut out, MACHO_MANIFEST_SECTION, "__DATA", BASE + plan.data_offset + span.start, span.size, plan.data_offset + span.start, 0, 0)
+            let rest = next_multiple_of(span.start + span.size, 8)
+            push_section(mut out, "__data", "__DATA", BASE + plan.data_offset + rest, plan.data_size - rest, plan.data_offset + rest, DATA_ALIGN_LOG2, 0)
+        }
+        None => {
+            push_segment(mut out, "__DATA", BASE + plan.data_offset, plan.data_vm_size, plan.data_offset, plan.data_file_size, PROT_READ_WRITE, 1)
+            push_section(mut out, "__data", "__DATA", BASE + plan.data_offset, plan.data_size, plan.data_offset, 4, 0)
+        }
+    }
+    push_segment(mut out, "__LINKEDIT", linkedit_addr, next_multiple_of(linkedit_size, SEGMENT_PAGE), plan.linkedit_offset, linkedit_size, PROT_READ, 0)
+    push_words(mut out, [LC_DYLD_INFO_ONLY, 48, plan.linkedit_offset, plan.rebase_size, plan.linkedit_offset + plan.rebase_size, plan.bind_size, 0, 0, 0, 0, 0, 0])
+    push_words(mut out, [LC_SYMTAB, 24, plan.symtab_offset, plan.symbol_count, plan.strtab_offset, plan.strtab_size])
+    push_words(mut out, [LC_DYSYMTAB, 80, 0, plan.symbol_count, plan.symbol_count, 0, plan.symbol_count, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    push_path_command(mut out, [LC_LOAD_DYLINKER, 0, 12], "/usr/lib/dyld")
+    push_words(mut out, [LC_BUILD_VERSION, 24, PLATFORM_MACOS, MACOS_11, MACOS_11, 0])
+    push_words(mut out, [LC_MAIN, 24])
+    push_le(mut out, plan.entry_offset, 8)
+    push_le(mut out, 0, 8)
+    push_path_command(mut out, [LC_LOAD_DYLIB, 0, 24, 2, DYLIB_VERSION_1, DYLIB_VERSION_1], "/usr/lib/libSystem.B.dylib")
+    push_words(mut out, [LC_CODE_SIGNATURE, 16, plan.signature_offset, plan.signature_size])
+    out
+}
+
+fn push_words(out: mut List[Int], words: List[Int]) -> Unit {
+    for word in words {
+        push_le(mut out, word, 4)
+    }
+}
+
+fn push_name(out: mut List[Int], name: Str, size: Int) -> Unit {
+    let end = out.len() + size
+    for index in range(0, byte_len(name)) {
+        out = out.push(byte_at(name, index))
+    }
+    pad_to(mut out, end)
+}
+
+fn push_segment(out: mut List[Int], name: Str, addr: Int, vm_size: Int, file_offset: Int, file_size: Int, protection: Int, sections: Int) -> Unit {
+    push_words(mut out, [LC_SEGMENT_64, SEGMENT_COMMAND_SIZE + SECTION_SIZE * sections])
+    push_name(mut out, name, 16)
+    for field in [addr, vm_size, file_offset, file_size] {
+        push_le(mut out, field, 8)
+    }
+    push_words(mut out, [protection, protection, sections, 0])
+}
+
+fn push_section(out: mut List[Int], name: Str, segment: Str, addr: Int, size: Int, offset: Int, align_log2: Int, flags: Int) -> Unit {
+    push_name(mut out, name, 16)
+    push_name(mut out, segment, 16)
+    push_le(mut out, addr, 8)
+    push_le(mut out, size, 8)
+    push_words(mut out, [offset, align_log2, 0, 0, flags, 0, 0, 0])
+}
+
+fn push_path_command(out: mut List[Int], fields: List[Int], path: Str) -> Unit {
+    let start = out.len()
+    let size = next_multiple_of(4 * fields.len() + byte_len(path) + 1, 8)
+    let mut sized = fields
+    sized[1] = size
+    push_words(mut out, sized)
+    push_name(mut out, path, size - 4 * fields.len())
+    if out.len() != start + size {
+        unreachable("a path command fills its size")
+    }
+}
+
+fn padded(bytes: List[Int]) -> List[Int] {
+    let mut out = bytes
+    pad_to(mut out, next_multiple_of(bytes.len(), 8))
+    out
+}
+
+fn rebase_opcodes(relocs: List[DataReloc]) -> List[Int] {
+    let mut out = [REBASE_TYPE_POINTER]
+    for reloc in relocs {
+        out = out.push(REBASE_SEGMENT_AND_OFFSET + DATA_SEGMENT) + uleb(reloc.at)
+        out = out.push(REBASE_ONCE)
+    }
+    out.push(OPCODES_DONE)
+}
+
+fn bind_opcodes(imports: List[Import]) -> List[Int] {
+    let mut out = [BIND_DYLIB_ORDINAL_1, BIND_TYPE_POINTER]
+    for imported in imports {
+        out = out.push(BIND_SYMBOL)
+        push_name(mut out, imported.name, byte_len(imported.name) + 1)
+        out = out.push(BIND_SEGMENT_AND_OFFSET + DATA_SEGMENT) + uleb(imported.at)
+        out = out.push(BIND_DO)
+    }
+    out.push(OPCODES_DONE)
+}
+
+fn code_slots(code_limit: Int) -> Int {
+    (code_limit + SIGNATURE_PAGE - 1) / SIGNATURE_PAGE
+}
+
+fn code_directory_size(code_limit: Int) -> Int {
+    CODE_DIRECTORY_HEADER_SIZE + byte_len(SIGNING_IDENTIFIER) + 1 + HASH_SIZE * code_slots(code_limit)
+}
+
+fn signature_size(code_limit: Int) -> Int {
+    SUPER_BLOB_HEADER_SIZE + code_directory_size(code_limit)
+}
+
+fn code_signature(file: List[Int], text_segment_size: Int) -> List[Int] {
+    let code_limit = file.len()
+    let directory_size = code_directory_size(code_limit)
+    let mut out: List[Int] = []
+    for field in [CSMAGIC_EMBEDDED_SIGNATURE, SUPER_BLOB_HEADER_SIZE + directory_size, 1, 0, SUPER_BLOB_HEADER_SIZE] {
+        push_be(mut out, field, 4)
+    }
+    let identifier_size = byte_len(SIGNING_IDENTIFIER) + 1
+    for field in [CSMAGIC_CODEDIRECTORY, directory_size, CODE_DIRECTORY_VERSION, CS_ADHOC_LINKER_SIGNED, CODE_DIRECTORY_HEADER_SIZE + identifier_size, CODE_DIRECTORY_HEADER_SIZE, 0, code_slots(code_limit), code_limit] {
+        push_be(mut out, field, 4)
+    }
+    out = out + [HASH_SIZE, HASH_TYPE_SHA256, 0, SIGNATURE_PAGE_SHIFT]
+    for field in [0, 0, 0, 0] {
+        push_be(mut out, field, 4)
+    }
+    for field in [0, 0, text_segment_size, CS_EXECSEG_MAIN_BINARY] {
+        push_be(mut out, field, 8)
+    }
+    push_name(mut out, SIGNING_IDENTIFIER, identifier_size)
+    for slot in range(0, code_slots(code_limit)) {
+        let start = slot * SIGNATURE_PAGE
+        let end = if start + SIGNATURE_PAGE < code_limit { start + SIGNATURE_PAGE } else { code_limit }
+        out = out + sha256(file, start, end)
+    }
+    out
+}
+
+fn read_be(bytes: List[Int], at: Int, size: Int) -> Int {
+    let mut value = 0
+    for index in range(0, size) {
+        value = value * 256 + bytes[at + index]
+    }
+    value
+}
+
+fn find_command(bytes: List[Int], command: Int) -> Int {
+    let mut at = HEADER_SIZE
+    while read_le(bytes, at, 4) != command {
+        at += read_le(bytes, at + 4, 4)
+    }
+    at
+}
+
+const NAME_WIDTH: Int = 16
+
+pub fn macho_section(bytes: List[Int], segment: Str, wanted: Str) -> Option[List[Int]] {
+    if read_field(bytes, 0, 4) != MH_MAGIC_64 {
+        return None
+    }
+    let count = read_field(bytes, 16, 4)
+    let mut at = HEADER_SIZE
+    for _ in range(0, count) {
+        let command = read_field(bytes, at, 4)
+        let size = read_field(bytes, at + 4, 4)
+        if command < 0 || size <= 0 {
+            return None
+        }
+        if command == LC_SEGMENT_64 {
+            let sections = read_field(bytes, at + 64, 4)
+            if sections < 0 || SEGMENT_COMMAND_SIZE + SECTION_SIZE * sections > size {
+                return None
+            }
+            for index in range(0, sections) {
+                let section = at + SEGMENT_COMMAND_SIZE + SECTION_SIZE * index
+                let length = read_field(bytes, section + 40, 8)
+                let offset = read_field(bytes, section + 48, 4)
+                if name_at(bytes, section, wanted, NAME_WIDTH) && name_at(bytes, section + NAME_WIDTH, segment, NAME_WIDTH) && length >= 0 && offset >= 0 && offset + length <= bytes.len() {
+                    return Some(bytes.drop(offset).take(length))
+                }
+            }
+        }
+        at += size
+    }
+    None
+}
+
+fn hello_like() -> List[Int] {
+    let mut asm = new_asm()
+    emit(mut asm, ret())
+    let entry = here(mut asm)
+    name_label(mut asm, entry, "main")
+    adr_data(mut asm, 0, import_slot(mut asm, "_write"))
+    adr_data(mut asm, 1, data_words(mut asm, [7]))
+    emit(mut asm, ret())
+    write_macho(mut asm, entry)
+}
+
+test "the header names a PIE arm64 executable with all load commands" {
+    let bytes = hello_like()
+    assert read_le(bytes, 0, 4) == MH_MAGIC_64
+    assert read_le(bytes, 4, 4) == CPU_TYPE_ARM64
+    assert read_le(bytes, 12, 4) == MH_EXECUTE
+    assert read_le(bytes, 16, 4) == LOAD_COMMAND_COUNT
+    assert read_le(bytes, 20, 4) == LOAD_COMMANDS_SIZE
+}
+
+test "LC_MAIN points at the entry instruction's file offset" {
+    let bytes = hello_like()
+    let main = find_command(bytes, LC_MAIN)
+    assert read_le(bytes, main + 8, 8) == 788
+    assert read_le(bytes, 784, 4) == ret()
+}
+
+test "data lands on the second page and code addresses it relative to the PC" {
+    let bytes = hello_like()
+    assert bytes.drop(SEGMENT_PAGE).take(16) == [0, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0]
+    assert read_le(bytes, 788, 4) == 2_415_919_104 + 32
+}
+
+test "rebase opcodes mark each pointer in the data segment" {
+    assert rebase_opcodes([DataReloc { at: 8, target: 0 }, DataReloc { at: 200, target: 16 }]) == [17, 34, 8, 81, 34, 200, 1, 81, 0]
+}
+
+test "bind opcodes bind each import slot by name from libSystem" {
+    assert bind_opcodes([Import { at: 16, name: "_exit" }]) == [17, 81, 64, 95, 101, 120, 105, 116, 0, 114, 16, 144, 0]
+}
+
+test "the signature hashes every 4 KiB page up to itself" {
+    let bytes = hello_like()
+    let command = find_command(bytes, LC_CODE_SIGNATURE)
+    let signature = read_le(bytes, command + 8, 4)
+    assert read_le(bytes, command + 12, 4) == bytes.len() - signature
+    assert read_be(bytes, signature, 4) == CSMAGIC_EMBEDDED_SIGNATURE
+    let directory = signature + SUPER_BLOB_HEADER_SIZE
+    assert read_be(bytes, directory + 28, 4) == code_slots(signature)
+    assert read_be(bytes, directory + 32, 4) == signature
+    let hashes = directory + read_be(bytes, directory + 16, 4)
+    assert bytes.drop(hashes).take(HASH_SIZE) == sha256(bytes, 0, SIGNATURE_PAGE)
+    let last = code_slots(signature) - 1
+    assert bytes.drop(hashes + HASH_SIZE * last).take(HASH_SIZE) == sha256(bytes, SIGNATURE_PAGE * last, signature)
+}
+
+test "the manifest is a __DATA section of exactly its text, and __data follows it" {
+    let mut asm = new_asm()
+    let entry = here(mut asm)
+    emit(mut asm, ret())
+    asm.manifest = data_words(mut asm, [1, 3])
+    let ignored = data_bytes(mut asm, [104, 105, 10])
+    let after = data_words(mut asm, [7])
+    let bytes = write_macho(mut asm, entry)
+    assert read_le(bytes, 20, 4) == LOAD_COMMANDS_SIZE + SECTION_SIZE
+    assert macho_section(bytes, "__DATA", MACHO_MANIFEST_SECTION) == Some([104, 105, 10])
+    assert macho_section(bytes, "__TEXT", MACHO_MANIFEST_SECTION) == None
+    assert macho_section(bytes, "__DATA", "__data").map(fn(data) { data.take(8) }) == Some([7, 0, 0, 0, 0, 0, 0, 0])
+}
+
+test "a Mach-O image without a manifest has no manifest section" {
+    assert macho_section(hello_like(), "__DATA", MACHO_MANIFEST_SECTION) == None
+    assert macho_section(hello_like(), "__TEXT", "__text") != None
+    assert macho_section([207, 250, 237, 254], "__DATA", MACHO_MANIFEST_SECTION) == None
+}

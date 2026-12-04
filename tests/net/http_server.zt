@@ -1,0 +1,162 @@
+module http_server
+
+import std.io (print)
+import std.net (connect, listen, accept, read, write, close, close_listener, Conn, Listener, NetError)
+import std.net (read_request, write_response, write_request, read_response, HttpRequest, HttpResponse)
+
+fn visible(text: Str) -> Str {
+    text.replace("\r\n", "|")
+}
+
+fn masked(text: Str, server: Conn, port: Int) -> Str {
+    text.replace(server.peer, "PEER").replace(":${port}", ":PORT")
+}
+
+fn request_summary(request: HttpRequest) -> Str {
+    let headers = request.headers.entries().map(fn(entry) { "${entry.key}=${entry.value}" }).join(" ")
+    "${request.method} ${request.path} ?${request.query} [${headers}] \"${request.body}\" keep_alive=${request.keep_alive}"
+}
+
+fn response_summary(response: HttpResponse) -> Str {
+    let headers = response.headers.entries().map(fn(entry) { "${entry.key}=${entry.value}" }).join(" ")
+    "${response.status} [${headers}] \"${response.body}\""
+}
+
+fn shown(result: Result[HttpRequest, NetError], server: Conn, port: Int) -> Str {
+    let text = match result {
+        Ok(request) => request_summary(request),
+        Err(error) => "err ${error}",
+    }
+    masked(text, server, port)
+}
+
+fn served(listener: Listener, label: Str, raw: Str) -> Result[Unit, NetError] uses net, io {
+    let client = connect("127.0.0.1", listener.port)?
+    let server = accept(listener)?
+    write(client, raw)?
+    print("${label}: ${shown(read_request(server), server, listener.port)}")
+    close(server)
+    close(client)
+    Ok(())
+}
+
+fn truncated(listener: Listener, label: Str, raw: Str) -> Result[Unit, NetError] uses net, io {
+    let client = connect("127.0.0.1", listener.port)?
+    let server = accept(listener)?
+    if byte_len(raw) > 0 {
+        write(client, raw)?
+    }
+    close(client)
+    print("${label}: ${shown(read_request(server), server, listener.port)}")
+    close(server)
+    Ok(())
+}
+
+fn continued(listener: Listener) -> Result[Unit, NetError] uses net, io {
+    let client = connect("127.0.0.1", listener.port)?
+    let server = accept(listener)?
+    write(client, "PUT /doc HTTP/1.1\r\nHost: x\r\nExpect: 100-Continue\r\nContent-Length: 4\r\n\r\ntext")?
+    print("  request: ${shown(read_request(server), server, listener.port)}")
+    print("  client saw: ${visible(read(client)?)}")
+    close(server)
+    close(client)
+    Ok(())
+}
+
+fn responded(server: Conn, client: Conn, status: Int, headers: List[Str], body: Str) -> Result[Unit, NetError] uses net, io {
+    match write_response(server, status, headers, body) {
+        Ok(_) => print("  ${status}: ${visible(read(client)?)}"),
+        Err(error) => print("  ${status}: err ${error}"),
+    }
+    Ok(())
+}
+
+fn responses(listener: Listener) -> Result[Unit, NetError] uses net, io {
+    let client = connect("127.0.0.1", listener.port)?
+    let server = accept(listener)?
+    responded(server, client, 200, ["Content-Type: text/plain; charset=utf-8"], "hello ✓")?
+    responded(server, client, 204, [], "")?
+    responded(server, client, 304, ["ETag: \"v1\""], "")?
+    responded(server, client, 404, [], "missing")?
+    responded(server, client, 299, [], "")?
+    responded(server, client, 99, [], "")?
+    responded(server, client, 600, [], "")?
+    responded(server, client, 204, [], "body")?
+    responded(server, client, 200, ["X-Evil: a\r\nSet-Cookie: b"], "")?
+    responded(server, client, 200, ["Content-Length: 1"], "x")?
+    close(server)
+    close(client)
+    Ok(())
+}
+
+fn round_trip(listener: Listener) -> Result[Unit, NetError] uses net, io {
+    let client = connect("127.0.0.1", listener.port)?
+    let server = accept(listener)?
+    write_request(client, "POST", "http://127.0.0.1:${listener.port}/items?id=7", ["Content-Type: text/plain"], "pen ✓")?
+    print("  request: ${shown(read_request(server), server, listener.port)}")
+    write_response(server, 201, ["Location: /items/7"], "made")?
+    print("  response: ${response_summary(read_response(client, "POST")?)}")
+    write_request(client, "GET", "http://127.0.0.1:${listener.port}/items/7", [], "")?
+    print("  again: ${shown(read_request(server), server, listener.port)}")
+    write_response(server, 200, [], "pen ✓")?
+    print("  response: ${response_summary(read_response(client, "GET")?)}")
+    close(server)
+    close(client)
+    Ok(())
+}
+
+fn many_fields(count: Int) -> Str {
+    let pad = range(0, 4000).map(fn(_) { "a" }).join("")
+    range(0, count).map(fn(i) { "X-Pad-${i}: ${pad}\r\n" }).join("")
+}
+
+fn run(listener: Listener) -> Result[Unit, NetError] uses net, io {
+    print("requests:")
+    served(listener, "  get", "GET /search?q=caf%C3%A9&n=2 HTTP/1.1\r\nHost: example.test\r\nAccept: */*\r\nX-Tag: a\r\nx-tag: b\r\n\r\n")?
+    served(listener, "  absolute", "GET http://example.test:8080/a/b?x=1 HTTP/1.1\r\nHost: example.test\r\n\r\n")?
+    served(listener, "  absolute no path", "GET HTTP://example.test?x=1 HTTP/1.1\r\n\r\n")?
+    served(listener, "  star", "OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n")?
+    served(listener, "  leading lines", "\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n")?
+    served(listener, "  bare lf", "GET /lf HTTP/1.1\nHost: x\n\n")?
+    served(listener, "  sized", "POST /items HTTP/1.1\r\nHost: x\r\nContent-Length: 12\r\n\r\n{\"a\": \"✓\"}")?
+    served(listener, "  chunked", "POST /up HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, Chunked\r\n\r\n4;ext=1\r\nhalf\r\n4\r\n way\r\n0\r\nX-Trailer: t\r\n\r\n")?
+    served(listener, "  folded", "GET / HTTP/1.1\r\nX-Long: a\r\n  b\r\n\r\n")?
+    print("keep alive:")
+    served(listener, "  1.0", "GET / HTTP/1.0\r\n\r\n")?
+    served(listener, "  1.0 keep-alive", "GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n")?
+    served(listener, "  1.1 close", "GET / HTTP/1.1\r\nConnection: upgrade, Close\r\n\r\n")?
+    print("continue:")
+    continued(listener)?
+    print("closed:")
+    truncated(listener, "  no bytes", "")?
+    truncated(listener, "  half head", "GET / HTTP/1.1\r\nHost: x\r\n")?
+    truncated(listener, "  short body", "POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc")?
+    print("bad requests:")
+    served(listener, "  no target", "GET HTTP/1.1\r\n\r\n")?
+    served(listener, "  method", "G(T / HTTP/1.1\r\n\r\n")?
+    served(listener, "  version", "GET / HTTP/2.0\r\n\r\n")?
+    served(listener, "  version text", "GET / HTTP/1.x\r\n\r\n")?
+    served(listener, "  target", "GET example.test/ HTTP/1.1\r\n\r\n")?
+    served(listener, "  target space", "GET /a b HTTP/1.1\r\n\r\n")?
+    served(listener, "  header", "GET / HTTP/1.1\r\nno colon\r\n\r\n")?
+    served(listener, "  length", "POST / HTTP/1.1\r\nContent-Length: x\r\n\r\n")?
+    served(listener, "  coding", "POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n")?
+    served(listener, "  head too long", "GET / HTTP/1.1\r\n${many_fields(17)}\r\n")?
+    print("responses:")
+    responses(listener)?
+    print("round trip:")
+    round_trip(listener)
+}
+
+fn main() -> Result[Unit, Str] uses net, io {
+    let listener = match listen("127.0.0.1", 0) {
+        Ok(found) => found,
+        Err(error) => return Err("listen failed: ${error}"),
+    }
+    let outcome = run(listener)
+    close_listener(listener)
+    match outcome {
+        Ok(_) => Ok(()),
+        Err(error) => Err("${error}"),
+    }
+}

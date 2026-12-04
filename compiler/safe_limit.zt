@@ -1,0 +1,282 @@
+module safe_limit
+
+import ast (BinaryOp)
+import types (Ty)
+import ir (Site, Op, Edge, Term, Inst, IrBlock, Func, IrProgram, term_edges, value_use_counts)
+import unroll (predecessors)
+import dominance (Dominators, dominators_of, dominates)
+import bounds (IntRanges, length_roots, int_ranges, strict_bounds, ranges_at_least)
+import version (SimpleLoop, Scope, Linear, Emit, scope_of, linear, simple_loops, loop_contains, loop_size, clone_blocks, copied, emit_push, emit_shifted, emit_finish, edge_args, edge_arg, replace_edge)
+
+const MAX_LOOP_INSTS: Int = 300
+const MAX_OFFSET: Int = 1_048_576
+
+struct Counter {
+    position: Int,
+    param: Int,
+    bound: Int,
+    cond: Int,
+}
+
+struct Access {
+    base: Int,
+    index: Int,
+    site: Site,
+}
+
+struct Limit {
+    root: Int,
+    list: Int,
+    offset: Int,
+}
+
+struct Plan {
+    lp: SimpleLoop,
+    counter: Counter,
+    limits: List[Limit],
+    site: Site,
+}
+
+struct Facts {
+    roots: List[Int],
+    ranges: IntRanges,
+}
+
+struct Applied {
+    func: Func,
+    headers: List[Int],
+}
+
+pub fn split_at_safe_limits(program: mut IrProgram) -> Unit {
+    program.funcs = program.funcs.map(split_in_func)
+}
+
+fn split_in_func(start: Func) -> Func {
+    let mut func = start
+    let mut done: List[Int] = []
+    let mut planning = true
+    while planning {
+        match next_plan(func, done) {
+            Some(plan) => {
+                let applied = split_loop(func, plan)
+                func = applied.func
+                done = done + applied.headers
+            }
+            None => planning = false,
+        }
+    }
+    func
+}
+
+fn next_plan(func: Func, done: List[Int]) -> Option[Plan] {
+    let preds = predecessors(func)
+    let loops = simple_loops(func, preds).filter(fn(lp) { !done.contains(lp.header) && loop_size(func, lp.blocks) <= MAX_LOOP_INSTS })
+    if loops.len() == 0 {
+        return None
+    }
+    let doms = dominators_of(func, preds)
+    let scope = scope_of(func)
+    let counts = value_use_counts(func)
+    let mut facts: Option[Facts] = None
+    for lp in loops {
+        if !innermost(func, doms, lp) || !pure_header(func.blocks[lp.header]) || !exits_only_from_header(func, lp) {
+            continue
+        }
+        let counter = match counter_of(scope, counts, lp) {
+            Some(found) => found,
+            None => continue,
+        }
+        let known = match facts {
+            Some(found) => found,
+            None => Facts { roots: length_roots(func), ranges: int_ranges(func, strict_bounds(func)) },
+        }
+        facts = Some(known)
+        let accesses = counted_accesses(scope, known, lp, counter)
+        let limits = limits_of(scope, known.roots, lp, counter, accesses)
+        if limits.len() > 0 {
+            return Some(Plan { lp: lp, counter: counter, limits: limits, site: accesses[0].site })
+        }
+    }
+    None
+}
+
+fn innermost(func: Func, doms: Dominators, lp: SimpleLoop) -> Bool {
+    for block in lp.blocks {
+        for edge in term_edges(func.blocks[block].term) {
+            let backward = loop_contains(lp, edge.target) && dominates(doms, edge.target, block)
+            if backward && !(edge.target == lp.header && block == lp.latch.block) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn exits_only_from_header(func: Func, lp: SimpleLoop) -> Bool {
+    lp.blocks.all(fn(block) { block == lp.header || term_edges(func.blocks[block].term).all(fn(edge) { loop_contains(lp, edge.target) }) })
+}
+
+fn pure_header(block: IrBlock) -> Bool {
+    block.insts.all(fn(inst) {
+        match inst.op {
+            OInt(_) => true,
+            OBool(_) => true,
+            OUnit => true,
+            OCompare { .. } => true,
+            OArith { .. } => true,
+            OBuiltin { name, .. } => name == "len",
+            _ => false,
+        }
+    })
+}
+
+fn defined_in_loop(scope: Scope, lp: SimpleLoop, value: Int) -> Bool {
+    match scope.home.get(value) {
+        Some(block) => loop_contains(lp, block),
+        None => true,
+    }
+}
+
+fn counter_of(scope: Scope, counts: List[Int], lp: SimpleLoop) -> Option[Counter] {
+    let func = scope.func
+    let cond = match func.blocks[lp.header].term {
+        TBranch { cond, then_edge, else_edge } if loop_contains(lp, then_edge.target) && !loop_contains(lp, else_edge.target) => cond,
+        _ => return None,
+    }
+    if counts[cond] != 1 || scope.home.get(cond) != Some(lp.header) {
+        return None
+    }
+    match scope.defs.get(cond) {
+        Some(OCompare { op: OpLt, lhs, rhs }) => stepped_counter(scope, lp, cond, lhs, rhs),
+        _ => None,
+    }
+}
+
+fn stepped_counter(scope: Scope, lp: SimpleLoop, cond: Int, param: Int, bound: Int) -> Option[Counter] {
+    let func = scope.func
+    if func.value_types[param] != TyInt || defined_in_loop(scope, lp, bound) {
+        return None
+    }
+    let params = func.blocks[lp.header].params
+    for at in range(0, params.len()) {
+        let step = linear(scope, edge_arg(func, lp.latch, at))
+        if params[at] == param && step.base == param && step.offset > 0 {
+            return Some(Counter { position: at, param: param, bound: bound, cond: cond })
+        }
+    }
+    None
+}
+
+fn access_of(op: Op) -> Option[Access] {
+    match op {
+        OIndex { base, index, site } => Some(Access { base: base, index: index, site: site }),
+        OSetIndex { base, index, site, .. } => Some(Access { base: base, index: index, site: site }),
+        OSetItemFields { base, index, site, .. } => Some(Access { base: base, index: index, site: site }),
+        _ => None,
+    }
+}
+
+fn is_list(ty: Ty) -> Bool {
+    match ty {
+        TyList(_) => true,
+        _ => false,
+    }
+}
+
+fn counted_accesses(scope: Scope, known: Facts, lp: SimpleLoop, counter: Counter) -> List[Access] {
+    let func = scope.func
+    let start = edge_arg(func, lp.entry, counter.position)
+    let mut found: List[Access] = []
+    for block in lp.blocks {
+        for inst in func.blocks[block].insts {
+            let access = match access_of(inst.op) {
+                Some(access) => access,
+                None => continue,
+            }
+            let at = linear(scope, access.index)
+            let counted = at.base == counter.param && at.offset <= MAX_OFFSET && at.offset >= -MAX_OFFSET
+            if counted && ranges_at_least(known.ranges, start, -at.offset) && is_list(func.value_types[access.base]) && !defined_in_loop(scope, lp, known.roots[access.base]) {
+                found = found.push(access)
+            }
+        }
+    }
+    found
+}
+
+fn bounded_by_length(scope: Scope, roots: List[Int], bound: Int, root: Int, offset: Int) -> Bool {
+    let at = linear(scope, bound)
+    match scope.defs.get(at.base) {
+        Some(OBuiltin { name, args, .. }) if name == "len" && args.len() == 1 => roots[args[0]] == root && at.offset + offset <= 0,
+        _ => false,
+    }
+}
+
+fn list_before_loop(scope: Scope, roots: List[Int], lp: SimpleLoop, base: Int) -> Option[Int] {
+    if !defined_in_loop(scope, lp, base) {
+        return Some(base)
+    }
+    let root = roots[base]
+    for arg in edge_args(scope.func, lp.entry) {
+        if roots[arg] == root && is_list(scope.func.value_types[arg]) {
+            return Some(arg)
+        }
+    }
+    None
+}
+
+fn limits_of(scope: Scope, roots: List[Int], lp: SimpleLoop, counter: Counter, accesses: List[Access]) -> List[Limit] {
+    let mut limits: List[Limit] = []
+    for access in accesses {
+        let root = roots[access.base]
+        let offset = linear(scope, access.index).offset
+        if bounded_by_length(scope, roots, counter.bound, root, offset) {
+            continue
+        }
+        let list = match list_before_loop(scope, roots, lp, access.base) {
+            Some(list) => list,
+            None => continue,
+        }
+        let mut merged = false
+        for at in range(0, limits.len()) {
+            if limits[at].root == root {
+                limits[at].offset = max(limits[at].offset, offset)
+                merged = true
+            }
+        }
+        if !merged {
+            limits = limits.push(Limit { root: root, list: list, offset: offset })
+        }
+    }
+    limits
+}
+
+fn split_loop(start: Func, plan: Plan) -> Applied {
+    let mut func = start
+    let lp = plan.lp
+    let copy = clone_blocks(mut func, lp.blocks)
+    let fast_header = copy.blocks[lp.header]
+    let entry_args = edge_args(func, lp.entry)
+    let mut emit = Emit { func: func, site: plan.site, insts: [] }
+    let mut limit = plan.counter.bound
+    for found in plan.limits {
+        let length = emit_push(mut emit, TyInt, OBuiltin { name: "len", args: [found.list], site: plan.site })
+        let below = emit_shifted(mut emit, length, -found.offset)
+        limit = emit_push(mut emit, TyInt, OBuiltin { name: "min", args: [limit, below], site: plan.site })
+    }
+    let preheader_block = emit_finish(mut emit, TJump(Edge { target: fast_header, args: entry_args }))
+    func = emit.func
+    let preheader = func.blocks.len()
+    func.blocks = func.blocks.push(preheader_block)
+    func.blocks[lp.entry.block].term = replace_edge(func.blocks[lp.entry.block].term, lp.entry.at, Edge { target: preheader, args: [] })
+    let fast_cond = copied(copy, plan.counter.cond)
+    let fast_counter = copied(copy, plan.counter.param)
+    func.blocks[fast_header].insts = func.blocks[fast_header].insts.map(fn(inst) {
+        if inst.results == [fast_cond] { Inst { results: inst.results, op: OCompare { op: OpLt, lhs: fast_counter, rhs: limit } } } else { inst }
+    })
+    let remainder = Edge { target: lp.header, args: func.blocks[lp.header].params.map(fn(param) { copied(copy, param) }) }
+    func.blocks[fast_header].term = match func.blocks[fast_header].term {
+        TBranch { cond, then_edge, .. } => TBranch { cond: cond, then_edge: then_edge, else_edge: remainder },
+        other => other,
+    }
+    Applied { func: func, headers: [lp.header, fast_header] }
+}

@@ -1,0 +1,198 @@
+module matrix
+
+import std.io (print, read_all)
+import std.fs (read_file, read_lines, write_file, create, close, append_file, list_dir, exists, is_dir, make_dir, remove_file, remove_dir, stat, lstat, rename, set_mode, set_modified, symlink, read_link, FileInfo, FsError)
+import std.process (run, command, Command)
+import std.archive (file_entry, list_archive, extract_archive, create_archive)
+
+fn first_line(text: Str) -> Str {
+    text.split("\n")[0]
+}
+
+fn unit_verdict(result: Result[Unit, FsError]) -> Str {
+    match result {
+        Ok(_) => "Ok",
+        Err(e) => to_str(e),
+    }
+}
+
+fn archive_count(path: Str) -> Str uses fs {
+    match list_archive(path) {
+        Ok(entries) => "${entries.len()}",
+        Err(e) => e,
+    }
+}
+
+fn info_verdict(result: Result[FileInfo, FsError]) -> Str {
+    match result {
+        Ok(info) => if info.is_file { "Ok(file ${info.size})" } else if info.is_dir { "Ok(dir)" } else if info.is_link { "Ok(link)" } else { "Ok(other)" },
+        Err(e) => to_str(e),
+    }
+}
+
+fn moved_and_back(path: Str, target: Str) -> Str uses fs {
+    let there = unit_verdict(rename(path, target))
+    if there != "Ok" {
+        return there
+    }
+    "Ok ${unit_verdict(rename(target, path))}"
+}
+
+fn created(path: Str) -> Result[Unit, FsError] uses fs {
+    let file = create(path)?
+    close(file)
+}
+
+fn ran(cmd: Command) -> Str uses process {
+    match run(cmd) {
+        Ok(out) => "ran ${out.status}",
+        Err(problem) => problem,
+    }
+}
+
+fn ran_in(dir: Str) -> Str uses process {
+    let mut cmd = command("true", [])
+    cmd.dir = dir
+    ran(cmd)
+}
+
+fn linked(prefix: Str, link: Str, target: Str) -> Str uses process {
+    ran(command("ln", ["-sn", target, "${prefix}new/deep/${link}"]))
+}
+
+fn verdict(op: Str, path: Str, prefix: Str) -> Str uses fs, process {
+    if op == "read" {
+        return match read_file(path) {
+            Ok(text) => "Ok(${first_line(text)})",
+            Err(e) => to_str(e),
+        }
+    }
+    if op == "lines" {
+        return match read_lines(path) {
+            Ok(_) => "Ok",
+            Err(e) => to_str(e),
+        }
+    }
+    if op == "list" {
+        return match list_dir(path) {
+            Ok(names) => "Ok(${names.join(",")})",
+            Err(e) => to_str(e),
+        }
+    }
+    if op == "exists" {
+        return to_str(exists(path))
+    }
+    if op == "is_dir" {
+        return to_str(is_dir(path))
+    }
+    if op == "write" {
+        return unit_verdict(write_file(path, "written\n"))
+    }
+    if op == "append" {
+        return unit_verdict(append_file(path, "appended\n"))
+    }
+    if op == "create" {
+        return unit_verdict(created(path))
+    }
+    if op == "make_dir" {
+        return unit_verdict(make_dir(path))
+    }
+    if op == "remove_file" {
+        return unit_verdict(remove_file(path))
+    }
+    if op == "remove_dir" {
+        return unit_verdict(remove_dir(path))
+    }
+    if op == "after_make" {
+        let made = unit_verdict(make_dir(path))
+        let listed = match list_dir(path) {
+            Ok(names) => "Ok(${names.join(",")})",
+            Err(e) => to_str(e),
+        }
+        let again = unit_verdict(make_dir(path))
+        return "${made} ${exists(path)} ${is_dir(path)} ${listed} ${again} ${unit_verdict(remove_dir(path))}"
+    }
+    if op == "made_read" {
+        let made = unit_verdict(make_dir("${prefix}new/deep"))
+        let wrote = unit_verdict(write_file("${prefix}new/deep/x.txt", "x\n"))
+        return "${made} ${wrote} ${verdict("read", path, prefix)} ${verdict("write", path, prefix)} ${verdict("list", path, prefix)} ${exists(path)}"
+    }
+    if op == "linked" {
+        let made = unit_verdict(make_dir("${prefix}new/deep/inner"))
+        let wrote = unit_verdict(write_file("${prefix}new/deep/inner/f.txt", "f\n"))
+        return "${made} ${wrote} ${linked(prefix, "sl", "inner/")} ${linked(prefix, "sa", "/etc")} ${verdict("read", path, prefix)} ${verdict("list", path, prefix)} ${verdict("write", path, prefix)}"
+    }
+    if op == "set_mode" {
+        return unit_verdict(set_mode(path, 493))
+    }
+    if op == "set_modified" {
+        return unit_verdict(set_modified(path, 0))
+    }
+    if op == "symlink" {
+        return unit_verdict(symlink("made_target", path))
+    }
+    if op == "read_link" {
+        return match read_link(path) {
+            Ok(target) => "Ok(${target})",
+            Err(e) => to_str(e),
+        }
+    }
+    if op == "list_archive" {
+        return match list_archive(path) {
+            Ok(entries) => "Ok(${entries.len()} entries)",
+            Err(e) => e,
+        }
+    }
+    if op == "extract_archive" {
+        return match extract_archive([file_entry("x.txt", b"x\n")], path) {
+            Ok(_) => "Ok",
+            Err(e) => e,
+        }
+    }
+    if op == "create_archive" {
+        return match create_archive("${path}.tar", path) {
+            Ok(_) => "Ok(${archive_count("${path}.tar")} entries) ${unit_verdict(remove_file("${path}.tar"))}",
+            Err(e) => e,
+        }
+    }
+    if op == "stat" {
+        return info_verdict(stat(path))
+    }
+    if op == "lstat" {
+        return info_verdict(lstat(path))
+    }
+    if op == "rename_from" {
+        return moved_and_back(path, "${prefix}sub/moved")
+    }
+    if op == "rename_to" {
+        let source = "${prefix}sub/source.tmp"
+        return "${unit_verdict(write_file(source, "moved\n"))} ${unit_verdict(rename(source, path))}"
+    }
+    if op == "tail_rename" {
+        let made = unit_verdict(make_dir("${prefix}new/deep"))
+        let source = "${prefix}new/deep/x.txt"
+        return "${made} ${unit_verdict(write_file(source, "x\n"))} ${unit_verdict(rename(source, path))}"
+    }
+    if op == "dir" {
+        return ran_in(path)
+    }
+    "unknown operation ${op}"
+}
+
+fn request(case: Str, prefix: Str, tree: Str) -> Str {
+    if starts_with(case, "=") {
+        return byte_slice(case, 1, byte_len(case)).replace("@", tree)
+    }
+    prefix + case
+}
+
+fn main() -> Result[Unit, Str] uses io, fs, process {
+    let lines = read_all().split("\n")
+    let op = lines[0]
+    let prefix = lines[1]
+    let tree = lines[2]
+    for case in lines.drop(3) {
+        print("${op} ${case}: ${verdict(op, request(case, prefix, tree), prefix)}")
+    }
+    Ok(())
+}

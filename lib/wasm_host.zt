@@ -1,0 +1,765 @@
+module wasm_host
+
+import std.env (exit, target, getenv)
+import std.time (now_nanos, monotonic_nanos, sleep_millis)
+import std.process (run)
+import std.native (arg_count, arg_text, new_str, sys_open, sys_read, sys_write, sys_close, sys_fchmod, sys_access, sys_mkdir, sys_unlink, sys_rmdir, sys_getdents, sys_exec, sys_poll, str_from_bytes, raw_byte_at, raw_byte_slice, ascii_char)
+import std.native (wasm_instantiate, wasm_invoke, wasm_text, wasm_put, wasm_put_byte, wasm_trace, wasm_entropy, wasm_spawn_test, wasm_wait_test, wasm_call)
+import std.native (web_slots, keep_object, take_object, object_address, poke, stdin_lines)
+import std.web_dom (Dom, new_dom, apply, dom_html, element_html, select, attr_of, has_flag, tag_of, set_flag, set_attr, parent_of, handler_of, split_word, unescape, needs, whole_number, SCRIPT_COMMANDS, CREATE_ELEMENT, CREATE_TEXT, SET_TEXT, SET_ATTR, REMOVE_ATTR, SET_FLAG, LISTEN, UNLISTEN, INSERT, REMOVE, CLEAR, MOUNT)
+
+const START: Int = 0
+const CLOCK_REALTIME: Int = 0
+const EIO: Int = 5
+const EINTR: Int = 4
+const EBADF: Int = 9
+const EAGAIN: Int = 11
+const EINVAL: Int = 22
+const ENOSPC: Int = 28
+const EPIPE: Int = 32
+const STDOUT: Int = 1
+const STDERR: Int = 2
+const POLL_OUT: Int = 4
+const WRITABLE_WAIT_MILLIS: Int = 1000
+const SIGPIPE_EXIT_CODE: Int = 141
+const OPEN_READ: Int = 0
+const OPEN_CREATE_TRUNCATE: Int = 577
+const PRIVATE_DIR_MODE: Int = 448
+const PRIVATE_DIR_ATTEMPTS: Int = 8
+const READ_CHUNK: Int = 1_048_576
+const LINUX_NAME_AT: Int = 19
+const DARWIN_NAME_AT: Int = 21
+const LENGTH_AT: Int = 16
+const DARWIN_NAME_LENGTH_AT: Int = 18
+const WASM_MAGIC: Int = 1_836_278_016
+const LOW_62_BITS: Int = 4_611_686_018_427_387_903
+
+fn main() -> Result[Unit, Str] uses env, time {
+    wasm_instantiate()
+    wasm_invoke(START, 0)
+    Ok(())
+}
+
+fn poll_out_entry(fd: Int) -> Str {
+    str_from_bytes([band(fd, 255), band(shr(fd, 8), 255), band(shr(fd, 16), 255), band(shr(fd, 24), 255), POLL_OUT, 0, 0, 0], 0, 8)
+}
+
+fn write_result(fd: Int, text: Str) -> Int {
+    let len = byte_len(text)
+    let mut done = 0
+    while done < len {
+        let wrote = sys_write(fd, text, done, len - done)
+        if wrote == 0 - EINTR {
+            continue
+        }
+        if wrote == 0 - EAGAIN {
+            let _ = sys_poll(poll_out_entry(fd), 1, WRITABLE_WAIT_MILLIS)
+            continue
+        }
+        if wrote < 0 {
+            return wrote
+        }
+        if wrote == 0 {
+            return 0 - EIO
+        }
+        done += wrote
+    }
+    0
+}
+
+fn write_fully(fd: Int, text: Str) -> Bool {
+    write_result(fd, text) == 0
+}
+
+fn stdout_reason(errno: Int) -> Str {
+    let reason = if errno == EIO {
+        "Input/output error"
+    } else if errno == EBADF {
+        "Bad file descriptor"
+    } else if errno == EINVAL {
+        "Invalid argument"
+    } else if errno == ENOSPC {
+        "No space left on device"
+    } else {
+        "Unknown error ${errno}"
+    }
+    "${reason} (os error ${errno})"
+}
+
+fn end_for_stdout(errno: Int) -> Unit uses env {
+    if errno == EPIPE {
+        exit(SIGPIPE_EXIT_CODE)
+    }
+    let _ = write_result(STDERR, "error: stdout: ${stdout_reason(errno)}\n")
+    exit(1)
+}
+
+fn env_write(fd: Int, ptr: Int, len: Int) -> Unit uses env {
+    let result = write_result(fd, wasm_text(ptr, len))
+    if result < 0 && fd == STDOUT {
+        end_for_stdout(0 - result)
+    }
+}
+
+fn env_read(ptr: Int, cap: Int) -> Int {
+    let buffer = new_str(cap)
+    let count = sys_read(0, buffer, 0, cap)
+    if count > 0 {
+        wasm_put(ptr, buffer, count)
+    }
+    if count < 0 { 0 } else { count }
+}
+
+fn env_exit(code: Int) -> Unit uses env {
+    exit(code)
+}
+
+fn env_trace(ptr: Int, depth: Int) -> Int {
+    wasm_trace(ptr, depth)
+}
+
+fn env_arg_count() -> Int {
+    arg_count()
+}
+
+fn env_arg_len(index: Int) -> Int {
+    byte_len(arg_text(index))
+}
+
+fn env_arg_copy(index: Int, ptr: Int) -> Unit {
+    let text = arg_text(index)
+    wasm_put(ptr, text, byte_len(text))
+}
+
+fn env_open(ptr: Int, len: Int, flags: Int) -> Int {
+    sys_open(wasm_text(ptr, len), flags)
+}
+
+fn env_read_fd(fd: Int, ptr: Int, len: Int) -> Int {
+    let buffer = new_str(len)
+    let count = sys_read(fd, buffer, 0, len)
+    if count > 0 {
+        wasm_put(ptr, buffer, count)
+    }
+    count
+}
+
+fn env_write_fd(fd: Int, ptr: Int, len: Int) -> Int {
+    sys_write(fd, wasm_text(ptr, len), 0, len)
+}
+
+fn env_close(fd: Int) -> Int {
+    sys_close(fd)
+}
+
+fn env_fchmod(fd: Int, mode: Int) -> Int {
+    sys_fchmod(fd, mode)
+}
+
+fn env_exec(image_ptr: Int, image_len: Int, blob_ptr: Int, blob_len: Int, count: Int) -> Int uses env, process {
+    let image = wasm_text(image_ptr, image_len)
+    let blob = wasm_text(blob_ptr, blob_len)
+    if is_wasm(image) {
+        return exec_wasm(image, blob, count)
+    }
+    sys_exec(image, blob, count)
+}
+
+fn is_wasm(image: Str) -> Bool {
+    byte_len(image) >= 4 && raw_byte_at(image, 0) + 256 * raw_byte_at(image, 1) + 65_536 * raw_byte_at(image, 2) + 16_777_216 * raw_byte_at(image, 3) == WASM_MAGIC
+}
+
+fn exec_wasm(image: Str, blob: Str, count: Int) -> Int uses env, process {
+    let dir = private_dir()
+    if dir == "" {
+        return failed_exec("cannot create a private directory for the wasm image")
+    }
+    let wasm_file = "${dir}/prog.wasm"
+    let program = "${dir}/prog"
+    let problem = if write_file_fully(wasm_file, image) { translated(wasm_file, program) } else { "cannot write ${wasm_file}" }
+    let native = if problem == "" { read_file_fully(program) } else { "" }
+    let _ = sys_unlink(c_path(wasm_file))
+    let _ = sys_unlink(c_path(program))
+    let _ = sys_rmdir(c_path(dir))
+    if problem != "" {
+        return failed_exec(problem)
+    }
+    if native == "" {
+        return failed_exec("cannot read the translated program ${program}")
+    }
+    sys_exec(native, blob, count)
+}
+
+fn c_path(path: Str) -> Str {
+    path + ascii_char(0)
+}
+
+fn failed_exec(problem: Str) -> Int {
+    let _ = write_fully(2, "wasm engine: ${problem}\n")
+    0 - EIO
+}
+
+fn engine() -> Str uses env {
+    match getenv("ZONTAN_ENGINE") {
+        Some(path) if path != "" => path,
+        _ => "zontan",
+    }
+}
+
+fn translated(wasm_file: Str, program: Str) -> Str uses env, process {
+    let chosen = engine()
+    match run(chosen, ["build", wasm_file, "-o", program]) {
+        Ok(output) => if output.status == 0 { "" } else { "${chosen} build ${wasm_file} failed (status ${output.status})\n${output.stderr}${output.stdout}" },
+        Err(problem) => "cannot start ${chosen} (set ZONTAN_ENGINE or put zontan on PATH): ${problem}",
+    }
+}
+
+fn private_dir() -> Str uses env {
+    let base = getenv("TMPDIR").unwrap_or("/tmp")
+    for _ in range(0, PRIVATE_DIR_ATTEMPTS) {
+        let dir = "${base}/zontan-wasm-${band(wasm_entropy(), LOW_62_BITS)}"
+        if sys_mkdir(c_path(dir), PRIVATE_DIR_MODE) == 0 {
+            return dir
+        }
+    }
+    ""
+}
+
+fn write_file_fully(path: Str, text: Str) -> Bool {
+    let fd = sys_open(path, OPEN_CREATE_TRUNCATE)
+    if fd < 0 {
+        return false
+    }
+    let wrote = write_fully(fd, text)
+    sys_close(fd) == 0 && wrote
+}
+
+fn read_file_fully(path: Str) -> Str {
+    let fd = sys_open(path, OPEN_READ)
+    if fd < 0 {
+        return ""
+    }
+    let mut parts: List[Str] = []
+    let mut count = READ_CHUNK
+    while count > 0 {
+        let buffer = new_str(READ_CHUNK)
+        count = sys_read(fd, buffer, 0, READ_CHUNK)
+        if count > 0 {
+            parts = parts.push(raw_byte_slice(buffer, 0, count))
+        }
+    }
+    let _ = sys_close(fd)
+    parts.join("")
+}
+
+fn env_spawn_test(index: Int) -> Int {
+    wasm_spawn_test(index)
+}
+
+fn env_wait_test() -> Int {
+    wasm_wait_test()
+}
+
+fn env_clock(id: Int) -> Int uses time {
+    if id == CLOCK_REALTIME { now_nanos() } else { monotonic_nanos() }
+}
+
+fn env_entropy() -> Int {
+    wasm_entropy()
+}
+
+fn env_access(ptr: Int, len: Int, mode: Int) -> Int {
+    sys_access(wasm_text(ptr, len), mode)
+}
+
+fn env_mkdir(ptr: Int, len: Int, mode: Int) -> Int {
+    sys_mkdir(wasm_text(ptr, len), mode)
+}
+
+fn env_unlink(ptr: Int, len: Int) -> Int {
+    sys_unlink(wasm_text(ptr, len))
+}
+
+fn env_rmdir(ptr: Int, len: Int) -> Int {
+    sys_rmdir(wasm_text(ptr, len))
+}
+
+fn env_getdents(fd: Int, ptr: Int, len: Int) -> Int {
+    let buffer = new_str(len)
+    let filled = sys_getdents(fd, buffer)
+    if filled <= 0 {
+        return filled
+    }
+    if target() != "macos-arm64" {
+        wasm_put(ptr, buffer, filled)
+        return filled
+    }
+    let mut at = 0
+    let mut out = 0
+    while at < filled {
+        let length = raw_byte_at(buffer, at + LENGTH_AT) + 256 * raw_byte_at(buffer, at + LENGTH_AT + 1)
+        let name_length = raw_byte_at(buffer, at + DARWIN_NAME_LENGTH_AT) + 256 * raw_byte_at(buffer, at + DARWIN_NAME_LENGTH_AT + 1)
+        let linux_length = band(LINUX_NAME_AT + name_length + 1 + 7, -8)
+        for offset in range(0, linux_length) {
+            wasm_put_byte(ptr + out + offset, 0)
+        }
+        wasm_put_byte(ptr + out + LENGTH_AT, band(linux_length, 255))
+        wasm_put_byte(ptr + out + LENGTH_AT + 1, shr(linux_length, 8))
+        for offset in range(0, name_length) {
+            wasm_put_byte(ptr + out + LINUX_NAME_AT + offset, raw_byte_at(buffer, at + DARWIN_NAME_AT + offset))
+        }
+        out += linux_length
+        at += length
+    }
+    out
+}
+
+fn env_sleep(millis: Int) -> Unit uses time {
+    sleep_millis(millis)
+}
+
+const WEB_HOST_SLOT: Int = 0
+const NO_WEB_HOST: Int = 0
+const LOW_32_BITS: Int = 4_294_967_295
+const SIGN_32: Int = 2_147_483_648
+const TEXT_EXPORT: Int = 0
+const EVENT_EXPORT: Int = 1
+const FRAME_EXPORT: Int = 2
+const TIMER_EXPORT: Int = 3
+const RESPONSE_EXPORT: Int = 4
+const CHECKED_BIT: Int = 1
+const TYPED_BIT: Int = 32
+const TOGGLED_BIT: Int = 64
+const FRAME_FLAG: Int = 2
+const NOTICE: Int = 0
+const UNREACHABLE_FAILURE: Int = 1
+
+struct WindowListener {
+    handler: Int,
+    event: Str,
+}
+
+struct WebRequest {
+    id: Int,
+    url: Str,
+}
+
+struct WebTimer {
+    id: Int,
+    due: Int,
+    order: Int,
+}
+
+struct WebHost {
+    dom: Dom,
+    held: List[Str],
+    listeners: List[WindowListener],
+    requests: List[WebRequest],
+    timers: List[WebTimer],
+    clock: Int,
+    issued: Int,
+    keys: List[Str],
+    values: List[Str],
+    path: Str,
+    answer: Str,
+}
+
+struct Fired {
+    value: Str,
+    key: Str,
+    bits: Int,
+}
+
+fn take_host() -> WebHost {
+    let slots = web_slots()
+    if slots[WEB_HOST_SLOT] == NO_WEB_HOST {
+        return WebHost { dom: new_dom(), held: [], listeners: [], requests: [], timers: [], clock: 0, issued: 0, keys: [], values: [], path: "/", answer: "" }
+    }
+    let host: WebHost = take_object(slots[WEB_HOST_SLOT])
+    poke(slots, WEB_HOST_SLOT, NO_WEB_HOST)
+    host
+}
+
+fn put_host(host: WebHost) -> Unit {
+    poke(web_slots(), WEB_HOST_SLOT, keep_object(host))
+}
+
+fn low_32(value: Int) -> Int {
+    band(value, LOW_32_BITS)
+}
+
+fn signed_32(value: Int) -> Int {
+    let low = low_32(value)
+    if low >= SIGN_32 { low - 2 * SIGN_32 } else { low }
+}
+
+fn word_at(bytes: Str, at: Int) -> Int {
+    let mut word = 0
+    for k in range(0, 8) {
+        word = bor(shl(word, 8), raw_byte_at(bytes, at + 7 - k))
+    }
+    word
+}
+
+fn module_words(at: Int, count: Int) -> List[Int] {
+    let bytes = wasm_text(at, 8 * count)
+    range(0, count).map(fn(i) { word_at(bytes, 8 * i) })
+}
+
+fn module_str(address: Int) -> Str {
+    let at = low_32(address)
+    wasm_text(at + 16, word_at(wasm_text(at + 8, 8), 0))
+}
+
+fn module_text(text: Str) -> Int {
+    let length = byte_len(text)
+    let address = low_32(call_export(TEXT_EXPORT, [length]))
+    if length > 0 {
+        wasm_put(address + 16, text, length)
+    }
+    address
+}
+
+fn call_export(export: Int, args: List[Int]) -> Int {
+    let mut padded = args.map(fn(arg) { low_32(arg) })
+    while padded.len() < 7 {
+        padded = padded.push(0)
+    }
+    low_32(wasm_call(export, padded))
+}
+
+fn say(line: Str) -> Unit {
+    let _ = write_fully(1, line + "\n")
+}
+
+fn text_slots(op: Int) -> List[Int] {
+    if op == CREATE_ELEMENT || op == CREATE_TEXT || op == SET_TEXT || op == REMOVE_ATTR || op == SET_FLAG {
+        return [2]
+    }
+    if op == SET_ATTR {
+        return [2, 3]
+    }
+    if op == LISTEN || op == UNLISTEN {
+        return [3]
+    }
+    []
+}
+
+fn op_size(op: Int) -> Int {
+    if op == REMOVE || op == CLEAR {
+        return 2
+    }
+    if op == CREATE_ELEMENT || op == CREATE_TEXT || op == SET_TEXT || op == REMOVE_ATTR {
+        return 3
+    }
+    if op == SET_ATTR || op == SET_FLAG || op == LISTEN || op == UNLISTEN || op == INSERT {
+        return 4
+    }
+    0
+}
+
+fn env_web_apply(list: Int) -> Unit {
+    let at = low_32(list)
+    let count = word_at(wasm_text(at + 8, 8), 0)
+    let mut ops = module_words(at + 16, count)
+    let mut held: List[Str] = []
+    let mut i = 0
+    while i < count {
+        let size = op_size(ops[i])
+        if size == 0 {
+            break
+        }
+        for slot in text_slots(ops[i]) {
+            let text = module_str(ops[i + slot])
+            held = held.push(text)
+            ops[i + slot] = object_address(text)
+        }
+        i += size
+    }
+    let mut host = take_host()
+    host.held = held
+    apply(mut host.dom, ops)
+    host.held = []
+    put_host(host)
+}
+
+fn env_web_listen(listener: Int, event: Int) -> Unit {
+    let mut host = take_host()
+    host.listeners = host.listeners.push(WindowListener { handler: signed_32(listener), event: module_str(event) })
+    put_host(host)
+}
+
+fn env_web_fetch(id: Int, method: Int, url: Int, headers: Int, body: Int) -> Unit {
+    let mut host = take_host()
+    let address = module_str(url)
+    host.requests = host.requests.push(WebRequest { id: low_32(id), url: address })
+    put_host(host)
+    say("request ${module_str(method)} ${address}")
+}
+
+fn env_web_timer(id: Int, millis: Int) -> Unit {
+    let mut host = take_host()
+    host.timers = host.timers.push(WebTimer { id: low_32(id), due: host.clock + low_32(millis), order: host.issued })
+    host.issued += 1
+    put_host(host)
+}
+
+fn env_web_focus(node: Int) -> Unit {}
+
+fn item_position(keys: List[Str], key: Str) -> Int {
+    for i in range(0, keys.len()) {
+        if keys[i] == key {
+            return i
+        }
+    }
+    -1
+}
+
+fn env_web_item_get(key: Int) -> Int {
+    let mut host = take_host()
+    let at = item_position(host.keys, module_str(key))
+    let length = if at < 0 { -1 } else { byte_len(host.values[at]) }
+    if at >= 0 {
+        host.answer = host.values[at]
+    }
+    put_host(host)
+    length
+}
+
+fn save_web_item(key: Str, value: Str) -> Unit {
+    let mut host = take_host()
+    let at = item_position(host.keys, key)
+    if at < 0 {
+        host.keys = host.keys.push(key)
+        host.values = host.values.push(value)
+    } else {
+        host.values[at] = value
+    }
+    put_host(host)
+}
+
+fn env_web_item_set(key: Int, value: Int) -> Unit {
+    save_web_item(module_str(key), module_str(value))
+}
+
+fn env_web_item_remove(key: Int) -> Unit {
+    let mut host = take_host()
+    let at = item_position(host.keys, module_str(key))
+    if at >= 0 {
+        host.keys = host.keys.take(at) + host.keys.drop(at + 1)
+        host.values = host.values.take(at) + host.values.drop(at + 1)
+    }
+    put_host(host)
+}
+
+fn env_web_path() -> Int {
+    let mut host = take_host()
+    host.answer = host.path
+    put_host(host)
+    byte_len(host.path)
+}
+
+fn env_web_go(path: Int) -> Unit {
+    let mut host = take_host()
+    host.path = module_str(path)
+    put_host(host)
+    say("go ${host.path}")
+}
+
+fn env_web_title(text: Int) -> Unit {
+    say("title ${module_str(text)}")
+}
+
+fn env_web_read(text: Int) -> Unit {
+    let host = take_host()
+    let length = byte_len(host.answer)
+    if length > 0 {
+        wasm_put(low_32(text) + 16, host.answer, length)
+    }
+    put_host(host)
+}
+
+fn env_web_park() -> Unit uses env {
+    let mut shown = false
+    let mut number = 0
+    for line in stdin_lines() {
+        number += 1
+        match play_line(line) {
+            Ok(showed) => shown = shown || showed,
+            Err(problem) => {
+                let _ = write_fully(2, "error: script line ${number}: ${problem}\n")
+                exit(1)
+            },
+        }
+    }
+    if !shown {
+        say(page_html(""))
+    }
+    exit(0)
+}
+
+fn page_html(selector: Str) -> Str {
+    let host = take_host()
+    let shown = if selector == "" { dom_html(host.dom) } else { element_html(host.dom, select(host.dom, selector)) }
+    put_host(host)
+    shown
+}
+
+fn play_line(line: Str) -> Result[Bool, Str] {
+    if line.trim() == "" || line.starts_with("#") {
+        return Ok(false)
+    }
+    let parts = split_word(line)
+    let word = parts[0]
+    let rest = parts[1]
+    let args = split_word(rest)
+    if word == "click" {
+        click_on(needs(word, "a selector", rest)?)
+    } else if word == "input" {
+        let selector = needs(word, "a selector", args[0])?
+        type_into(selector, unescape(args[1])?)
+    } else if word == "submit" {
+        fire_on(needs(word, "a selector", rest)?, "submit", true, "")
+    } else if word == "key" {
+        let selector = needs(word, "a selector", args[0])?
+        fire_on(selector, "keydown", false, needs(word, "a key", args[1])?)
+    } else if word == "fire" {
+        let selector = needs(word, "a selector", args[0])?
+        fire_on(selector, needs(word, "an event name", args[1])?, false, "")
+    } else if word == "window" {
+        dispatch(0, needs(word, "an event name", args[0])?, Fired { value: "", key: args[1], bits: 0 }, false)
+    } else if word == "visit" {
+        let path = needs(word, "a path", rest)?
+        let mut host = take_host()
+        host.path = path
+        put_host(host)
+        dispatch(0, "popstate", Fired { value: "", key: "", bits: 0 }, false)
+    } else if word == "respond" {
+        let status = whole_number(word, args[0])?
+        answer_request(status, unescape(args[1])?, 0)
+    } else if word == "drop" {
+        answer_request(0, "", UNREACHABLE_FAILURE)
+    } else if word == "wait" {
+        advance_clock(whole_number(word, rest)?)
+    } else if word == "item" {
+        let key = needs(word, "a key", args[0])?
+        save_web_item(key, unescape(args[1])?)
+    } else if word == "show" {
+        say(page_html(rest))
+        return Ok(true)
+    } else {
+        return Err("unknown command `${word}`; use ${SCRIPT_COMMANDS}")
+    }
+    Ok(false)
+}
+
+fn fired_at(dom: Dom, target: Int, bits: Int) -> Fired {
+    let checked = if has_flag(dom, target, "checked") { CHECKED_BIT } else { 0 }
+    Fired { value: attr_of(dom, target, "value").unwrap_or(""), key: "", bits: bits + checked }
+}
+
+fn click_on(selector: Str) -> Unit {
+    let mut host = take_host()
+    let target = select(host.dom, selector)
+    let mut bits = 0
+    if tag_of(host.dom, target).lower() == "input" && attr_of(host.dom, target, "type") == Some("checkbox") {
+        set_flag(mut host.dom, target, "checked", !has_flag(host.dom, target, "checked"))
+        bits = TOGGLED_BIT
+    }
+    let fired = fired_at(host.dom, target, bits)
+    put_host(host)
+    dispatch(target, "click", fired, true)
+}
+
+fn type_into(selector: Str, value: Str) -> Unit {
+    let mut host = take_host()
+    let target = select(host.dom, selector)
+    set_attr(mut host.dom, target, "value", value)
+    let fired = fired_at(host.dom, target, TYPED_BIT)
+    put_host(host)
+    dispatch(target, "input", fired, true)
+}
+
+fn fire_on(selector: Str, event: Str, with_state: Bool, key: Str) -> Unit {
+    let host = take_host()
+    let target = select(host.dom, selector)
+    let fired = if with_state { fired_at(host.dom, target, 0) } else { Fired { value: "", key: key, bits: 0 } }
+    put_host(host)
+    dispatch(target, event, fired, true)
+}
+
+fn dispatch(target: Int, event: Str, fired: Fired, bubbles: Bool) -> Unit {
+    let host = take_host()
+    let mut handlers: List[Int] = []
+    let mut node = if bubbles { target } else { MOUNT }
+    while node > MOUNT {
+        let handler = handler_of(host.dom, node, event)
+        if handler > 0 {
+            handlers = handlers.push(handler)
+        }
+        node = parent_of(host.dom, node)
+    }
+    for listener in host.listeners {
+        if listener.event == event {
+            handlers = handlers.push(listener.handler)
+        }
+    }
+    put_host(host)
+    if handlers.len() == 0 && band(fired.bits, TYPED_BIT + TOGGLED_BIT) != 0 {
+        handlers = [NOTICE]
+    }
+    let mut flags = 0
+    for handler in handlers {
+        let value = module_text(fired.value)
+        let key = module_text(fired.key)
+        flags = bor(flags, call_export(EVENT_EXPORT, [target, handler, value, key, fired.bits]))
+    }
+    frame_if_wanted(flags)
+}
+
+fn frame_if_wanted(flags: Int) -> Unit {
+    if band(flags, FRAME_FLAG) != 0 {
+        let _ = call_export(FRAME_EXPORT, [])
+    }
+}
+
+fn answer_request(status: Int, body: Str, failure: Int) -> Unit {
+    let mut host = take_host()
+    if host.requests.len() == 0 {
+        unreachable("std.web: no request is waiting for an answer")
+    }
+    let request = host.requests[0]
+    host.requests = host.requests.drop(1)
+    put_host(host)
+    let headers = module_text("")
+    let body_at = module_text(body)
+    frame_if_wanted(call_export(RESPONSE_EXPORT, [request.id, status, headers, body_at, failure]))
+}
+
+fn next_timer(timers: List[WebTimer], until: Int) -> Int {
+    let mut best = -1
+    for i in range(0, timers.len()) {
+        let timer = timers[i]
+        if timer.due <= until && (best < 0 || timer.due < timers[best].due || (timer.due == timers[best].due && timer.order < timers[best].order)) {
+            best = i
+        }
+    }
+    best
+}
+
+fn advance_clock(millis: Int) -> Unit {
+    let mut host = take_host()
+    let until = host.clock + millis
+    let mut at = next_timer(host.timers, until)
+    while at >= 0 {
+        let timer = host.timers[at]
+        host.timers = host.timers.take(at) + host.timers.drop(at + 1)
+        host.clock = timer.due
+        put_host(host)
+        frame_if_wanted(call_export(TIMER_EXPORT, [timer.id]))
+        host = take_host()
+        at = next_timer(host.timers, until)
+    }
+    host.clock = until
+    put_host(host)
+}

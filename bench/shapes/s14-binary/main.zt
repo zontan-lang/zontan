@@ -1,0 +1,77 @@
+module main
+
+import std.io (print)
+import std.env (args)
+import std.fs (read_bytes, FsError)
+
+const MAGIC: Bytes = b"ZREC"
+
+struct Record {
+    id: Int,
+    name: Str,
+    value: Int,
+}
+
+fn describe(e: FsError) -> Str {
+    match e {
+        NotFound(path) => "${path}: not found",
+        PermissionDenied(path) => "${path}: permission denied",
+        Other(reason) => reason,
+    }
+}
+
+fn need(data: Bytes, at: Int, width: Int) -> Result[Unit, Str] {
+    if at + width > data.len() {
+        return Err("truncated at byte ${at}")
+    }
+    Ok(())
+}
+
+fn decode(data: Bytes) -> Result[List[Record], Str] {
+    need(data, 0, 10)?
+    if !data.starts_with(MAGIC) {
+        return Err("not a ZREC file")
+    }
+    let version = le16(data, 4)
+    if version != 1 {
+        return Err("unsupported version ${version}")
+    }
+    let count = be32(data, 6)
+    let mut at = 10
+    let mut records: List[Record] = []
+    for _ in range(0, count) {
+        need(data, at, 6)?
+        let id = le32(data, at)
+        let size = be16(data, at + 4)
+        need(data, at + 6, size + 8)?
+        let name = to_text(data.slice(at + 6, at + 6 + size)).ok_or("record ${id}: name is not UTF-8")?
+        let value = le64(data, at + 6 + size)
+        records = records.push(Record { id: id, name: name, value: value })
+        at += 6 + size + 8
+    }
+    if at != data.len() {
+        return Err("${data.len() - at} bytes after the last record")
+    }
+    Ok(records)
+}
+
+fn encode(records: List[Record]) -> Bytes {
+    let mut out = MAGIC + le16(1) + be32(records.len())
+    for r in records {
+        let name = to_bytes(r.name)
+        out = out + le32(r.id) + be16(name.len()) + name + le64(r.value)
+    }
+    out
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs {
+    let path = args().get(0).ok_or("usage: zrec <file>")?
+    let data = read_bytes(path).map_err(describe)?
+    let records = decode(data)?
+    for r in records {
+        print("${r.id} ${r.name} ${r.value}")
+    }
+    let same = encode(records) == data
+    print("${records.len()} records, round trip ${if same { "ok" } else { "differs" }}")
+    Ok(())
+}

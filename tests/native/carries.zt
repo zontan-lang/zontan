@@ -1,0 +1,124 @@
+module carries
+
+import std.env (args)
+import std.io (print)
+
+struct Carried {
+    value: Int,
+    carry: Int,
+}
+
+struct Wide {
+    lo: Int,
+    mid: Int,
+    hi: Int,
+}
+
+fn add64(x: Int, y: Int, carry: Int) -> Carried {
+    let sum = wrapping_add(wrapping_add(x, y), carry)
+    Carried { value: sum, carry: ushr(bor(band(x, y), band(bor(x, y), bnot(sum))), 63) }
+}
+
+fn sub64(x: Int, y: Int, borrow: Int) -> Carried {
+    let diff = wrapping_sub(wrapping_sub(x, y), borrow)
+    Carried { value: diff, carry: ushr(bor(band(bnot(x), y), band(bnot(bxor(x, y)), diff)), 63) }
+}
+
+fn add192(a: Wide, b: Wide) -> Wide {
+    let lo = add64(a.lo, b.lo, 0)
+    let mid = add64(a.mid, b.mid, lo.carry)
+    let hi = add64(a.hi, b.hi, mid.carry)
+    Wide { lo: lo.value, mid: mid.value, hi: hi.value }
+}
+
+fn sub192(a: Wide, b: Wide) -> Wide {
+    let lo = sub64(a.lo, b.lo, 0)
+    let mid = sub64(a.mid, b.mid, lo.carry)
+    let hi = sub64(a.hi, b.hi, mid.carry)
+    Wide { lo: lo.value, mid: mid.value, hi: wrapping_add(hi.value, hi.carry) }
+}
+
+fn carry_seen_twice(x: Int, y: Int, z: Int) -> Int {
+    let lo = add64(x, y, 0)
+    let hi = add64(z, y, lo.carry)
+    bxor(bxor(hi.value, hi.carry), wrapping_mul(lo.carry, 1_000_003))
+}
+
+fn carry_after_checked_arith(x: Int, y: Int, n: Int) -> Int {
+    let lo = add64(x, y, 0)
+    let step = n * 7 + 1
+    let hi = add64(y, step, lo.carry)
+    bxor(hi.value, hi.carry)
+}
+
+fn borrow_into_sum(x: Int, y: Int) -> Int {
+    let d = sub64(x, y, 0)
+    let s = add64(x, y, d.carry)
+    bxor(s.value, s.carry)
+}
+
+fn carry_across_blocks(x: Int, y: Int, n: Int) -> Int {
+    let lo = add64(x, y, 0)
+    let hi = if n > 2 { add64(x, n, lo.carry) } else { add64(y, n, lo.carry) }
+    wrapping_add(hi.value, hi.carry)
+}
+
+fn carry_past_compare(x: Int, y: Int, n: Int) -> Int {
+    let lo = add64(x, y, 0)
+    let less = x < y
+    let hi = add64(y, n, lo.carry)
+    bxor(bxor(hi.value, hi.carry), if less { 3 } else { 5 })
+}
+
+fn unchanged(value: Int) -> Int {
+    value
+}
+
+fn carry_past_depth_check(x: Int, y: Int, k: Int) -> Int {
+    let carry_in = ushr(k, 63)
+    let sum = wrapping_add(wrapping_add(x, y), carry_in)
+    let carry = ushr(bor(band(x, y), band(bor(x, y), bnot(sum))), 63)
+    let w = unchanged(k)
+    let hi = wrapping_add(wrapping_add(w, y), carry)
+    bxor(sum, hi)
+}
+
+fn next(state: Int) -> Int {
+    wrapping_add(state, -7_046_029_254_386_353_131)
+}
+
+fn mix(state: Int) -> Int {
+    let mut z = state
+    z = wrapping_mul(bxor(z, ushr(z, 30)), -4_658_895_280_553_007_687)
+    z = wrapping_mul(bxor(z, ushr(z, 27)), -7_723_592_293_110_705_685)
+    bxor(z, ushr(z, 31))
+}
+
+fn edge(k: Int, random: Int) -> Int {
+    let edges = [0, 1, -1, -2, 0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000]
+    if k < edges.len() { edges[k] } else { random }
+}
+
+fn main() -> Result[Unit, Str] uses io, env {
+    let n = args().len()
+    let mut state = n
+    let mut digest = 0
+    let past_compare = carry_past_compare
+    let past_depth_check = carry_past_depth_check
+    for i in range(0, 64) {
+        state = next(state)
+        let a = edge(i % 8, mix(state))
+        state = next(state)
+        let b = edge(i / 8, mix(state))
+        let wide = add192(Wide { lo: a, mid: b, hi: a }, Wide { lo: b, mid: a, hi: n })
+        let back = sub192(wide, Wide { lo: b, mid: a, hi: n })
+        let same = back.lo == a && back.mid == b
+        let mixed = bxor(carry_seen_twice(a, b, n), bxor(carry_after_checked_arith(a, b, n), bxor(borrow_into_sum(a, b), bxor(carry_across_blocks(a, b, n), bxor(past_compare(a, b, n), past_depth_check(a, b, wrapping_add(a, b)))))))
+        digest = wrapping_add(wrapping_mul(digest, 31), bxor(bxor(wide.lo, wide.mid), bxor(wide.hi, bxor(mixed, back.hi))))
+        if i < 6 || !same {
+            print("${i}: ${wide.lo} ${wide.mid} ${wide.hi} ${mixed} ${same}")
+        }
+    }
+    print("digest ${digest}")
+    Ok(())
+}

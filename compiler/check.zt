@@ -1,0 +1,883 @@
+module check
+
+import std.fs (read_file, FsError)
+import diag (Span, Diagnostic, new_span, make_error, with_fix, line_index, position, by_start)
+import ast (Ast, Module, Import, ItemKind, FnDecl, QualifiedVariant)
+import types (Ty, AdtDef, FnSig, GlobalRef, Origin)
+import parser (parse)
+import nesting (too_deep_to_check)
+import program (Symbol, Export, ModuleInfo, lookup, StdModule, Builtins, Program, Ctx, NO_ADT, empty_program, std_module, common_std_module, is_internal_std, CALENDAR_MODULE, TIME_MODULE)
+import declare (Declared, declare_module)
+import body (BodyFacts, ExprType, GlobalEntry, check_fn, check_test, check_const)
+import stdlib (StdSource, prelude_source, std_sources, std_bodies, native_std)
+import ir (tls_capable)
+import ca_bundle (HOST_ROOTS_MODULE, host_roots_store, roots_module_source)
+import instance_growth (GenericBody, growing_instances)
+import const_ints (const_int, const_key)
+
+struct Loader {
+    program: Program,
+    loaded: Map[Str, LoadedInfo],
+    stack: List[Str],
+    modules: List[LoadedModule],
+    checks_runtime: Bool,
+    std_dir: Option[Str],
+    links_tls: Bool,
+    cert_file: Option[Str],
+    root_dir: Str,
+}
+
+struct LoadedInfo {
+    info: ModuleInfo,
+    index: Option[Int],
+}
+
+pub struct LoadedModule {
+    path: Str,
+    shown_path: Str,
+    source: Str,
+    tree: Module,
+    ast: Ast,
+    imports: List[Option[Int]],
+    fn_sigs: Map[Int, Int],
+    float_sums: List[Span],
+    exprs: List[Option[Ty]],
+    patterns: List[Option[Ty]],
+    globals: List[Option[GlobalRef]],
+}
+
+pub struct Checked {
+    diagnostics: List[Diagnostic],
+    modules: List[LoadedModule],
+    adts: List[AdtDef],
+    fns: List[FnSig],
+    builtins: Builtins,
+}
+
+struct CheckedModule {
+    diagnostics: List[Diagnostic],
+    info: ModuleInfo,
+    index: Option[Int],
+}
+
+struct CheckedBodies {
+    program: Program,
+    diagnostics: List[Diagnostic],
+    float_sums: List[Span],
+    exprs: List[ExprType],
+    patterns: List[ExprType],
+    globals: List[GlobalEntry],
+    unsolved_lets: List[Diagnostic],
+}
+
+struct PrivateFn {
+    decl: FnDecl,
+    sig: Int,
+}
+
+pub fn check_source(path: Str, source: Str) -> List[Diagnostic] uses fs {
+    check_program(path, source).diagnostics
+}
+
+pub fn check_program(path: Str, source: Str) -> Checked uses fs {
+    check_program_with(path, source, [], None)
+}
+
+pub fn check_program_with(path: Str, source: Str, extra_std: List[StdSource], std_dir: Option[Str]) -> Checked uses fs {
+    checked_with_loader(new_loader(extra_std, std_dir), path, source)
+}
+
+pub fn check_linked_program(path: Str, source: Str, std_dir: Option[Str], cert_file: Option[Str]) -> Checked uses fs {
+    let mut loader = new_loader([], std_dir)
+    loader.links_tls = true
+    loader.cert_file = cert_file
+    checked_with_loader(loader, path, source)
+}
+
+fn checked_with_loader(start: Loader, path: Str, source: Str) -> Checked uses fs {
+    let mut loader = start
+    loader.root_dir = directory_of(path)
+    let checked = check_module(mut loader, path, source)
+    let program = loader.program
+    Checked { diagnostics: checked.diagnostics, modules: loader.modules, adts: program.adts, fns: program.fns, builtins: program.builtins }
+}
+
+fn new_loader(extra_std: List[StdSource], std_dir: Option[Str]) -> Loader {
+    let prelude = declare_builtin(empty_program(), prelude_source(), true)
+    let mut program = prelude.ctx.program
+    program.builtins = Builtins {
+        option: builtin_adt(prelude, "Option"),
+        result: builtin_adt(prelude, "Result"),
+        entry: builtin_adt(prelude, "MapEntry"),
+        lines: builtin_adt(prelude, "Lines"),
+        chunks: builtin_adt(prelude, "Chunks"),
+        file: NO_ADT,
+        conn: NO_ADT,
+        listener: NO_ADT,
+        task: NO_ADT,
+        shared: NO_ADT,
+        web: [],
+        std_opaque: [],
+    }
+    program.prelude = prelude.ctx.scope
+    for std in std_sources() + extra_std {
+        let declared = declare_builtin(program, std.source, false)
+        program = declared.ctx.program
+        let info = ModuleInfo { exports: declared.exports, error_summary: None }
+        program.std_modules = program.std_modules.push(StdModule { path: std.path, info: info })
+        match declared.ctx.scope.get("File") {
+            Some(SymType(id)) if std.path == "std.fs" => program.builtins.file = id,
+            _ => {}
+        }
+        match declared.ctx.scope.get("Conn") {
+            Some(SymType(id)) if std.path == "std.net" => program.builtins.conn = id,
+            _ => {}
+        }
+        match declared.ctx.scope.get("Listener") {
+            Some(SymType(id)) if std.path == "std.net" => program.builtins.listener = id,
+            _ => {}
+        }
+        match declared.ctx.scope.get("Task") {
+            Some(SymType(id)) if std.path == "std.task" => program.builtins.task = id,
+            _ => {}
+        }
+        match declared.ctx.scope.get("Shared") {
+            Some(SymType(id)) if std.path == "std.task" => program.builtins.shared = id,
+            _ => {}
+        }
+    }
+    Loader { program: program, loaded: empty_map(), stack: [], modules: [], checks_runtime: extra_std.len() > 0, std_dir: std_dir, links_tls: false, cert_file: None, root_dir: "." }
+}
+
+fn declare_builtin(program: Program, source: Str, is_prelude: Bool) -> Declared {
+    let parsed = parse(source)
+    let ctx = Ctx { program: program, scope: empty_map(), tree: parsed.tree, ast: parsed.ast, source: source }
+    declare_module(ctx, [], is_prelude, None)
+}
+
+fn builtin_adt(prelude: Declared, name: Str) -> Int {
+    match prelude.ctx.scope.get(name) {
+        Some(SymType(id)) => id,
+        _ => unreachable("the prelude declares `${name}`"),
+    }
+}
+
+fn check_module(loader: mut Loader, path: Str, source: Str) -> CheckedModule uses fs {
+    let shown = shown_path(loader.root_dir, path)
+    let parsed = parse(source)
+    let syntax = if parsed.diagnostics.len() > 0 { parsed.diagnostics } else { too_deep_to_check(parsed.ast) }
+    if syntax.len() > 0 {
+        let unchecked = parsed.tree.qualified_variants.map(fn(found) { qualified_variant_error(found, false) })
+        let reported = syntax.concat(unchecked).sort_by(by_start)
+        let info = ModuleInfo { exports: empty_map(), error_summary: summarize(shown, source, reported) }
+        return CheckedModule { diagnostics: reported, info: info, index: None }
+    }
+    let mut diagnostics: List[Diagnostic] = match module_name_mismatch(path, parsed.tree) {
+        Some(mismatch) => [mismatch],
+        None => [],
+    }
+    loader.stack = loader.stack.push(module_key(path))
+    let embedded = is_embedded_std(path, source) || is_std_dir_body(loader.std_dir, path, source)
+    let mut imports: List[Option[ModuleInfo]] = []
+    let mut import_indices: List[Option[Int]] = []
+    for import_decl in parsed.tree.imports {
+        let loaded = load_import(mut loader, path, embedded, import_decl, mut diagnostics)
+        imports = imports.push(match loaded {
+            Some(found) => Some(found.info),
+            None => None,
+        })
+        import_indices = import_indices.push(match loaded {
+            Some(found) => found.index,
+            None => None,
+        })
+    }
+    loader.stack = loader.stack.take(loader.stack.len() - 1)
+    if embedded {
+        loader.program.std_body_modules = loader.program.std_body_modules.push(loader.modules.len())
+    }
+    let first_adt = loader.program.adts.len()
+    let ctx = Ctx { program: loader.program, scope: empty_map(), tree: parsed.tree, ast: parsed.ast, source: source }
+    loader.program = empty_program()
+    let mut declared = declare_module(ctx, imports, false, Some(loader.modules.len()))
+    if !embedded {
+        for adt in range(first_adt, declared.ctx.program.adts.len()) {
+            declared.ctx.program.adt_files[adt] = shown
+        }
+    }
+    let variant_errors = parsed.tree.qualified_variants.map(fn(found) { qualified_variant_error(found, names_its_variant(declared.ctx, found)) })
+    let checked = check_bodies(declared)
+    loader.program = checked.program
+    let others = diagnostics.concat(variant_errors).concat(checked.diagnostics).concat(declared.diagnostics)
+    let sorted = if others.len() > 0 { others.sort_by(by_start) } else { checked.unsolved_lets }
+    let info = ModuleInfo { exports: declared.exports, error_summary: summarize(shown, source, sorted) }
+    let expr_count = parsed.ast.exprs.len()
+    let pattern_count = parsed.ast.patterns.len()
+    loader.modules = loader.modules.push(LoadedModule {
+        path: path,
+        shown_path: shown,
+        source: source,
+        tree: parsed.tree,
+        ast: parsed.ast,
+        imports: import_indices,
+        fn_sigs: declared.fn_sigs,
+        float_sums: checked.float_sums,
+        exprs: dense_types(checked.exprs, expr_count),
+        patterns: dense_types(checked.patterns, pattern_count),
+        globals: dense_globals(checked.globals, expr_count),
+    })
+    CheckedModule { diagnostics: sorted, info: info, index: Some(loader.modules.len() - 1) }
+}
+
+fn qualified_variant_error(found: QualifiedVariant, fixable: Bool) -> Diagnostic {
+    let qualifier = found.qualifier
+    let variant = found.variant
+    let message = "enum variants are written by their bare name: `${variant.text}`, not `${qualifier.text}.${variant.text}` (§1)"
+    let error = make_error("E0101", new_span(qualifier.span.start, variant.span.end), message)
+    if fixable {
+        with_fix(error, new_span(qualifier.span.start, variant.span.start), "")
+    } else {
+        error
+    }
+}
+
+fn names_its_variant(ctx: Ctx, found: QualifiedVariant) -> Bool {
+    let adt = match lookup(ctx, found.variant.text) {
+        Some(SymVariant(owner, _)) => owner,
+        _ => return false,
+    }
+    match lookup(ctx, found.qualifier.text) {
+        Some(SymType(named)) => named == adt,
+        _ => false,
+    }
+}
+
+fn dense_types(entries: List[ExprType], count: Int) -> List[Option[Ty]] {
+    let mut dense: List[Option[Ty]] = range(0, count).map(fn(_) { None })
+    for entry in entries {
+        dense[entry.id] = Some(entry.ty)
+    }
+    dense
+}
+
+fn dense_globals(entries: List[GlobalEntry], count: Int) -> List[Option[GlobalRef]] {
+    let mut dense: List[Option[GlobalRef]] = range(0, count).map(fn(_) { None })
+    for entry in entries {
+        dense[entry.id] = Some(entry.global)
+    }
+    dense
+}
+
+fn load_import(loader: mut Loader, importer: Str, from_std_body: Bool, import_decl: Import, diagnostics: mut List[Diagnostic]) -> Option[LoadedInfo] uses fs {
+    let names = import_decl.path.map(fn(part) { part.text })
+    let dotted = names.join(".")
+    let at = new_span(import_decl.path[0].span.start, import_decl.path[import_decl.path.len() - 1].span.end)
+    if names[0] == "std" {
+        return load_std(mut loader, importer, from_std_body, import_decl, at, mut diagnostics)
+    }
+    let path = import_file(importer, names)
+    for position_in_stack in range(0, loader.stack.len()) {
+        if loader.stack[position_in_stack] == path {
+            diagnostics = diagnostics.push(make_error("E0210", at, cycle_message(loader, position_in_stack, dotted)))
+            return None
+        }
+    }
+    let loaded = match loader.loaded.get(path) {
+        Some(found) => found,
+        None => match load_file(mut loader, importer, names, at, mut diagnostics) {
+            Some(found) => found,
+            None => return None,
+        },
+    }
+    report_module_errors(loaded, dotted, at, mut diagnostics)
+    Some(loaded)
+}
+
+fn report_module_errors(loaded: LoadedInfo, dotted: Str, at: Span, diagnostics: mut List[Diagnostic]) -> Unit {
+    match loaded.info.error_summary {
+        Some(summary) => diagnostics = diagnostics.push(make_error("E0207", at, "module `${dotted}` has ${summary} (§1)")),
+        None => {}
+    }
+}
+
+const STD_BODY_DIRECTORY: Str = "<std>"
+
+fn load_std(loader: mut Loader, importer: Str, from_std_body: Bool, import_decl: Import, at: Span, diagnostics: mut List[Diagnostic]) -> Option[LoadedInfo] uses fs {
+    let names = import_decl.path.map(fn(part) { part.text })
+    let dotted = names.join(".")
+    if dotted == "std.native" && from_std_body {
+        return Some(load_native(mut loader))
+    }
+    if dotted == HOST_ROOTS_MODULE && from_std_body {
+        return Some(load_host_roots(mut loader, at, mut diagnostics))
+    }
+    match find_std_body(loader.std_dir, dotted) {
+        Some(body) => {
+            if is_internal_std(dotted) && !from_std_body && !loader.checks_runtime {
+                diagnostics = diagnostics.push(make_error("E0204", at, "module `${dotted}` is internal to the standard library${internal_hint(dotted)}"))
+                return None
+            }
+            let loaded = load_std_body(mut loader, body)
+            report_module_errors(loaded, dotted, at, mut diagnostics)
+            return Some(loaded)
+        }
+        None => {}
+    }
+    match std_module(loader.program, dotted) {
+        Some(found) => {
+            if imports_tls_capable(loader, dotted, import_decl) {
+                load_tls(mut loader, at, mut diagnostics)
+            }
+            if imports_calendar(dotted, found, import_decl) {
+                return Some(with_calendar(mut loader, found, at, mut diagnostics))
+            }
+            Some(LoadedInfo { info: found, index: None })
+        }
+        None => {
+            let beside = read_file(import_file(importer, names)).is_ok()
+            diagnostics = diagnostics.push(missing_std_module(loader.program, dotted, import_decl, at, beside))
+            None
+        }
+    }
+}
+
+fn imports_tls_capable(loader: Loader, dotted: Str, import_decl: Import) -> Bool {
+    loader.links_tls && !loader.checks_runtime && dotted == "std.net" && import_decl.names.any(fn(name) { tls_capable().contains(name.text) })
+}
+
+fn imports_calendar(dotted: Str, intrinsics: ModuleInfo, import_decl: Import) -> Bool {
+    dotted == TIME_MODULE && import_decl.names.any(fn(name) { !intrinsics.exports.has_key(name.text) })
+}
+
+fn with_calendar(loader: mut Loader, intrinsics: ModuleInfo, at: Span, diagnostics: mut List[Diagnostic]) -> LoadedInfo uses fs {
+    let calendar = match find_std_body(loader.std_dir, CALENDAR_MODULE) {
+        Some(body) => load_std_body(mut loader, body),
+        None => unreachable("the standard library embeds `${CALENDAR_MODULE}`"),
+    }
+    report_module_errors(calendar, TIME_MODULE, at, mut diagnostics)
+    let mut exports = calendar.info.exports
+    for entry in intrinsics.exports.entries() {
+        exports[entry.key] = entry.value
+    }
+    LoadedInfo { info: ModuleInfo { exports: exports, error_summary: None }, index: calendar.index }
+}
+
+fn load_tls(loader: mut Loader, at: Span, diagnostics: mut List[Diagnostic]) -> Unit uses fs {
+    let _ = load_host_roots(mut loader, at, mut diagnostics)
+    match find_std_body(loader.std_dir, "std.tls") {
+        Some(body) => {
+            let _ = load_std_body(mut loader, body)
+        }
+        None => unreachable("the standard library embeds `std.tls`"),
+    }
+}
+
+fn load_host_roots(loader: mut Loader, at: Span, diagnostics: mut List[Diagnostic]) -> LoadedInfo uses fs {
+    match loader.loaded.get(HOST_ROOTS_MODULE) {
+        Some(found) => return found,
+        None => {}
+    }
+    let store = match host_roots_store(loader.cert_file) {
+        Ok(found) => found,
+        Err(problem) => {
+            diagnostics = diagnostics.push(make_error("E0204", at, problem))
+            []
+        }
+    }
+    load_std_body(mut loader, StdSource { path: HOST_ROOTS_MODULE, source: roots_module_source(store) })
+}
+
+fn std_body_path(body: StdSource) -> Str {
+    "${STD_BODY_DIRECTORY}/${byte_slice(body.path, byte_len("std."), byte_len(body.path))}.zt"
+}
+
+pub fn find_std_body(std_dir: Option[Str], dotted: Str) -> Option[StdSource] uses fs {
+    match std_dir_body(std_dir, dotted) {
+        Some(body) => Some(body),
+        None => std_bodies().find(fn(body) { body.path == dotted }),
+    }
+}
+
+fn std_dir_body(std_dir: Option[Str], dotted: Str) -> Option[StdSource] uses fs {
+    let dir = match std_dir {
+        Some(found) => found,
+        None => return None,
+    }
+    if !dotted.starts_with("std.") || std_sources().any(fn(std) { std.path == dotted }) {
+        return None
+    }
+    match read_file("${dir}/${byte_slice(dotted, byte_len("std."), byte_len(dotted))}.zt") {
+        Ok(source) => Some(StdSource { path: dotted, source: source }),
+        Err(_) => None,
+    }
+}
+
+fn is_std_dir_body(std_dir: Option[Str], path: Str, source: Str) -> Bool uses fs {
+    let prefix = "${STD_BODY_DIRECTORY}/"
+    if !path.starts_with(prefix) || !path.ends_with(".zt") {
+        return false
+    }
+    let dotted = "std.${byte_slice(path, byte_len(prefix), byte_len(path) - byte_len(".zt"))}"
+    match std_dir_body(std_dir, dotted) {
+        Some(body) => body.source == source,
+        None => false,
+    }
+}
+
+fn is_embedded_std(path: Str, source: Str) -> Bool {
+    std_bodies().any(fn(body) { std_body_path(body) == path && body.source == source })
+}
+
+const STD_MODULE_LIST: Str = "`std.io`, `std.fs`, `std.env`, `std.time`, `std.rand`, `std.net`, `std.task`, `std.process`, `std.json`, `std.crypto`, `std.unicode`, `std.text`, `std.flags`, `std.regex`, `std.csv`, `std.compress`, `std.archive`, `std.postgres` and `std.web`"
+
+fn crypto_guesses() -> List[Str] {
+    ["std.hash", "std.hashlib", "std.hmac", "std.base64", "std.encoding", "std.hex", "std.secrets", "std.sha256", "std.md5", "std.aead", "std.cipher", "std.aes", "std.encryption", "std.crypt", "std.cryptography", "std.chacha20poly1305"]
+}
+
+const CRYPTO_HINT: Str = "; hashes, HMAC, hex and base64 are in `std.crypto`, and so is encryption (`aes_gcm_seal`, `aes_gcm_open`, `chacha20_poly1305_seal`, `chacha20_poly1305_open`)"
+
+fn unicode_guesses() -> List[Str] {
+    ["std.utf8", "std.unicodedata", "std.char", "std.chars", "std.rune"]
+}
+
+const UNICODE_HINT: Str = "; code points are in `std.unicode` (`code_point`, `code_point_at`, `from_code_point`); the prelude's `chars`, `len`, `slice`, `byte_len` and `byte_slice` handle UTF-8 text; character classes and case mapping beyond ASCII are not in std, so a program that needs them carries its own table"
+
+fn string_guesses() -> List[Str] {
+    ["std.strings", "std.string"]
+}
+
+const TEXT_HINT: Str = "; byte search is in `std.text` (`byte_index_of`)"
+
+fn tls_guesses() -> List[Str] {
+    ["std.ssl", "std.https", "std.http", "std.x509"]
+}
+
+const TLS_HINT: Str = "; https URLs work in `http_get`, and `connect_tls` in `std.net` opens a TLS connection"
+
+fn time_guesses() -> List[Str] {
+    ["std.datetime", "std.date", "std.chrono", "std.clock", "std.timestamp", "std.rfc3339"]
+}
+
+fn flags_guesses() -> List[Str] {
+    ["std.flag", "std.cli", "std.args", "std.argv", "std.argparse", "std.getopt", "std.options", "std.clap"]
+}
+
+const FLAGS_HINT: Str = "; command-line options, arguments, subcommands, help and usage errors are in `std.flags` (`parse_flags`, `str_flag`, `int_flag`, `bool_flag`, `list_flag`, `arg`, `arg_list`, `subcommand`, `short`, `usage_error`); the raw list is `args()` in `std.env`"
+
+fn regex_guesses() -> List[Str] {
+    ["std.regexp", "std.re", "std.re2", "std.pcre", "std.pattern", "std.patterns", "std.rx", "std.regexes"]
+}
+
+const REGEX_HINT: Str = "; regular expressions are in `std.regex` (`regex`, `compile_regex`, `is_match`, `find_first`, `find_all`, `replace_first`, `replace_all`, `replace_all_with`, `split_text`, `escape_regex`)"
+fn csv_guesses() -> List[Str] {
+    ["std.tsv", "std.dsv", "std.encoding.csv", "std.table", "std.tabular"]
+}
+
+fn compress_guesses() -> List[Str] {
+    ["std.gzip", "std.zlib", "std.flate", "std.deflate", "std.compression"]
+}
+
+const COMPRESS_HINT: Str = "; gzip, zlib and raw deflate are in `std.compress` (`gzip`, `gunzip`, `zlib_compress`, `zlib_decompress`, `deflate`, `inflate`, `crc32`, `adler32`); zip and tar archives are in `std.archive`"
+
+fn archive_guesses() -> List[Str] {
+    ["std.zip", "std.tar", "std.zipfile", "std.tarfile", "std.archives", "std.archive.zip", "std.archive.tar", "std.unzip", "std.shutil"]
+}
+
+const ARCHIVE_HINT: Str = "; zip and tar archives are in `std.archive` (`zip`, `unzip`, `tar`, `untar`, `file_entry`, `dir_entry`, `link_entry`, `ArchiveEntry`); a `.tar.gz` is `untar(gunzip(data)?)` and `gzip(tar(entries)?)` with `std.compress`"
+
+fn postgres_guesses() -> List[Str] {
+    ["std.sql", "std.pg", "std.db", "std.database", "std.postgresql", "std.psql", "std.pgx", "std.psycopg"]
+}
+
+const POSTGRES_HINT: Str = "; a PostgreSQL client is in `std.postgres` (`connect_postgres`, `query`, `run_script`, `transaction`, `close`)"
+
+fn other_database_guesses() -> List[Str] {
+    ["std.sqlite", "std.sqlite3", "std.mysql"]
+}
+
+const OTHER_DATABASE_HINT: Str = "; std has a PostgreSQL client only, `std.postgres` (`connect_postgres`, `query`, `run_script`, `transaction`, `close`)"
+
+const CSV_HINT: Str = "; CSV text is in `std.csv` (`parse_csv`, `parse_csv_with`, `csv_text`, `csv_text_with`, `column_index`); another separator such as a tab is the `_with` form"
+
+fn signal_guesses() -> List[Str] {
+    ["std.signal", "std.signals", "std.os.signal", "std.sig", "std.ctrlc"]
+}
+
+const SIGNAL_HINT: Str = "; signals are in `std.env` (`wait_signal`, `wait_signal_within`, `Signal`: `Interrupt`, `Terminate`, `Hangup`, `User1`, `User2`)"
+
+const TIME_HINT: Str = "; UTC civil time and RFC 3339 text are in `std.time` (`utc`, `to_nanos`, `weekday`, `format_rfc3339`, `parse_rfc3339`, `DateTime`, `Weekday`)"
+
+fn internal_hint(dotted: Str) -> Str {
+    if dotted == "std.tls_cipher" {
+        CRYPTO_HINT
+    } else if dotted.starts_with("std.tls") {
+        TLS_HINT
+    } else if dotted == CALENDAR_MODULE {
+        TIME_HINT
+    } else {
+        ""
+    }
+}
+
+const STD_DIRECTORY_HINT: Str = "; a directory named `std` cannot hold modules: rename it (§1)"
+
+fn missing_std_module(program: Program, dotted: Str, import_decl: Import, at: Span, std_directory_holds_it: Bool) -> Diagnostic {
+    let hint = if crypto_guesses().contains(dotted) {
+        CRYPTO_HINT
+    } else if tls_guesses().contains(dotted) {
+        TLS_HINT
+    } else if string_guesses().contains(dotted) {
+        "${TEXT_HINT}${UNICODE_HINT}"
+    } else if unicode_guesses().contains(dotted) {
+        UNICODE_HINT
+    } else if flags_guesses().contains(dotted) {
+        FLAGS_HINT
+    } else if regex_guesses().contains(dotted) {
+        REGEX_HINT
+    } else if csv_guesses().contains(dotted) {
+        CSV_HINT
+    } else if compress_guesses().contains(dotted) {
+        COMPRESS_HINT
+    } else if archive_guesses().contains(dotted) {
+        ARCHIVE_HINT
+    } else if postgres_guesses().contains(dotted) {
+        POSTGRES_HINT
+    } else if other_database_guesses().contains(dotted) {
+        OTHER_DATABASE_HINT
+    } else if time_guesses().contains(dotted) {
+        TIME_HINT
+    } else if signal_guesses().contains(dotted) {
+        SIGNAL_HINT
+    } else {
+        ""
+    }
+    let directory_hint = if std_directory_holds_it { STD_DIRECTORY_HINT } else { "" }
+    let message = "module `${dotted}` does not exist${hint}; the standard modules are ${STD_MODULE_LIST} (§9)${directory_hint}"
+    let diagnostic = make_error("E0204", at, message)
+    match common_std_module(program, import_decl.names.map(fn(name) { name.text })) {
+        Some(path) if !mistakes_http_client_for_page(dotted, path) => with_fix(diagnostic, at, path),
+        _ => diagnostic,
+    }
+}
+
+fn mistakes_http_client_for_page(dotted: Str, path: Str) -> Bool {
+    path == "std.web" && tls_guesses().contains(dotted)
+}
+
+fn load_native(loader: mut Loader) -> LoadedInfo {
+    match loader.loaded.get("std.native") {
+        Some(found) => return found,
+        None => {}
+    }
+    let declared = declare_builtin(loader.program, native_std().source, false)
+    loader.program = declared.ctx.program
+    let loaded = LoadedInfo { info: ModuleInfo { exports: declared.exports, error_summary: None }, index: None }
+    loader.loaded["std.native"] = loaded
+    loaded
+}
+
+fn load_std_body(loader: mut Loader, body: StdSource) -> LoadedInfo uses fs {
+    match loader.loaded.get(body.path) {
+        Some(found) => return found,
+        None => {}
+    }
+    let checked = check_module(mut loader, std_body_path(body), body.source)
+    let loaded = LoadedInfo { info: checked.info, index: checked.index }
+    loader.loaded[body.path] = loaded
+    for id in opaque_std_types(opaque_names_of(body.path), checked.info.exports) {
+        loader.program.builtins.web = loader.program.builtins.web.push(id)
+    }
+    if body.path == "std.postgres" {
+        loader.program.builtins.std_opaque = opaque_std_types(["Postgres"], checked.info.exports)
+    }
+    loaded
+}
+
+fn opaque_names_of(path: Str) -> List[Str] {
+    if path == "std.web" {
+        ["Html", "Attr", "Cmd", "App", "Page"]
+    } else if path == "std.regex" {
+        ["Regex"]
+    } else {
+        []
+    }
+}
+
+fn opaque_std_types(names: List[Str], exports: Map[Str, Export]) -> List[Int] {
+    let mut found: List[Int] = []
+    for name in names {
+        match exports.get(name).map(fn(export) { export.symbol }) {
+            Some(SymType(id)) => found = found.push(id),
+            _ => {}
+        }
+    }
+    found
+}
+
+fn load_file(loader: mut Loader, importer: Str, names: List[Str], at: Span, diagnostics: mut List[Diagnostic]) -> Option[LoadedInfo] uses fs {
+    let path = import_file(importer, names)
+    let source = match read_file(path) {
+        Ok(found) => found,
+        Err(NotFound(_)) => {
+            diagnostics = diagnostics.push(missing_module(loader, importer, names, at))
+            return None
+        }
+        Err(_) => {
+            diagnostics = diagnostics.push(make_error("E0204", at, "module `${names.join(".")}` cannot be read (§1)"))
+            return None
+        }
+    }
+    let checked = check_module(mut loader, path, source)
+    let loaded = LoadedInfo { info: checked.info, index: checked.index }
+    loader.loaded[path] = loaded
+    Some(loaded)
+}
+
+fn not_found(names: List[Str]) -> Str {
+    "module `${names.join(".")}` not found: there is no file `${names.join("/")}.zt` next to this one"
+}
+
+fn missing_module(loader: Loader, importer: Str, names: List[Str], at: Span) -> Diagnostic uses fs {
+    match own_directory_path(importer, names) {
+        Some(shorter) => {
+            let fixed = shorter.join(".")
+            let message = "${not_found(names)}; a path starts in this file's own directory, so this module is `${fixed}` (§1)"
+            return with_fix(make_error("E0204", at, message), at, fixed)
+        }
+        None => {}
+    }
+    if is_in_parent_directory(loader.root_dir, importer, names) {
+        let message = "${not_found(names)}; `${names.join("/")}.zt` is in the directory above; a module imports from its own directory and below (§1)"
+        return make_error("E0204", at, message)
+    }
+    make_error("E0204", at, "${not_found(names)} (§1)")
+}
+
+fn own_directory_path(importer: Str, names: List[Str]) -> Option[List[Str]] uses fs {
+    let directories = directory_of(importer).split("/")
+    let mut repeated = min(names.len() - 1, directories.len())
+    while repeated > 0 {
+        let shorter = names.drop(repeated)
+        if directories.drop(directories.len() - repeated) == names.take(repeated) && read_file(import_file(importer, shorter)).is_ok() {
+            return Some(shorter)
+        }
+        repeated -= 1
+    }
+    None
+}
+
+fn is_in_parent_directory(root_dir: Str, importer: Str, names: List[Str]) -> Bool uses fs {
+    let directory = directory_of(importer)
+    if !directory.starts_with("${root_dir}/") {
+        return false
+    }
+    read_file(import_file(directory, names)).is_ok()
+}
+
+fn import_file(importer: Str, names: List[Str]) -> Str {
+    "${directory_of(importer)}/${names.join("/")}.zt"
+}
+
+fn module_key(path: Str) -> Str {
+    "${directory_of(path)}/${file_name(path)}"
+}
+
+fn shown_path(root_dir: Str, path: Str) -> Str {
+    let prefix = "${root_dir}/"
+    if path.starts_with(prefix) { byte_slice(path, byte_len(prefix), byte_len(path)) } else { file_name(path) }
+}
+
+fn cycle_message(loader: Loader, start: Int, name: Str) -> Str {
+    let chain = range(start, loader.stack.len()).map(fn(i) { file_stem(loader.stack[i]) }).join(" -> ")
+    "import cycle: ${chain} -> ${name}; modules cannot import each other (§1)"
+}
+
+fn last_slash(path: Str) -> Int {
+    let mut i = byte_len(path) - 1
+    while i >= 0 && byte_at(path, i) != 47 {
+        i -= 1
+    }
+    i
+}
+
+fn directory_of(path: Str) -> Str {
+    let slash = last_slash(path)
+    if slash < 0 { "." } else { byte_slice(path, 0, slash) }
+}
+
+pub fn file_name(path: Str) -> Str {
+    byte_slice(path, last_slash(path) + 1, byte_len(path))
+}
+
+fn file_stem(path: Str) -> Str {
+    let name = file_name(path)
+    let mut dot = byte_len(name) - 1
+    while dot > 0 && byte_at(name, dot) != 46 {
+        dot -= 1
+    }
+    if dot > 0 { byte_slice(name, 0, dot) } else { name }
+}
+
+fn module_name_mismatch(path: Str, tree: Module) -> Option[Diagnostic] {
+    let header = tree.name?
+    let stem = file_stem(path)
+    if header.text == stem {
+        return None
+    }
+    let message = "the module name must match the file name: `${header.text}` is declared in `${stem}.zt` (§1)"
+    let diagnostic = make_error("E0206", header.span, message)
+    if is_snake_case(stem) { Some(with_fix(diagnostic, header.span, stem)) } else { Some(diagnostic) }
+}
+
+fn is_snake_case(name: Str) -> Bool {
+    if byte_len(name) == 0 || !is_lowercase_byte(byte_at(name, 0)) {
+        return false
+    }
+    for i in range(0, byte_len(name)) {
+        let byte = byte_at(name, i)
+        if !(is_lowercase_byte(byte) || (byte >= 48 && byte <= 57) || byte == 95) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_lowercase_byte(byte: Int) -> Bool {
+    byte >= 97 && byte <= 122
+}
+
+fn summarize(shown: Str, source: Str, diagnostics: List[Diagnostic]) -> Option[Str] {
+    if diagnostics.len() == 0 {
+        return None
+    }
+    let first = diagnostics[0]
+    let at = position(line_index(source), first.span.start)
+    let count = diagnostics.len()
+    let plural = if count == 1 { "" } else { "s" }
+    Some("${count} error${plural}; first: ${shown}:${at.line}:${at.col}: ${first.message}")
+}
+
+fn private_fns(ctx: Ctx, fn_sigs: Map[Int, Int]) -> List[PrivateFn] {
+    let mut found: List[PrivateFn] = []
+    for index in range(0, ctx.tree.items.len()) {
+        let item = ctx.tree.items[index]
+        match item.kind {
+            IFn(decl) => {
+                if !item.is_pub && decl.name.text != "main" {
+                    found = found.push(PrivateFn { decl: decl, sig: fn_sigs[index] })
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+fn infer_private_effects(ctx: mut Ctx, fn_sigs: Map[Int, Int]) -> Unit {
+    let inferred = private_fns(ctx, fn_sigs)
+    let mut changed = true
+    while changed {
+        changed = false
+        for private in inferred {
+            let missing = check_fn(ctx, private.decl, ctx.program.fns[private.sig]).missing_effects
+            if missing != 0 {
+                ctx.program.fns[private.sig].effects = bor(ctx.program.fns[private.sig].effects, missing)
+                changed = true
+            }
+        }
+    }
+}
+
+fn check_bodies(declared: Declared) -> CheckedBodies {
+    let mut ctx = declared.ctx
+    infer_private_effects(mut ctx, declared.fn_sigs)
+    let mut all = CheckedBodies { program: empty_program(), diagnostics: [], float_sums: [], exprs: [], patterns: [], globals: [], unsolved_lets: [] }
+    let mut generic_bodies: List[GenericBody] = []
+    let mut module_index = -1
+    for index in range(0, ctx.tree.items.len()) {
+        let found = match ctx.tree.items[index].kind {
+            IFn(decl) => {
+                let sig = ctx.program.fns[declared.fn_sigs[index]]
+                let facts = check_fn(ctx, decl, sig)
+                match sig.origin {
+                    OriginItem(owner, _) if decl.type_params.len() > 0 => {
+                        module_index = owner
+                        let type_params = decl.type_params.map(fn(param) { param.text })
+                        generic_bodies = generic_bodies.push(GenericBody { item: index, name: decl.name.text, type_params: type_params, globals: facts.globals })
+                    }
+                    _ => {}
+                }
+                facts
+            }
+            ITest(decl) => check_test(ctx, decl),
+            IConst(decl) => {
+                let facts = check_const(ctx, decl, declared.const_tys[index])
+                if facts.diagnostics.len() == 0 && declared.const_tys[index] == TyInt {
+                    match ctx.scope.get(decl.name.text) {
+                        Some(SymConst(_, OriginItem(owner, _))) => match const_int(ctx, owner, index) {
+                            Ok(Some(value)) => ctx.program.const_ints[const_key(owner, index)] = value,
+                            Ok(None) => {}
+                            Err(problem) => all.diagnostics = all.diagnostics.push(problem),
+                        },
+                        _ => {}
+                    }
+                }
+                facts
+            }
+            _ => continue,
+        }
+        all.diagnostics = all.diagnostics.concat(found.diagnostics)
+        all.float_sums = all.float_sums.concat(found.float_sums)
+        all.exprs = all.exprs.concat(found.exprs)
+        all.patterns = all.patterns.concat(found.patterns)
+        all.globals = all.globals.concat(found.globals)
+        all.unsolved_lets = all.unsolved_lets.concat(found.unsolved_lets)
+    }
+    all.diagnostics = all.diagnostics.concat(growing_instances(ctx.ast, ctx.program.adts, module_index, generic_bodies))
+    all.program = ctx.program
+    all
+}
+
+test "only the embedded standard bodies may import std.native" uses fs {
+    let spoof = "module main\n\nimport std.native (sys_write)\n\nfn main() -> Result[Unit, Str] {\n    let written = sys_write(1, \"x\", 0, 1)\n    Ok(())\n}\n"
+    assert check_source("<std>/main.zt", spoof).any(fn(d) { d.code == "E0204" })
+    let json = std_bodies().find(fn(body) { body.path == "std.json" }).unwrap_or(StdSource { path: "", source: "" })
+    assert check_source(std_body_path(json), json.source) == []
+}
+
+test "a generic function may call itself or its partners with the same or swapped type arguments, and nest them outside a cycle" uses fs {
+    let source = "module okgen\n\nfn swap_count[A, B](a: A, b: B, n: Int) -> Int {\n    if n == 0 { 0 } else { 1 + swap_count(b, a, n - 1) }\n}\n\nfn wrap[T](x: T) -> List[T] {\n    [x]\n}\n\nfn twice[T](x: T) -> List[List[T]] {\n    wrap(wrap(x))\n}\n\nfn ping[T](x: T, n: Int) -> Int {\n    if n == 0 { 0 } else { pong(x, n - 1) }\n}\n\nfn pong[U](y: U, n: Int) -> Int {\n    if n == 0 { 0 } else { ping(y, n - 1) }\n}\n"
+    assert check_source("okgen.zt", source) == []
+}
+
+test "an import names a file below the importing file's directory, and the root file has the key its siblings build" {
+    assert import_file("app.zt", ["shapes", "area"]) == "./shapes/area.zt"
+    assert import_file("./shapes/area.zt", ["units"]) == "./shapes/units.zt"
+    assert import_file("./a/x.zt", ["b", "c"]) == import_file("app.zt", ["a", "b", "c"])
+    assert module_key("app.zt") == import_file("./second.zt", ["app"])
+    assert module_key("/work/app.zt") == "/work/app.zt"
+    assert shown_path(".", "./shapes/area.zt") == "shapes/area.zt"
+    assert shown_path(".", "app.zt") == "app.zt"
+    assert shown_path("shapes", "shapes/units.zt") == "units.zt"
+    assert shown_path(".", "<std>/json.zt") == "json.zt"
+}
+
+fn prelude_names() -> List[Str] {
+    declare_builtin(empty_program(), prelude_source(), true).ctx.scope.keys()
+}
+
+test "the prelude is closed: a name is added only on purpose, and none after publication (docs/direction.md §6.4)" {
+    assert prelude_names() == [
+        "Chunks", "Err", "Indexed", "Lines", "MapEntry", "None", "Ok", "Option", "PI", "Result",
+        "Some", "abs", "all", "and_then", "any", "atan2", "band", "be16", "be32", "be64", "bnot",
+        "bor", "bxor", "byte_at", "byte_len", "byte_slice", "ceil", "chars", "concat", "contains",
+        "cos", "count_ones", "drop", "empty_map", "ends_with", "entries", "enumerate", "exp",
+        "filter", "find", "float_bits", "floor", "fold", "get", "has_key", "index_of", "insert",
+        "is_alpha", "is_digit", "is_err", "is_none", "is_ok", "is_some", "is_space", "join",
+        "keys", "last", "le16", "le32", "le64", "leading_zeros", "len", "log", "lower", "map",
+        "map_err", "max", "min", "ok_or", "pad_left", "pad_right", "pow", "push", "range",
+        "remove", "replace", "reverse", "round", "shl", "shr", "sin", "slice", "sort", "sort_by",
+        "split", "sqrt", "starts_with", "sum", "take", "to_bytes", "to_fixed", "to_float",
+        "to_int", "to_str", "to_text", "trailing_zeros", "trim", "unreachable", "unwrap_or",
+        "upper", "ushr", "values", "wrapping_add", "wrapping_mul", "wrapping_sub",
+    ]
+}

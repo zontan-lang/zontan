@@ -1,0 +1,64 @@
+module web_page_leak
+
+import std.io (print, read_line)
+import std.net (HttpResponse, NetError)
+import std.web (Html, Step, App, Page, el, text, attr, key, on_click, on_input, step, app, fetch, after, open, click, input, respond, advance, text_of, save_item, load_item)
+
+struct Model {
+    rows: List[Str],
+    draft: Str,
+    ticks: Int,
+}
+
+enum Msg {
+    Typed(Str),
+    Add,
+    Loaded(Result[HttpResponse, NetError]),
+    Tick,
+}
+
+fn update(model: Model, msg: Msg) -> Step[Model, Msg] {
+    let mut next = model
+    match msg {
+        Typed(text) => next.draft = text,
+        Add => {
+            next.rows = next.rows.push(next.draft)
+            if next.rows.len() > 20 {
+                next.rows = next.rows.drop(1)
+            }
+            save_item("rows", next.rows.join(","))
+            return Step { model: next, commands: [fetch("/rows", Loaded), after(10, Tick)] }
+        },
+        Loaded(Ok(response)) => next.draft = response.body,
+        Loaded(Err(_)) => next.draft = "",
+        Tick => next.ticks += 1,
+    }
+    step(next)
+}
+
+fn view(model: Model) -> Html[Msg] {
+    el("main", [], [
+        el("input", [attr("id", "draft"), attr("value", model.draft), on_input(Typed)], []),
+        el("button", [attr("id", "add"), on_click(Add)], [text("add")]),
+        el("ul", [], model.rows.map(fn(row) { el("li", [key(row)], [text(row)]) })),
+        el("p", [attr("id", "ticks")], [text("${model.ticks}")]),
+    ])
+}
+
+fn rows_app() -> App[Model, Msg] {
+    app(step(Model { rows: [], draft: "", ticks: 0 }), update, view)
+}
+
+fn one_round(page: Page[Model, Msg], i: Int) -> Page[Model, Msg] uses web, net, time {
+    page.input("#draft", "row ${i}").click("#add").respond(200, "body ${i}").advance(10)
+}
+
+fn main() -> Result[Unit, Str] uses io, web, net, time {
+    let n = to_int(read_line().unwrap_or("1")).unwrap_or(1)
+    let mut page = open(rows_app())
+    for i in range(0, n) {
+        page = one_round(page, i)
+    }
+    print("${text_of(page, "#ticks")} ${load_item("rows").unwrap_or("").len()}")
+    Ok(())
+}

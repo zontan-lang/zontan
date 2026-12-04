@@ -1,0 +1,441 @@
+module csv
+
+import std.native (new_str, put_str, set_byte_len, scan_byte, str_word, str_from_bytes, fail)
+
+struct Reader {
+    text: Str,
+    separator: Int,
+    at: Int,
+    end: Int,
+    line_end: Int,
+    quote_at: Int,
+    failure: Failure,
+}
+
+struct Writer {
+    buffer: Str,
+    at: Int,
+}
+
+struct Failure {
+    at: Int,
+    reason: Str,
+}
+
+const NEWLINE: Int = 10
+const RETURN: Int = 13
+const QUOTE: Int = 34
+const COMMA: Int = 44
+const FIRST_WRITER_BYTES: Int = 256
+const BOM_BYTES: Int = 3
+const WORD_BYTES: Int = 8
+const BYTE_ONES: Int = 0x0101_0101_0101_0101
+const BYTE_HIGH_BITS: Int = 0x8080_8080_8080_8080
+
+pub fn parse_csv(text: Str) -> Result[List[List[Str]], Str] {
+    parsed(text, COMMA)
+}
+
+pub fn parse_csv_with(text: Str, separator: Str) -> Result[List[List[Str]], Str] {
+    parsed(text, separator_byte(separator))
+}
+
+pub fn csv_text(rows: List[List[Str]]) -> Str {
+    written(rows, ",")
+}
+
+pub fn csv_text_with(rows: List[List[Str]], separator: Str) -> Str {
+    let checked = separator_byte(separator)
+    written(rows, separator)
+}
+
+pub fn column_index(header: List[Str], name: Str) -> Option[Int] {
+    for i in range(0, header.len()) {
+        if header[i] == name {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn separator_byte(separator: Str) -> Int {
+    if byte_len(separator) == 1 && is_separator_byte(byte_at(separator, 0)) {
+        return byte_at(separator, 0)
+    }
+    fail("std.csv separator: `${separator}` is not one ASCII character other than a quote, a carriage return and a line feed")
+}
+
+fn is_separator_byte(b: Int) -> Bool {
+    b < 128 && b != QUOTE && b != RETURN && b != NEWLINE
+}
+
+fn bom_length(text: Str) -> Int {
+    if byte_len(text) >= BOM_BYTES && byte_at(text, 0) == 239 && byte_at(text, 1) == 187 && byte_at(text, 2) == 191 {
+        BOM_BYTES
+    } else {
+        0
+    }
+}
+
+fn parsed(text: Str, separator: Int) -> Result[List[List[Str]], Str] {
+    let start = bom_length(text)
+    let mut r = Reader { text: text, separator: separator, at: start, end: byte_len(text), line_end: -1, quote_at: -1, failure: Failure { at: -1, reason: "" } }
+    match read_records(mut r) {
+        Ok(rows) => Ok(rows),
+        Err(failure) => Err(describe_failure(text, start, failure)),
+    }
+}
+
+fn read_records(r: mut Reader) -> Result[List[List[Str]], Failure] {
+    let mut rows: List[List[Str]] = []
+    while r.at < r.end {
+        let line_end = scan_byte(r.text, NEWLINE, r.at, r.end)
+        let content_end = without_return(r.text, r.at, line_end)
+        if content_end == r.at {
+            r.at = line_end + 1
+        } else if next_quote(mut r) >= content_end {
+            rows = rows.push(split_plain(r.text, r.separator, r.at, content_end))
+            r.at = line_end + 1
+        } else {
+            r.line_end = line_end
+            let fields = read_record(mut r)
+            if r.failure.at >= 0 {
+                return Err(r.failure)
+            }
+            rows = rows.push(fields)
+        }
+    }
+    Ok(rows)
+}
+
+fn without_return(text: Str, start: Int, line_end: Int) -> Int {
+    if line_end > start && byte_at(text, line_end - 1) == RETURN { line_end - 1 } else { line_end }
+}
+
+fn split_plain(text: Str, separator: Int, start: Int, end: Int) -> List[Str] {
+    let mut next = scan_byte(text, separator, start, end)
+    let mut fields = [byte_slice(text, start, next)]
+    while next < end {
+        let at = next + 1
+        next = scan_byte(text, separator, at, end)
+        fields = fields.push(byte_slice(text, at, next))
+    }
+    fields
+}
+
+fn read_record(r: mut Reader) -> List[Str] {
+    let mut fields: List[Str] = []
+    while true {
+        if r.at < r.end && byte_at(r.text, r.at) == QUOTE {
+            fields = fields.push(read_quoted_field(mut r))
+            if r.failure.at >= 0 {
+                return fields
+            }
+        } else {
+            let start = r.at
+            if r.line_end < start {
+                r.line_end = scan_byte(r.text, NEWLINE, start, r.end)
+            }
+            let stop = scan_byte(r.text, r.separator, start, r.line_end)
+            if next_quote(mut r) < stop {
+                return fields.push(failed(mut r, r.quote_at, "quote inside an unquoted field"))
+            }
+            r.at = if stop == r.line_end { without_return(r.text, start, stop) } else { stop }
+            fields = fields.push(byte_slice(r.text, start, r.at))
+        }
+        if r.at >= r.end || byte_at(r.text, r.at) != r.separator {
+            break
+        }
+        r.at += 1
+    }
+    if r.at < r.end && byte_at(r.text, r.at) == RETURN {
+        r.at += 1
+    }
+    r.at += 1
+    fields
+}
+
+fn failed(r: mut Reader, at: Int, reason: Str) -> Str {
+    r.failure = Failure { at: at, reason: reason }
+    ""
+}
+
+fn next_quote(r: mut Reader) -> Int {
+    if r.quote_at < r.at {
+        r.quote_at = scan_byte(r.text, QUOTE, r.at, r.end)
+    }
+    r.quote_at
+}
+
+fn read_quoted_field(r: mut Reader) -> Str {
+    let open = r.at
+    let mut pieces: List[Str] = []
+    let mut segment = open + 1
+    let mut close = scan_byte(r.text, QUOTE, segment, r.end)
+    while close + 1 < r.end && byte_at(r.text, close + 1) == QUOTE {
+        pieces = pieces.push(byte_slice(r.text, segment, close + 1))
+        segment = close + 2
+        close = scan_byte(r.text, QUOTE, segment, r.end)
+    }
+    if close >= r.end {
+        return failed(mut r, open, "quoted field is never closed")
+    }
+    r.at = close + 1
+    if !ends_field(r) {
+        return failed(mut r, r.at, "text after a closing quote")
+    }
+    let last = byte_slice(r.text, segment, close)
+    if pieces.len() == 0 { last } else { pieces.push(last).join("") }
+}
+
+fn ends_field(r: Reader) -> Bool {
+    if r.at == r.end {
+        return true
+    }
+    let b = byte_at(r.text, r.at)
+    b == r.separator || b == NEWLINE || b == RETURN && (r.at + 1 == r.end || byte_at(r.text, r.at + 1) == NEWLINE)
+}
+
+fn describe_failure(text: Str, start: Int, failure: Failure) -> Str {
+    let mut line = 1
+    let mut line_start = start
+    for i in range(start, failure.at) {
+        if byte_at(text, i) == NEWLINE {
+            line += 1
+            line_start = i + 1
+        }
+    }
+    let mut column = 1
+    for i in range(line_start, failure.at) {
+        if band(byte_at(text, i), 192) != 128 {
+            column += 1
+        }
+    }
+    "invalid CSV at line ${line}, column ${column}: ${failure.reason}"
+}
+
+fn written(rows: List[List[Str]], separator: Str) -> Str {
+    let mut out = Writer { buffer: new_str(FIRST_WRITER_BYTES), at: 0 }
+    for i in range(0, rows.len()) {
+        if i > 0 {
+            put(mut out, "\n")
+        }
+        write_record(mut out, rows[i], separator, i == 0)
+    }
+    set_byte_len(out.buffer, out.at)
+    out.buffer
+}
+
+fn write_record(out: mut Writer, row: List[Str], separator: Str, first_record: Bool) -> Unit {
+    if row.len() == 1 && byte_len(row[0]) == 0 {
+        put(mut out, "\"\"")
+        return
+    }
+    let separator_bytes = byte_at(separator, 0) * BYTE_ONES
+    for j in range(0, row.len()) {
+        if j > 0 {
+            put(mut out, separator)
+        }
+        let field = row[j]
+        if needs_quotes(field, separator_bytes) || first_record && j == 0 && bom_length(field) > 0 {
+            write_quoted(mut out, field)
+        } else {
+            put(mut out, field)
+        }
+    }
+}
+
+fn needs_quotes(field: Str, separator_bytes: Int) -> Bool {
+    let end = byte_len(field)
+    let mut at = 0
+    while at < end {
+        let word = str_word(field, at)
+        let found = bor(bor(zero_bytes(bxor(word, separator_bytes)), zero_bytes(bxor(word, QUOTE * BYTE_ONES))), bor(zero_bytes(bxor(word, NEWLINE * BYTE_ONES)), zero_bytes(bxor(word, RETURN * BYTE_ONES))))
+        if band(found, BYTE_HIGH_BITS) != 0 {
+            return true
+        }
+        at += WORD_BYTES
+    }
+    false
+}
+
+fn zero_bytes(word: Int) -> Int {
+    band(wrapping_sub(word, BYTE_ONES), bnot(word))
+}
+
+fn write_quoted(out: mut Writer, field: Str) -> Unit {
+    put(mut out, "\"")
+    let end = byte_len(field)
+    let mut segment = 0
+    let mut quote = scan_byte(field, QUOTE, 0, end)
+    while quote < end {
+        put(mut out, byte_slice(field, segment, quote + 1))
+        put(mut out, "\"")
+        segment = quote + 1
+        quote = scan_byte(field, QUOTE, segment, end)
+    }
+    put(mut out, if segment == 0 { field } else { byte_slice(field, segment, end) })
+    put(mut out, "\"")
+}
+
+fn put(out: mut Writer, text: Str) -> Unit {
+    let end = out.at + byte_len(text)
+    if end > byte_len(out.buffer) {
+        let bigger = new_str(max(end, 2 * byte_len(out.buffer)))
+        let copied = put_str(bigger, 0, out.buffer)
+        out.buffer = bigger
+    }
+    out.at = put_str(out.buffer, out.at, text)
+}
+
+fn bom() -> Str {
+    str_from_bytes([239, 187, 191], 0, 3)
+}
+
+test "RFC 4180 examples" {
+    assert parse_csv("aaa,bbb,ccc\r\nzzz,yyy,xxx\r\n") == Ok([["aaa", "bbb", "ccc"], ["zzz", "yyy", "xxx"]])
+    assert parse_csv("aaa,bbb,ccc\r\nzzz,yyy,xxx") == Ok([["aaa", "bbb", "ccc"], ["zzz", "yyy", "xxx"]])
+    assert parse_csv("field_name,field_name,field_name\r\naaa,bbb,ccc\r\nzzz,yyy,xxx\r\n") == Ok([["field_name", "field_name", "field_name"], ["aaa", "bbb", "ccc"], ["zzz", "yyy", "xxx"]])
+    assert parse_csv("\"aaa\",\"bbb\",\"ccc\"\r\nzzz,yyy,xxx") == Ok([["aaa", "bbb", "ccc"], ["zzz", "yyy", "xxx"]])
+    assert parse_csv("\"aaa\",\"b\r\nbb\",\"ccc\"\r\nzzz,yyy,xxx") == Ok([["aaa", "b\r\nbb", "ccc"], ["zzz", "yyy", "xxx"]])
+    assert parse_csv("\"aaa\",\"b\"\"bb\",\"ccc\"") == Ok([["aaa", "b\"bb", "ccc"]])
+}
+
+test "eval 007 parse cases" {
+    assert parse_csv("a,b\n1,2\n") == Ok([["a", "b"], ["1", "2"]])
+    assert parse_csv("") == Ok([])
+    assert parse_csv("x") == Ok([["x"]])
+    assert parse_csv(",") == Ok([["", ""]])
+    assert parse_csv("\"a,b\",\"say \"\"hi\"\"\"\n\"line1\nline2\",x") == Ok([["a,b", "say \"hi\""], ["line1\nline2", "x"]])
+    assert parse_csv("\"\",\"\"") == Ok([["", ""]])
+    assert parse_csv("\"end\"\n") == Ok([["end"]])
+    assert parse_csv("a,b\n\"open,x\ny") == Err("invalid CSV at line 2, column 1: quoted field is never closed")
+    assert parse_csv("ab\"c") == Err("invalid CSV at line 1, column 3: quote inside an unquoted field")
+    assert parse_csv("ok\n\"q\"x,1") == Err("invalid CSV at line 2, column 4: text after a closing quote")
+    assert parse_csv("\"multi\nline\" ,1") == Err("invalid CSV at line 2, column 6: text after a closing quote")
+    assert parse_csv("a\"b,\"unterminated") == Err("invalid CSV at line 1, column 2: quote inside an unquoted field")
+}
+
+test "line ends and carriage returns" {
+    assert parse_csv("a,b\nc") == Ok([["a", "b"], ["c"]])
+    assert parse_csv("a,b\r") == Ok([["a", "b"]])
+    assert parse_csv("a\rb,c\n") == Ok([["a\rb", "c"]])
+    assert parse_csv("a\r\r\n") == Ok([["a\r"]])
+    assert parse_csv("a,\r\n") == Ok([["a", ""]])
+    assert parse_csv("\"a\"\r\n\"b\"\r") == Ok([["a"], ["b"]])
+    assert parse_csv("\"a\",b\r\nc,\"d\"\r\n") == Ok([["a", "b"], ["c", "d"]])
+    assert parse_csv("x,\"q\"\r\ny,z\r\n") == Ok([["x", "q"], ["y", "z"]])
+}
+
+test "blank lines are skipped and an empty text has no records" {
+    assert parse_csv("a\n\nb\n") == Ok([["a"], ["b"]])
+    assert parse_csv("a\r\n\r\nb") == Ok([["a"], ["b"]])
+    assert parse_csv("\n") == Ok([])
+    assert parse_csv("\n\r\n\n") == Ok([])
+    assert parse_csv("\"\"") == Ok([[""]])
+    assert parse_csv("\"\"\n\n\"\"") == Ok([[""], [""]])
+    assert parse_csv(bom()) == Ok([])
+    assert parse_csv("${bom()}\n\n") == Ok([])
+}
+
+test "quoted fields keep their content" {
+    assert parse_csv("\"a,b\",c") == Ok([["a,b", "c"]])
+    assert parse_csv("\"say \"\"hi\"\"\"") == Ok([["say \"hi\""]])
+    assert parse_csv("\"two\nlines\",x\ny") == Ok([["two\nlines", "x"], ["y"]])
+    assert parse_csv("\"\"\"\"") == Ok([["\""]])
+    assert parse_csv("\"a\rb\"") == Ok([["a\rb"]])
+    assert parse_csv("\"é,ü\",ß") == Ok([["é,ü", "ß"]])
+    assert parse_csv("a,\"\",b") == Ok([["a", "", "b"]])
+    assert parse_csv("\"a\",") == Ok([["a", ""]])
+}
+
+test "spaces are data and ragged rows are kept" {
+    assert parse_csv(" a , b ") == Ok([[" a ", " b "]])
+    assert parse_csv("a,b,c\nd\ne,f,g,h") == Ok([["a", "b", "c"], ["d"], ["e", "f", "g", "h"]])
+}
+
+test "a leading byte order mark is dropped" {
+    assert parse_csv("${bom()}name,qty\nAnn,3") == Ok([["name", "qty"], ["Ann", "3"]])
+    assert parse_csv("${bom()}\"name\",qty") == Ok([["name", "qty"]])
+    assert parse_csv("a,${bom()}b") == Ok([["a", "${bom()}b"]])
+    assert parse_csv("${bom()}a\"b") == Err("invalid CSV at line 1, column 2: quote inside an unquoted field")
+}
+
+test "errors name the line, the column and the reason" {
+    assert parse_csv(" \"a\"") == Err("invalid CSV at line 1, column 2: quote inside an unquoted field")
+    assert parse_csv("x,y\nab\"") == Err("invalid CSV at line 2, column 3: quote inside an unquoted field")
+    assert parse_csv("\"a\"b") == Err("invalid CSV at line 1, column 4: text after a closing quote")
+    assert parse_csv("\"a\" ,b") == Err("invalid CSV at line 1, column 4: text after a closing quote")
+    assert parse_csv("\"a\"\rb") == Err("invalid CSV at line 1, column 4: text after a closing quote")
+    assert parse_csv("é,\"ü\"x") == Err("invalid CSV at line 1, column 6: text after a closing quote")
+    assert parse_csv("a,b\r\nc,\"d") == Err("invalid CSV at line 2, column 3: quoted field is never closed")
+    assert parse_csv("\"") == Err("invalid CSV at line 1, column 1: quoted field is never closed")
+    assert parse_csv("\"a\"\"") == Err("invalid CSV at line 1, column 1: quoted field is never closed")
+    assert parse_csv("\"a\nb\nc\"d") == Err("invalid CSV at line 3, column 3: text after a closing quote")
+    assert parse_csv("a\"b,\"c\"d") == Err("invalid CSV at line 1, column 2: quote inside an unquoted field")
+}
+
+test "another separator" {
+    assert parse_csv_with("a\tb\t\"c\td\"\n1\t2", "\t") == Ok([["a", "b", "c\td"], ["1", "2"]])
+    assert parse_csv_with("a;b,c", ";") == Ok([["a", "b,c"]])
+    assert parse_csv_with("a|\"b|c\"|", "|") == Ok([["a", "b|c", ""]])
+    assert csv_text_with([["a", "b;c", "d,e"]], ";") == "a;\"b;c\";d,e"
+    assert csv_text_with([["a\tb", "c"]], "\t") == "\"a\tb\"\tc"
+    assert csv_text_with([["a\\b"]], "|") == "a\\b"
+}
+
+test "the writer quotes only where it must" {
+    assert csv_text([["a", "b"], ["1", "2"]]) == "a,b\n1,2"
+    assert csv_text([]) == ""
+    assert csv_text([["a,b", "say \"hi\"", "two\nlines", "cr\r", " pad ", "", "3.5"]]) == "\"a,b\",\"say \"\"hi\"\"\",\"two\nlines\",\"cr\r\", pad ,,3.5"
+    assert csv_text([["tab\there", "back\\slash"]]) == "tab\there,back\\slash"
+    assert csv_text([[""]]) == "\"\""
+    assert csv_text([["", ""]]) == ","
+    assert csv_text([["a"], [], ["b"]]) == "a\n\nb"
+    assert csv_text([["${bom()}x", "${bom()}y"], ["${bom()}z"]]) == "\"${bom()}x\",${bom()}y\n${bom()}z"
+    assert csv_text([["\""]]) == "\"\"\"\""
+}
+
+test "column_index finds a column by its exact name" {
+    let header = ["region", "Amount", "amount", " qty", "amount"]
+    assert column_index(header, "amount") == Some(2)
+    assert column_index(header, "region") == Some(0)
+    assert column_index(header, "qty") == None
+    assert column_index([], "a") == None
+}
+
+fn generated_field(seed: Int) -> Str {
+    let pieces = ["a", "é", ",", "\"", "\n", "\r", " ", "\t", ";", bom()]
+    let mut state = seed
+    let mut field = ""
+    for k in range(0, band(seed, 7)) {
+        state = band(state * 1103515245 + 12345, 2147483647)
+        field = field + pieces[state % pieces.len()]
+    }
+    field
+}
+
+fn generated_rows(seed: Int) -> List[List[Str]] {
+    let mut rows: List[List[Str]] = []
+    let mut state = seed
+    for i in range(0, 1 + seed % 5) {
+        state = band(state * 1103515245 + 12345, 2147483647)
+        let mut row: List[Str] = []
+        for j in range(0, 1 + state % 4) {
+            row = row.push(generated_field(state + 31 * j))
+        }
+        rows = rows.push(row)
+    }
+    rows
+}
+
+test "written rows read back the same" {
+    for seed in range(0, 2000) {
+        let rows = generated_rows(seed)
+        assert parse_csv(csv_text(rows)) == Ok(rows)
+        assert parse_csv_with(csv_text_with(rows, ";"), ";") == Ok(rows)
+        assert parse_csv_with(csv_text_with(rows, "\t"), "\t") == Ok(rows)
+        assert parse_csv(csv_text(rows) + "\n") == Ok(rows)
+        assert parse_csv(csv_text([rows[0]])) == Ok([rows[0]])
+    }
+}

@@ -1,0 +1,204 @@
+module main
+
+import std.io (eprint, print)
+import std.fs (read_file, list_dir, is_dir)
+import std.env (args, exit)
+import std.json (Json, parse_json, json_text, field, as_int, as_str, as_list)
+
+const DEFAULT_TOP: Int = 3
+
+struct Options {
+    dir: Str,
+    top: Int,
+}
+
+struct Line {
+    sku: Str,
+    qty: Int,
+    price: Int,
+}
+
+struct Order {
+    id: Str,
+    customer: Str,
+    lines: List[Line],
+}
+
+struct CustomerTotals {
+    orders: Int,
+    revenue: Int,
+}
+
+fn usage_failure() -> Options uses io, env {
+    eprint("usage: orders <dir> [--top N]")
+    exit(2)
+}
+
+fn positive_int(text: Str) -> Option[Int] {
+    if text == "" || !text.chars().all(fn(c) { c.is_digit() }) {
+        return None
+    }
+    let value = text.to_int()?
+    if value < 1 {
+        return None
+    }
+    Some(value)
+}
+
+fn parse_options(arguments: List[Str]) -> Option[Options] {
+    let mut dir: Option[Str] = None
+    let mut top: Option[Int] = None
+    let mut i = 0
+    while i < arguments.len() {
+        let argument = arguments[i]
+        if argument == "--top" {
+            if top.is_some() || i + 1 >= arguments.len() {
+                return None
+            }
+            top = Some(positive_int(arguments[i + 1])?)
+            i += 2
+        } else if argument.starts_with("-") {
+            return None
+        } else {
+            if dir.is_some() {
+                return None
+            }
+            dir = Some(argument)
+            i += 1
+        }
+    }
+    Some(Options { dir: dir?, top: top.unwrap_or(DEFAULT_TOP) })
+}
+
+fn name_field(value: Json, key: Str) -> Option[Str] {
+    let text = field(value, key).and_then(as_str)?
+    if text == "" {
+        return None
+    }
+    Some(text)
+}
+
+fn parse_line(value: Json) -> Option[Line] {
+    let sku = name_field(value, "sku")?
+    let qty = field(value, "qty").and_then(as_int)?
+    let price = field(value, "price").and_then(as_int)?
+    if qty < 1 || price < 0 {
+        return None
+    }
+    Some(Line { sku: sku, qty: qty, price: price })
+}
+
+fn parse_lines(items: List[Json]) -> Option[List[Line]] {
+    let mut lines: List[Line] = []
+    for item in items {
+        lines = lines.push(parse_line(item)?)
+    }
+    Some(lines)
+}
+
+fn parse_order(text: Str) -> Option[Order] {
+    let root = match parse_json(text) {
+        Ok(value) => value,
+        Err(_) => return None,
+    }
+    let id = name_field(root, "id")?
+    let customer = name_field(root, "customer")?
+    let items = field(root, "items").and_then(as_list)?
+    if items.len() == 0 {
+        return None
+    }
+    Some(Order { id: id, customer: customer, lines: parse_lines(items)? })
+}
+
+fn read_order(path: Str) -> Option[Order] uses fs {
+    match read_file(path) {
+        Ok(text) => parse_order(text),
+        Err(_) => None,
+    }
+}
+
+fn order_revenue(order: Order) -> Int {
+    order.lines.fold(0, fn(sum, line) { sum + line.qty * line.price })
+}
+
+fn ranked_skus(totals: Map[Str, Int], top: Int) -> List[Json] {
+    let ranked = totals.entries().sort_by(fn(a, b) { a.value > b.value || (a.value == b.value && a.key < b.key) })
+    ranked.take(top).map(fn(entry) {
+        let mut row: Map[Str, Json] = empty_map()
+        row = row.insert("sku", JsonStr(entry.key))
+        row = row.insert("qty", JsonInt(entry.value))
+        JsonMap(row)
+    })
+}
+
+fn customers_json(customers: Map[Str, CustomerTotals]) -> Json {
+    let mut result: Map[Str, Json] = empty_map()
+    for entry in customers.entries() {
+        let mut row: Map[Str, Json] = empty_map()
+        row = row.insert("orders", JsonInt(entry.value.orders))
+        row = row.insert("revenue", JsonInt(entry.value.revenue))
+        result = result.insert(entry.key, JsonMap(row))
+    }
+    JsonMap(result)
+}
+
+fn main() -> Result[Unit, Str] uses io, fs, env {
+    let options = match parse_options(args()) {
+        Some(value) => value,
+        None => usage_failure(),
+    }
+    if !is_dir(options.dir) {
+        eprint("error: ${options.dir}: not a directory")
+        exit(1)
+    }
+    let names = match list_dir(options.dir) {
+        Ok(listed) => listed,
+        Err(error) => {
+            eprint("error: ${error}")
+            exit(1)
+        }
+    }
+    let mut seen: Map[Str, Bool] = empty_map()
+    let mut customers: Map[Str, CustomerTotals] = empty_map()
+    let mut sku_totals: Map[Str, Int] = empty_map()
+    let mut invalid: List[Json] = []
+    let mut orders = 0
+    let mut revenue = 0
+    for name in names {
+        let path = "${options.dir}/${name}"
+        if !name.ends_with(".json") || is_dir(path) {
+            continue
+        }
+        let order = match read_order(path) {
+            Some(parsed) => parsed,
+            None => {
+                invalid = invalid.push(JsonStr(name))
+                continue
+            }
+        }
+        if seen.has_key(order.id) {
+            invalid = invalid.push(JsonStr(name))
+            continue
+        }
+        seen = seen.insert(order.id, true)
+        let total = order_revenue(order)
+        for line in order.lines {
+            sku_totals = sku_totals.insert(line.sku, sku_totals.get(line.sku).unwrap_or(0) + line.qty)
+        }
+        let before = customers.get(order.customer).unwrap_or(CustomerTotals { orders: 0, revenue: 0 })
+        customers = customers.insert(order.customer, CustomerTotals { orders: before.orders + 1, revenue: before.revenue + total })
+        orders += 1
+        revenue += total
+    }
+    let mut report: Map[Str, Json] = empty_map()
+    report = report.insert("orders", JsonInt(orders))
+    report = report.insert("revenue", JsonInt(revenue))
+    report = report.insert("customers", customers_json(customers))
+    report = report.insert("top_skus", JsonList(ranked_skus(sku_totals, options.top)))
+    report = report.insert("invalid", JsonList(invalid))
+    print(json_text(JsonMap(report)))
+    if invalid.len() > 0 {
+        exit(1)
+    }
+    Ok(())
+}

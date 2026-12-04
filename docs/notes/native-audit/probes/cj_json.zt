@@ -1,0 +1,149 @@
+module cj_json
+
+import std.io (print)
+import std.json (Json, parse_json, json_text, json_pretty)
+
+fn compact(text: Str) -> Str {
+    match parse_json(text) {
+        Ok(value) => json_text(value),
+        Err(reason) => reason,
+    }
+}
+
+fn outcome(text: Str) -> Int {
+    match parse_json(text) {
+        Ok(value) => 1 + byte_len(json_text(value)) + byte_len(json_pretty(value)),
+        Err(reason) => 0,
+    }
+}
+
+fn text_of(codes: List[Int]) -> Str {
+    match to_text(to_bytes(codes)) {
+        Some(t) => t,
+        None => "?",
+    }
+}
+
+fn control_run(n: Int, first: Int) -> Str {
+    text_of(range(0, n).map(fn(i) { (first + i) % 32 }))
+}
+
+fn repeat(piece: Str, n: Int) -> Str {
+    range(0, n).map(fn(_) { piece }).join("")
+}
+
+fn main() -> Result[Unit, Str] uses io {
+    for text in ["", " ", "\"", "\"abc", "\"\\", "\"\\u", "\"\\u1", "\"\\u12", "\"\\u123", "\"\\u1234", "\"\\u12345", "\\", "[", "[1", "[1,", "[1,]", "{", "{\"a\"", "{\"a\":", "{\"a\":1", "{\"a\":1,", "{\"a\":1,}", "\"\\ud83d", "\"\\ud83d\\", "\"\\ud83d\\u", "\"\\ud83d\\ude", "\"\\ud83d\\ude00", "\"\\ud83d\\ude00\"", "\"\\ude00\"", "\"\\ud83dx\"", "nul", "tru", "fals", "-", "-1", "1e", "1e+", "1.", "0x", "\"é", "\"€\\", "\"😀\\u00e", "[\"a\",\"b", "[\"a\\", "[\"a\\n", "{\"\\", "\"\\x\"", "\"\\/\\b\\f\\n\\r\\t\\\"\\\\\"", "\"\\u0000\"", "\"\\u001f\\u0020\""] {
+        print("[${text}] ${compact(text)}")
+    }
+
+    let document = "{\"name\":\"é€😀 \\u00e9\\ud83d\\ude00 \\\" \\\\ \\n\",\"list\":[1,-2,3.5,1e3,\"x\\ty\"],\"nested\":{\"a\":[[],{}],\"b\":\"\\u0000\\u001f\"},\"tail\":\"end\"}"
+    print(compact(document))
+    let chars = document.chars()
+    let mut prefix_ok = 0
+    let mut checksum = 0
+    for k in range(0, chars.len() + 1) {
+        let r = outcome(chars.take(k).join(""))
+        prefix_ok += if r > 0 { 1 } else { 0 }
+        checksum += r
+    }
+    print("prefixes ok=${prefix_ok} checksum=${checksum}")
+    let mut mutated_ok = 0
+    let mut mutated_sum = 0
+    for k in range(0, chars.len()) {
+        for j in ["\"", "\\", "u", "{", "[", ",", ":", " ", "é", "😀", "0", "-", "e", "."] {
+            let replaced = chars.take(k).join("") + j + chars.drop(k + 1).join("")
+            let inserted = chars.take(k).join("") + j + chars.drop(k).join("")
+            for piece in [replaced, inserted] {
+                let r = outcome(piece)
+                mutated_ok += if r > 0 { 1 } else { 0 }
+                mutated_sum += r
+            }
+        }
+    }
+    print("mutations ok=${mutated_ok} checksum=${mutated_sum}")
+
+    let words = "[null,true,false,[null],{\"a\":true}]".chars()
+    let mut word_ok = 0
+    let mut word_sum = 0
+    for k in range(0, words.len()) {
+        for j in ["\"", "\\", "u", "{", "[", ",", ":", " ", "0", "-", "e", ".", "n", "t", "f", "l", "s"] {
+            let replaced = words.take(k).join("") + j + words.drop(k + 1).join("")
+            let inserted = words.take(k).join("") + j + words.drop(k).join("")
+            for piece in [replaced, inserted] {
+                let r = outcome(piece)
+                word_ok += if r > 0 { 1 } else { 0 }
+                word_sum += r
+            }
+        }
+    }
+    print("words ok=${word_ok} checksum=${word_sum}")
+
+    let mut kept: List[Str] = []
+    let mut expected: List[Str] = []
+    let mut bad = 0
+    for n in range(0, 330) {
+        let s = control_run(n, n)
+        let quoted = json_text(JsonStr(s))
+        let back = match parse_json(quoted) {
+            Ok(v) => json_text(v),
+            Err(e) => "ERR ${e}",
+        }
+        if back != quoted {
+            bad += 1
+            print("round trip differs at ${n}")
+        }
+        let zeros = text_of(range(0, n).map(fn(_) { 0 }))
+        let zeros_json = json_text(JsonStr(zeros))
+        if byte_len(zeros_json) != 2 + 6 * n {
+            bad += 1
+            print("zero run length ${byte_len(zeros_json)} at ${n}")
+        }
+        let mixed = repeat("é\"", n) + repeat("\\", n % 7)
+        let mixed_json = json_text(JsonStr(mixed))
+        kept = kept.push(quoted).push(zeros_json).push(mixed_json)
+        expected = expected.push(quoted).push(repeat("\\u0000", n)).push(mixed_json)
+    }
+    for i in range(0, 330) {
+        let zeros_json = kept[3 * i + 1]
+        if zeros_json != "\"" + repeat("\\u0000", i) + "\"" {
+            bad += 1
+            print("kept zero run corrupted at ${i}")
+        }
+        if kept[3 * i] != expected[3 * i] {
+            bad += 1
+            print("kept control run corrupted at ${i}")
+        }
+        if byte_len(kept[3 * i + 2]) != 2 + 4 * i + 2 * (i % 7) {
+            bad += 1
+            print("kept mixed run length ${byte_len(kept[3 * i + 2])} at ${i}")
+        }
+    }
+    print("corrupted=${bad}")
+
+    let mut sizes_ok = 0
+    for k in range(0, 260) {
+        let items = range(0, k).map(fn(i) { if i % 3 == 0 { JsonNull } else if i % 3 == 1 { JsonBool(true) } else { JsonInt(i) } })
+        let list = JsonList(items)
+        let compact_text = json_text(list)
+        let pretty_text = json_pretty(list)
+        let a = parse_json(compact_text)
+        let b = parse_json(pretty_text)
+        match a {
+            Ok(x) => {
+                match b {
+                    Ok(y) => { sizes_ok += if json_text(x) == compact_text && json_text(y) == compact_text { 1 } else { 0 } }
+                    Err(e) => { print("pretty ${k}: ${e}") }
+                }
+            }
+            Err(e) => { print("compact ${k}: ${e}") }
+        }
+    }
+    print("sizes_ok=${sizes_ok}")
+
+    for depth in [1, 2, 10, 100, 499, 500, 501, 600] {
+        let nested = repeat("[", depth) + repeat("]", depth)
+        print("depth ${depth} ${outcome(nested)}")
+    }
+    Ok(())
+}

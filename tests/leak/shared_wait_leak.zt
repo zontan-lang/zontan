@@ -1,0 +1,61 @@
+module shared_wait_leak
+
+import std.io (print, read_line)
+import std.task (Shared, Change, share, inspect, change, wait_until, wait_within, spawn, wait)
+
+struct Queue {
+    jobs: List[Str],
+    done: Int,
+}
+
+fn add_job(queue: Queue, job: Str) -> Change[Queue, Int] {
+    Change { state: Queue { jobs: queue.jobs.push(job), done: queue.done }, reply: queue.jobs.len() + 1 }
+}
+
+fn take_job(queue: Queue, prefix: Str) -> Option[Change[Queue, List[Str]]] {
+    if queue.jobs.len() == 0 {
+        return None
+    }
+    let job = queue.jobs[0]
+    Some(Change { state: Queue { jobs: queue.jobs.drop(1), done: queue.done + 1 }, reply: [prefix, job] })
+}
+
+fn take_some(queue: Queue, prefix: Str, least: Int) -> Option[Change[Queue, List[Str]]] {
+    if queue.jobs.len() < least {
+        return None
+    }
+    take_job(queue, prefix)
+}
+
+fn one_round(queue: Shared[Queue], n: Int) -> Int uses task {
+    let job = "job ${n}"
+    let prefix = "worker ${n % 5}"
+    let worker = spawn(fn() { wait_until(queue, fn(q) { take_job(q, prefix) }).len() })
+    let pushed = change(queue, fn(q) { add_job(q, job) })
+    let taken = match wait(worker) {
+        Ok(got) => got,
+        Err(_) => 0,
+    }
+    let refused = match wait_within(queue, 0, fn(q) { take_some(q, prefix, 1000000) }) {
+        Some(got) => got.len(),
+        None => 0,
+    }
+    let again = change(queue, fn(q) { add_job(q, "${job} again") })
+    let now = wait_until(queue, fn(q) { take_job(q, prefix) })
+    let soon = match wait_within(queue, 1, fn(q) { take_some(q, prefix, 0) }) {
+        Some(got) => got.len(),
+        None => 0,
+    }
+    pushed + taken + refused + again + now.len() + soon
+}
+
+fn main() -> Result[Unit, Str] uses io, task {
+    let n = to_int(read_line().unwrap_or("1")).unwrap_or(1)
+    let queue = share(Queue { jobs: [], done: 0 })
+    let mut total = 0
+    for i in range(0, n) {
+        total += one_round(queue, i)
+    }
+    print("${total} ${inspect(queue, fn(q) { q.done })}")
+    Ok(())
+}

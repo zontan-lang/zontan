@@ -1,0 +1,1480 @@
+module tls_rsa
+
+import std.native (mul_high, new_list, new_str, put_be64, fail)
+import std.crypto (sha256, sha384, sha512, hex, from_hex)
+import std.env (getenv)
+import std.fs (read_file)
+import std.io (print)
+import std.time (monotonic_nanos)
+
+struct Carried {
+    value: Int,
+    carry: Int,
+}
+
+struct Divided {
+    quotient: Int,
+    remainder: Int,
+}
+
+pub struct Modulus {
+    words: List[Int],
+    size: Int,
+    inverse: Int,
+    shift: Int,
+    divisor: List[Int],
+    reciprocal: Int,
+}
+
+fn add64(x: Int, y: Int, carry: Int) -> Carried {
+    let sum = wrapping_add(wrapping_add(x, y), carry)
+    Carried { value: sum, carry: ushr(bor(band(x, y), band(bor(x, y), bnot(sum))), 63) }
+}
+
+fn sub64(x: Int, y: Int, borrow: Int) -> Carried {
+    let diff = wrapping_sub(wrapping_sub(x, y), borrow)
+    Carried { value: diff, carry: ushr(bor(band(bnot(x), y), band(bnot(bxor(x, y)), diff)), 63) }
+}
+
+fn below(x: Int, y: Int) -> Bool {
+    sub64(x, y, 0).carry == 1
+}
+
+pub fn words_of(bytes: Bytes, from: Int, size: Int) -> List[Int] {
+    let mut words = new_list(size)
+    let mut end = bytes.len()
+    for j in range(0, size) {
+        if end - 8 >= from {
+            words[j] = be64(bytes, end - 8)
+        } else {
+            let mut word = 0
+            for at in range(from, max(end, from)) {
+                word = bor(shl(word, 8), bytes[at])
+            }
+            words[j] = word
+        }
+        end -= 8
+    }
+    words
+}
+
+pub fn octets_of(words: List[Int], size: Int, count: Int) -> Bytes {
+    let out = to_bytes(new_str(8 * size))
+    for j in range(0, size) {
+        put_be64(out, 8 * (size - 1 - j), words[j])
+    }
+    out.slice(8 * size - count, 8 * size)
+}
+
+fn negated_inverse(odd: Int) -> Int {
+    let mut inverse = odd
+    for _ in range(0, 6) {
+        inverse = wrapping_mul(inverse, wrapping_sub(2, wrapping_mul(odd, inverse)))
+    }
+    wrapping_sub(0, inverse)
+}
+
+fn reciprocal(d: Int) -> Int {
+    let mut high = bnot(d)
+    let mut low = -1
+    let mut quotient = 0
+    for _ in range(0, 64) {
+        let top = ushr(high, 63)
+        high = bor(shl(high, 1), ushr(low, 63))
+        low = shl(low, 1)
+        quotient = shl(quotient, 1)
+        if top == 1 || !below(high, d) {
+            high = wrapping_sub(high, d)
+            quotient = bor(quotient, 1)
+        }
+    }
+    quotient
+}
+
+fn shifted_left(words: List[Int], size: Int, shift: Int) -> List[Int] {
+    let mut out = new_list(size)
+    let mut prior = 0
+    for j in range(0, size) {
+        out[j] = if shift == 0 { words[j] } else { bor(shl(words[j], shift), prior) }
+        prior = if shift == 0 { 0 } else { ushr(words[j], 64 - shift) }
+    }
+    out
+}
+
+pub fn modulus_of(words: List[Int], size: Int) -> Modulus {
+    let shift = leading_zeros(words[size - 1])
+    let divisor = shifted_left(words, size, shift)
+    Modulus { words: words, size: size, inverse: negated_inverse(words[0]), shift: shift, divisor: divisor, reciprocal: reciprocal(divisor[size - 1]) }
+}
+
+fn at_least(x: List[Int], n: List[Int], size: Int) -> Bool {
+    let mut i = size - 1
+    while i >= 0 {
+        if x[i] != n[i] {
+            return below(n[i], x[i])
+        }
+        i -= 1
+    }
+    true
+}
+
+fn reduced_into(out: mut List[Int], t: List[Int], n: List[Int], size: Int) -> Unit {
+    if t[size] != 0 || at_least(t, n, size) {
+        let mut borrow = 0
+        for j in range(0, size) {
+            let d = sub64(t[j], n[j], borrow)
+            out[j] = d.value
+            borrow = d.carry
+        }
+    } else {
+        for j in range(0, size) {
+            out[j] = t[j]
+        }
+    }
+}
+
+pub fn mont_mul(out: mut List[Int], t: mut List[Int], a: List[Int], b: List[Int], n: List[Int], inverse: Int, size: Int) -> Unit {
+    for j in range(0, size + 1) {
+        t[j] = 0
+    }
+    let a0 = a[0]
+    let n0 = n[0]
+    for i in range(0, size) {
+        let bi = b[i]
+        let p = add64(wrapping_mul(a0, bi), t[0], 0)
+        let mut c1 = wrapping_add(mul_high(a0, bi), p.carry)
+        let m = wrapping_mul(p.value, inverse)
+        let q = add64(wrapping_mul(m, n0), p.value, 0)
+        let mut c2 = wrapping_add(mul_high(m, n0), q.carry)
+        for j in range(1, size) {
+            let x = a[j]
+            let y = n[j]
+            let hi1 = mul_high(x, bi)
+            let s1 = add64(wrapping_mul(x, bi), t[j], 0)
+            let h1 = wrapping_add(hi1, s1.carry)
+            let s2 = add64(s1.value, c1, 0)
+            c1 = wrapping_add(h1, s2.carry)
+            let hi2 = mul_high(m, y)
+            let u1 = add64(wrapping_mul(m, y), s2.value, 0)
+            let h2 = wrapping_add(hi2, u1.carry)
+            let u2 = add64(u1.value, c2, 0)
+            c2 = wrapping_add(h2, u2.carry)
+            t[j - 1] = u2.value
+        }
+        let top = add64(t[size], c1, 0)
+        let top2 = add64(top.value, c2, 0)
+        t[size - 1] = top2.value
+        t[size] = wrapping_add(top.carry, top2.carry)
+    }
+    reduced_into(mut out, t, n, size)
+}
+
+fn divide_2by1(u1: Int, u0: Int, d: Int, v: Int) -> Divided {
+    let p_low = wrapping_mul(v, u1)
+    let p_high = mul_high(v, u1)
+    let q0s = add64(p_low, u0, 0)
+    let q1 = wrapping_add(wrapping_add(wrapping_add(p_high, u1), q0s.carry), 1)
+    let mut q = q1
+    let mut r = wrapping_sub(u0, wrapping_mul(q, d))
+    if below(q0s.value, r) {
+        q = wrapping_sub(q, 1)
+        r = wrapping_add(r, d)
+    }
+    if !below(r, d) {
+        q = wrapping_add(q, 1)
+        r = wrapping_sub(r, d)
+    }
+    Divided { quotient: q, remainder: r }
+}
+
+fn estimated_digit(u2: Int, u1: Int, u0: Int, top: Int, second: Int, v: Int) -> Int {
+    if u2 == top {
+        return -1
+    }
+    let first = divide_2by1(u2, u1, top, v)
+    let mut q = first.quotient
+    let mut r = first.remainder
+    let mut settled = false
+    while !settled {
+        let p_high = mul_high(q, second)
+        let p_low = wrapping_mul(q, second)
+        if below(r, p_high) || (p_high == r && below(u0, p_low)) {
+            q = wrapping_sub(q, 1)
+            let raised = add64(r, top, 0)
+            r = raised.value
+            settled = raised.carry == 1
+        } else {
+            settled = true
+        }
+    }
+    q
+}
+
+fn dividend_of(u: mut List[Int], x: List[Int], size: Int, shift: Int) -> Unit {
+    for j in range(0, size) {
+        u[j] = 0
+    }
+    let mut prior = 0
+    for j in range(0, size) {
+        let word = x[j]
+        u[size + j] = if shift == 0 { word } else { bor(shl(word, shift), prior) }
+        prior = if shift == 0 { 0 } else { ushr(word, 64 - shift) }
+    }
+    u[2 * size] = prior
+}
+
+fn subtract_digit_multiple(u: mut List[Int], at: Int, q: Int, divisor: List[Int], size: Int) -> Unit {
+    let mut c = 0
+    let mut borrow = 0
+    for i in range(0, size) {
+        let y = divisor[i]
+        let p = add64(wrapping_mul(q, y), c, 0)
+        c = wrapping_add(mul_high(q, y), p.carry)
+        let d = sub64(u[i + at], p.value, borrow)
+        u[i + at] = d.value
+        borrow = d.carry
+    }
+    let last = sub64(u[at + size], c, borrow)
+    u[at + size] = last.value
+    if last.carry == 1 {
+        let mut carry = 0
+        for i in range(0, size) {
+            let s = add64(u[i + at], divisor[i], carry)
+            u[i + at] = s.value
+            carry = s.carry
+        }
+        u[at + size] = wrapping_add(u[at + size], carry)
+    }
+}
+
+pub fn times_r_mod(out: mut List[Int], u: mut List[Int], x: List[Int], m: Modulus) -> Unit {
+    let size = m.size
+    let shift = m.shift
+    let divisor = m.divisor
+    dividend_of(mut u, x, size, shift)
+    let top = divisor[size - 1]
+    let second = divisor[size - 2]
+    let mut j = size - 1
+    while j >= 0 {
+        let q = estimated_digit(u[j + size], u[j + size - 1], u[j + size - 2], top, second, m.reciprocal)
+        subtract_digit_multiple(mut u, j, q, divisor, size)
+        j -= 1
+    }
+    for i in range(0, size) {
+        let low = ushr(u[i], shift)
+        let high = if shift == 0 { 0 } else { shl(u[i + 1], 64 - shift) }
+        out[i] = bor(low, high)
+    }
+}
+
+pub fn power_mod(s: List[Int], e: Int, m: Modulus) -> List[Int] {
+    let size = m.size
+    let n = m.words
+    let mut scratch = new_list(2 * size + 2)
+    let mut tilde = new_list(size)
+    times_r_mod(mut tilde, mut scratch, s, m)
+    let mut first = new_list(size)
+    let mut second = new_list(size)
+    for j in range(0, size) {
+        first[j] = tilde[j]
+    }
+    let mut in_first = true
+    let mut bit = 62 - leading_zeros(e)
+    while bit >= 0 {
+        if in_first {
+            mont_mul(mut second, mut scratch, first, first, n, m.inverse, size)
+        } else {
+            mont_mul(mut first, mut scratch, second, second, n, m.inverse, size)
+        }
+        in_first = !in_first
+        if band(ushr(e, bit), 1) == 1 {
+            let factor = if bit == 0 { s } else { tilde }
+            if in_first {
+                mont_mul(mut second, mut scratch, first, factor, n, m.inverse, size)
+            } else {
+                mont_mul(mut first, mut scratch, second, factor, n, m.inverse, size)
+            }
+            in_first = !in_first
+        }
+        bit -= 1
+    }
+    if in_first { first } else { second }
+}
+
+pub enum SignatureHash {
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+const VERIFICATION_ERROR: Str = "crypto/rsa: verification error"
+const EXPONENT_TOO_SMALL: Str = "crypto/rsa: public exponent too small or negative"
+const EXPONENT_EVEN: Str = "crypto/rsa: public exponent is even"
+const MODULUS_EVEN: Str = "crypto/rsa: public modulus is even"
+const PKCS1V15_OVERHEAD: Int = 11
+const PSS_TRAILER: Int = 0xbc
+const PSS_ZERO_PREFIX: Bytes = b"\x00\x00\x00\x00\x00\x00\x00\x00"
+
+fn hash_length(hash: SignatureHash) -> Int {
+    match hash {
+        Sha256 => 32,
+        Sha384 => 48,
+        Sha512 => 64,
+    }
+}
+
+fn hashed(hash: SignatureHash, data: Bytes) -> Bytes {
+    match hash {
+        Sha256 => sha256(data),
+        Sha384 => sha384(data),
+        Sha512 => sha512(data),
+    }
+}
+
+fn digest_info_prefix(hash: SignatureHash) -> Bytes {
+    match hash {
+        Sha256 => b"\x30\x31\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00\x04\x20",
+        Sha384 => b"\x30\x41\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x02\x05\x00\x04\x30",
+        Sha512 => b"\x30\x51\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x03\x05\x00\x04\x40",
+    }
+}
+
+fn first_value_octet(modulus: Bytes) -> Int {
+    let mut from = 0
+    while from < modulus.len() && modulus[from] == 0 {
+        from += 1
+    }
+    from
+}
+
+fn checked_key(modulus: Bytes, exponent: Int) -> Result[Int, Str] {
+    let from = first_value_octet(modulus)
+    if from == modulus.len() || band(modulus[modulus.len() - 1], 1) == 0 {
+        return Err(MODULUS_EVEN)
+    }
+    if exponent < 2 {
+        return Err(EXPONENT_TOO_SMALL)
+    }
+    if band(exponent, 1) == 0 {
+        return Err(EXPONENT_EVEN)
+    }
+    Ok(from)
+}
+
+fn opened_signature(modulus: Bytes, from: Int, exponent: Int, signature: Bytes) -> Result[Bytes, Str] {
+    let k = modulus.len() - from
+    let size = (k + 7) / 8
+    if signature.len() != k {
+        return Err(VERIFICATION_ERROR)
+    }
+    let n = words_of(modulus, from, size)
+    let s = words_of(signature, 0, size)
+    if at_least(s, n, size) {
+        return Err(VERIFICATION_ERROR)
+    }
+    Ok(octets_of(power_mod(s, exponent, modulus_of(n, size)), size, k))
+}
+
+fn pkcs1v15_encoded(suffix: Bytes, k: Int) -> Bytes {
+    let mut out = to_bytes(new_str(k))
+    let separator = k - suffix.len() - 1
+    out[0] = 0
+    out[1] = 1
+    out[separator] = 0
+    for at in range(2, separator) {
+        out[at] = 0xff
+    }
+    for at in range(0, suffix.len()) {
+        out[separator + 1 + at] = suffix[at]
+    }
+    out
+}
+
+pub fn rsa_verify_pkcs1v15(modulus: Bytes, exponent: Int, hash: SignatureHash, digest: Bytes, signature: Bytes) -> Result[Unit, Str] {
+    let from = checked_key(modulus, exponent)?
+    let k = modulus.len() - from
+    let suffix = digest_info_prefix(hash) + digest
+    if digest.len() != hash_length(hash) || k < suffix.len() + PKCS1V15_OVERHEAD {
+        return Err(VERIFICATION_ERROR)
+    }
+    let opened = opened_signature(modulus, from, exponent, signature)?
+    if opened == pkcs1v15_encoded(suffix, k) { Ok(()) } else { Err(VERIFICATION_ERROR) }
+}
+
+fn counter_octets(counter: Int) -> Bytes {
+    let mut out = to_bytes(new_str(4))
+    for at in range(0, 4) {
+        out[at] = band(ushr(counter, 24 - 8 * at), 0xff)
+    }
+    out
+}
+
+fn mgf1_unmasked(masked: Bytes, seed: Bytes, hash: SignatureHash) -> Bytes {
+    let mut out = masked
+    let block_length = hash_length(hash)
+    let mut counter = 0
+    while counter * block_length < out.len() {
+        let block = hashed(hash, seed + counter_octets(counter))
+        let start = counter * block_length
+        for at in range(start, min(start + block_length, out.len())) {
+            out[at] = bxor(out[at], block[at - start])
+        }
+        counter += 1
+    }
+    out
+}
+
+fn pss_encoding_holds(em: Bytes, hash: SignatureHash, digest: Bytes, encoded_bits: Int) -> Bool {
+    let h = hash_length(hash)
+    let db_length = em.len() - h - 1
+    let kept_top_bits = ushr(0xff, 8 * em.len() - encoded_bits)
+    if em[em.len() - 1] != PSS_TRAILER || band(em[0], bnot(kept_top_bits)) != 0 {
+        return false
+    }
+    let seed = em.slice(db_length, db_length + h)
+    let mut db = mgf1_unmasked(em.slice(0, db_length), seed, hash)
+    db[0] = band(db[0], kept_top_bits)
+    let separator = db_length - h - 1
+    for at in range(0, separator) {
+        if db[at] != 0 {
+            return false
+        }
+    }
+    if db[separator] != 1 {
+        return false
+    }
+    let salt = db.slice(separator + 1, db_length)
+    hashed(hash, PSS_ZERO_PREFIX + digest + salt) == seed
+}
+
+pub fn rsa_verify_pss(modulus: Bytes, exponent: Int, hash: SignatureHash, digest: Bytes, signature: Bytes) -> Result[Unit, Str] {
+    let from = checked_key(modulus, exponent)?
+    let k = modulus.len() - from
+    let modulus_bits = 8 * k - (leading_zeros(modulus[from]) - 56)
+    let encoded_bits = modulus_bits - 1
+    let em_length = (encoded_bits + 7) / 8
+    let h = hash_length(hash)
+    if digest.len() != h || em_length < 2 * h + 2 {
+        return Err(VERIFICATION_ERROR)
+    }
+    let opened = opened_signature(modulus, from, exponent, signature)?
+    let em_from = k - em_length
+    if em_from == 1 && opened[0] != 0 {
+        return Err(VERIFICATION_ERROR)
+    }
+    if pss_encoding_holds(opened.slice(em_from, k), hash, digest, encoded_bits) { Ok(()) } else { Err(VERIFICATION_ERROR) }
+}
+
+const ORACLE_DIGIT_BITS: Int = 30
+const ORACLE_DIGIT_BASE: Int = 0x4000_0000
+const ORACLE_DIGIT_MASK: Int = 0x3fff_ffff
+
+struct OracleNat {
+    digits: List[Int],
+}
+
+struct OracleDivMod {
+    quotient: OracleNat,
+    remainder: OracleNat,
+}
+
+fn oracle_trimmed(digits: List[Int]) -> OracleNat {
+    let mut count = digits.len()
+    while count > 0 && digits[count - 1] == 0 {
+        count -= 1
+    }
+    OracleNat { digits: digits.take(count) }
+}
+
+fn oracle_small(small: Int) -> OracleNat {
+    let mut digits: List[Int] = []
+    let mut rest = small
+    while rest > 0 {
+        digits = digits.push(band(rest, ORACLE_DIGIT_MASK))
+        rest = ushr(rest, ORACLE_DIGIT_BITS)
+    }
+    OracleNat { digits: digits }
+}
+
+fn oracle_of_word(word: Int) -> OracleNat {
+    oracle_trimmed([band(word, ORACLE_DIGIT_MASK), band(ushr(word, ORACLE_DIGIT_BITS), ORACLE_DIGIT_MASK), ushr(word, 2 * ORACLE_DIGIT_BITS)])
+}
+
+fn oracle_is_zero(a: OracleNat) -> Bool {
+    a.digits.len() == 0
+}
+
+fn oracle_digit(a: OracleNat, index: Int) -> Int {
+    a.digits.get(index).unwrap_or(0)
+}
+
+fn oracle_compare(a: OracleNat, b: OracleNat) -> Int {
+    if a.digits.len() != b.digits.len() {
+        return if a.digits.len() < b.digits.len() { -1 } else { 1 }
+    }
+    let mut index = a.digits.len() - 1
+    while index >= 0 {
+        if a.digits[index] != b.digits[index] {
+            return if a.digits[index] < b.digits[index] { -1 } else { 1 }
+        }
+        index -= 1
+    }
+    0
+}
+
+fn oracle_add(a: OracleNat, b: OracleNat) -> OracleNat {
+    let mut digits: List[Int] = []
+    let mut carry = 0
+    for index in range(0, max(a.digits.len(), b.digits.len())) {
+        let sum = oracle_digit(a, index) + oracle_digit(b, index) + carry
+        digits = digits.push(band(sum, ORACLE_DIGIT_MASK))
+        carry = ushr(sum, ORACLE_DIGIT_BITS)
+    }
+    oracle_trimmed(digits.push(carry))
+}
+
+fn oracle_mul(a: OracleNat, b: OracleNat) -> OracleNat {
+    if oracle_is_zero(a) || oracle_is_zero(b) {
+        return oracle_small(0)
+    }
+    let mut digits: List[Int] = range(0, a.digits.len() + b.digits.len()).map(fn(_) { 0 })
+    for i in range(0, a.digits.len()) {
+        let mut carry = 0
+        for j in range(0, b.digits.len()) {
+            let t = digits[i + j] + a.digits[i] * b.digits[j] + carry
+            digits[i + j] = band(t, ORACLE_DIGIT_MASK)
+            carry = ushr(t, ORACLE_DIGIT_BITS)
+        }
+        digits[i + b.digits.len()] = carry
+    }
+    oracle_trimmed(digits)
+}
+
+fn oracle_shl(a: OracleNat, bits: Int) -> OracleNat {
+    if oracle_is_zero(a) {
+        return a
+    }
+    let part = bits % ORACLE_DIGIT_BITS
+    let mut digits: List[Int] = range(0, bits / ORACLE_DIGIT_BITS).map(fn(_) { 0 })
+    let mut carry = 0
+    for digit in a.digits {
+        let shifted = shl(digit, part) + carry
+        digits = digits.push(band(shifted, ORACLE_DIGIT_MASK))
+        carry = ushr(shifted, ORACLE_DIGIT_BITS)
+    }
+    oracle_trimmed(digits.push(carry))
+}
+
+fn oracle_shr(a: OracleNat, bits: Int) -> OracleNat {
+    let part = bits % ORACLE_DIGIT_BITS
+    let mut digits: List[Int] = []
+    for index in range(bits / ORACLE_DIGIT_BITS, a.digits.len()) {
+        let high = band(shl(oracle_digit(a, index + 1), ORACLE_DIGIT_BITS - part), ORACLE_DIGIT_MASK)
+        digits = digits.push(bor(ushr(a.digits[index], part), high))
+    }
+    oracle_trimmed(digits)
+}
+
+fn oracle_short_divmod(u: OracleNat, divisor: Int) -> OracleDivMod {
+    let mut quotient: List[Int] = range(0, u.digits.len()).map(fn(_) { 0 })
+    let mut rest = 0
+    let mut index = u.digits.len() - 1
+    while index >= 0 {
+        let current = rest * ORACLE_DIGIT_BASE + u.digits[index]
+        quotient[index] = current / divisor
+        rest = current % divisor
+        index -= 1
+    }
+    OracleDivMod { quotient: oracle_trimmed(quotient), remainder: oracle_small(rest) }
+}
+
+fn oracle_divmod(u: OracleNat, v: OracleNat) -> OracleDivMod {
+    if oracle_compare(u, v) < 0 {
+        return OracleDivMod { quotient: oracle_small(0), remainder: u }
+    }
+    if v.digits.len() == 1 {
+        return oracle_short_divmod(u, v.digits[0])
+    }
+    let shift = leading_zeros(v.digits[v.digits.len() - 1]) - (64 - ORACLE_DIGIT_BITS)
+    let divisor = oracle_shl(v, shift).digits
+    let mut rest = oracle_shl(u, shift).digits
+    while rest.len() < u.digits.len() + 1 {
+        rest = rest.push(0)
+    }
+    let size = divisor.len()
+    let top = divisor[size - 1]
+    let second = divisor[size - 2]
+    let mut quotient: List[Int] = range(0, rest.len() - size).map(fn(_) { 0 })
+    let mut j = rest.len() - size - 1
+    while j >= 0 {
+        let numerator = rest[j + size] * ORACLE_DIGIT_BASE + rest[j + size - 1]
+        let mut guess = numerator / top
+        let mut remainder = numerator % top
+        while guess >= ORACLE_DIGIT_BASE || (remainder < ORACLE_DIGIT_BASE && guess * second > remainder * ORACLE_DIGIT_BASE + rest[j + size - 2]) {
+            guess -= 1
+            remainder += top
+        }
+        let mut borrow = 0
+        let mut carry = 0
+        for i in range(0, size) {
+            let product = guess * divisor[i] + carry
+            carry = ushr(product, ORACLE_DIGIT_BITS)
+            let diff = rest[i + j] - band(product, ORACLE_DIGIT_MASK) - borrow
+            borrow = if diff < 0 { 1 } else { 0 }
+            rest[i + j] = diff + borrow * ORACLE_DIGIT_BASE
+        }
+        let top_diff = rest[j + size] - carry - borrow
+        if top_diff < 0 {
+            guess -= 1
+            let mut back = 0
+            for i in range(0, size) {
+                let sum = rest[i + j] + divisor[i] + back
+                rest[i + j] = band(sum, ORACLE_DIGIT_MASK)
+                back = ushr(sum, ORACLE_DIGIT_BITS)
+            }
+            rest[j + size] = band(top_diff + ORACLE_DIGIT_BASE + back, ORACLE_DIGIT_MASK)
+        } else {
+            rest[j + size] = top_diff
+        }
+        quotient[j] = guess
+        j -= 1
+    }
+    OracleDivMod { quotient: oracle_trimmed(quotient), remainder: oracle_shr(oracle_trimmed(rest.take(size)), shift) }
+}
+
+fn oracle_mod(a: OracleNat, m: OracleNat) -> OracleNat {
+    oracle_divmod(a, m).remainder
+}
+
+fn oracle_power_mod(base: OracleNat, exponent: Int, m: OracleNat) -> OracleNat {
+    let mut result = oracle_small(1)
+    let mut bit = 63 - leading_zeros(exponent)
+    while bit >= 0 {
+        result = oracle_mod(oracle_mul(result, result), m)
+        if band(ushr(exponent, bit), 1) == 1 {
+            result = oracle_mod(oracle_mul(result, base), m)
+        }
+        bit -= 1
+    }
+    result
+}
+
+fn oracle_of_words(words: List[Int]) -> OracleNat {
+    let mut value = oracle_small(0)
+    for word in words.reverse() {
+        value = oracle_add(oracle_shl(value, 64), oracle_of_word(word))
+    }
+    value
+}
+
+fn oracle_word(a: OracleNat, index: Int) -> Int {
+    let shifted = oracle_shr(a, 64 * index)
+    bor(bor(oracle_digit(shifted, 0), shl(oracle_digit(shifted, 1), ORACLE_DIGIT_BITS)), shl(oracle_digit(shifted, 2), 2 * ORACLE_DIGIT_BITS))
+}
+
+fn oracle_same(a: OracleNat, words: List[Int]) -> Bool {
+    oracle_compare(a, oracle_of_words(words)) == 0
+}
+
+fn sweep_word(seed: Int, index: Int) -> Int {
+    let mut z = wrapping_add(wrapping_mul(seed, 0xbf58476d1ce4e5b9), wrapping_mul(index + 1, 0x9e3779b97f4a7c15))
+    z = wrapping_mul(bxor(z, ushr(z, 30)), 0xbf58476d1ce4e5b9)
+    z = wrapping_mul(bxor(z, ushr(z, 27)), 0x94d049bb133111eb)
+    bxor(z, ushr(z, 31))
+}
+
+fn rsa_word(seed: Int, index: Int) -> Int {
+    let w = sweep_word(seed, index)
+    if band(w, 3) == 0 {
+        let edges = [0, 1, 2, 0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000, 0x8000_0000_0000_0001, -2, -1]
+        return edges[band(ushr(w, 2), 7)]
+    }
+    sweep_word(seed + 1, index)
+}
+
+fn rsa_words(seed: Int, salt: Int, size: Int) -> List[Int] {
+    let mut words = new_list(size)
+    for j in range(0, size) {
+        words[j] = rsa_word(seed, salt + j)
+    }
+    words
+}
+
+fn low_mask(bits: Int) -> Int {
+    if bits == 64 { -1 } else { wrapping_sub(shl(1, bits), 1) }
+}
+
+fn rsa_standard_bits(c: Int) -> Int {
+    [2048, 3072, 4096, 8192][c % 4]
+}
+
+fn rsa_bits(seed: Int, c: Int) -> Int {
+    if c % 8 < 4 {
+        return rsa_standard_bits(c)
+    }
+    2049 + band(sweep_word(seed, c * 1024 + 1000), 63)
+}
+
+fn rsa_modulus_words(seed: Int, salt: Int, bits: Int) -> List[Int] {
+    let size = (bits + 63) / 64
+    let mut words = rsa_words(seed, salt, size)
+    let top = bits - 64 * (size - 1)
+    words[size - 1] = bor(band(words[size - 1], low_mask(top)), shl(1, top - 1))
+    words[0] = bor(words[0], 1)
+    words
+}
+
+fn rsa_below(seed: Int, salt: Int, n: List[Int], bits: Int) -> List[Int] {
+    let size = n.len()
+    let selector = band(sweep_word(seed, salt), 7)
+    if selector >= 3 {
+        let mut words = rsa_words(seed, salt + 1, size)
+        words[size - 1] = band(words[size - 1], low_mask(bits - 64 * (size - 1) - 1))
+        return words
+    }
+    let mut words = new_list(size)
+    if selector == 0 {
+        for j in range(0, size) {
+            words[j] = n[j]
+        }
+        words[0] = bxor(words[0], 1)
+    } else if selector == 2 {
+        words[0] = 1
+    }
+    words
+}
+
+fn rsa_mont_case(c: Int) -> Bytes {
+    let seed = 140
+    let salt = c * 1024
+    let bits = rsa_bits(seed, c)
+    let n = rsa_modulus_words(seed, salt, bits)
+    let size = n.len()
+    let m = modulus_of(n, size)
+    let a = rsa_below(seed, salt + 256, n, bits)
+    let b = rsa_below(seed, salt + 512, n, bits)
+    let mut t = new_list(size + 1)
+    let mut product = new_list(size)
+    let mut square = new_list(size)
+    mont_mul(mut product, mut t, a, b, n, m.inverse, size)
+    mont_mul(mut square, mut t, a, a, n, m.inverse, size)
+    octets_of(product, size, 8 * size) + octets_of(square, size, 8 * size)
+}
+
+fn shifted_down_product(q: Int, n: List[Int], size: Int) -> List[Int] {
+    let mut out = new_list(size)
+    let mut carry = mul_high(q, n[0])
+    for j in range(1, size) {
+        let high = mul_high(q, n[j])
+        let sum = add64(wrapping_mul(q, n[j]), carry, 0)
+        out[j - 1] = sum.value
+        carry = wrapping_add(high, sum.carry)
+    }
+    out[size - 1] = carry
+    out
+}
+
+struct DivisionCase {
+    n: List[Int],
+    s: List[Int],
+}
+
+fn rsa_div_inputs(c: Int) -> DivisionCase {
+    let seed = 142
+    let salt = c * 1024
+    let family = (c / 8) % 4
+    let bits = if family == 3 { rsa_standard_bits(c) } else { rsa_bits(seed, c) }
+    let mut n = rsa_modulus_words(seed, salt, bits)
+    let size = n.len()
+    if family == 2 {
+        for j in range(0, size - 2) {
+            n[j] = -1
+        }
+        return DivisionCase { n: n, s: shifted_down_product(bor(sweep_word(seed, salt + 1001), 1), n, size) }
+    }
+    if family == 3 {
+        n[size - 1] = shl(1, 63)
+        n[size - 2] = -1
+        let mut s = rsa_words(seed, salt + 256, size)
+        s[size - 1] = 0x7fff_ffff_ffff_ffff
+        return DivisionCase { n: n, s: s }
+    }
+    DivisionCase { n: n, s: rsa_below(seed, salt + 256, n, bits) }
+}
+
+fn rsa_div_case(c: Int) -> Bytes {
+    let inputs = rsa_div_inputs(c)
+    let size = inputs.n.len()
+    let m = modulus_of(inputs.n, size)
+    let mut u = new_list(2 * size + 1)
+    let mut out = new_list(size)
+    times_r_mod(mut out, mut u, inputs.s, m)
+    octets_of(out, size, 8 * size)
+}
+
+fn rsa_exp_case(c: Int) -> Bytes {
+    let seed = 144
+    let salt = c * 1024
+    let bits = rsa_bits(seed, c)
+    let n = rsa_modulus_words(seed, salt, bits)
+    let size = n.len()
+    let s = rsa_below(seed, salt + 256, n, bits)
+    let word = sweep_word(seed, salt + 1001)
+    let exponents = [65537, 3, bor(bor(band(word, 0x7fff_ffff), shl(1, 30)), 1), bor(bor(ushr(word, 1), shl(1, 62)), 1)]
+    octets_of(power_mod(s, exponents[(c / 8) % 4], modulus_of(n, size)), size, 8 * size)
+}
+
+fn rsa_sweep_digest(name: Str, count: Int) -> Str {
+    let mut digest = b""
+    for c in range(0, count) {
+        let output = match name {
+            "rsa_mont" => rsa_mont_case(c),
+            "rsa_div" => rsa_div_case(c),
+            _ => rsa_exp_case(c),
+        }
+        digest = sha256(digest + output)
+    }
+    hex(digest)
+}
+
+test "Montgomery products, s·R mod n and powers agree with Go's math/big (tests/tls/sweep rows rsa_mont, rsa_div, rsa_exp)" {
+    assert rsa_sweep_digest("rsa_mont", 512) == "14699c5ecce6064fe542e110acfe62205feee81c07aea0b9d1c52ae9a0b86b83"
+    assert rsa_sweep_digest("rsa_div", 256) == "19125e942072808433db6510111c84a8b4e5b93f63cdd989694ace7bc604fd9b"
+    assert rsa_sweep_digest("rsa_exp", 64) == "ff274cffcb565785b910d46899ef0ca04a65e440cadc4b5fa3d7a6bc8e12d239"
+}
+
+fn small_modulus_words(c: Int) -> List[Int] {
+    let seed = 150
+    let size = 2 + (c / 16) % 4
+    if c % 16 == 5 {
+        return range(0, size).map(fn(_) { -1 })
+    }
+    if c % 16 == 9 {
+        let mut words = new_list(size)
+        words[0] = 1
+        words[size - 1] = shl(1, 63)
+        return words
+    }
+    if c % 16 == 13 {
+        let mut words = new_list(size)
+        words[0] = 1
+        words[size - 1] = 1
+        return words
+    }
+    rsa_modulus_words(seed, c * 1024, 64 * (size - 1) + 1 + band(sweep_word(seed, c * 1024 + 1000), 63))
+}
+
+fn bits_of(words: List[Int]) -> Int {
+    let size = words.len()
+    64 * size - leading_zeros(words[size - 1])
+}
+
+fn montgomery_holds(out: List[Int], a: List[Int], b: List[Int], n: List[Int]) -> Bool {
+    let size = n.len()
+    let modulus = oracle_of_words(n)
+    let value = oracle_of_words(out)
+    let lifted = oracle_mod(oracle_shl(value, 64 * size), modulus)
+    let product = oracle_mod(oracle_mul(oracle_of_words(a), oracle_of_words(b)), modulus)
+    oracle_compare(value, modulus) < 0 && oracle_compare(lifted, product) == 0
+}
+
+fn division_holds(out: List[Int], x: List[Int], n: List[Int]) -> Bool {
+    oracle_same(oracle_mod(oracle_shl(oracle_of_words(x), 64 * n.len()), oracle_of_words(n)), out)
+}
+
+fn power_holds(out: List[Int], s: List[Int], e: Int, n: List[Int]) -> Bool {
+    oracle_same(oracle_power_mod(oracle_of_words(s), e, oracle_of_words(n)), out)
+}
+
+fn arithmetic_holds(n: List[Int], seed: Int, salt: Int, exponents: List[Int]) -> Bool {
+    let size = n.len()
+    let bits = bits_of(n)
+    let m = modulus_of(n, size)
+    let a = rsa_below(seed, salt + 256, n, bits)
+    let b = rsa_below(seed, salt + 512, n, bits)
+    let mut t = new_list(2 * size + 2)
+    let mut product = new_list(size)
+    let mut square = new_list(size)
+    let mut lifted = new_list(size)
+    mont_mul(mut product, mut t, a, b, n, m.inverse, size)
+    mont_mul(mut square, mut t, b, b, n, m.inverse, size)
+    times_r_mod(mut lifted, mut t, a, m)
+    let mut holds = montgomery_holds(product, a, b, n) && montgomery_holds(square, b, b, n) && division_holds(lifted, a, n)
+    for e in exponents {
+        holds = holds && power_holds(power_mod(a, e, m), a, e, n)
+    }
+    holds
+}
+
+test "small and edge moduli agree with a 30-bit-digit oracle" {
+    for c in range(0, 320) {
+        let word = sweep_word(151, c)
+        let exponents = [3, bor(bor(band(word, 0x7fff_ffff), shl(1, 30)), 1), bor(bor(ushr(word, 1), shl(1, 62)), 1)]
+        assert arithmetic_holds(small_modulus_words(c), 152, c * 1024, exponents)
+    }
+}
+
+test "2048, 3072 and odd-length moduli agree with a 30-bit-digit oracle" {
+    assert arithmetic_holds(rsa_modulus_words(153, 0, 2048), 153, 0, [3, 65537])
+    assert arithmetic_holds(rsa_modulus_words(153, 1024, 3072), 153, 1024, [65537])
+    for c in range(0, 4) {
+        let bits = 2049 + band(sweep_word(153, c), 63)
+        assert arithmetic_holds(rsa_modulus_words(153, (c + 2) * 1024, bits), 153, (c + 2) * 1024, [3])
+    }
+}
+
+fn top_digit_case(inputs: DivisionCase) -> List[Int] {
+    let size = inputs.n.len()
+    let m = modulus_of(inputs.n, size)
+    let mut u = new_list(2 * size + 1)
+    dividend_of(mut u, inputs.s, size, m.shift)
+    let truth = oracle_word(oracle_divmod(oracle_shl(oracle_of_words(inputs.s), 64), oracle_of_words(inputs.n)).quotient, 0)
+    let top = m.divisor[size - 1]
+    let estimate = estimated_digit(u[2 * size - 1], u[2 * size - 2], u[2 * size - 3], top, m.divisor[size - 2], m.reciprocal)
+    let raw = divide_2by1(u[2 * size - 1], u[2 * size - 2], top, m.reciprocal).quotient
+    [truth, estimate, raw]
+}
+
+test "planted dividends reach the add-back step and two estimate corrections" {
+    let mut two_corrections = 0
+    for c in range(0, 256) {
+        let family = (c / 8) % 4
+        if family >= 2 {
+            let digits = top_digit_case(rsa_div_inputs(c))
+            let over = wrapping_sub(digits[1], digits[0])
+            assert over == 0 || over == 1
+            if family == 2 {
+                assert over == 1
+            } else if wrapping_sub(digits[2], digits[1]) == 2 {
+                two_corrections += 1
+            }
+        }
+    }
+    assert two_corrections > 0
+}
+
+test "2-by-1 and 3-by-2 digits are exact where their corrections fire" {
+    for case in [[0x7fff_ffff_ffff_ffff, 2, -1], [0x8000_0000_0000_0001, 0xffff_ffff_ffff_fffd, 0x8000_0000_0000_0003]] {
+        let d = case[2]
+        let digit = divide_2by1(case[0], case[1], d, reciprocal(d))
+        let truth = oracle_divmod(oracle_of_words([case[1], case[0]]), oracle_of_word(d))
+        assert oracle_same(truth.quotient, [digit.quotient]) && oracle_same(truth.remainder, [digit.remainder])
+    }
+    let digits = [
+        [0x7fff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0003, 0x8000_0000_0000_0000, 0x8000_0000_0000_0001],
+        [0x8000_0000_0000_0001, 0xffff_ffff_ffff_fffe, 0x0000_0001_0000_0000, 0x8000_0000_0000_0003, 0xffff_ffff_ffff_fffe],
+        [0x7fff_ffff_ffff_fffe, 0x8000_0000_0000_0000, 0, 0x8000_0000_0000_0000, 0x8000_0000_0000_0003],
+        [0x8000_0000_0000_0000, 0xffff_ffff_ffff_fffd, 0xd7ac_bec8_8825_f63a, 0x8000_0000_0000_0002, 3],
+    ]
+    for case in digits {
+        let top = case[3]
+        let q = estimated_digit(case[0], case[1], case[2], top, case[4], reciprocal(top))
+        let truth = oracle_divmod(oracle_of_words([case[2], case[1], case[0]]), oracle_of_words([case[4], top]))
+        assert oracle_same(truth.quotient, [q])
+    }
+}
+
+test "s·R mod n holds where the last digit adds back and where the third dividend word decides" {
+    let cases = [
+        [[0xffff_ffff, -1, 0x01ff_ffff_ffff_ffff], [0xffff_fffe, -1, 0x01ff_ffff_ffff_ffff]],
+        [[0x873d_3adc_5b00_33fd, 0x4000_0000_0000_0000, 0x8000_0000_0000_0001], [0x8f5d_d825_b5d4_3bfe, 2, 1]],
+    ]
+    for case in cases {
+        let n = case[0]
+        let mut u = new_list(2 * n.len() + 2)
+        let mut out = new_list(n.len())
+        times_r_mod(mut out, mut u, case[1], modulus_of(n, n.len()))
+        assert division_holds(out, case[1], n)
+    }
+}
+
+test "a Montgomery product that lands on n before the final subtraction reduces to zero" {
+    for case in [[[1, 5], [3, 0], [0xaaaa_aaaa_aaaa_aaab, 1]], [[15], [3], [5]]] {
+        let n = case[0]
+        let size = n.len()
+        let mut out = new_list(size)
+        let mut t = new_list(size + 1)
+        mont_mul(mut out, mut t, case[1], case[2], n, modulus_of(n, size).inverse, size)
+        for word in out {
+            assert word == 0
+        }
+    }
+}
+
+test "reciprocals and negated inverses at the word edges" {
+    assert reciprocal(0x8000_0000_0000_0000) == -1
+    assert reciprocal(-1) == 1
+    for odd in [1, 3, 0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0001, -1, -3, bor(sweep_word(154, 0), 1)] {
+        assert wrapping_mul(odd, negated_inverse(odd)) == -1
+    }
+}
+
+test "words read big-endian octets and write them back" {
+    let ten = b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a"
+    assert words_of(ten, 0, 2) == [0x0304_0506_0708_090a, 0x0102]
+    assert octets_of([0x0304_0506_0708_090a, 0x0102], 2, 10) == ten
+    let padded = b"\x00\x00\x00\xff" + ten
+    assert words_of(padded, 3, 2) == [0x0304_0506_0708_090a, 0xff01_02]
+    assert words_of(padded, 3, 3) == [0x0304_0506_0708_090a, 0xff01_02, 0]
+    assert words_of(b"", 0, 1) == [0]
+    for size in range(1, 6) {
+        let words = rsa_words(155, size * 64, size)
+        assert words_of(octets_of(words, size, 8 * size), 0, size) == words
+    }
+}
+
+fn vector_rows(name: Str) -> List[List[Str]] uses fs, env {
+    match getenv("ZONTAN_TLS_VECTORS") {
+        None => [],
+        Some(dir) => match read_file("${dir}/${name}") {
+            Ok(text) => text.split("\n").filter(fn(row) { row != "" }).map(fn(row) { row.split(" ") }),
+            Err(_) => fail("cannot read ${dir}/${name}"),
+        },
+    }
+}
+
+fn vector_bytes(field: Str) -> Bytes {
+    if field == "-" {
+        return b""
+    }
+    match from_hex(field) {
+        Ok(bytes) => bytes,
+        Err(message) => fail(message),
+    }
+}
+
+fn vector_hash(name: Str) -> SignatureHash {
+    match name {
+        "sha384" => Sha384,
+        "sha512" => Sha512,
+        _ => Sha256,
+    }
+}
+
+fn verified(pss: Bool, modulus: Bytes, exponent: Int, hash: SignatureHash, digest: Bytes, signature: Bytes) -> Result[Unit, Str] {
+    if pss { rsa_verify_pss(modulus, exponent, hash, digest, signature) } else { rsa_verify_pkcs1v15(modulus, exponent, hash, digest, signature) }
+}
+
+fn wycheproof_failures(name: Str, pss: Bool) -> List[Str] uses fs, env {
+    let mut failures: List[Str] = []
+    let mut hash = Sha256
+    let mut modulus = b""
+    let mut exponent = 0
+    for row in vector_rows(name) {
+        if row[0] == "key" {
+            hash = vector_hash(row[1])
+            modulus = vector_bytes(row[2])
+            exponent = row[3].to_int().unwrap_or(0)
+        } else {
+            let digest = hashed(hash, vector_bytes(row[1]))
+            let signature = vector_bytes(row[2])
+            let verdict = verified(pss, modulus, exponent, hash, digest, signature)
+            let expected = if row[3] == "valid" { Ok(()) } else { Err(VERIFICATION_ERROR) }
+            if verdict != expected {
+                failures = failures.push(row[0])
+            }
+        }
+    }
+    failures
+}
+
+test "Wycheproof RSA PKCS#1 v1.5 and PSS signatures give Go's verdicts (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, io {
+    let pkcs1 = wycheproof_failures("wycheproof_rsa_pkcs1v15.txt", false)
+    let pss = wycheproof_failures("wycheproof_rsa_pss.txt", true)
+    if pkcs1.len() + pss.len() > 0 {
+        print("failing rows ${pkcs1.join(" ")} ${pss.join(" ")}")
+    }
+    assert pkcs1.len() + pss.len() == 0
+    let rows = vector_rows("wycheproof_rsa_pkcs1v15.txt").len() + vector_rows("wycheproof_rsa_pss.txt").len()
+    assert rows == 0 || rows == 3106 + 17 + 785 + 6
+}
+
+fn contract_rows() -> List[Str] {
+    [
+        "key k1024 c60b0d71e73b45fa123a05dc37f1b90780abe95a572a2ec7d3f133d1072b17cffbb13b29f1f62305acb0a4e6ca6106fa042ed8b46c625683141f44b993e7f167e255bd2b0ef5e39a830d70c12e105fee18229b43cd38dd20d10701faffeeb6537d72d8399f462250a10699541815449c6b2ae094d1592676d9cc00332efec075",
+        "key k1025 01483b73678b9bd55e6590437aed8c82d0aeadf1300360000b414903fb6b2d49a207cd7afd5cdbb89d114a4bac4d9e9310c47c5a819a0259423a73652672563675c8182f079fff4287109749e80f1b402f2344cd11ff05dad350b739f96e87e9794843e7aa775b7b89a81388bc5d4dc2e54d05648f53a47170a2383525085629b5",
+        "key k1031 6925024c3019701afbbb3f8be455be2240d300cdbb728960fb6a7c64f6dea70c5665c71205f7771fa4f8d75096b129a4d0c8446699d1edfeb8ec5f9a7e6cbdbd8e3b7fce4ddda5991e9b30154b4da7293384e734b5f59ec010a4cda9a440a715ce6f55d197ea67dc1b6876b3fef6ee527f537021d0e17b18644e4f10dff211ac1d",
+        "pkcs1-e3 pkcs1 sha256 k1024 3 97401251e2b07f7d233a875b1583460abacefd7f763003453cb6ddf98296237513b5d4c153b9d123c546a483503069dc813e384ca38f12b9a9712a2c86ecf8041e7e349f7780dbbe24c9777df52d1938ee80afa883a4a9aaa5dc7c37a16d98e3872ebca723ee54121ad84d05d5eeef25473e8d7243e3072efd2c6a0fa3cb172c ok",
+        "pkcs1-e65537 pkcs1 sha256 k1024 65537 68afd7f4e8559381519ab3c7d8e001cb9a05e63f872821abcd8c36dcadb8194540e21ce9c01d6c12edef3d3548bf8782a9e4b0906b170a470d2f0aa5723d5e8ec75e6b233c2e54794be904d2c8cc179b011edd5ee0263674f78c635699a641b47cd6e8ac4095a5a6114f73bcb1a6bc37e46b33b98d85adc5f071277b97b39e2f ok",
+        "pkcs1-e2147483647 pkcs1 sha256 k1024 2147483647 74c9c527590509eae5b000113cb5a6753bad964ba901152074509d1adc8d7f896f1de60ad411fe7e7865b3f7c0d799ae85c75228f0be52dbeb83709483a03bcc10f92e5f80915a71e1207f8b5ad31736bbb1fc2cf8026182f1b2226af9719030d578b5fdec2802ed3f2ebec3222611abebdd69a572a157938f5707201adfc7e6 ok",
+        "pkcs1-e2147483649 pkcs1 sha256 k1024 2147483649 66e9267cf18fe4c4485ac941330e29f8f529c499292b93a229a73d9b1badcf6493de2d9427c0fda6aa37ffeffd2d0032766f28782ac4de5918a0085da7be96692387e6790f0b630b6a33345c9b5a229efb84fcc2f6268bfde53c4c4b0ea91f1652830f8d2797e89b57296095e35f5a3db8a4527968b39fb86179749b471a3682 crypto/rsa: public exponent too large",
+        "pkcs1-e4294967297 pkcs1 sha256 k1024 4294967297 2a32af73f81ea68d1804f1fa1f6080785ec6db2cbca46eaa756a8bb65e9368ab91ff95fde9f3bd385c886d394c2525475cad0cabe5fb0ce1d5f3843e1e3943a7c6c74c0e1351498f0b0d39bcef7cb36958171033276e825308897a6ad6233514562f9c55d6beab8170b0cc337cf94449f1ffd9aa90445ec7b78fdb0f9d74d424 crypto/rsa: public exponent too large",
+        "pkcs1-e4611686018427387905 pkcs1 sha256 k1024 4611686018427387905 60045d5bec7fcb0cd48148d074954b20b8cdb42750a83ad1c0c3fa7f52d895422914973d2f0de30555b49cc3932fc65090d9bb7ff824a6f40f726cde822b4d85be8e214742a8f47340b9fd593c4d5e8e60eb83a2b05dc48fb112285ada103f5837ddb918010a79f6272fbe204b7dbaa0375a523136917c31291a8a47085f4bd9 crypto/rsa: public exponent too large",
+        "pkcs1-e9223372036854775807 pkcs1 sha256 k1024 9223372036854775807 6ae900913aed4a2f2411764d6aff144b79b94f2c0021708e2fe5cdf3bc20f162835f926dd29d84016642f81d1498f757e5b4388d1f719be081124c3e4ce1266b71a2f72fc2cf5e0bdc1990b9c681b306cc4f6bee9bef9a711b3c025d4ffa02f536cc4c5437dbb55a800ef496c579509f9f0049a6f7b54b114b9fe216c497c0d9 crypto/rsa: public exponent too large",
+        "pkcs1-sha384 pkcs1 sha384 k1024 65537 553884a7bdef596f023ede5e0b63f25bc7248ec0792f733dc10d920563c2a391a6a8ede3e070ae890913763eeddfa4b78b99b8b9606e17d39d95197a6ff62f1c3a857cb03376ebd2754107f47560c6d2c7dc7aedc6e9f20254f956058ab596865ab199235893a6513be52bbff07bddea765c80726bb190e525d65b2928fc1f09 ok",
+        "pkcs1-sha512 pkcs1 sha512 k1024 65537 4ca458d8bd6b586f8e3d3e3de2e320b4134d89aaafa64dbdc5ac5c2b63431650d5b2b3dc8eeb80d96f42ca9fb12ad6892b192253bfa3152370f393b45ae76cb819a5d3624d2611b94c79d364d8f14a1ef0a7df29702aa77cfb0a621a5772e492a7aaee141319cfea4c41ab0fcb3ce052509fc016e5e77d005a01fe03f9ff8ade ok",
+        "pkcs1-digestinfo-without-null pkcs1 sha256 k1024 65537 5aa43565f899c4c5805d19be941999f6239bc20ac9a34c80a4d1a5581109f89b29871615741f6917bbc542205089989bdd27aea3bf8ace95c26078b9d4b92892d99ee36fba40793164cb1567d33db58873224c78e79ecd654c65320c3d60d768e2031d17bb95a9a97e4bc594ad0668ffa3dcc4bc8f3b40a0e7989b6e68732596 crypto/rsa: verification error",
+        "pkcs1-digestinfo-long-form-length pkcs1 sha256 k1024 65537 59062b90243ce81214849160fada552ad2ca16b58cd4f3f843fa5695bd4f78e3345efc7136559356ebe5a54d0348009f9d3ea5a6365cf9ac9fcc137de61b2fec8f1b053b6453714e8fe6cfd4644b3ef36680041cf068030ff0797c7eb2d716227e516c94a479f112088602b8469261f6f323658ca2cc467f7ff0c874effd1f2a crypto/rsa: verification error",
+        "pkcs1-padding-octet-fe pkcs1 sha256 k1024 65537 294e2777ef38e68cfb6ab4c72b9596326df3290a05dc9deb7e35e1044936e15ef6e3ea837d5f615dd1abdf9e1608767e828d200ca0a0919f928be3aa0a23b29e275578f8b205b0597cc0c6a5f914fa4f0c61dacc61a9ff83f615a80f1ec91fc2af8e8518c75bdf7bf19d90505f9c9ebd89091efcde52cfc3bc106e741c3d7165 crypto/rsa: verification error",
+        "pkcs1-padding-block-type-2 pkcs1 sha256 k1024 65537 011c0af97590414fbc4d036fadb40619a1ce5aa89b18e5a7a5645349935e1183add6c3bdf2fcdbb35ea836ecd83b4ab5e6b470730dec86b592f964c9d8dd84a07b452d60a1400e0910675f4150e1e0c7fd204e2036d0af24f08667f74a2aa6f1c42a344f9b323757048a5dd507fb50258473800d2b114fe27a23a294481a6c10 crypto/rsa: verification error",
+        "pss-salt32 pss sha256 k1024 65537 6f319cd1379cc581a6935c9217980d4abc7ab90b932559cbc9424de52ba6a633d6f3749cef813e4546eecba542d94cd498be04c61f65f5d38d455c0ac3da3d016910a0d8fe286ce34d6fdaebf8204be10e2865ca6ea020b70558819a7bb044061fbf525b71e41e07811fddffbf2c18004f608d0f6bcdfa253b30fbdb8edf2ed7 ok",
+        "pss-salt0 pss sha256 k1024 65537 aa38c845f47aff8cbf42e9a2f909d0a5173f27250e2764c22aa26eb9bb3bd8a857a5994be34c66d038b4bda29159ed4f4bbf8fd45abafeb042491564b216617776ac54f6c3ae77071c00074ad8b63d5cb658144e7b163cdf8a43f7cfa4214d09496e4467b3030dd3d7566b63dbbb2413c5d7f403811fcb0bd49d61816473704e crypto/rsa: verification error",
+        "pss-salt20 pss sha256 k1024 65537 404cd8e4807050a036c94ace04e9737bcb28960a5e8a63edafeb5724ea7222f6af1d5c22dac011c61610a5c5cb13e275d69adc7f94b88f68fac28f7377b2d3c7ab0f11d52b6b89bee1efa4703b3ae2012c502f3a0a1850b8f4ba9faab8ee528d29a5cf4237eae3451daf792f648d2f4c22e33ce06ccc3025156956bd38aad72c crypto/rsa: verification error",
+        "pss-salt33 pss sha256 k1024 65537 4b7567b947a8d05e1702240bcd648ec3f62207bf40a938eaef24be8046c53224f16bc5290ed15bdd06e33d6fa8281947a73db4fb6f30f8849a515c7fb6b4a81d492f350a9e7e44d977fd404cac6e12b818a8338dd58d08c57c2b307a630bde9b7e8119a91563a52400460408e979d6832f6e789f6e759737ea14862e46fc3acb crypto/rsa: verification error",
+        "pss-e9223372036854775807 pss sha256 k1024 9223372036854775807 33db59439136be7dcc3d949f1ba62ff9e634c881920ebf1902f2711cba9e5a8b3bd989b77ea7ebfada5f1192921a70144d878e6a72ddc0dd6b8b5eece0711360496aac6a6ff1f8ed33c1bd83e435038b0ff8fa88275a42c18488ade206ea3169dd18db7b85a6a05e6c6be44e5b793686d478bdf755005e4362f45f13b9152ced crypto/rsa: public exponent too large",
+        "pss-e2147483649 pss sha256 k1024 2147483649 5aed1bacd07baa705b7e1c23740d939e9a0fbb39b21593761958160215bb55ca4b106b17dbb77a3e75da20a59f8dde035fc16c99944c93e9a20be1bf7b9b74c06a4d2feff2e423e3a5deb8d5a110a5396a118d1109483cc2ac145523928db50e3fbbbfc370937cd5ace002e860e4f067946fd5e2957529e7cf3a8fc207b9f10c crypto/rsa: public exponent too large",
+        "pss-sha384 pss sha384 k1024 65537 a7b2084141b14a77677b995acb9751406a597483aa92b081e74655508217d36ce531ad9e3e24302e24f9a930419e619cbeb91aa9de4a4b2e9656b8ec1bb12494090adb41186ae0c50be5beb01cefc0178cce4b46e0012181df5a8c43d71691e56beba6374633f8a37c27fa238f74b5bed39f61fbd1c3354a249dd50fd28c2d78 ok",
+        "pss-sha512-em-too-short pss sha512 k1024 65537 8cfb37f59005e993e85e53c4841b670d7febe41b718f2f4053e2941443e4e53217c02f81bc5ddb05dd9edfbfc059cf571a650e73f0912f0243925cc44e13a747d429c0c16c1dce2c521620512fa4372d19a991d06c87e676db8377c5e91a46ccd72ab07282052f9b5d51d478b6da8a48f35894a3de81fecd64c8a697e6bba4c2 crypto/rsa: verification error",
+        "pss-trailer-bd pss sha256 k1024 65537 c4114f66c2c2eaa7a0f10e7218fc9163fd288d91e22e86727196219f62edbab330e2764412fc495e69f5c6a7b46e9883253a898e92ba6aee15b6e9373b610319cccc7edfac582a211de4eef00cc71629a1703c433a825b3ade3b458e17be71866cb7d68ab76636a28ac109eea8613226d80796e3eda48e4cc8f59d2b56ad4d70 crypto/rsa: verification error",
+        "pss-separator-one-early pss sha256 k1024 65537 b4df0b2226d82f28d13b203ccdcacc9fe2827b2db85dd04fad1e728f1c9075971d65f604003a02bc54a01d565cd006d6187f24abcbbab063478ed4bdb60336c3b515214aa63a9548cb745d336119099807542addb26449bc6c07cc4e64f37745cef2aa696a7e3c1bb5ce8e768daa4b809b7965fe1d5734292028b202a51153ce crypto/rsa: verification error",
+        "pss-separator-one-late pss sha256 k1024 65537 2ad539a77c8cc9599c2080d24c210dd3c67ca0c9acf3a3b43f3af1b60d259b586522e188dc7409bc9b3e1cd24f1667cd94be7d29492d78938237c7f1dae68e066879c3fdef0fbcc8f8e5c1a8ceecd03e7921004c3fab7fe888095e7f1abc91ce9360f6bc602789b9ac5209826b37886e878e497460e5312c20c49a8685b45558 crypto/rsa: verification error",
+        "pss-separator-octet-02 pss sha256 k1024 65537 97c62ac71cdd224c163e67b3e6edea4352defa21c6ff01a362d618453d5d4fe86ac1c441edd230d6d1d16359fc2e6f80d1d3e48f7576356e6473a0820857b8df39b799230744a3c971eef4b9965ac8c056eff9cd4a94c28ba90c0c5081db3def5067cdf53f2ec97352853644fefcbaab81b4e99c42b67030ce868375b4087c63 crypto/rsa: verification error",
+        "pss-padding-octet-nonzero pss sha256 k1024 65537 5da1ebad25816f66c72efb5542da6b120a09fec5cfb00279a5008790ef1738fb567257b8a55a4e68dcc180875e0271e8964de2b2189b46264162a8e596e49d73073746f107860a3a5df86ac8249301093f0086fef0b821703eb674e1861f6211dcb69241d1500099318e4c51ef3548476f3d7b38d3f859c0cef74adf42cb77ea crypto/rsa: verification error",
+        "pkcs1-k1025 pkcs1 sha256 k1025 65537 001b1d03f8514873bf0e066d6c1af37913426fb17397c3bee0051b974c808cc16ea21c4c8058f5065018916f7e3120aa2031889d7c117cba4976e9f697ac0303928c4cda3ee969ba5bcf595dbc9188425257d3ad5a146ca02e7347dfa97e6cf4cc40b6ce758ed1f795d2de933843622283b5d7267946b0b337707a64d87f0b8de3 ok",
+        "pss-k1025 pss sha256 k1025 65537 009fcab1651367daf650c1a443099823ac1f2f3e9a281340091a0affe487baf4243f831a5c651d2f3e0f6743805e77026c2778fb6d9689fcd7d381d23fc41b3b7889d59c6d37e211e4472ea5944868256faec345f9b6e369b6356b100675cc925a509bab2c8af284b4a4645b0ab075e9d26493e1bea0204d760a8cbeddd3abaec6 ok",
+        "pss-k1025-sha384 pss sha384 k1025 3 007fb5d8272ca7eaa5a7c0f7b19a318904497190110a3e56bbdd6c579c703162fd34564e15d17081d45d5615011e8a0d1b2544fd46a0330f07742d888fb548f9dd70b0fbca9e5b2e107281296fbb6df44bcbbc703c13838d780bce00552d0d2a902f39cdabb0820c12537bdd7b5248a57da76b66cca7263ba71b07de177bd04a79 ok",
+        "pkcs1-k1031 pkcs1 sha256 k1031 65537 44017d66d4790e74be7b1aed0eff8fc82db4d96d85f4954c93a8604b219172e9290dd40d9af324cc60fe054d8013cd5fc7889049a52a6f2fd2aed4b89501d613ead309329fb51fa69b92189fb4027a89f5b4993a6be0f39b45ee56bafce7f2f61c9b9b73519c1d4be383065a4d043747b65b1701275b8cdf0e0eed6d41e32f1d89 ok",
+        "pss-k1031 pss sha256 k1031 65537 5084934ca5aee02e841d67abd1d2f573809d4ec2d2f19977d8ef99288b3f59e17ee063a7462313f0d77176b05a3cb2783b010aa8c6fc281d5d8b78ca7aaf1a826119f7a37c46ebafe333745c7091198bf170a4dc9df9c965123cafc2dbcd7b1b14f9d8eb0370b7623bccd06df0f0130d2d28d70b4ad9378cc6ccb27432da8cab1e ok",
+        "pss-k1031-sha384 pss sha384 k1031 3 47185f4ef9e3cf1604de196eaef97063fb9f6c69ac4c12f4b80b9d5dc45a97a54166bab1e45c276fc88e3ba689a38f9aaf4f846430b5af1d8d41cdcda5a19e2ee0f51e180ebdbd63e7370ed25f87d767bc604be6ee7b2f4aadcdc5b621eb7ae8a63fe59fbb36df26bfab4f4886a3c84d28ba31c61db640bd1fdfa993595d118b4a ok",
+        "pss-k1031-unused-top-bit-set pss sha256 k1031 65537 024ecec5658d789455bc29191de1af36e927f024460ba424f31e0b465465948b6450df4e0234d0803adfaadff4b31b637dfc5693f67789a98e2e6022b335bf87872b8e5ff03927ecd38909b416ef13a9e652eef85bf8bd02a500cc1bf812c4716ab89aa016b601be063e97387debd495f28d1a6094a79e401bc6ca619e9c1735f8 crypto/rsa: verification error",
+        "pss-k1025-leading-octet-01 pss sha256 k1025 65537 0130d193bd730a41bcce814a5b0a8ebb34a7ed774b382e0b567c2d805a554fd3f5a9b2378a35e54e93f48ec2c92f64e67c3f885914ee15ba9405c61f09b310b9f1bee8a9eca87620f55222bfbb1442ec1e0607bbf867d64e47635b51fa7219c765d0a4e65a5cefa20d9645f00a7dd859619ce53e470de13749435580e60b006110 crypto/rsa: verification error",
+    ]
+}
+
+const CONTRACT_MESSAGE: Bytes = b"zontan s6 contract"
+const GO_EXPONENT_TOO_LARGE: Str = "crypto/rsa: public exponent too large"
+
+fn contract_fields(label: Str) -> List[Str] {
+    for row in contract_rows() {
+        let fields = row.split(" ")
+        if fields[0] == label || (fields[0] == "key" && fields[1] == label) {
+            return fields
+        }
+    }
+    fail("no contract row ${label}")
+}
+
+fn contract_modulus(name: Str) -> Bytes {
+    vector_bytes(contract_fields(name)[2])
+}
+
+fn contract_signature(label: Str) -> Bytes {
+    vector_bytes(contract_fields(label)[5])
+}
+
+fn approved_verdict(go_verdict: Str) -> Result[Unit, Str] {
+    if go_verdict == "ok" || go_verdict == GO_EXPONENT_TOO_LARGE { Ok(()) } else { Err(go_verdict) }
+}
+
+fn contract_failures() -> List[Str] {
+    let mut failures: List[Str] = []
+    for row in contract_rows() {
+        let fields = row.split(" ")
+        if fields[0] != "key" {
+            let hash = vector_hash(fields[2])
+            let exponent = fields[4].to_int().unwrap_or(0)
+            let digest = hashed(hash, CONTRACT_MESSAGE)
+            let verdict = verified(fields[1] == "pss", contract_modulus(fields[3]), exponent, hash, digest, vector_bytes(fields[5]))
+            if verdict != approved_verdict(fields.drop(6).join(" ")) {
+                failures = failures.push("${fields[0]}: ${verdict}")
+            }
+        }
+    }
+    failures
+}
+
+test "Go-signed contract cases give Go's verdicts, odd e above 2^31 - 1 verifies (tests/tls/rsa_cases)" uses io {
+    let failures = contract_failures()
+    if failures.len() > 0 {
+        print(failures.join("\n"))
+    }
+    assert failures.len() == 0
+    assert contract_rows().len() == 3 + 34
+}
+
+fn both_verdicts(modulus: Bytes, exponent: Int, digest: Bytes, signature: Bytes) -> List[Result[Unit, Str]] {
+    [rsa_verify_pkcs1v15(modulus, exponent, Sha256, digest, signature), rsa_verify_pss(modulus, exponent, Sha256, digest, signature)]
+}
+
+fn both_refuse(modulus: Bytes, exponent: Int, digest: Bytes, signature: Bytes, text: Str) -> Bool {
+    both_verdicts(modulus, exponent, digest, signature) == [Err(text), Err(text)]
+}
+
+fn plus_small(value: Bytes, small: Int) -> Bytes {
+    let size = (value.len() + 7) / 8
+    let mut words = words_of(value, 0, size)
+    let mut carry = small
+    for j in range(0, size) {
+        let sum = add64(words[j], carry, 0)
+        words[j] = sum.value
+        carry = sum.carry
+    }
+    assert carry == 0
+    octets_of(words, size, value.len())
+}
+
+fn minus_one(value: Bytes) -> Bytes {
+    let mut out = value
+    out[out.len() - 1] = out[out.len() - 1] - 1
+    out
+}
+
+test "hand-made signature values and lengths are refused" {
+    let n = contract_modulus("k1024")
+    let digest = sha256(CONTRACT_MESSAGE)
+    let pkcs1 = contract_signature("pkcs1-e65537")
+    let pss = contract_signature("pss-salt32")
+    assert rsa_verify_pkcs1v15(n, 65537, Sha256, digest, pkcs1) == Ok(())
+    assert rsa_verify_pss(n, 65537, Sha256, digest, pss) == Ok(())
+    let zero = octets_of(new_list(16), 16, 128)
+    let one = plus_small(zero, 1)
+    for s in [zero, one, minus_one(n), n, plus_small(n, 5)] {
+        assert both_refuse(n, 65537, digest, s, VERIFICATION_ERROR)
+    }
+    for s in [pkcs1.slice(1, 128), b"\x00" + pkcs1, pss.slice(1, 128), b"\x00" + pss, b"", b"\x01"] {
+        assert both_refuse(n, 65537, digest, s, VERIFICATION_ERROR)
+    }
+    for d in [digest.slice(0, 31), digest + b"\x00", b""] {
+        assert rsa_verify_pkcs1v15(n, 65537, Sha256, d, pkcs1) == Err(VERIFICATION_ERROR)
+        assert rsa_verify_pss(n, 65537, Sha256, d, pss) == Err(VERIFICATION_ERROR)
+    }
+    assert rsa_verify_pkcs1v15(n, 65537, Sha384, digest, pkcs1) == Err(VERIFICATION_ERROR)
+    assert rsa_verify_pss(n, 65537, Sha384, digest, pss) == Err(VERIFICATION_ERROR)
+}
+
+const EDGE_DIGEST: Str = "978433f01212feb19c2daeaa2d66638e308664f4322955d960de593b3d98b0da"
+const EDGE_N62: Str = "27913a1f5df4d860095e53a2d0901103cbdb7394ed3430aa05533b02fa9d61c942ca5ef955eb6fec2281beeff57768126a8c20a37637bb272fc0cf90aa4f"
+const EDGE_S62: Str = "24f70d6c2c1e1a176c13abee1f985f607307db01fea3a7fcdcbfeccf97d09d831bf72a97ceae0c704f69ad97750fe8eaefd86ac24c5f8c06e6430c4e4a47"
+const EDGE_S62_PLUS_N: Str = "4c88478b8a12f2777571ff90f02870643ee34e96ebd7d8a6e21327d2926dff4c5ec1899124997c5c71eb6c876a8750fd5a648b65c297472e1603dbdef496"
+const EDGE_N61: Str = "ba6d36195a2ec34ac8eb35be9c43e5acb44ff85ebc7d03ec7cd696b804b05ef51fb4656feff4429e5aed03c44543aacbcae73b269d6f2636ffc55a349d"
+const EDGE_S61_OVERHEAD_10: Str = "943fdcd64fd6b48ea813fb6868cf2683bfcdd32f781ca619ddef009c7d8bd29a6ab077ef54225183a8639fce9529b06b855fa8251d3b7eae34738525d5"
+const EDGE_N529: Str = "01651757c9cbcaf71a8953f557c535f8a3edeb78c9575f9ec835d370ed772d19034200576cce8976865bbc811c46c3fc8a8b879f44c168b2786df86657b000393b1ff9"
+const EDGE_S529_ODD_TOP: Str = "0020c358aca52e7b520686b860a06a7deda369189bae1f97a772762b983c1ed45350904f1eb7f310e9cefb7b89c2421248d7da2e51c176b7e774b4a51260e094fdc80f"
+const EDGE_N521: Str = "018628a0cf69e1a2e7f422cb4e79cc016f23090c35756d63a9037ef0325cc1b078954c21e3b4a65245661084bfc21307634e79517140de53e8259d6c35f4777b5e15"
+const EDGE_S521_TRAILER_ONLY: Str = "00185329d7650d34fdc0d35b7cad3bfbe550c8351949531b834d56912f3ceeedb0b95714513fa305ba4948f70a03a66d9924fe9a64742cdbcd82fd290ffe780aa3e1"
+const EDGE_N530: Str = "02d1acfa4fb7c958b4f713760a54ce5f712bb871989d19a4a359ec9fb3d50c64a5576f6e2839aad900831b854e9b70607cffbe0b3e2932f06a45b91bc8da9c42032b89"
+const EDGE_S530: Str = "00dfff8939b5b320db3218620e12f573bb73c3fc30e2dcd67acde7668b88a349211a6783063718d6c8d7e63f571737a455ca1d12ec8dd76de037b5e21ecac03c9ad58c"
+
+fn edge_verdict(pss: Bool, modulus: Str, signature: Str) -> Result[Unit, Str] {
+    verified(pss, vector_bytes(modulus), 65537, Sha256, vector_bytes(EDGE_DIGEST), vector_bytes(signature))
+}
+
+test "length edges: PKCS#1 v1.5 at k = tLen + 11 and + 10, PSS at emLen = 2h + 2 and 2h + 1, an odd top octet, modulus bits 2 mod 8 (keys and signatures from Python's pow)" {
+    assert edge_verdict(false, EDGE_N62, EDGE_S62) == Ok(())
+    assert edge_verdict(false, EDGE_N62, EDGE_S62_PLUS_N) == Err(VERIFICATION_ERROR)
+    assert edge_verdict(false, EDGE_N61, EDGE_S61_OVERHEAD_10) == Err(VERIFICATION_ERROR)
+    assert edge_verdict(true, EDGE_N529, EDGE_S529_ODD_TOP) == Ok(())
+    assert edge_verdict(true, EDGE_N521, EDGE_S521_TRAILER_ONLY) == Err(VERIFICATION_ERROR)
+    assert edge_verdict(true, EDGE_N530, EDGE_S530) == Ok(())
+    assert counter_octets(0x0102_0304) == b"\x01\x02\x03\x04"
+}
+
+test "moduli: leading zero octets count for nothing, zero and even refuse first, tiny ones fail verification" {
+    let n = contract_modulus("k1024")
+    let digest = sha256(CONTRACT_MESSAGE)
+    let pkcs1 = contract_signature("pkcs1-e65537")
+    let pss = contract_signature("pss-salt32")
+    assert rsa_verify_pkcs1v15(b"\x00" + n, 65537, Sha256, digest, pkcs1) == Ok(())
+    assert rsa_verify_pss(b"\x00\x00" + n, 65537, Sha256, digest, pss) == Ok(())
+    let odd_1031 = contract_modulus("k1031")
+    assert rsa_verify_pss(b"\x00" + odd_1031, 65537, Sha256, digest, contract_signature("pss-k1031")) == Ok(())
+    let mut even = n
+    even[127] = bxor(even[127], 1)
+    for modulus in [b"", b"\x00", b"\x00\x00", b"\x02", even] {
+        assert both_refuse(modulus, 65537, digest, pkcs1, MODULUS_EVEN)
+        assert both_refuse(modulus, 4, digest, pkcs1, MODULUS_EVEN)
+        assert both_refuse(modulus, 1, digest, pkcs1, MODULUS_EVEN)
+    }
+    assert both_refuse(b"\x01", 65537, digest, b"\x00", VERIFICATION_ERROR)
+    assert both_refuse(b"\x03", 65537, digest, b"\x02", VERIFICATION_ERROR)
+    assert both_refuse(b"\x00\x03", 3, digest, b"\x01", VERIFICATION_ERROR)
+    let one_word = n.slice(120, 128)
+    assert both_refuse(one_word, 65537, digest, minus_one(one_word), VERIFICATION_ERROR)
+    let two_words = n.slice(112, 128)
+    assert both_refuse(two_words, 65537, digest, minus_one(two_words), VERIFICATION_ERROR)
+}
+
+test "every exponent text, in Go's order" {
+    let n = contract_modulus("k1024")
+    let digest = sha256(CONTRACT_MESSAGE)
+    let pkcs1 = contract_signature("pkcs1-e65537")
+    for e in [-9223372036854775807 - 1, -65537, -2, -1, 0, 1] {
+        assert both_refuse(n, e, digest, pkcs1, EXPONENT_TOO_SMALL)
+    }
+    for e in [2, 4, 65536, 0x1_0000_0000, 0x4000_0000_0000_0000, 0x7fff_ffff_ffff_fffe] {
+        assert both_refuse(n, e, digest, pkcs1, EXPONENT_EVEN)
+    }
+    for e in [3, 5, 65535, 65539, 0x7fff_ffff, 0x8000_0001, 0x7fff_ffff_ffff_ffff] {
+        assert both_refuse(n, e, digest, pkcs1, VERIFICATION_ERROR)
+    }
+}
+
+struct FuzzSettings {
+    seed: Int,
+    count: Int,
+}
+
+fn fuzz_settings() -> FuzzSettings uses env {
+    match getenv("ZONTAN_TLS_FUZZ") {
+        None => FuzzSettings { seed: 6, count: 120 },
+        Some(text) => {
+            let parts = text.split(",")
+            FuzzSettings { seed: parts[0].to_int().unwrap_or(6), count: parts.get(1).and_then(fn(c) { c.to_int() }).unwrap_or(120) }
+        },
+    }
+}
+
+fn sweep_octets(seed: Int, salt: Int, count: Int) -> Bytes {
+    let mut out = to_bytes(new_str(count))
+    for at in range(0, count) {
+        out[at] = band(sweep_word(seed, salt * 4096 + at), 0xff)
+    }
+    out
+}
+
+fn with_bit_flipped(value: Bytes, bit: Int) -> Bytes {
+    if value.len() == 0 {
+        return value
+    }
+    let mut out = value
+    let at = band(ushr(bit, 3), 0x7fff_ffff) % out.len()
+    out[at] = bxor(out[at], shl(1, band(bit, 7)))
+    out
+}
+
+fn odd_top_set(value: Bytes) -> Bytes {
+    if value.len() == 0 {
+        return value
+    }
+    let mut out = value
+    out[0] = bor(out[0], 0x80)
+    out[out.len() - 1] = bor(out[out.len() - 1], 1)
+    out
+}
+
+struct FuzzCase {
+    modulus: Bytes,
+    exponent: Int,
+    digest: Bytes,
+    signature: Bytes,
+    untouched: Bool,
+}
+
+fn fuzz_modulus(seed: Int, c: Int, n: Bytes) -> Bytes {
+    let w = sweep_word(seed, 8 * c)
+    let length = band(ushr(w, 8), 0x7fff_ffff) % 1101
+    match band(w, 7) {
+        0 => sweep_octets(seed, 8 * c + 1, length),
+        1 => odd_top_set(sweep_octets(seed, 8 * c + 1, length)),
+        2 => b"\x00\x00\x00" + n,
+        3 => with_bit_flipped(n, 127 * 8),
+        4 => odd_top_set(sweep_octets(seed, 8 * c + 1, 8)),
+        5 => with_bit_flipped(n, ushr(w, 16)),
+        _ => n,
+    }
+}
+
+fn fuzz_exponent(seed: Int, c: Int) -> Int {
+    let w = sweep_word(seed, 8 * c + 2)
+    let extremes = [-9223372036854775807 - 1, -1, 0, 1, 2, 3, 0x7fff_ffff_ffff_ffff, 0x7fff_ffff_ffff_fffe]
+    match band(w, 7) {
+        0 => extremes[band(ushr(w, 3), 7)],
+        1 => sweep_word(seed, 8 * c + 3),
+        2 => bor(sweep_word(seed, 8 * c + 3), 1),
+        _ => 65537,
+    }
+}
+
+fn fuzz_digest(seed: Int, c: Int, digest: Bytes) -> Bytes {
+    let w = sweep_word(seed, 8 * c + 4)
+    match band(w, 7) {
+        0 => digest.slice(0, band(ushr(w, 3), 31)),
+        1 => digest + sweep_octets(seed, 8 * c + 4, 1 + band(ushr(w, 3), 63)),
+        2 => with_bit_flipped(digest, ushr(w, 3)),
+        _ => digest,
+    }
+}
+
+fn fuzz_signature(seed: Int, c: Int, valid: Bytes, k: Int) -> Bytes {
+    let w = sweep_word(seed, 8 * c + 5)
+    match band(w, 7) {
+        0 => sweep_octets(seed, 8 * c + 5, band(ushr(w, 3), 0x7fff_ffff) % 1101),
+        1 => sweep_octets(seed, 8 * c + 5, k),
+        2 => with_bit_flipped(valid, ushr(w, 3)),
+        3 => b"\x00" + valid,
+        4 => valid.slice(1, valid.len()),
+        _ => valid,
+    }
+}
+
+fn fuzz_case(seed: Int, c: Int, n: Bytes, digest: Bytes, valid: Bytes) -> FuzzCase {
+    let modulus = fuzz_modulus(seed, c, n)
+    let exponent = fuzz_exponent(seed, c)
+    let mutated_digest = fuzz_digest(seed, c, digest)
+    let signature = fuzz_signature(seed, c, valid, modulus.len())
+    let same_value = modulus == n || modulus == b"\x00\x00\x00" + n
+    FuzzCase { modulus: modulus, exponent: exponent, digest: mutated_digest, signature: signature, untouched: same_value && exponent == 65537 && mutated_digest == digest && signature == valid }
+}
+
+test "mutated moduli, exponents, digests and signatures give Ok or Err, never an abort (ZONTAN_TLS_FUZZ=<seed>,<count>)" uses env, io {
+    let settings = fuzz_settings()
+    let n = contract_modulus("k1024")
+    let digest = sha256(CONTRACT_MESSAGE)
+    let mut accepted = 0
+    let mut refused = 0
+    for c in range(0, settings.count) {
+        let pss = band(sweep_word(settings.seed, 8 * c + 6), 1) == 1
+        let valid = if pss { contract_signature("pss-salt32") } else { contract_signature("pkcs1-e65537") }
+        let case = fuzz_case(settings.seed, c, n, digest, valid)
+        let verdict = verified(pss, case.modulus, case.exponent, Sha256, case.digest, case.signature)
+        assert (verdict == Ok(())) == case.untouched
+        if verdict == Ok(()) { accepted += 1 } else { refused += 1 }
+    }
+    let mut big_modulus = odd_top_set(sweep_octets(settings.seed, 99, 1024))
+    let mut big_signature = sweep_octets(settings.seed, 98, 1024)
+    big_signature[0] = 0
+    assert both_refuse(big_modulus, 0x7fff_ffff_ffff_ffff, digest, big_signature, VERIFICATION_ERROR)
+    big_modulus[1023] = 0x10
+    assert both_refuse(big_modulus, 0x7fff_ffff_ffff_ffff, digest, big_signature, MODULUS_EVEN)
+    if getenv("ZONTAN_TLS_FUZZ") != None {
+        print("tls fuzz std.tls_rsa seed ${settings.seed}: ${settings.count} cases, ${accepted} accepted, ${refused} refused")
+    }
+}
+
+struct BenchSample {
+    name: Str,
+    pss: Bool,
+    rounds: Int,
+    key: Str,
+    signature: Str,
+}
+
+fn bench_samples() -> List[BenchSample] {
+    [
+        BenchSample { name: "rsa-2048 pkcs1v15", pss: false, rounds: 2_000, key: "00a2b451a07d0aa5f96e455671513550514a8a5b462ebef717094fa1fee82224e637f9746d3f7cafd31878d80325b6ef5a1700f65903b469429e89d6eac8845097b5ab393189db92512ed8a7711a1253facd20f79c15e8247f3d3e42e46e48c98e254a2fe9765313a03eff8f17e1a029397a1fa26a8dce26f490ed81299615d9814c22da610428e09c7d9658594266f5c021d0fceca08d945a12be82de4d1ece6b4c03145b5d3495d4ed5411eb878daf05fd7afc3e09ada0f1126422f590975a1969816f48698bcbba1b4d9cae79d460d8f9f85e7975005d9bc22c4e5ac0f7c1a45d12569a62807d3b9a02e5a530e773066f453d1f5b4c2e9cf7820283f742b9d5", signature: "840f5dac53106dd1f9c57219224cf51289290c42f20466875ba8e830ac5690e541536fcc8ab03b731f82bf66d83f194e7e180b3963ec7a2f3f7904a7ce49aed47da4d4b79421eaf937d301b3e696169297b797c32c076a12be4de0b58e003c5123051a84a10c62f8dac2f42a8640008eb3c7cccd6760ff5b51b689763922582845f048fb8150e5a7a6ca2eccc7bdc85349ad5b26c52137a79fa3fe5c29ab5cd7615013219c1941b6708e9c3c23feff5febaf0c8ebca5750b54e3e6e99a3e876b396f27860b7f3ec4e9191703c6332d944f6f69751167680c79c4f6b57f1cc8755d24b6ec158ccdbacdb23107a33cb6b332516c13274d1f9dccc21dced869e486" },
+        BenchSample { name: "rsa-4096 pkcs1v15", pss: false, rounds: 400, key: "00956353ecb7561945dc5544e4602466078c93f28507701ffd39e2a9813c8ac8740e6ad61c955d484e513b3dcea527e001a018ee2c207c1806a96763280236cd3c820dff79837c9b709cb4b522d3ddbc9192242259c43be75ea244d37ccfa8a4c75024a2cf7cc76e842ea69cc7ca1227405b070047387a5068e4976e4b8ed5f9aadd7b4db024fbb8d7bd8a040d8f6610c1c6eb1d4b606dfd182235d0360880304d5a750603af0c424b8c8e6dbc12c3697d2d609c97547e774e2e362ea96d1690dc9432112c535258b3db2c4c32ad510d6c07ad0788357883869efb8b629298724847925cf42b34386be700f02903db5852276bee2370941f397bdc3905e30964a0b5e73602703340960c3ed6078263b611f197955fecce4b9a32e43cd1d2e5e87c4ceb65edc8853a7ee31d28e16e5adffb8ac7b760fbfc63d5f174f4d0936461dbb12c964a6b6d6cee752e5fca1ab4a9fd238dd3e8860a1d763d2019f9e7b99ed7666d4e038710f90e0093bc566987d6c0092f571376e705b342d066c54e6e2578927b92c1f0928de44e9a6e1f49b907c6aa4f605ec9c398d55df81c67373b03cc8110162fb417f96fd321048647dfcbb392455115cd912ea83351853e6a185284648842adcbd25e67174a3b93b8a64ce2ce9de0e8577b8b662ce32e2565782665dd38e5bb5fcc4fe12e4320dab7773b545a09c6d39d9dbad459f21f3e624ee6ed", signature: "368105195f0dc82c2cd37e8edc6ddc0c983dc13ddcf6f9db9a24b52921e5280319a1bcf797f774066d643e5c99b811f0ad9df2a3f430f4848a03ddb97e06daa4d01ddd50bf2b638935cd26b19d6ffccba884a4e7cba35830c6cc5ccce38bc0fcc4ea421347e241711a551c67923b3daaf2e9c51635d416cc2393a9a4f108f84f26990c11dbaacea75e39dc6082b539cd2c0c8dda6c78cbad12e14a352b9dd5c92a3702d8538fcce0e92e26489ea83d75c174ab671210fbc6c397be2167864b519b5136d23a4363ef773ebc140e1da4b0a788d7b1f15a300375ee42b27261675fdfc60c29bab7022dc2e624c7d1f31e278ac089c5880e701bec41f63c8f897c0cecc5eff0a801dbc58d7d4df6e860c20e61f31d9ab2d50e8fbec7471070d8ed06c4c9c725cb63afde0cc4475d3dcb7dcad7eabd874ddf7294cd9d2a66b13b6367a14dfe3827da0c6c8b9e734deece80fd79609ce5ce0a16de6610fd04a09b0b2411bae2bc3222ab4c02867838d0c8346c60589e6204b226efb401841fb95da05ff32989ef935425b943d1b5d2f8af5113491a36c60a98c90b6453144f5fe00a0df3de8d02f0f59c7b94ddc7c8895b1dff8d88f69a9a2cfbb55eda0837800950601fc9e230a5514c9674fb576df8391c51ba0febc29c267462ed5337326b6f40d243ad7d81459ecabbd00126b2142e6ba10d9f903a9918d2280c63ee84b47062e1" },
+        BenchSample { name: "rsa-2048 pss", pss: true, rounds: 2_000, key: "00a2b451a07d0aa5f96e455671513550514a8a5b462ebef717094fa1fee82224e637f9746d3f7cafd31878d80325b6ef5a1700f65903b469429e89d6eac8845097b5ab393189db92512ed8a7711a1253facd20f79c15e8247f3d3e42e46e48c98e254a2fe9765313a03eff8f17e1a029397a1fa26a8dce26f490ed81299615d9814c22da610428e09c7d9658594266f5c021d0fceca08d945a12be82de4d1ece6b4c03145b5d3495d4ed5411eb878daf05fd7afc3e09ada0f1126422f590975a1969816f48698bcbba1b4d9cae79d460d8f9f85e7975005d9bc22c4e5ac0f7c1a45d12569a62807d3b9a02e5a530e773066f453d1f5b4c2e9cf7820283f742b9d5", signature: "4f01e0c12b08625ecac89a69231906edf826380f37c959a96690d046316d68ffce9d5c471694fcebfc6b45534864689256e4fc81c78e583f675d0c94b449647451e81beff01a11a516d5e5ce3f1a910437cb8a3a5096b19fb15f4524a35b23d89cdba12cf5b71aac1047b28c562df7c5542c34ce23a182cf7e0e231934b17294799d44877a1d68ef1b8f073619b7618e6b7c22db20030d98cf591ffc3d4da5f58613ecd5ecfc3b40a1d02f40891ca43695cd4c088b05a8054c89c595a47e274816f35384226f74459ee63e25a1bfc03c360490552ec38343f8ace502f065303b00bc0ec320711b211fde92e57feb9013c3609342495ec0d7cabdec21e54acc38" },
+    ]
+}
+
+fn bench_verify(sample: BenchSample) -> Unit uses io, time {
+    let key = vector_bytes(sample.key)
+    let digest = sha256(b"")
+    let signature = vector_bytes(sample.signature)
+    let first_start = monotonic_nanos()
+    assert verified(sample.pss, key, 65537, Sha256, digest, signature) == Ok(())
+    let first = monotonic_nanos() - first_start
+    let start = monotonic_nanos()
+    let mut passed = 0
+    for _ in range(0, sample.rounds) {
+        if verified(sample.pss, key, 65537, Sha256, digest, signature) == Ok(()) {
+            passed += 1
+        }
+    }
+    let nanos = monotonic_nanos() - start
+    assert passed == sample.rounds
+    print("${sample.name} verify: ${nanos / sample.rounds / 1000} us per call, first call ${first / 1000} us")
+}
+
+test "bench (runs only with ZONTAN_TLS_BENCH=<megabytes>)" uses io, time, env {
+    let megabytes = match getenv("ZONTAN_TLS_BENCH") {
+        Some(text) => to_int(text).unwrap_or(0),
+        None => 0,
+    }
+    if megabytes <= 0 {
+        return
+    }
+    for sample in bench_samples() {
+        bench_verify(sample)
+    }
+}

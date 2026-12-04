@@ -1,0 +1,775 @@
+module gcm_kernels
+
+import arm64 (Asm, ZR, EQ, NE, HS, LO, new_label, bind, emit, b, b_cond, cbz, add_imm, sub_imm, subs_imm, add, sub, cmp, cmp_imm, cset, mov, mov_imm, lsl_imm, lsr_imm, and_imm, logical_immediate, orr, eor, rev, ret, ldr, str, ldr_w, ldrb_idx, strb_idx, stp_d, ldp_d, ldr_q, str_q, ldur_q, mov_16b, ld1_16b_post, aese, aesmc, pmull_1q, pmull2_1q, eor_16b, ext_16b, tbl_16b, dup_2d_x, dup_4s, rbit_16b, rev32_16b, add_4s, ins_lane, umov_lane)
+
+const HEADER: Int = 16
+const LENGTH_AT: Int = 8
+const BLOCK: Int = 16
+const HALF: Int = 8
+const AES256_KEY_BYTES: Int = 32
+const AES128_ROUNDS: Int = 10
+const AES256_ROUNDS: Int = 14
+const AES_POLYNOMIAL: Int = 0x11b
+const GHASH_FOLD: Int = 0x87
+const ROTATE_WORD_INDEX: Int = 0x0c0f0e0d0c0f0e0d
+const LAST_WORD_INDEX: Int = 0x0f0e0d0c0f0e0d0c
+const PREVIOUS_LANE: Int = 12
+const PREVIOUS_TWO_LANES: Int = 8
+
+const FIRST_KEY: Int = 16
+const SCHEDULE_ZERO: Int = 2
+const ROTATE_INDEX: Int = 3
+const LAST_INDEX: Int = 4
+const SCHEDULE_WORD: Int = 5
+const SCHEDULE_SUM: Int = 6
+const ROUND_CONSTANT: Int = 7
+const CONSTANT_GPR: Int = 10
+
+const CHECK_OP: Int = 0
+const CHECK_KEY: Int = 1
+const CHECK_A: Int = 2
+const CHECK_B: Int = 3
+const CHECK_OUT: Int = 4
+const CHECK_KEY_LEN: Int = 9
+const CHECK_A_LEN: Int = 11
+const CHECK_B_LEN: Int = 12
+const CHECK_INDEX: Int = 13
+const CHECK_BYTE: Int = 14
+const CHECK_SECOND_OUT: Int = 15
+const CHECK_BLOCK: Int = 0
+const CHECK_OTHER: Int = 1
+const CHECK_SWAPPED: Int = 2
+const CHECK_LOW: Int = 16
+const CHECK_MIDDLE: Int = 17
+const CHECK_HIGH: Int = 18
+const CHECK_TEMP: Int = 19
+const CHECK_ZERO: Int = 20
+const CHECK_FOLD: Int = 21
+const CHECK_LENGTH_SHIFT: Int = 8
+
+const SP: Int = 31
+const KEY: Int = 0
+const NONCE: Int = 1
+const AAD: Int = 2
+const SRC: Int = 3
+const SRC_AT: Int = 4
+const REMAINING: Int = 4
+const LEN: Int = 5
+const DST: Int = 6
+const DST_AT: Int = 7
+const TAG_AT: Int = 7
+const AAD_LEN: Int = 8
+const COUNT: Int = 9
+const KEY_LEN: Int = 9
+const POINTER: Int = 11
+const SAVED_POINTER: Int = 12
+const SAVED_COUNT: Int = 13
+const GROUP: Int = 14
+const POWER_AT: Int = 15
+const BYTE_SLOT: Int = 12
+const BYTE_INDEX: Int = 13
+const BYTE_IN: Int = 14
+const BYTE_OUT: Int = 15
+const NONCE_LOW: Int = 10
+const NONCE_HIGH: Int = 11
+const COUNTER_ONE_WORD: Int = 12
+const VERDICT_LOW: Int = 10
+const VERDICT_HIGH: Int = 11
+
+const BATCH: Int = 8
+const BATCH_BYTES: Int = 128
+const ACCUMULATOR: Int = 8
+const LOW: Int = 9
+const MIDDLE: Int = 10
+const HIGH: Int = 11
+const PRODUCT_TEMP: Int = 12
+const POWER: Int = 13
+const POWER_SWAPPED: Int = 14
+const COUNTER: Int = 15
+const HASH_INPUT: Int = 31
+const COUNTER_STEP: Int = 2
+const INCREMENT: Int = 3
+const HASH_KEY: Int = 0
+const FIRST_COUNTER: Int = 1
+
+const SAVED_FLOATS_AT: Int = 0
+const POWERS_AT: Int = 64
+const POWER_STRIDE: Int = 32
+const EKJ0_AT: Int = 320
+const KEYSTREAM_AT: Int = 336
+const AAD_SLOT_AT: Int = 464
+const TAIL_SLOT_AT: Int = 480
+const LENGTHS_AT: Int = 496
+const INCREMENTS_AT: Int = 512
+const FRAME_BYTES: Int = 640
+const NONCE_TAIL_AT: Int = 8
+const COUNTER_ONE_IN_LANE: Int = 0x0100_0000_0000_0000
+const BITS_PER_BYTE_SHIFT: Int = 3
+const BLOCK_SHIFT: Int = 4
+const POWER_STRIDE_SHIFT: Int = 5
+const SIGN_SHIFT: Int = 63
+const D_LANES: Int = 3
+const S_LANES: Int = 2
+const COUNTER_LANE: Int = 3
+const WIDE: Int = 0
+const WIDE_ONLY_ROUNDS: Int = 4
+
+pub const CHECK_EXPAND: Int = 0
+pub const CHECK_NATURAL_PRODUCT: Int = 2
+pub const CHECK_GCM_PRODUCT: Int = 3
+pub const CHECK_RBIT: Int = 4
+pub const CHECK_LENGTHS: Int = 5
+
+pub fn gcm_kernel_names() -> List[Str] {
+    ["gcm_kernel_seal", "gcm_kernel_open", "gcm_kernel_check"]
+}
+
+pub fn is_gcm_kernel(name: Str) -> Bool {
+    gcm_kernel_names().contains(name)
+}
+
+pub fn gcm_inline_arguments(name: Str) -> List[Int] {
+    if name == "gcm_kernel_seal" {
+        [2, 3]
+    } else if name == "gcm_kernel_open" {
+        [2]
+    } else {
+        [CHECK_A, CHECK_B]
+    }
+}
+
+pub fn gcm_returns_int(name: Str) -> Bool {
+    name == "gcm_kernel_open" || name == "gcm_kernel_check"
+}
+
+pub fn emit_gcm_kernel(asm: mut Asm, name: Str, label: Int) -> Unit {
+    bind(mut asm, label)
+    if name == "gcm_kernel_check" {
+        check_kernel(mut asm)
+    } else {
+        aead_kernel(mut asm, name == "gcm_kernel_seal")
+    }
+}
+
+pub fn round_constant(round: Int) -> Int {
+    let mut value = 1
+    for _ in range(1, round) {
+        value = xtime(value)
+    }
+    value
+}
+
+fn xtime(value: Int) -> Int {
+    let doubled = shl(value, 1)
+    if band(doubled, 256) != 0 { bxor(doubled, AES_POLYNOMIAL) } else { doubled }
+}
+
+pub fn emit_schedule_constants(asm: mut Asm, rounds: Int) -> Unit {
+    emit(mut asm, dup_2d_x(SCHEDULE_ZERO, ZR))
+    mov_imm(mut asm, CONSTANT_GPR, ROTATE_WORD_INDEX)
+    emit(mut asm, dup_2d_x(ROTATE_INDEX, CONSTANT_GPR))
+    if rounds == AES256_ROUNDS {
+        mov_imm(mut asm, CONSTANT_GPR, LAST_WORD_INDEX)
+        emit(mut asm, dup_2d_x(LAST_INDEX, CONSTANT_GPR))
+    }
+}
+
+pub fn key_register(rounds: Int, round: Int) -> Int {
+    FIRST_KEY + AES256_ROUNDS - rounds + round
+}
+
+pub fn emit_expand_key(asm: mut Asm, rounds: Int, key: Int) -> Unit {
+    emit_schedule_constants(mut asm, rounds)
+    emit(mut asm, ldr_q(key_register(rounds, 0), key, 0))
+    if rounds == AES128_ROUNDS {
+        for round in range(1, AES128_ROUNDS + 1) {
+            next_round_key(mut asm, key_register(rounds, round), key_register(rounds, round - 1), ROTATE_INDEX, round_constant(round))
+        }
+        return
+    }
+    emit(mut asm, ldr_q(key_register(rounds, 1), key, BLOCK))
+    for round in range(2, AES256_ROUNDS + 1) {
+        let older = key_register(rounds, round - 2)
+        if round % 2 == 0 {
+            next_round_key(mut asm, key_register(rounds, round), older, ROTATE_INDEX, round_constant(round / 2))
+        } else {
+            next_round_key(mut asm, key_register(rounds, round), older, LAST_INDEX, 0)
+        }
+    }
+}
+
+fn next_round_key(asm: mut Asm, fresh: Int, older: Int, index: Int, rcon: Int) -> Unit {
+    emit(mut asm, tbl_16b(SCHEDULE_WORD, fresh - 1, index))
+    emit(mut asm, aese(SCHEDULE_WORD, SCHEDULE_ZERO))
+    if rcon != 0 {
+        mov_imm(mut asm, CONSTANT_GPR, rcon)
+        emit(mut asm, dup_4s(ROUND_CONSTANT, CONSTANT_GPR))
+        emit(mut asm, eor_16b(SCHEDULE_WORD, SCHEDULE_WORD, ROUND_CONSTANT))
+    }
+    emit(mut asm, ext_16b(SCHEDULE_SUM, SCHEDULE_ZERO, older, PREVIOUS_LANE))
+    emit(mut asm, eor_16b(SCHEDULE_SUM, SCHEDULE_SUM, older))
+    emit(mut asm, ext_16b(fresh, SCHEDULE_ZERO, SCHEDULE_SUM, PREVIOUS_TWO_LANES))
+    emit(mut asm, eor_16b(fresh, fresh, SCHEDULE_SUM))
+    emit(mut asm, eor_16b(fresh, fresh, SCHEDULE_WORD))
+}
+
+pub fn emit_encrypt_block(asm: mut Asm, rounds: Int, block: Int) -> Unit {
+    emit_encrypt_blocks(mut asm, rounds, [block])
+}
+
+pub fn emit_encrypt_blocks(asm: mut Asm, rounds: Int, blocks: List[Int]) -> Unit {
+    for round in range(0, rounds - 1) {
+        aes_round(mut asm, key_register(rounds, round), blocks)
+    }
+    last_round(mut asm, blocks)
+}
+
+fn aes_round(asm: mut Asm, key: Int, blocks: List[Int]) -> Unit {
+    for block in blocks {
+        emit(mut asm, aese(block, key))
+        emit(mut asm, aesmc(block, block))
+    }
+}
+
+fn last_round(asm: mut Asm, blocks: List[Int]) -> Unit {
+    for block in blocks {
+        emit(mut asm, aese(block, shared_key(AES128_ROUNDS - 1)))
+        emit(mut asm, eor_16b(block, block, shared_key(AES128_ROUNDS)))
+    }
+}
+
+fn shared_key(round: Int) -> Int {
+    key_register(AES128_ROUNDS, round)
+}
+
+fn wide_only_rounds(asm: mut Asm, blocks: List[Int]) -> Unit {
+    let narrow = new_label(mut asm)
+    cbz(mut asm, WIDE, narrow)
+    for round in range(0, WIDE_ONLY_ROUNDS) {
+        aes_round(mut asm, key_register(AES256_ROUNDS, round), blocks)
+    }
+    bind(mut asm, narrow)
+}
+
+fn all_but_last_round_either_width(asm: mut Asm, blocks: List[Int]) -> Unit {
+    wide_only_rounds(mut asm, blocks)
+    for round in range(0, AES128_ROUNDS - 1) {
+        aes_round(mut asm, shared_key(round), blocks)
+    }
+}
+
+fn encrypt_blocks_either_width(asm: mut Asm, blocks: List[Int]) -> Unit {
+    all_but_last_round_either_width(mut asm, blocks)
+    last_round(mut asm, blocks)
+}
+
+pub fn emit_fold_constants(asm: mut Asm, zero: Int, fold: Int) -> Unit {
+    emit(mut asm, dup_2d_x(zero, ZR))
+    mov_imm(mut asm, CONSTANT_GPR, GHASH_FOLD)
+    emit(mut asm, dup_2d_x(fold, CONSTANT_GPR))
+}
+
+pub fn emit_swap_halves(asm: mut Asm, dst: Int, src: Int) -> Unit {
+    emit(mut asm, ext_16b(dst, src, src, HALF))
+}
+
+pub fn emit_first_product(asm: mut Asm, low: Int, middle: Int, high: Int, temp: Int, a: Int, b: Int, b_swapped: Int) -> Unit {
+    emit(mut asm, pmull_1q(low, a, b))
+    emit(mut asm, pmull2_1q(high, a, b))
+    emit(mut asm, pmull_1q(middle, a, b_swapped))
+    emit(mut asm, pmull2_1q(temp, a, b_swapped))
+    emit(mut asm, eor_16b(middle, middle, temp))
+}
+
+pub fn emit_add_product(asm: mut Asm, low: Int, middle: Int, high: Int, temp: Int, a: Int, b: Int, b_swapped: Int) -> Unit {
+    emit(mut asm, pmull_1q(temp, a, b))
+    emit(mut asm, eor_16b(low, low, temp))
+    emit(mut asm, pmull2_1q(temp, a, b))
+    emit(mut asm, eor_16b(high, high, temp))
+    emit(mut asm, pmull_1q(temp, a, b_swapped))
+    emit(mut asm, eor_16b(middle, middle, temp))
+    emit(mut asm, pmull2_1q(temp, a, b_swapped))
+    emit(mut asm, eor_16b(middle, middle, temp))
+}
+
+pub fn emit_reduce(asm: mut Asm, dst: Int, low: Int, middle: Int, high: Int, temp: Int, zero: Int, fold: Int) -> Unit {
+    emit(mut asm, ext_16b(temp, zero, middle, HALF))
+    emit(mut asm, eor_16b(low, low, temp))
+    emit(mut asm, ext_16b(temp, middle, zero, HALF))
+    emit(mut asm, eor_16b(high, high, temp))
+    emit(mut asm, pmull2_1q(temp, high, fold))
+    emit(mut asm, ext_16b(middle, zero, temp, HALF))
+    emit(mut asm, eor_16b(low, low, middle))
+    emit(mut asm, ext_16b(temp, temp, zero, HALF))
+    emit(mut asm, eor_16b(high, high, temp))
+    emit(mut asm, pmull_1q(temp, high, fold))
+    emit(mut asm, eor_16b(dst, low, temp))
+}
+
+fn aead_kernel(asm: mut Asm, seal: Bool) -> Unit {
+    let wide_key = new_label(mut asm)
+    emit(mut asm, sub_imm(SP, SP, FRAME_BYTES))
+    for pair in range(0, 4) {
+        emit(mut asm, stp_d(8 + 2 * pair, 9 + 2 * pair, SP, SAVED_FLOATS_AT + 16 * pair))
+    }
+    emit(mut asm, ldr(KEY_LEN, KEY, LENGTH_AT))
+    emit(mut asm, add_imm(KEY, KEY, HEADER))
+    emit(mut asm, ldr(AAD_LEN, AAD, LENGTH_AT))
+    emit(mut asm, add_imm(AAD, AAD, HEADER))
+    emit(mut asm, add(SRC, SRC, SRC_AT))
+    emit(mut asm, add_imm(SRC, SRC, HEADER))
+    emit(mut asm, add(DST, DST, DST_AT))
+    emit(mut asm, add_imm(DST, DST, HEADER))
+    emit(mut asm, add(TAG_AT, if seal { DST } else { SRC }, LEN))
+    emit(mut asm, mov(REMAINING, LEN))
+    let keys_ready = new_label(mut asm)
+    emit(mut asm, cmp_imm(KEY_LEN, AES256_KEY_BYTES))
+    b_cond(mut asm, EQ, wide_key)
+    emit_expand_key(mut asm, AES128_ROUNDS, KEY)
+    b(mut asm, keys_ready)
+    bind(mut asm, wide_key)
+    emit_expand_key(mut asm, AES256_ROUNDS, KEY)
+    bind(mut asm, keys_ready)
+    emit(mut asm, cset(WIDE, EQ))
+    aead_body(mut asm, seal)
+}
+
+fn aead_body(asm: mut Asm, seal: Bool) -> Unit {
+    hash_key_and_first_counter(mut asm)
+    hash_key_powers(mut asm)
+    hash_aad(mut asm)
+    if seal {
+        seal_batches(mut asm)
+    } else {
+        open_batches(mut asm)
+    }
+    let last = new_label(mut asm)
+    cbz(mut asm, REMAINING, last)
+    partial_batch(mut asm, seal)
+    bind(mut asm, last)
+    lengths_and_tag(mut asm, seal)
+}
+
+fn advance_batch(asm: mut Asm) -> Unit {
+    emit(mut asm, add_imm(SRC, SRC, BATCH_BYTES))
+    emit(mut asm, add_imm(DST, DST, BATCH_BYTES))
+    emit(mut asm, sub_imm(REMAINING, REMAINING, BATCH_BYTES))
+}
+
+fn seal_batches(asm: mut Asm) -> Unit {
+    let top = new_label(mut asm)
+    let drain = new_label(mut asm)
+    let done = new_label(mut asm)
+    emit(mut asm, cmp_imm(REMAINING, BATCH_BYTES))
+    b_cond(mut asm, LO, done)
+    counter_blocks(mut asm)
+    all_but_last_round_either_width(mut asm, batch_registers())
+    last_round_and_data(mut asm)
+    advance_batch(mut asm)
+    bind(mut asm, top)
+    emit(mut asm, cmp_imm(REMAINING, BATCH_BYTES))
+    b_cond(mut asm, LO, drain)
+    counter_blocks(mut asm)
+    rounds_with_hash(mut asm, DST, 0 - BATCH_BYTES)
+    last_round_and_data(mut asm)
+    advance_batch(mut asm)
+    b(mut asm, top)
+    bind(mut asm, drain)
+    for step in range(0, BATCH) {
+        hash_step(mut asm, DST, 0 - BATCH_BYTES, step)
+    }
+    reduce_into_accumulator(mut asm)
+    bind(mut asm, done)
+}
+
+fn open_batches(asm: mut Asm) -> Unit {
+    let top = new_label(mut asm)
+    let done = new_label(mut asm)
+    bind(mut asm, top)
+    emit(mut asm, cmp_imm(REMAINING, BATCH_BYTES))
+    b_cond(mut asm, LO, done)
+    counter_blocks(mut asm)
+    rounds_with_hash(mut asm, SRC, 0)
+    last_round_and_data(mut asm)
+    advance_batch(mut asm)
+    b(mut asm, top)
+    bind(mut asm, done)
+}
+
+fn hash_key_and_first_counter(asm: mut Asm) -> Unit {
+    emit(mut asm, dup_2d_x(HASH_KEY, ZR))
+    emit(mut asm, ldr(NONCE_LOW, NONCE, HEADER))
+    emit(mut asm, ldr_w(NONCE_HIGH, NONCE, HEADER + NONCE_TAIL_AT))
+    mov_imm(mut asm, COUNTER_ONE_WORD, COUNTER_ONE_IN_LANE)
+    emit(mut asm, orr(NONCE_HIGH, NONCE_HIGH, COUNTER_ONE_WORD))
+    emit(mut asm, ins_lane(FIRST_COUNTER, D_LANES, 0, NONCE_LOW))
+    emit(mut asm, ins_lane(FIRST_COUNTER, D_LANES, 1, NONCE_HIGH))
+    emit(mut asm, rev32_16b(COUNTER, FIRST_COUNTER))
+    encrypt_blocks_either_width(mut asm, [HASH_KEY, FIRST_COUNTER])
+    emit(mut asm, str_q(FIRST_COUNTER, SP, EKJ0_AT))
+    emit(mut asm, rbit_16b(HASH_KEY, HASH_KEY))
+    mov_imm(mut asm, CONSTANT_GPR, 1)
+    emit(mut asm, dup_2d_x(COUNTER_STEP, ZR))
+    emit(mut asm, ins_lane(COUNTER_STEP, S_LANES, COUNTER_LANE, CONSTANT_GPR))
+    emit(mut asm, dup_2d_x(INCREMENT, ZR))
+    for block in batch_registers() {
+        emit(mut asm, add_4s(INCREMENT, INCREMENT, COUNTER_STEP))
+        emit(mut asm, str_q(INCREMENT, SP, INCREMENTS_AT + BLOCK * block))
+    }
+}
+
+fn power_register(k: Int) -> Int {
+    HASH_KEY + k - 1
+}
+
+fn power_at(k: Int) -> Int {
+    POWERS_AT + (BATCH - k) * POWER_STRIDE
+}
+
+fn hash_key_powers(asm: mut Asm) -> Unit {
+    emit(mut asm, dup_2d_x(ACCUMULATOR, ZR))
+    mov_imm(mut asm, CONSTANT_GPR, GHASH_FOLD)
+    emit(mut asm, dup_2d_x(POWER, CONSTANT_GPR))
+    for step in [[2, 1, 1], [3, 2, 1], [4, 2, 2], [5, 4, 1], [6, 4, 2], [7, 4, 3], [8, 4, 4]] {
+        emit_swap_halves(mut asm, POWER_SWAPPED, power_register(step[2]))
+        emit_first_product(mut asm, LOW, MIDDLE, HIGH, PRODUCT_TEMP, power_register(step[1]), power_register(step[2]), POWER_SWAPPED)
+        emit_reduce(mut asm, power_register(step[0]), LOW, MIDDLE, HIGH, PRODUCT_TEMP, ACCUMULATOR, POWER)
+    }
+    for k in range(1, BATCH + 1) {
+        emit(mut asm, str_q(power_register(k), SP, power_at(k)))
+        emit_swap_halves(mut asm, PRODUCT_TEMP, power_register(k))
+        emit(mut asm, str_q(PRODUCT_TEMP, SP, power_at(k) + BLOCK))
+    }
+}
+
+fn reduce_into_accumulator(asm: mut Asm) -> Unit {
+    emit_fold_constants(mut asm, POWER, POWER_SWAPPED)
+    emit_reduce(mut asm, ACCUMULATOR, LOW, MIDDLE, HIGH, PRODUCT_TEMP, POWER, POWER_SWAPPED)
+}
+
+fn hash_at_most_one_group(asm: mut Asm, pointer: Int, count: Int) -> Unit {
+    let done = new_label(mut asm)
+    let block = new_label(mut asm)
+    cbz(mut asm, count, done)
+    emit(mut asm, add_imm(POWER_AT, SP, POWERS_AT + BATCH * POWER_STRIDE))
+    emit(mut asm, lsl_imm(CONSTANT_GPR, count, POWER_STRIDE_SHIFT))
+    emit(mut asm, sub(POWER_AT, POWER_AT, CONSTANT_GPR))
+    for reg in [LOW, MIDDLE, HIGH] {
+        emit(mut asm, dup_2d_x(reg, ZR))
+    }
+    bind(mut asm, block)
+    emit(mut asm, ld1_16b_post(HASH_INPUT, 1, pointer))
+    emit(mut asm, rbit_16b(HASH_INPUT, HASH_INPUT))
+    emit(mut asm, eor_16b(HASH_INPUT, HASH_INPUT, ACCUMULATOR))
+    emit(mut asm, dup_2d_x(ACCUMULATOR, ZR))
+    emit(mut asm, ldr_q(POWER, POWER_AT, 0))
+    emit(mut asm, ldr_q(POWER_SWAPPED, POWER_AT, BLOCK))
+    emit(mut asm, add_imm(POWER_AT, POWER_AT, POWER_STRIDE))
+    emit_add_product(mut asm, LOW, MIDDLE, HIGH, PRODUCT_TEMP, HASH_INPUT, POWER, POWER_SWAPPED)
+    emit(mut asm, subs_imm(count, count, 1))
+    b_cond(mut asm, NE, block)
+    reduce_into_accumulator(mut asm)
+    bind(mut asm, done)
+}
+
+fn copy_into_slot(asm: mut Asm, from: Int, count: Int, slot_at: Int) -> Unit {
+    let top = new_label(mut asm)
+    emit(mut asm, dup_2d_x(PRODUCT_TEMP, ZR))
+    emit(mut asm, str_q(PRODUCT_TEMP, SP, slot_at))
+    emit(mut asm, add_imm(BYTE_SLOT, SP, slot_at))
+    emit(mut asm, mov(BYTE_INDEX, ZR))
+    bind(mut asm, top)
+    emit(mut asm, ldrb_idx(BYTE_IN, from, BYTE_INDEX))
+    emit(mut asm, strb_idx(BYTE_IN, BYTE_SLOT, BYTE_INDEX))
+    emit(mut asm, add_imm(BYTE_INDEX, BYTE_INDEX, 1))
+    emit(mut asm, cmp(BYTE_INDEX, count))
+    b_cond(mut asm, LO, top)
+}
+
+fn low_bits_mask(count: Int) -> Int {
+    logical_immediate(shl(1, count) - 1).unwrap_or(0)
+}
+
+fn hash_full_groups(asm: mut Asm, pointer: Int, count: Int) -> Unit {
+    let top = new_label(mut asm)
+    let done = new_label(mut asm)
+    bind(mut asm, top)
+    emit(mut asm, cmp_imm(count, BATCH))
+    b_cond(mut asm, LO, done)
+    for step in range(0, BATCH) {
+        hash_step(mut asm, pointer, 0, step)
+    }
+    reduce_into_accumulator(mut asm)
+    emit(mut asm, add_imm(pointer, pointer, BATCH_BYTES))
+    emit(mut asm, sub_imm(count, count, BATCH))
+    b(mut asm, top)
+    bind(mut asm, done)
+}
+
+fn hash_aad(asm: mut Asm) -> Unit {
+    let done = new_label(mut asm)
+    emit(mut asm, lsr_imm(COUNT, AAD_LEN, BLOCK_SHIFT))
+    hash_full_groups(mut asm, AAD, COUNT)
+    hash_at_most_one_group(mut asm, AAD, COUNT)
+    emit(mut asm, and_imm(COUNT, AAD_LEN, low_bits_mask(BLOCK_SHIFT)))
+    cbz(mut asm, COUNT, done)
+    copy_into_slot(mut asm, AAD, COUNT, AAD_SLOT_AT)
+    emit(mut asm, add_imm(POINTER, SP, AAD_SLOT_AT))
+    mov_imm(mut asm, COUNT, 1)
+    hash_at_most_one_group(mut asm, POINTER, COUNT)
+    bind(mut asm, done)
+}
+
+fn batch_registers() -> List[Int] {
+    range(0, BATCH)
+}
+
+fn counter_blocks(asm: mut Asm) -> Unit {
+    for block in batch_registers() {
+        emit(mut asm, ldr_q(block, SP, INCREMENTS_AT + BLOCK * block))
+        emit(mut asm, add_4s(block, block, COUNTER))
+    }
+    emit(mut asm, mov_16b(COUNTER, BATCH - 1))
+    for block in batch_registers() {
+        emit(mut asm, rev32_16b(block, block))
+    }
+}
+
+fn keystream_batch(asm: mut Asm) -> Unit {
+    counter_blocks(mut asm)
+    encrypt_blocks_either_width(mut asm, batch_registers())
+}
+
+fn hash_order() -> List[Int] {
+    range(1, BATCH) + [0]
+}
+
+fn hash_step(asm: mut Asm, from: Int, offset: Int, step: Int) -> Unit {
+    let block = hash_order()[step]
+    let at = offset + BLOCK * block
+    emit(mut asm, if at < 0 { ldur_q(HASH_INPUT, from, at) } else { ldr_q(HASH_INPUT, from, at) })
+    emit(mut asm, rbit_16b(HASH_INPUT, HASH_INPUT))
+    if block == 0 {
+        emit(mut asm, eor_16b(HASH_INPUT, HASH_INPUT, ACCUMULATOR))
+    }
+    emit(mut asm, ldr_q(POWER, SP, power_at(BATCH - block)))
+    emit(mut asm, ldr_q(POWER_SWAPPED, SP, power_at(BATCH - block) + BLOCK))
+    if step == 0 {
+        emit_first_product(mut asm, LOW, MIDDLE, HIGH, PRODUCT_TEMP, HASH_INPUT, POWER, POWER_SWAPPED)
+    } else {
+        emit_add_product(mut asm, LOW, MIDDLE, HIGH, PRODUCT_TEMP, HASH_INPUT, POWER, POWER_SWAPPED)
+    }
+}
+
+fn rounds_with_hash(asm: mut Asm, from: Int, offset: Int) -> Unit {
+    wide_only_rounds(mut asm, batch_registers())
+    for round in range(0, AES128_ROUNDS - 1) {
+        aes_round(mut asm, shared_key(round), batch_registers())
+        if round < BATCH {
+            hash_step(mut asm, from, offset, round)
+        }
+        if round == BATCH {
+            reduce_into_accumulator(mut asm)
+        }
+    }
+}
+
+fn last_round_and_data(asm: mut Asm) -> Unit {
+    for block in batch_registers() {
+        emit(mut asm, ldr_q(LOW, SRC, BLOCK * block))
+        emit(mut asm, eor_16b(MIDDLE, LOW, shared_key(AES128_ROUNDS)))
+        emit(mut asm, aese(block, shared_key(AES128_ROUNDS - 1)))
+        emit(mut asm, eor_16b(block, block, MIDDLE))
+        emit(mut asm, str_q(block, DST, BLOCK * block))
+    }
+}
+
+fn partial_batch(asm: mut Asm, seal: Bool) -> Unit {
+    keystream_batch(mut asm)
+    for block in batch_registers() {
+        emit(mut asm, str_q(block, SP, KEYSTREAM_AT + BLOCK * block))
+    }
+    emit(mut asm, lsr_imm(COUNT, REMAINING, BLOCK_SHIFT))
+    emit(mut asm, add_imm(POINTER, SP, KEYSTREAM_AT))
+    emit(mut asm, mov(SAVED_POINTER, if seal { DST } else { SRC }))
+    emit(mut asm, mov(SAVED_COUNT, COUNT))
+    if !seal {
+        hash_at_most_one_group(mut asm, SAVED_POINTER, SAVED_COUNT)
+    }
+    let blocks_done = new_label(mut asm)
+    let block_top = new_label(mut asm)
+    cbz(mut asm, COUNT, blocks_done)
+    bind(mut asm, block_top)
+    emit(mut asm, ldr_q(LOW, SRC, 0))
+    emit(mut asm, ldr_q(PRODUCT_TEMP, POINTER, 0))
+    emit(mut asm, eor_16b(LOW, LOW, PRODUCT_TEMP))
+    emit(mut asm, str_q(LOW, DST, 0))
+    for reg in [SRC, DST, POINTER] {
+        emit(mut asm, add_imm(reg, reg, BLOCK))
+    }
+    emit(mut asm, subs_imm(COUNT, COUNT, 1))
+    b_cond(mut asm, NE, block_top)
+    bind(mut asm, blocks_done)
+    if seal {
+        hash_at_most_one_group(mut asm, SAVED_POINTER, SAVED_COUNT)
+    }
+    let done = new_label(mut asm)
+    let byte_top = new_label(mut asm)
+    emit(mut asm, and_imm(COUNT, REMAINING, low_bits_mask(BLOCK_SHIFT)))
+    cbz(mut asm, COUNT, done)
+    emit(mut asm, dup_2d_x(PRODUCT_TEMP, ZR))
+    emit(mut asm, str_q(PRODUCT_TEMP, SP, TAIL_SLOT_AT))
+    emit(mut asm, add_imm(BYTE_SLOT, SP, TAIL_SLOT_AT))
+    emit(mut asm, mov(BYTE_INDEX, ZR))
+    bind(mut asm, byte_top)
+    emit(mut asm, ldrb_idx(BYTE_IN, SRC, BYTE_INDEX))
+    emit(mut asm, ldrb_idx(BYTE_OUT, POINTER, BYTE_INDEX))
+    emit(mut asm, eor(BYTE_OUT, BYTE_IN, BYTE_OUT))
+    emit(mut asm, strb_idx(BYTE_OUT, DST, BYTE_INDEX))
+    emit(mut asm, strb_idx(if seal { BYTE_OUT } else { BYTE_IN }, BYTE_SLOT, BYTE_INDEX))
+    emit(mut asm, add_imm(BYTE_INDEX, BYTE_INDEX, 1))
+    emit(mut asm, cmp(BYTE_INDEX, COUNT))
+    b_cond(mut asm, LO, byte_top)
+    bind(mut asm, done)
+}
+
+fn lengths_and_tag(asm: mut Asm, seal: Bool) -> Unit {
+    for half in [[AAD_LEN, 0], [LEN, HALF]] {
+        emit(mut asm, lsl_imm(GROUP, half[0], BITS_PER_BYTE_SHIFT))
+        emit(mut asm, rev(GROUP, GROUP))
+        emit(mut asm, str(GROUP, SP, LENGTHS_AT + half[1]))
+    }
+    emit(mut asm, and_imm(GROUP, LEN, low_bits_mask(BLOCK_SHIFT)))
+    emit(mut asm, cmp_imm(GROUP, 0))
+    emit(mut asm, cset(GROUP, NE))
+    emit(mut asm, add_imm(COUNT, GROUP, 1))
+    emit(mut asm, add_imm(POINTER, SP, LENGTHS_AT))
+    emit(mut asm, lsl_imm(GROUP, GROUP, BLOCK_SHIFT))
+    emit(mut asm, sub(POINTER, POINTER, GROUP))
+    hash_at_most_one_group(mut asm, POINTER, COUNT)
+    emit(mut asm, rbit_16b(0, ACCUMULATOR))
+    emit(mut asm, ldr_q(1, SP, EKJ0_AT))
+    emit(mut asm, eor_16b(0, 0, 1))
+    if seal {
+        emit(mut asm, str_q(0, TAG_AT, 0))
+    } else {
+        emit(mut asm, ldr_q(1, TAG_AT, 0))
+        emit(mut asm, eor_16b(0, 0, 1))
+        emit(mut asm, umov_lane(VERDICT_LOW, 0, D_LANES, 0))
+        emit(mut asm, umov_lane(VERDICT_HIGH, 0, D_LANES, 1))
+        emit(mut asm, orr(VERDICT_LOW, VERDICT_LOW, VERDICT_HIGH))
+        emit(mut asm, sub(VERDICT_HIGH, ZR, VERDICT_LOW))
+        emit(mut asm, orr(VERDICT_LOW, VERDICT_LOW, VERDICT_HIGH))
+        emit(mut asm, lsr_imm(VERDICT_LOW, VERDICT_LOW, SIGN_SHIFT))
+        mov_imm(mut asm, VERDICT_HIGH, 1)
+        emit(mut asm, eor(0, VERDICT_LOW, VERDICT_HIGH))
+    }
+    for pair in range(0, 4) {
+        emit(mut asm, ldp_d(8 + 2 * pair, 9 + 2 * pair, SP, SAVED_FLOATS_AT + 16 * pair))
+    }
+    emit(mut asm, add_imm(SP, SP, FRAME_BYTES))
+    emit(mut asm, ret())
+}
+
+fn check_kernel(asm: mut Asm) -> Unit {
+    let rbit_only = new_label(mut asm)
+    let natural = new_label(mut asm)
+    let gcm = new_label(mut asm)
+    let lengths = new_label(mut asm)
+    let wide_key = new_label(mut asm)
+    emit(mut asm, ldr(CHECK_KEY_LEN, CHECK_KEY, LENGTH_AT))
+    emit(mut asm, ldr(CHECK_A_LEN, CHECK_A, LENGTH_AT))
+    emit(mut asm, ldr(CHECK_B_LEN, CHECK_B, LENGTH_AT))
+    for reg in [CHECK_KEY, CHECK_A, CHECK_B, CHECK_OUT] {
+        emit(mut asm, add_imm(reg, reg, HEADER))
+    }
+    emit(mut asm, cmp_imm(CHECK_OP, CHECK_RBIT))
+    b_cond(mut asm, EQ, rbit_only)
+    emit(mut asm, cmp_imm(CHECK_OP, CHECK_NATURAL_PRODUCT))
+    b_cond(mut asm, EQ, natural)
+    emit(mut asm, cmp_imm(CHECK_OP, CHECK_GCM_PRODUCT))
+    b_cond(mut asm, EQ, gcm)
+    emit(mut asm, cmp_imm(CHECK_OP, CHECK_LENGTHS))
+    b_cond(mut asm, EQ, lengths)
+    emit(mut asm, cmp_imm(CHECK_KEY_LEN, AES256_KEY_BYTES))
+    b_cond(mut asm, EQ, wide_key)
+    check_key_op(mut asm, AES128_ROUNDS)
+    bind(mut asm, wide_key)
+    check_key_op(mut asm, AES256_ROUNDS)
+    bind(mut asm, rbit_only)
+    emit(mut asm, ldr_q(CHECK_BLOCK, CHECK_A, 0))
+    emit(mut asm, rbit_16b(CHECK_BLOCK, CHECK_BLOCK))
+    store_block_and_return(mut asm)
+    bind(mut asm, natural)
+    check_product(mut asm, false)
+    bind(mut asm, gcm)
+    check_product(mut asm, true)
+    bind(mut asm, lengths)
+    check_lengths(mut asm)
+}
+
+fn store_block_and_return(asm: mut Asm) -> Unit {
+    emit(mut asm, str_q(CHECK_BLOCK, CHECK_OUT, 0))
+    emit(mut asm, mov(0, ZR))
+    emit(mut asm, ret())
+}
+
+fn check_key_op(asm: mut Asm, rounds: Int) -> Unit {
+    let encrypt = new_label(mut asm)
+    emit_expand_key(mut asm, rounds, CHECK_KEY)
+    emit(mut asm, cmp_imm(CHECK_OP, CHECK_EXPAND))
+    b_cond(mut asm, NE, encrypt)
+    for round in range(0, rounds + 1) {
+        emit(mut asm, str_q(key_register(rounds, round), CHECK_OUT, BLOCK * round))
+    }
+    emit(mut asm, mov(0, ZR))
+    emit(mut asm, ret())
+    bind(mut asm, encrypt)
+    emit(mut asm, ldr_q(CHECK_BLOCK, CHECK_A, 0))
+    emit_encrypt_block(mut asm, rounds, CHECK_BLOCK)
+    store_block_and_return(mut asm)
+}
+
+fn check_product(asm: mut Asm, gcm_order: Bool) -> Unit {
+    emit(mut asm, ldr_q(CHECK_BLOCK, CHECK_A, 0))
+    emit(mut asm, ldr_q(CHECK_OTHER, CHECK_B, 0))
+    if gcm_order {
+        emit(mut asm, rbit_16b(CHECK_BLOCK, CHECK_BLOCK))
+        emit(mut asm, rbit_16b(CHECK_OTHER, CHECK_OTHER))
+    }
+    emit_fold_constants(mut asm, CHECK_ZERO, CHECK_FOLD)
+    emit_swap_halves(mut asm, CHECK_SWAPPED, CHECK_OTHER)
+    emit_first_product(mut asm, CHECK_LOW, CHECK_MIDDLE, CHECK_HIGH, CHECK_TEMP, CHECK_BLOCK, CHECK_OTHER, CHECK_SWAPPED)
+    emit_reduce(mut asm, CHECK_BLOCK, CHECK_LOW, CHECK_MIDDLE, CHECK_HIGH, CHECK_TEMP, CHECK_ZERO, CHECK_FOLD)
+    if gcm_order {
+        emit(mut asm, rbit_16b(CHECK_BLOCK, CHECK_BLOCK))
+    }
+    store_block_and_return(mut asm)
+}
+
+fn check_lengths(asm: mut Asm) -> Unit {
+    emit(mut asm, add(CHECK_SECOND_OUT, CHECK_OUT, CHECK_A_LEN))
+    copy_bytes(mut asm, CHECK_A, CHECK_A_LEN, CHECK_OUT)
+    copy_bytes(mut asm, CHECK_B, CHECK_B_LEN, CHECK_SECOND_OUT)
+    emit(mut asm, lsl_imm(0, CHECK_A_LEN, CHECK_LENGTH_SHIFT))
+    emit(mut asm, add(0, 0, CHECK_B_LEN))
+    emit(mut asm, ret())
+}
+
+fn copy_bytes(asm: mut Asm, src: Int, count: Int, dst: Int) -> Unit {
+    let top = new_label(mut asm)
+    let done = new_label(mut asm)
+    emit(mut asm, mov(CHECK_INDEX, ZR))
+    bind(mut asm, top)
+    emit(mut asm, cmp(CHECK_INDEX, count))
+    b_cond(mut asm, HS, done)
+    emit(mut asm, ldrb_idx(CHECK_BYTE, src, CHECK_INDEX))
+    emit(mut asm, strb_idx(CHECK_BYTE, dst, CHECK_INDEX))
+    emit(mut asm, add_imm(CHECK_INDEX, CHECK_INDEX, 1))
+    b(mut asm, top)
+    bind(mut asm, done)
+}
+
+test "round constants come from xtime: 01 02 04 08 10 20 40 80 1b 36" {
+    assert range(1, 11).map(round_constant) == [1, 2, 4, 8, 16, 32, 64, 128, 27, 54]
+}

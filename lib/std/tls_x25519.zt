@@ -1,0 +1,435 @@
+module tls_x25519
+
+import std.tls_f25519 (F25519, f25519_mul, f25519_sqr, f25519_canonical, f25519_ladder)
+import std.native (new_str, put_le64, put_be64, put_range, fail, crypto_kernels, set_dit, hex_encode, hex_decode)
+import std.env (getenv)
+import std.fs (read_file)
+import std.io (print)
+import std.time (monotonic_nanos)
+
+const X25519_SIZE: Int = 32
+const LIMB_MASK: Int = 0x7ffffffffffff
+const KERNEL_DIT: Int = 0x100_0000
+
+fn hold_dit() -> Unit {
+    if band(crypto_kernels(), KERNEL_DIT) != 0 {
+        set_dit()
+    }
+}
+
+fn element(l0: Int, l1: Int, l2: Int, l3: Int, l4: Int) -> F25519 {
+    F25519 { l0: l0, l1: l1, l2: l2, l3: l3, l4: l4 }
+}
+
+fn decoded_u(u: Bytes) -> F25519 {
+    let w0 = le64(u, 0)
+    let w1 = le64(u, 8)
+    let w2 = le64(u, 16)
+    let w3 = le64(u, 24)
+    element(band(w0, LIMB_MASK), band(bor(ushr(w0, 51), shl(w1, 13)), LIMB_MASK), band(bor(ushr(w1, 38), shl(w2, 26)), LIMB_MASK), band(bor(ushr(w2, 25), shl(w3, 39)), LIMB_MASK), band(ushr(w3, 12), LIMB_MASK))
+}
+
+fn encoded(a: F25519) -> Bytes {
+    let mut c = element(0, 0, 0, 0, 0)
+    f25519_canonical(mut c, a)
+    let out = to_bytes(new_str(X25519_SIZE))
+    put_le64(out, 0, bor(c.l0, shl(c.l1, 51)))
+    put_le64(out, 8, bor(ushr(c.l1, 13), shl(c.l2, 38)))
+    put_le64(out, 16, bor(ushr(c.l2, 26), shl(c.l3, 25)))
+    put_le64(out, 24, bor(ushr(c.l3, 39), shl(c.l4, 12)))
+    out
+}
+
+fn square_times(x: mut F25519, times: Int) -> Unit {
+    for _ in range(0, times) {
+        f25519_sqr(mut x, x)
+    }
+}
+
+fn inverse_times(x: mut F25519, z: F25519) -> Unit {
+    let mut z11 = z
+    f25519_sqr(mut z11, z)
+    let mut t = z11
+    square_times(mut t, 2)
+    f25519_mul(mut t, t, z)
+    f25519_mul(mut z11, z11, t)
+    let mut z_5 = z11
+    f25519_sqr(mut z_5, z11)
+    f25519_mul(mut z_5, z_5, t)
+    let mut z_10 = z_5
+    square_times(mut z_10, 5)
+    f25519_mul(mut z_10, z_10, z_5)
+    let mut z_50 = z_10
+    square_times(mut z_50, 10)
+    f25519_mul(mut z_50, z_50, z_10)
+    let mut z_40 = z_50
+    square_times(mut z_40, 20)
+    f25519_mul(mut z_40, z_40, z_50)
+    square_times(mut z_40, 10)
+    f25519_mul(mut z_50, z_40, z_10)
+    let mut z_100 = z_50
+    square_times(mut z_100, 50)
+    f25519_mul(mut z_100, z_100, z_50)
+    let mut z_200 = z_100
+    square_times(mut z_200, 100)
+    f25519_mul(mut z_200, z_200, z_100)
+    square_times(mut z_200, 50)
+    f25519_mul(mut z_200, z_200, z_50)
+    square_times(mut z_200, 5)
+    f25519_mul(mut x, z_200, z11)
+}
+
+fn ladder(scalar: Bytes, x1: F25519) -> F25519 {
+    ladder_words(x1, band(le64(scalar, 0), bnot(7)), le64(scalar, 8), le64(scalar, 16), bor(band(le64(scalar, 24), 0x7fffffffffffffff), 0x4000000000000000))
+}
+
+fn ladder_words(x1: F25519, k0: Int, k1: Int, k2: Int, k3: Int) -> F25519 {
+    let mut x2 = element(0, 0, 0, 0, 0)
+    let mut z2 = x2
+    f25519_ladder(mut x2, mut z2, x1, k0, k1, k2, k3)
+    let mut inverse = z2
+    inverse_times(mut inverse, z2)
+    f25519_mul(mut x2, x2, inverse)
+    x2
+}
+
+fn checked_size(what: Str, data: Bytes) -> Unit {
+    if data.len() != X25519_SIZE {
+        fail("x25519: ${what} must be ${X25519_SIZE} bytes, got ${data.len()}")
+    }
+}
+
+pub fn x25519(scalar: Bytes, u: Bytes) -> Bytes {
+    checked_size("scalar", scalar)
+    checked_size("u", u)
+    hold_dit()
+    encoded(ladder(scalar, decoded_u(u)))
+}
+
+pub fn x25519_base(scalar: Bytes) -> Bytes {
+    checked_size("scalar", scalar)
+    hold_dit()
+    encoded(ladder(scalar, element(9, 0, 0, 0, 0)))
+}
+
+fn unhex(text: Str) -> Bytes {
+    let out = to_bytes(new_str(byte_len(text) / 2))
+    if byte_len(text) % 2 != 0 || hex_decode(out, text) >= 0 {
+        return fail("not hex: ${text}")
+    }
+    out
+}
+
+fn hex_of(data: Bytes) -> Str {
+    let out = new_str(2 * data.len())
+    hex_encode(out, data)
+    out
+}
+
+fn x25519_hex(scalar: Str, u: Str) -> Str {
+    hex_of(x25519(unhex(scalar), unhex(u)))
+}
+
+fn zeros(n: Int) -> Bytes {
+    let mut out = b""
+    for _ in range(0, n) {
+        out = out.push(0)
+    }
+    out
+}
+
+fn base_point() -> Bytes {
+    let mut u = zeros(X25519_SIZE)
+    u[0] = 9
+    u
+}
+
+fn iterated(times: Int) -> Str {
+    let mut k = base_point()
+    let mut u = base_point()
+    for _ in range(0, times) {
+        let next = x25519(k, u)
+        u = k
+        k = next
+    }
+    hex_of(k)
+}
+
+test "RFC 7748 5.2: the two X25519 vectors" {
+    assert x25519_hex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4", "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c") == "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552"
+    assert x25519_hex("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d", "e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493") == "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957"
+}
+
+test "RFC 7748 5.2: one and 1,000 iterations (1,000,000 with ZONTAN_TLS_SLOW=1)" uses env {
+    assert iterated(1) == "422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079"
+    assert iterated(1000) == "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51"
+    if getenv("ZONTAN_TLS_SLOW") != None {
+        assert iterated(1000000) == "7c3911e0ab2586fd864497297e575e6f3bc601c0883c30df5f4dd2d24f665424"
+    }
+}
+
+test "RFC 7748 6.1: Alice's and Bob's public keys and their shared secret" {
+    let alice = unhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+    let bob = unhex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+    let alice_public = x25519_base(alice)
+    let bob_public = x25519_base(bob)
+    assert hex_of(alice_public) == "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+    assert hex_of(bob_public) == "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"
+    assert hex_of(x25519(alice, bob_public)) == "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+    assert hex_of(x25519(bob, alice_public)) == "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+    assert x25519_base(alice) == x25519(alice, base_point())
+}
+
+test "u = 0, 1, p - 1, p and p + 1 give the all-zero output; p + 9 equals 9; 2^255 - 1 reduces to 18" {
+    let scalar = "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"
+    let zero = "0000000000000000000000000000000000000000000000000000000000000000"
+    assert x25519_hex(scalar, zero) == zero
+    assert x25519_hex(scalar, "0100000000000000000000000000000000000000000000000000000000000000") == zero
+    assert x25519_hex(scalar, "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f") == zero
+    assert x25519_hex(scalar, "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f") == zero
+    assert x25519_hex(scalar, "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f") == zero
+    let nine = "1c9fd88f45606d932a80c71824ae151d15d73e77de38e8e000852e614fae7019"
+    assert x25519_hex(scalar, "0900000000000000000000000000000000000000000000000000000000000000") == nine
+    assert x25519_hex(scalar, "f6ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f") == nine
+    assert x25519_hex(scalar, "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f") == "76b00406ce7e87774c0038dd8d89b188047977f8828ca1dcb8f98bb5d5d0cf48"
+    assert x25519_hex(scalar, "1200000000000000000000000000000000000000000000000000000000000000") == "76b00406ce7e87774c0038dd8d89b188047977f8828ca1dcb8f98bb5d5d0cf48"
+}
+
+test "f25519_ladder with the unclamped scalar 1 gives u back: the swap after the last bit is taken" {
+    let u = unhex("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")
+    assert encoded(ladder_words(decoded_u(u), 1, 0, 0, 0)) == u
+    assert encoded(ladder_words(element(9, 0, 0, 0, 0), 1, 0, 0, 0)) == base_point()
+}
+
+test "bit 255 of u is ignored, and the bits clamping fixes do not change the result" {
+    let scalar = unhex("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d")
+    let u = unhex("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493")
+    let expected = x25519(scalar, u)
+    let mut high = u
+    high[31] = bxor(high[31], 0x80)
+    assert x25519(scalar, high) == expected
+    let mut clamped = scalar
+    clamped[0] = bxor(clamped[0], 7)
+    clamped[31] = bxor(clamped[31], 0xc0)
+    assert x25519(clamped, u) == expected
+    let mut other = scalar
+    other[0] = bxor(other[0], 8)
+    assert x25519(other, u) != expected
+}
+
+fn vector_rows(name: Str) -> List[List[Str]] uses fs, env {
+    match getenv("ZONTAN_TLS_VECTORS") {
+        None => [],
+        Some(dir) => match read_file("${dir}/${name}") {
+            Ok(text) => text.split("\n").filter(fn(row) { row != "" }).map(fn(row) { row.split(" ") }),
+            Err(_) => fail("cannot read ${dir}/${name}"),
+        },
+    }
+}
+
+test "Wycheproof x25519_test.json: every valid and acceptable row's shared secret (ZONTAN_TLS_VECTORS=<dir>)" uses fs, env, io {
+    let mut rows = 0
+    let mut failures: List[Str] = []
+    for row in vector_rows("wycheproof_x25519.txt") {
+        rows += 1
+        if x25519_hex(row[2], row[1]) != row[3] {
+            failures = failures.push(row[0])
+        }
+    }
+    if failures.len() > 0 {
+        print("wycheproof x25519 failing tcIds ${failures.join(" ")}")
+    }
+    assert failures.len() == 0
+    assert rows == 0 || rows == 518
+}
+
+fn sweep_word(seed: Int, index: Int) -> Int {
+    let mut z = wrapping_add(wrapping_mul(seed, 0xbf58476d1ce4e5b9), wrapping_mul(index + 1, 0x9e3779b97f4a7c15))
+    z = wrapping_mul(bxor(z, ushr(z, 30)), 0xbf58476d1ce4e5b9)
+    z = wrapping_mul(bxor(z, ushr(z, 27)), 0x94d049bb133111eb)
+    bxor(z, ushr(z, 31))
+}
+
+fn sweep_bytes(seed: Int, salt: Int, count: Int) -> Bytes {
+    let mut out = b""
+    for i in range(0, count) {
+        out = out.push(band(sweep_word(seed, salt * 1048576 + i), 255))
+    }
+    out
+}
+
+const SWEEP_LIMB_MASK: Int = 0xfffffffffffff
+
+fn sweep_element(seed: Int, salt: Int) -> F25519 {
+    if band(sweep_word(seed, salt), 15) == 0 {
+        return element(SWEEP_LIMB_MASK, SWEEP_LIMB_MASK, SWEEP_LIMB_MASK, SWEEP_LIMB_MASK, SWEEP_LIMB_MASK)
+    }
+    element(band(sweep_word(seed, salt + 1), SWEEP_LIMB_MASK), band(sweep_word(seed, salt + 2), SWEEP_LIMB_MASK), band(sweep_word(seed, salt + 3), SWEEP_LIMB_MASK), band(sweep_word(seed, salt + 4), SWEEP_LIMB_MASK), band(sweep_word(seed, salt + 5), SWEEP_LIMB_MASK))
+}
+
+fn field_sweep_case(c: Int) -> Bytes {
+    let a = sweep_element(101, c * 16)
+    let b = sweep_element(101, c * 16 + 8)
+    let mut square = element(0, 0, 0, 0, 0)
+    f25519_sqr(mut square, a)
+    let mut ab = a
+    f25519_mul(mut ab, a, b)
+    encoded(ab) + encoded(square)
+}
+
+fn x25519_sweep_case(c: Int) -> Bytes {
+    let salt = c * 16
+    let scalar = sweep_bytes(102, salt, 32)
+    let mut point = sweep_bytes(102, salt + 1, 32)
+    let kind = c % 8
+    if kind == 1 || kind == 2 {
+        for i in range(0, 32) {
+            point[i] = 0xff
+        }
+        point[0] = 0xed + band(sweep_word(102, salt + 2), 15)
+        point[31] = 0x7f
+    }
+    if kind == 2 || kind == 3 {
+        point[31] = bor(point[31], 0x80)
+    }
+    x25519(scalar, point)
+}
+
+fn sweep_digest(name: Str, count: Int) -> Str {
+    let mut digest = b""
+    for c in range(0, count) {
+        let output = if name == "field" { field_sweep_case(c) } else { x25519_sweep_case(c) }
+        digest = sha256_for_sweep(digest + output)
+    }
+    hex_of(digest)
+}
+
+test "outputs agree with Go's edwards25519 field and crypto/ecdh X25519 (tests/tls/sweep rows field, x25519)" {
+    assert sweep_digest("field", 32768) == "b392f2682af02e72fdc59cfbd97455a783b3a1a5af25f309c1888044dce34e61"
+    assert sweep_digest("x25519", 4096) == "625b7c8b56af6d10c93d3470909aa9d0d956b8fe8998b3b5562caa108e320c61"
+}
+
+const WORD32: Int = 0xffffffff
+
+fn rotate_right32(x: Int, n: Int) -> Int {
+    band(bor(ushr(x, n), shl(x, 32 - n)), WORD32)
+}
+
+fn sha256_round_constants() -> List[Int] {
+    [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ]
+}
+
+fn sha256_for_sweep(data: Bytes) -> Bytes {
+    let k = sha256_round_constants()
+    let mut state = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+    let padded = (data.len() + 8) / 64 * 64 + 64
+    let mut message = zeros(padded)
+    put_range(message, 0, data, 0, data.len())
+    message[data.len()] = 0x80
+    put_be64(message, padded - 8, data.len() * 8)
+    let mut at = 0
+    while at < padded {
+        let mut w: List[Int] = []
+        for t in range(0, 16) {
+            w = w.push(be32(message, at + 4 * t))
+        }
+        for t in range(16, 64) {
+            let s0 = bxor(bxor(rotate_right32(w[t - 15], 7), rotate_right32(w[t - 15], 18)), ushr(w[t - 15], 3))
+            let s1 = bxor(bxor(rotate_right32(w[t - 2], 17), rotate_right32(w[t - 2], 19)), ushr(w[t - 2], 10))
+            w = w.push(band(w[t - 16] + s0 + w[t - 7] + s1, WORD32))
+        }
+        let mut a = state[0]
+        let mut b = state[1]
+        let mut c = state[2]
+        let mut d = state[3]
+        let mut e = state[4]
+        let mut f = state[5]
+        let mut g = state[6]
+        let mut h = state[7]
+        for t in range(0, 64) {
+            let sum1 = bxor(bxor(rotate_right32(e, 6), rotate_right32(e, 11)), rotate_right32(e, 25))
+            let choose = bxor(band(e, f), band(bnot(e), g))
+            let t1 = h + sum1 + choose + k[t] + w[t]
+            let sum0 = bxor(bxor(rotate_right32(a, 2), rotate_right32(a, 13)), rotate_right32(a, 22))
+            let majority = bxor(bxor(band(a, b), band(a, c)), band(b, c))
+            h = g
+            g = f
+            f = e
+            e = band(d + t1, WORD32)
+            d = c
+            c = b
+            b = a
+            a = band(t1 + sum0 + majority, WORD32)
+        }
+        state = [band(state[0] + a, WORD32), band(state[1] + b, WORD32), band(state[2] + c, WORD32), band(state[3] + d, WORD32), band(state[4] + e, WORD32), band(state[5] + f, WORD32), band(state[6] + g, WORD32), band(state[7] + h, WORD32)]
+        at += 64
+    }
+    let mut out = b""
+    for word in state {
+        out = out + be32(word)
+    }
+    out
+}
+
+test "the sweep's SHA-256 matches FIPS 180-4's one-block and two-block examples" {
+    assert hex_of(sha256_for_sweep(to_bytes("abc"))) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert hex_of(sha256_for_sweep(to_bytes("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+}
+
+fn bench_best(runs: Int, calls: Int, body: fn() -> Int) -> Int uses time, io {
+    let mut best = 0
+    for run in range(0, runs) {
+        let start = monotonic_nanos()
+        let mut check = 0
+        for _ in range(0, calls) {
+            check += body()
+        }
+        let took = (monotonic_nanos() - start) / calls
+        if run == 0 || took < best {
+            best = took
+        }
+        if check == -1 {
+            print("unreachable ${check}")
+        }
+    }
+    best
+}
+
+fn field_chain(count: Int, multiply: Bool, u: Bytes) -> Int {
+    let mut x = decoded_u(u)
+    let mut y = decoded_u(u)
+    for _ in range(0, count) {
+        if multiply {
+            f25519_mul(mut y, x, x)
+        } else {
+            f25519_sqr(mut y, x)
+        }
+        f25519_mul(mut x, y, y)
+    }
+    x.l0
+}
+
+test "bench: X25519 shared and base, as the S4 probes' Go program prints them (ZONTAN_TLS_BENCH=1)" uses env, io, time {
+    if getenv("ZONTAN_TLS_BENCH") == None {
+        return
+    }
+    let scalar = unhex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
+    let u = unhex("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")
+    let shared = bench_best(5, 20000, fn() { x25519(scalar, u)[0] })
+    print("x25519 shared ${shared} ns")
+    let base = bench_best(5, 20000, fn() { x25519_base(scalar)[0] })
+    print("x25519 base ${base} ns")
+    let mul = bench_best(5, 1, fn() { field_chain(1000000, true, u) })
+    print("f25519 mul ${mul / 1000000}.${mul % 1000000 / 100000} ns")
+    let sqr = bench_best(5, 1, fn() { field_chain(1000000, false, u) })
+    print("f25519 sqr ${sqr / 1000000}.${sqr % 1000000 / 100000} ns")
+}

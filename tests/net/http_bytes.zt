@@ -1,0 +1,149 @@
+module http_bytes
+
+import std.io (print)
+import std.net (listen, accept, connect, write_bytes, close, close_listener, serve, Conn, Listener, NetError)
+import std.net (http_get, write_request, read_response, read_request, HttpResponse)
+import std.net (http_get_bytes, http_post_bytes, http_request_bytes, write_request_bytes, read_response_bytes, read_request_bytes, write_response_bytes)
+import std.net (HttpResponseBytes, HttpRequestBytes)
+import std.task (spawn, stop)
+
+fn every_byte() -> Bytes {
+    to_bytes(range(0, 256).map(fn(i) { 255 - i }))
+}
+
+fn patterned(count: Int) -> Bytes {
+    to_bytes(range(0, count).map(fn(i) { i * 7 % 256 }))
+}
+
+fn chunked_reply() -> Bytes {
+    let all = every_byte()
+    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + b"3\r\n" + all.slice(0, 3) + b"\r\n" + b"fd;x=y\r\n" + all.slice(3, 256) + b"\r\n0\r\nX-T: 1\r\n\r\n"
+}
+
+fn answer(conn: Conn, request: HttpRequestBytes) -> Result[Unit, NetError] uses net {
+    match request.path {
+        "/all" => write_response_bytes(conn, 200, ["Content-Type: application/octet-stream"], every_byte()),
+        "/big" => write_response_bytes(conn, 200, [], patterned(200_000)),
+        "/empty" => write_response_bytes(conn, 200, [], b""),
+        "/echo" => write_response_bytes(conn, 201, ["X-Method: ${request.method}", "X-Query: ${request.query}"], request.body),
+        "/chunked" => write_bytes(conn, chunked_reply()),
+        "/text" => write_response_bytes(conn, 200, [], b"plain \xe2\x9c\x93"),
+        _ => write_response_bytes(conn, 404, [], b"no such path"),
+    }
+}
+
+fn masked(text: Str, port: Int) -> Str {
+    text.replace(":${port}", ":PORT")
+}
+
+fn summary(response: HttpResponseBytes, expected: Bytes) -> Str {
+    "${response.status} ${response.body.len()} bytes, same ${response.body == expected}"
+}
+
+fn show(port: Int, label: Str, result: Result[HttpResponseBytes, NetError], expected: Bytes) -> Unit uses io {
+    match result {
+        Ok(response) => print("${label}: ${summary(response, expected)}"),
+        Err(error) => print(masked("${label}: err ${error}", port)),
+    }
+}
+
+fn show_text(port: Int, label: Str, result: Result[HttpResponse, NetError]) -> Unit uses io {
+    match result {
+        Ok(response) => print("${label}: ${response.status} \"${response.body}\""),
+        Err(error) => print(masked("${label}: err ${error}", port)),
+    }
+}
+
+fn as_text(result: Result[HttpResponseBytes, NetError], peer: Str) -> Result[HttpResponse, NetError] {
+    let response = result?
+    match to_text(response.body) {
+        Some(body) => Ok(HttpResponse { status: response.status, headers: response.headers, body: body }),
+        None => Err(BadResponse("${peer}: the body is not UTF-8 text")),
+    }
+}
+
+fn one_shots(port: Int) -> Unit uses io, net {
+    let base = "http://127.0.0.1:${port}"
+    show(port, "get every byte", http_get_bytes("${base}/all"), every_byte())
+    show(port, "get 200000 bytes", http_get_bytes("${base}/big"), patterned(200_000))
+    show(port, "get empty", http_get_bytes("${base}/empty"), b"")
+    show(port, "get chunked", http_get_bytes("${base}/chunked"), every_byte())
+    show(port, "post every byte", http_post_bytes("${base}/echo", "application/octet-stream", every_byte()), every_byte())
+    show(port, "put 200000 bytes", http_request_bytes("PUT", "${base}/echo?v=2", ["X-A: 1"], patterned(200_000)), patterned(200_000))
+    show(port, "delete empty", http_request_bytes("DELETE", "${base}/echo", [], b""), b"")
+    show(port, "head", http_request_bytes("HEAD", "${base}/all", [], b""), b"")
+    match http_request_bytes("PATCH", "${base}/echo?k=v", [], b"\x00") {
+        Ok(response) => print("echo headers: ${response.headers.get("x-method")} ${response.headers.get("x-query")}"),
+        Err(error) => print(masked("echo headers: err ${error}", port)),
+    }
+    show(port, "missing", http_get_bytes("${base}/nothing"), b"no such path")
+    show_text(port, "text get of every byte", http_get("${base}/all"))
+    show_text(port, "text get of text", http_get("${base}/text"))
+    let peer = "127.0.0.1:${port}"
+    for path in ["/all", "/text", "/empty", "/chunked"] {
+        let same = "${http_get("${base}${path}")}" == "${as_text(http_get_bytes("${base}${path}"), peer)}"
+        print("equivalent on ${path}: ${same}")
+    }
+}
+
+fn mixed_halves(port: Int) -> Result[Unit, NetError] uses io, net {
+    let base = "http://127.0.0.1:${port}"
+    let first = connect("127.0.0.1", port)?
+    write_request(first, "GET", "${base}/all", ["Connection: close"], "")?
+    print("text request, bytes reply: ${summary(read_response_bytes(first, "GET")?, every_byte())}")
+    close(first)
+    let second = connect("127.0.0.1", port)?
+    write_request_bytes(second, "POST", "${base}/echo", ["Connection: close"], b"ascii only")?
+    let reply = read_response(second, "POST")?
+    print("bytes request, text reply: ${reply.status} \"${reply.body}\"")
+    close(second)
+    Ok(())
+}
+
+fn strict_server(listener: Listener) -> Result[Unit, NetError] uses io, net {
+    let client = connect("127.0.0.1", listener.port)?
+    write_request_bytes(client, "POST", "http://127.0.0.1:${listener.port}/up", [], b"\xff\xfe")?
+    let server = accept(listener)?
+    match read_request(server) {
+        Ok(request) => print("text read_request: ${request.body}"),
+        Err(error) => print(masked("text read_request: err ${error}", listener.port).replace(server.peer, "PEER")),
+    }
+    close(server)
+    close(client)
+    let client2 = connect("127.0.0.1", listener.port)?
+    write_request_bytes(client2, "POST", "http://127.0.0.1:${listener.port}/up?q=1", [], every_byte())?
+    let server2 = accept(listener)?
+    let request = read_request_bytes(server2)?
+    print("bytes read_request: ${request.method} ${request.path} ${request.query} ${request.body == every_byte()} ${request.keep_alive}")
+    close(server2)
+    close(client2)
+    Ok(())
+}
+
+fn main() -> Result[Unit, Str] uses io, net, task {
+    let listener = listen("127.0.0.1", 0).map_err(fn(e) { "listen: ${e}" })?
+    let server = spawn(fn() {
+        serve(listener, 2, fn(conn) {
+            match read_request_bytes(conn) {
+                Ok(request) => {
+                    let sent = answer(conn, request)
+                }
+                Err(_) => {}
+            }
+        })
+    })
+    close_listener(listener)
+    one_shots(listener.port)
+    match mixed_halves(listener.port) {
+        Ok(_) => {}
+        Err(error) => print(masked("mixed halves: err ${error}", listener.port)),
+    }
+    stop(server)
+    let plain = listen("127.0.0.1", 0).map_err(fn(e) { "listen: ${e}" })?
+    match strict_server(plain) {
+        Ok(_) => {}
+        Err(error) => print("strict server: err ${error}"),
+    }
+    close_listener(plain)
+    Ok(())
+}

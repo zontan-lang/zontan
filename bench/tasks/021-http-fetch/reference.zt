@@ -1,0 +1,115 @@
+module main
+
+import std.io (print, eprint)
+import std.env (args, exit)
+import std.net (http_get, HttpResponse)
+import std.json (parse_json, field, as_int, as_str, as_list, Json)
+
+struct Item {
+    stock: Int,
+    price: Int,
+}
+
+const MAX_ATTEMPTS: Int = 3
+const MISSING_EXIT: Int = 3
+
+fn request(url: Str) -> Result[HttpResponse, Str] uses net {
+    http_get(url).map_err(fn(e) { "GET ${url}: ${e}" })
+}
+
+fn get_with_retry(url: Str) -> Result[HttpResponse, Str] uses net {
+    let mut attempt = 1
+    let mut response = request(url)?
+    while response.status == 503 && attempt < MAX_ATTEMPTS {
+        attempt += 1
+        response = request(url)?
+    }
+    if response.status == 503 {
+        return Err("GET ${url}: unavailable after ${MAX_ATTEMPTS} attempts")
+    }
+    Ok(response)
+}
+
+fn integer(document: Json, key: Str) -> Result[Int, Str] {
+    let value = field(document, key).ok_or("missing ${key}")?
+    as_int(value).ok_or("${key} is not an integer")
+}
+
+fn parse_manifest(body: Str) -> Result[List[Str], Str] {
+    let document = parse_json(body)?
+    let entries = as_list(field(document, "items").ok_or("manifest has no items")?).ok_or("items is not a list")?
+    let mut ids: List[Str] = []
+    for entry in entries {
+        ids = ids.push(as_str(entry).ok_or("manifest id is not a string")?)
+    }
+    Ok(ids)
+}
+
+fn parse_item(body: Str) -> Result[Item, Str] {
+    let document = parse_json(body)?
+    Ok(Item { stock: integer(document, "stock")?, price: integer(document, "price")? })
+}
+
+fn fetch_manifest(base: Str) -> Result[List[Str], Str] uses net {
+    let response = request("${base}/manifest")?
+    if response.status != 200 {
+        return Err("GET /manifest: status ${response.status}")
+    }
+    parse_manifest(response.body)
+}
+
+fn fetch_item(base: Str, id: Str) -> Result[Option[Item], Str] uses net {
+    let url = "${base}/items/${id}"
+    let response = get_with_retry(url)?
+    if response.status == 404 {
+        return Ok(None)
+    }
+    if response.status != 200 {
+        return Err("GET ${url}: status ${response.status}")
+    }
+    Ok(Some(parse_item(response.body)?))
+}
+
+fn report(base: Str) -> Result[List[Str], Str] uses net {
+    let mut lines: List[Str] = []
+    let mut missing: List[Str] = []
+    let mut total = 0
+    for id in fetch_manifest(base)? {
+        match fetch_item(base, id)? {
+            Some(item) => {
+                lines = lines.push("${id} ${item.stock} ${item.price * item.stock}")
+                total += item.price * item.stock
+            },
+            None => {
+                missing = missing.push(id)
+            },
+        }
+    }
+    if missing.len() > 0 {
+        lines = lines.push("missing: ${missing.join(",")}")
+    }
+    Ok(lines.push("total: ${total}"))
+}
+
+fn main() -> Result[Unit, Str] uses io, env, net {
+    let argv = args()
+    if argv.len() != 1 {
+        eprint("usage: fetch <base_url>")
+        exit(2)
+    }
+    match report(argv[0]) {
+        Err(message) => {
+            eprint("error: ${message}")
+            exit(1)
+        },
+        Ok(lines) => {
+            for line in lines {
+                print(line)
+            }
+            if lines.any(fn(line) { line.starts_with("missing: ") }) {
+                exit(MISSING_EXIT)
+            }
+            Ok(())
+        },
+    }
+}

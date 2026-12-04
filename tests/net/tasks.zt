@@ -1,0 +1,141 @@
+module tasks
+
+import std.io (print)
+import std.env (exit)
+import std.net (listen, close_listener, Listener, NetError)
+import std.task (spawn, wait, stop, Task)
+
+enum Tree {
+    Leaf,
+    Node(Tree, Int, Tree),
+}
+
+enum Shape {
+    Circle { radius: Float },
+    Rect(Float, Float),
+    Dot,
+}
+
+struct Report {
+    name: Str,
+    tags: List[Str],
+    scores: Map[Str, List[Int]],
+    best: Option[Shape],
+    done: Bool,
+    nothing: Unit,
+}
+
+fn tree(depth: Int, start: Int) -> Tree {
+    if depth == 0 {
+        return Leaf
+    }
+    Node(tree(depth - 1, start * 2), start, tree(depth - 1, start * 2 + 1))
+}
+
+fn tree_sum(t: Tree) -> Int {
+    match t {
+        Leaf => 0,
+        Node(left, value, right) => tree_sum(left) + value + tree_sum(right),
+    }
+}
+
+fn report() -> Report {
+    let scores = empty_map().insert("ann", [3, -1, 9_223_372_036_854_775_807]).insert("bob", []).insert("", [-9_223_372_036_854_775_807 - 1])
+    Report {
+        name: "a longer name with ; and \n inside",
+        tags: ["x", "", "ünïcödé", "seven77", "eight888"],
+        scores: scores,
+        best: Some(Circle { radius: 2.5 }),
+        done: true,
+        nothing: (),
+    }
+}
+
+fn round_trips() -> Result[Unit, Str] uses io, task {
+    let r = report()
+    let back = wait(spawn(fn() { report() }))?
+    print("report equal: ${back == r}")
+    print("report: ${back}")
+    let t = tree(4, 1)
+    let tree_back = wait(spawn(fn() { tree(4, 1) }))?
+    print("tree equal: ${tree_back == t}, sum ${tree_sum(tree_back)}")
+    let floats = [0.0 / 0.0, -0.0, 1.0 / 0.0, 0.1, -0.000001]
+    let floats_back = wait(spawn(fn() { [0.0 / 0.0, -0.0, 1.0 / 0.0, 0.1, -0.000001] }))?
+    print("float bits equal: ${floats_back.map(float_bits) == floats.map(float_bits)}")
+    let shapes = wait(spawn(fn() { [Rect(1.0, 2.0), Dot, Circle { radius: 0.5 }] }))?
+    print("shapes: ${shapes}")
+    let flags = wait(spawn(fn() { [true, false] }))?
+    print("flags: ${flags}")
+    let unit = wait(spawn(fn() { () }))?
+    print("unit: ${unit}")
+    let empty: List[List[Int]] = wait(spawn(fn() { [[], [1]] }))?
+    print("nested: ${empty}")
+    Ok(())
+}
+
+fn failures() -> Unit uses io, env, task {
+    let aborted = spawn(fn() { [1, 2][5] })
+    match wait(aborted) {
+        Ok(n) => print("unexpected ${n}"),
+        Err(report) => print("abort: ${report}"),
+    }
+    let exited: Task[Int] = spawn(fn() { exit(3) })
+    print("exit: ${wait(exited)}")
+    let forever = spawn(fn() {
+        let mut n = 0
+        while true {
+            n += 1
+        }
+        n
+    })
+    stop(forever)
+    print("stopped a running task")
+}
+
+fn fan_out() -> Result[Unit, Str] uses io, task {
+    let chunks = range(0, 4).map(fn(chunk) { spawn(fn() { range(chunk * 1000, chunk * 1000 + 1000).sum() }) })
+    let mut total = 0
+    for chunk in chunks {
+        total += wait(chunk)?
+    }
+    print("fan-out total: ${total}")
+    let nested = wait(spawn(fn() {
+        let a = spawn(fn() { 20 })
+        let b = spawn(fn() { 22 })
+        wait(a).unwrap_or(0) + wait(b).unwrap_or(0)
+    }))?
+    print("nested tasks: ${nested}")
+    Ok(())
+}
+
+fn described(error: NetError) -> Str {
+    "${error}"
+}
+
+fn lifetime() -> Result[Unit, Str] uses io, net, task {
+    let port = wait(spawn(fn() {
+        let listener = match listen("127.0.0.1", 0) {
+            Ok(found) => found,
+            Err(_) => return 0,
+        }
+        let holder = spawn(fn() {
+            while true {}
+            0
+        })
+        close_listener(listener)
+        listener.port
+    }))?
+    let again = listen("127.0.0.1", port).map_err(described)?
+    close_listener(again)
+    print("an unwaited task ends with its parent")
+    Ok(())
+}
+
+fn main() -> Result[Unit, Str] uses io, env, net, task {
+    print("before any task")
+    round_trips()?
+    failures()
+    fan_out()?
+    lifetime()?
+    Ok(())
+}

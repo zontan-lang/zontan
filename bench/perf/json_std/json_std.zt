@@ -1,0 +1,162 @@
+module json_std
+
+import std.io (print, read_line)
+import std.json (Json, parse_json, json_text)
+
+const MODULUS: Int = 1000000007
+
+struct Rng {
+    state: Int,
+}
+
+fn next(rng: mut Rng, bound: Int) -> Int {
+    rng.state = (rng.state * 1103515245 + 12345) % 2147483648
+    (rng.state / 65536) % bound
+}
+
+fn word(seed: Int, letters: List[Str]) -> Str {
+    let mut k = seed
+    let mut text = ""
+    while true {
+        text = text + letters[k % 26]
+        k = k / 26
+        if k == 0 {
+            return text
+        }
+    }
+    unreachable("the digit loop returns")
+}
+
+fn gen_value(depth: Int, rng: mut Rng, letters: List[Str]) -> Json {
+    let kind = next(mut rng, if depth == 0 { 4 } else { 6 })
+    if kind == 0 {
+        return JsonInt(next(mut rng, 200000) - 100000)
+    }
+    if kind == 1 {
+        return JsonStr(word(next(mut rng, 5000), letters))
+    }
+    if kind == 2 {
+        return JsonBool(next(mut rng, 2) == 0)
+    }
+    if kind == 3 {
+        return JsonNull
+    }
+    let count = next(mut rng, 4)
+    if kind == 4 {
+        let mut items: List[Json] = []
+        for _ in range(0, count) {
+            items = items.push(gen_value(depth - 1, mut rng, letters))
+        }
+        return JsonList(items)
+    }
+    let mut fields: Map[Str, Json] = empty_map()
+    for _ in range(0, count) {
+        let key = word(next(mut rng, 40), letters)
+        fields[key] = gen_value(depth - 1, mut rng, letters)
+    }
+    JsonMap(fields)
+}
+
+fn gen_record(id: Int, rng: mut Rng, letters: List[Str]) -> Json {
+    let mut fields: Map[Str, Json] = empty_map()
+    fields["id"] = JsonInt(id)
+    fields["name"] = JsonStr(word(next(mut rng, 100000), letters))
+    let mut tags: List[Json] = []
+    let tag_count = next(mut rng, 4)
+    for _ in range(0, tag_count) {
+        tags = tags.push(JsonStr(word(next(mut rng, 30), letters)))
+    }
+    fields["tags"] = JsonList(tags)
+    fields["score"] = JsonInt(next(mut rng, 1000) - 400)
+    fields["active"] = JsonBool(next(mut rng, 3) != 0)
+    fields["meta"] = gen_value(3, mut rng, letters)
+    JsonMap(fields)
+}
+
+struct Stats {
+    nodes: Int,
+    number_sum: Int,
+    key_chars: Int,
+}
+
+fn tally(v: Json, s: mut Stats) -> Unit {
+    s.nodes += 1
+    match v {
+        JsonInt(n) => s.number_sum = (s.number_sum + n + 100000) % MODULUS,
+        JsonList(items) => {
+            for x in items {
+                tally(x, mut s)
+            }
+        }
+        JsonMap(fields) => {
+            for e in fields {
+                s.key_chars += e.key.len()
+                tally(e.value, mut s)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn group_key(fields: Map[Str, Json]) -> Option[Str] {
+    let score = match fields.get("score") {
+        Some(JsonInt(n)) => n,
+        _ => return None,
+    }
+    let active = match fields.get("active") {
+        Some(JsonBool(b)) => b,
+        _ => return None,
+    }
+    if score <= 0 || !active {
+        return None
+    }
+    match fields.get("tags") {
+        Some(JsonList([JsonStr(t), .._])) => Some(t),
+        _ => Some("none"),
+    }
+}
+
+fn read_count() -> Result[Int, Str] uses io {
+    let line = read_line().ok_or("missing input")?
+    to_int(line.trim()).ok_or("input is not an integer")
+}
+
+fn main() -> Result[Unit, Str] uses io {
+    let n = read_count()?
+    let letters = "abcdefghijklmnopqrstuvwxyz".chars()
+    let mut rng = Rng { state: 11 }
+    let mut records: List[Json] = []
+    for id in range(0, n) {
+        records = records.push(gen_record(id, mut rng, letters))
+    }
+    let text = json_text(JsonList(records))
+    let doc = parse_json(text)?
+    let again = json_text(doc)
+    let mut stats = Stats { nodes: 0, number_sum: 0, key_chars: 0 }
+    tally(doc, mut stats)
+    let mut groups: Map[Str, Int] = empty_map()
+    match doc {
+        JsonList(items) => {
+            for item in items {
+                match item {
+                    JsonMap(fields) => match group_key(fields) {
+                        Some(key) => groups[key] = groups.get(key).unwrap_or(0) + 1,
+                        None => {}
+                    },
+                    _ => {}
+                }
+            }
+        }
+        _ => return Err("document is not an array"),
+    }
+    let mut best_tag = ""
+    let mut best_count = 0
+    for e in groups {
+        if e.value > best_count {
+            best_tag = e.key
+            best_count = e.value
+        }
+    }
+    print("${text.byte_len()} ${again == text} ${stats.nodes} ${stats.number_sum} ${stats.key_chars} ${groups.len()} ${best_tag} ${best_count}")
+    Ok(())
+}

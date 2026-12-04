@@ -1,0 +1,118 @@
+module todo
+
+import std.io (print)
+import std.net (HttpResponse, NetError)
+import std.web (Html, Step, App, Event, el, text, attr, flag, key, on, on_click, on_input, on_submit, step, app, listen, start, fetch_with, after, focus, load_item, save_item, path, go, set_title)
+
+struct Model {
+    items: List[Str],
+    draft: Str,
+    filter: Str,
+    notice: Str,
+    saved: Int,
+}
+
+enum Msg {
+    Typed(Str),
+    Add,
+    Clear,
+    Remove(Int),
+    Saved(Result[HttpResponse, NetError]),
+    Hide,
+    Show(Str),
+    Moved,
+    Reload,
+}
+
+fn stored() -> List[Str] uses web {
+    match load_item("items") {
+        Some(text) if text != "" => text.split("\n"),
+        _ => [],
+    }
+}
+
+fn keep(items: List[Str]) -> Unit uses web {
+    save_item("items", items.join("\n"))
+    set_title("${items.len()} to do")
+}
+
+fn filter_of(location: Str) -> Str {
+    if location.starts_with("/short") { "short" } else { "all" }
+}
+
+fn update(model: Model, msg: Msg) -> Step[Model, Msg] {
+    let mut next = model
+    match msg {
+        Typed(text) => next.draft = text,
+        Add => {
+            if next.draft.trim() == "" {
+                next.notice = "empty"
+                return Step { model: next, commands: [after(1000, Hide)] }
+            }
+            let item = next.draft.trim()
+            next.items = next.items.push(item)
+            next.draft = ""
+            keep(next.items)
+            print("added ${item}")
+            return Step { model: next, commands: [fetch_with("POST", "/api/items", ["Content-Type: text/plain"], item, Saved), focus("draft")] }
+        },
+        Clear => next.draft = "",
+        Remove(index) => {
+            next.items = next.items.take(index) + next.items.drop(index + 1)
+            keep(next.items)
+        },
+        Saved(Ok(response)) => next.saved += if response.status == 201 { 1 } else { 0 },
+        Saved(Err(error)) => {
+            next.notice = "not saved: ${error}"
+            return Step { model: next, commands: [after(500, Hide)] }
+        },
+        Hide => next.notice = "",
+        Show(filter) => {
+            go("/${filter}")
+            next.filter = filter
+        },
+        Moved => next.filter = filter_of(path()),
+        Reload => next.items = stored(),
+    }
+    step(next)
+}
+
+fn row(index: Int, item: Str) -> Html[Msg] {
+    el("li", [key(item)], [text(item), el("button", [attr("class", "remove"), on_click(Remove(index))], [text("x")])])
+}
+
+fn visible(model: Model) -> List[Html[Msg]] {
+    let mut rows: List[Html[Msg]] = []
+    for index in range(0, model.items.len()) {
+        if model.filter == "all" || model.items[index].len() <= 3 {
+            rows = rows.push(row(index, model.items[index]))
+        }
+    }
+    rows
+}
+
+fn view(model: Model) -> Html[Msg] {
+    el("main", [], [
+        el("form", [attr("id", "new"), on_submit(Add)], [
+            el("input", [attr("id", "draft"), attr("value", model.draft), on_input(Typed), on("keydown", fn(e: Event) { if e.key == "Escape" { Some(Clear) } else { None } })], []),
+            el("button", [attr("type", "submit"), flag("disabled", model.draft == "")], [text("Add")]),
+        ]),
+        el("p", [attr("id", "notice"), flag("hidden", model.notice == "")], [text(model.notice)]),
+        el("nav", [], [
+            el("a", [attr("id", "all"), attr("href", "/all"), on_click(Show("all"))], [text("All")]),
+            el("a", [attr("id", "short"), attr("href", "/short"), on_click(Show("short"))], [text("Short")]),
+            el("button", [attr("id", "reload"), on_click(Reload)], [text("Reload")]),
+        ]),
+        el("ul", [attr("class", model.filter)], visible(model)),
+        el("footer", [], [text("${model.saved} saved")]),
+    ])
+}
+
+fn todo() -> App[Model, Msg] uses web {
+    let first = Model { items: stored(), draft: "", filter: filter_of(path()), notice: "", saved: 0 }
+    app(step(first), update, view).listen("popstate", fn(e) { Some(Moved) }).listen("keydown", fn(e) { if e.key == "/" { Some(Typed("")) } else { None } })
+}
+
+fn main() -> Result[Unit, Str] uses io, web, net, time {
+    start(todo())
+}

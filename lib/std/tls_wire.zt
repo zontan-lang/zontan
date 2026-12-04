@@ -1,0 +1,318 @@
+module tls_wire
+
+import std.env (getenv)
+import std.native (fail)
+
+pub struct Der {
+    data: Bytes,
+    at: Int,
+    end: Int,
+}
+
+pub struct Writer {
+    out: Bytes,
+    blocks: List[Int],
+}
+
+const BLOCK_WIDTHS: Int = 4
+const QUICK_MUTATIONS: Int = 500
+const FULL_MUTATIONS: Int = 20000
+const VECTORS_VARIABLE: Str = "ZONTAN_TLS_VECTORS"
+const MUTATION_FAMILIES: Int = 4
+const LCG_MULTIPLIER: Int = 1103515245
+const LCG_INCREMENT: Int = 12345
+const LCG_MASK: Int = 0x7fff_ffff
+
+pub fn der_of(data: Bytes) -> Der {
+    Der { data: data, at: 0, end: data.len() }
+}
+
+pub fn empty_der() -> Der {
+    Der { data: b"", at: 0, end: 0 }
+}
+
+pub fn der_len(d: Der) -> Int {
+    d.end - d.at
+}
+
+pub fn der_bytes(d: Der) -> Bytes {
+    d.data.slice(d.at, d.end)
+}
+
+pub fn is_empty(d: Der) -> Bool {
+    d.at == d.end
+}
+
+pub fn skip(d: mut Der, n: Int) -> Bool {
+    if n < 0 || n > d.end - d.at {
+        return false
+    }
+    d.at += n
+    true
+}
+
+fn read_big_endian(d: mut Der, width: Int, out: mut Int) -> Bool {
+    if d.end - d.at < width {
+        return false
+    }
+    let mut value = 0
+    for i in range(0, width) {
+        value = value * 256 + d.data[d.at + i]
+    }
+    out = value
+    d.at += width
+    true
+}
+
+pub fn read_uint8(d: mut Der, out: mut Int) -> Bool {
+    read_big_endian(mut d, 1, mut out)
+}
+
+pub fn read_uint16(d: mut Der, out: mut Int) -> Bool {
+    read_big_endian(mut d, 2, mut out)
+}
+
+pub fn read_uint24(d: mut Der, out: mut Int) -> Bool {
+    read_big_endian(mut d, 3, mut out)
+}
+
+pub fn read_uint32(d: mut Der, out: mut Int) -> Bool {
+    read_big_endian(mut d, 4, mut out)
+}
+
+fn read_length_prefixed(d: mut Der, width: Int, out: mut Der) -> Bool {
+    let mut probe = d
+    let mut length = 0
+    if !read_big_endian(mut probe, width, mut length) || length > probe.end - probe.at {
+        return false
+    }
+    out = Der { data: d.data, at: probe.at, end: probe.at + length }
+    d.at = probe.at + length
+    true
+}
+
+pub fn read_uint8_length_prefixed(d: mut Der, out: mut Der) -> Bool {
+    read_length_prefixed(mut d, 1, mut out)
+}
+
+pub fn read_uint16_length_prefixed(d: mut Der, out: mut Der) -> Bool {
+    read_length_prefixed(mut d, 2, mut out)
+}
+
+pub fn read_uint24_length_prefixed(d: mut Der, out: mut Der) -> Bool {
+    read_length_prefixed(mut d, 3, mut out)
+}
+
+pub fn read_slice(d: mut Der, out: mut Bytes, n: Int) -> Bool {
+    if n < 0 || n > d.end - d.at {
+        return false
+    }
+    out = d.data.slice(d.at, d.at + n)
+    d.at += n
+    true
+}
+
+pub fn writer() -> Writer {
+    Writer { out: b"", blocks: [] }
+}
+
+pub fn written(w: Writer) -> Bytes {
+    if w.blocks.len() > 0 {
+        return fail("tls_wire: ${w.blocks.len()} length-prefixed blocks left open")
+    }
+    w.out
+}
+
+fn put_big_endian(w: mut Writer, width: Int, value: Int) -> Unit {
+    if value < 0 || value >= shl(1, 8 * width) {
+        return fail("tls_wire: ${value} does not fit in ${width} bytes")
+    }
+    for i in range(0, width) {
+        w.out = w.out.push(band(ushr(value, 8 * (width - 1 - i)), 255))
+    }
+}
+
+pub fn put_uint8(w: mut Writer, value: Int) -> Unit {
+    put_big_endian(mut w, 1, value)
+}
+
+pub fn put_uint16(w: mut Writer, value: Int) -> Unit {
+    put_big_endian(mut w, 2, value)
+}
+
+pub fn put_uint24(w: mut Writer, value: Int) -> Unit {
+    put_big_endian(mut w, 3, value)
+}
+
+pub fn put_uint32(w: mut Writer, value: Int) -> Unit {
+    put_big_endian(mut w, 4, value)
+}
+
+pub fn put_bytes(w: mut Writer, data: Bytes) -> Unit {
+    w.out = w.out + data
+}
+
+fn open_block(w: mut Writer, width: Int) -> Unit {
+    w.blocks = w.blocks.push(w.out.len() * BLOCK_WIDTHS + width)
+    put_big_endian(mut w, width, 0)
+}
+
+pub fn open_uint8_block(w: mut Writer) -> Unit {
+    open_block(mut w, 1)
+}
+
+pub fn open_uint16_block(w: mut Writer) -> Unit {
+    open_block(mut w, 2)
+}
+
+pub fn open_uint24_block(w: mut Writer) -> Unit {
+    open_block(mut w, 3)
+}
+
+pub fn close_block(w: mut Writer) -> Unit {
+    let last = w.blocks.len() - 1
+    if last < 0 {
+        return fail("tls_wire: close_block without an open block")
+    }
+    let width = w.blocks[last] % BLOCK_WIDTHS
+    let at = w.blocks[last] / BLOCK_WIDTHS
+    w.blocks = w.blocks.take(last)
+    let length = w.out.len() - at - width
+    if length >= shl(1, 8 * width) {
+        return fail("tls_wire: a block of ${length} bytes does not fit a ${width}-byte length")
+    }
+    for i in range(0, width) {
+        w.out[at + i] = band(ushr(length, 8 * (width - 1 - i)), 255)
+    }
+}
+
+pub fn mutation_count() -> Int uses env {
+    match getenv(VECTORS_VARIABLE) {
+        Some(_) => FULL_MUTATIONS,
+        None => QUICK_MUTATIONS,
+    }
+}
+
+fn next_random(state: mut Int) -> Int {
+    state = band(wrapping_add(wrapping_mul(state, LCG_MULTIPLIER), LCG_INCREMENT), LCG_MASK)
+    state
+}
+
+fn below(state: mut Int, bound: Int) -> Int {
+    next_random(mut state) % bound
+}
+
+pub fn mutated(data: Bytes, state: mut Int) -> Bytes {
+    if data.len() == 0 {
+        return data
+    }
+    let family = below(mut state, MUTATION_FAMILIES)
+    let at = below(mut state, data.len())
+    let mut out = data
+    if family == 0 {
+        out[at] = bxor(out[at], shl(1, below(mut state, 8)))
+    } else if family == 1 {
+        out = data.slice(0, at)
+    } else if family == 2 {
+        out[at] = if below(mut state, 2) == 0 { 0 } else { 0xff }
+    } else {
+        out[at] = if below(mut state, 2) == 0 { 0x7f } else { 0x80 }
+        if at + 1 < out.len() {
+            out[at + 1] = 0xff
+        }
+    }
+    out
+}
+
+test "integers are read big-endian and a short read leaves the cursor where it was" {
+    let mut d = der_of(b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a")
+    let mut value = 0
+    assert read_uint8(mut d, mut value) && value == 1
+    assert read_uint16(mut d, mut value) && value == 0x0203
+    assert read_uint24(mut d, mut value) && value == 0x040506
+    assert read_uint32(mut d, mut value) && value == 0x0708090a
+    assert is_empty(d)
+    assert !read_uint8(mut d, mut value) && value == 0x0708090a
+    let mut short = der_of(b"\xff\xff\xff")
+    assert !read_uint32(mut short, mut value) && der_len(short) == 3
+    assert read_uint24(mut short, mut value) && value == 0xff_ffff
+}
+
+test "length-prefixed vectors share the bytes and refuse a prefix past the end" {
+    let mut d = der_of(b"\x02ab\x00\x03xyz\x00\x00\x01q!")
+    let mut inner = empty_der()
+    assert read_uint8_length_prefixed(mut d, mut inner) && der_bytes(inner) == b"ab"
+    assert read_uint16_length_prefixed(mut d, mut inner) && der_bytes(inner) == b"xyz"
+    assert read_uint24_length_prefixed(mut d, mut inner) && der_bytes(inner) == b"q"
+    assert der_bytes(d) == b"!"
+    let mut long = der_of(b"\x00\x05abc")
+    assert !read_uint16_length_prefixed(mut long, mut inner) && der_len(long) == 5 && der_bytes(inner) == b"q"
+    let mut nothing = der_of(b"\x00")
+    assert !read_uint16_length_prefixed(mut nothing, mut inner)
+}
+
+test "skip and read_slice refuse negative and too large counts" {
+    let mut d = der_of(b"hello")
+    let mut out = b""
+    assert !skip(mut d, -1) && !skip(mut d, 6)
+    assert skip(mut d, 1)
+    assert !read_slice(mut d, mut out, 5) && !read_slice(mut d, mut out, -1) && out == b""
+    assert read_slice(mut d, mut out, 4) && out == b"ello" && is_empty(d)
+    assert read_slice(mut d, mut out, 0) && out == b""
+    assert der_len(empty_der()) == 0 && der_bytes(empty_der()) == b""
+}
+
+test "mutations are seeded, change the input or shorten it, and advance the state" {
+    let data = b"\x16\x03\x03\x00\x10abcdefghijklmnop"
+    let mut a = 20261201
+    let mut b = 20261201
+    let mut changed = 0
+    for _ in range(0, 2000) {
+        let first = mutated(data, mut a)
+        assert first == mutated(data, mut b)
+        assert first.len() <= data.len()
+        if first != data {
+            changed += 1
+        }
+    }
+    assert a == b
+    assert changed > 1900
+    let mut state = 1
+    assert mutated(b"", mut state) == b"" && state == 1
+}
+
+test "the mutation count is 500, or 20,000 with ZONTAN_TLS_VECTORS" uses env {
+    let expected = if getenv(VECTORS_VARIABLE).is_some() { FULL_MUTATIONS } else { QUICK_MUTATIONS }
+    assert mutation_count() == expected
+}
+
+test "the writer appends big-endian integers and bytes, and nested blocks get their lengths when they close" {
+    let mut w = writer()
+    put_uint8(mut w, 1)
+    put_uint16(mut w, 0x0203)
+    put_uint24(mut w, 0x040506)
+    put_uint32(mut w, 0x0708090a)
+    open_uint16_block(mut w)
+    put_bytes(mut w, b"ab")
+    open_uint8_block(mut w)
+    close_block(mut w)
+    open_uint24_block(mut w)
+    put_uint8(mut w, 0xff)
+    close_block(mut w)
+    close_block(mut w)
+    let out = written(w)
+    assert out == b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x00\x07ab\x00\x00\x00\x01\xff"
+    let mut d = der_of(out)
+    let mut value = 0
+    let mut block = empty_der()
+    assert skip(mut d, 10) && read_uint16_length_prefixed(mut d, mut block) && is_empty(d) && der_len(block) == 7
+    let mut big = writer()
+    open_uint16_block(mut big)
+    for _ in range(0, 300) {
+        put_uint16(mut big, 0xabcd)
+    }
+    close_block(mut big)
+    let long = written(big)
+    assert long.len() == 602 && long[0] == 2 && long[1] == 88 && long[601] == 0xcd
+    assert read_uint8(mut d, mut value) == false
+}

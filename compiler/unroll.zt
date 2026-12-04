@@ -1,0 +1,524 @@
+module unroll
+
+import ast (BinaryOp)
+import diag (Span)
+import types (Ty)
+import ir (Site, Op, Edge, Term, Inst, IrBlock, Func, IrProgram, term_edges, with_edges, term_uses, map_term_uses, map_operands, op_operands)
+import merge (merge_func)
+import dominance (dominators_of, dominates)
+
+const MAX_TRIPS: Int = 16
+const MAX_UNROLLED_INSTS: Int = 600
+const MAX_FUNC_INSTS: Int = 3000
+const INT_MAX: Int = 9223372036854775807
+const INT_MIN: Int = -9223372036854775807 - 1
+
+pub struct IntConstants {
+    types: List[Ty],
+    defs: Map[Int, Op],
+    known: Map[Int, Option[Int]],
+}
+
+struct Plan {
+    header: Int,
+    latch: Int,
+    blocks: List[Int],
+    stays_on_then: Bool,
+    trips: Int,
+}
+
+struct Copy {
+    blocks: Map[Int, Int],
+    values: Map[Int, Int],
+}
+
+pub fn unroll_constant_loops(program: mut IrProgram) -> Unit {
+    program.funcs = program.funcs.map(unroll_func)
+}
+
+fn unroll_func(start: Func) -> Func {
+    let mut func = start
+    let mut unrolled = false
+    let mut searching = true
+    while searching {
+        match next_unrollable(func) {
+            Some(plan) => {
+                func = merge_func(unroll(func, plan))
+                unrolled = true
+            }
+            None => searching = false,
+        }
+    }
+    if unrolled {
+        func = merge_func(fold_int_constants(func))
+    }
+    func
+}
+
+pub fn int_constants(func: Func) -> IntConstants {
+    let mut defs: Map[Int, Op] = empty_map()
+    for block in func.blocks {
+        for inst in block.insts {
+            if inst.results.len() == 1 {
+                defs = defs.insert(inst.results[0], inst.op)
+            }
+        }
+    }
+    IntConstants { types: func.value_types, defs: defs, known: empty_map() }
+}
+
+pub fn constant_of(c: mut IntConstants, value: Int) -> Option[Int] {
+    match c.known.get(value) {
+        Some(known) => return known,
+        None => {}
+    }
+    let found = evaluate(mut c, value)
+    c.known = c.known.insert(value, found)
+    found
+}
+
+fn evaluate(c: mut IntConstants, value: Int) -> Option[Int] {
+    if c.types[value] != TyInt {
+        return None
+    }
+    match c.defs.get(value)? {
+        OInt(n) => Some(n),
+        OArith { op, lhs, rhs, .. } => {
+            let left = constant_of(mut c, lhs)?
+            let right = constant_of(mut c, rhs)?
+            checked_arith(op, left, right)
+        }
+        _ => None,
+    }
+}
+
+pub fn checked_add(lhs: Int, rhs: Int) -> Option[Int] {
+    if (rhs > 0 && lhs > INT_MAX - rhs) || (rhs < 0 && lhs < INT_MIN - rhs) { None } else { Some(lhs + rhs) }
+}
+
+pub fn checked_sub(lhs: Int, rhs: Int) -> Option[Int] {
+    if (rhs < 0 && lhs > INT_MAX + rhs) || (rhs > 0 && lhs < INT_MIN + rhs) { None } else { Some(lhs - rhs) }
+}
+
+pub fn checked_mul(lhs: Int, rhs: Int) -> Option[Int] {
+    let overflows = if lhs > 0 {
+        if rhs > 0 { lhs > INT_MAX / rhs } else { rhs < INT_MIN / lhs }
+    } else if rhs > 0 {
+        lhs < INT_MIN / rhs
+    } else {
+        lhs != 0 && rhs < INT_MAX / lhs
+    }
+    if overflows { None } else { Some(lhs * rhs) }
+}
+
+fn checked_arith(op: BinaryOp, lhs: Int, rhs: Int) -> Option[Int] {
+    match op {
+        OpAdd => checked_add(lhs, rhs),
+        OpSub => checked_sub(lhs, rhs),
+        OpMul => checked_mul(lhs, rhs),
+        _ => None,
+    }
+}
+
+fn compare(op: BinaryOp, lhs: Int, rhs: Int) -> Option[Bool] {
+    match op {
+        OpLt => Some(lhs < rhs),
+        OpLtEq => Some(lhs <= rhs),
+        OpGt => Some(lhs > rhs),
+        OpGtEq => Some(lhs >= rhs),
+        OpEq => Some(lhs == rhs),
+        OpNotEq => Some(lhs != rhs),
+        _ => None,
+    }
+}
+
+pub fn predecessors(func: Func) -> List[List[Int]] {
+    let mut preds: List[List[Int]] = func.blocks.map(fn(_) { [] })
+    for source in range(0, func.blocks.len()) {
+        for edge in term_edges(func.blocks[source].term) {
+            preds[edge.target] = preds[edge.target].push(source)
+        }
+    }
+    preds
+}
+
+pub fn natural_loop(preds: List[List[Int]], header: Int, latch: Int) -> List[Int] {
+    let mut inside = preds.map(fn(_) { false })
+    inside[header] = true
+    let mut pending = [latch]
+    while pending.len() > 0 {
+        let block = pending[pending.len() - 1]
+        pending = pending.take(pending.len() - 1)
+        if !inside[block] {
+            inside[block] = true
+            pending = pending + preds[block]
+        }
+    }
+    range(0, inside.len()).filter(fn(block) { inside[block] })
+}
+
+fn next_unrollable(func: Func) -> Option[Plan] {
+    let preds = predecessors(func)
+    let doms = dominators_of(func, preds)
+    let mut latches: List[List[Int]] = func.blocks.map(fn(_) { [] })
+    for source in range(0, func.blocks.len()) {
+        for edge in term_edges(func.blocks[source].term) {
+            if dominates(doms, edge.target, source) {
+                latches[edge.target] = latches[edge.target].push(source)
+            }
+        }
+    }
+    for header in range(0, func.blocks.len()) {
+        if latches[header].len() == 1 {
+            match plan_for(func, preds, header, latches[header][0]) {
+                Some(plan) => return Some(plan),
+                None => {}
+            }
+        }
+    }
+    None
+}
+
+fn func_size(func: Func) -> Int {
+    func.blocks.map(fn(block) { block.insts.len() + 1 }).sum()
+}
+
+fn plan_for(func: Func, preds: List[List[Int]], header: Int, latch: Int) -> Option[Plan] {
+    let blocks = natural_loop(preds, header, latch)
+    let mut inside = func.blocks.map(fn(_) { false })
+    for block in blocks {
+        inside[block] = true
+    }
+    let mut entry_edges: List[Edge] = []
+    for source in range(0, func.blocks.len()) {
+        if !inside[source] {
+            entry_edges = entry_edges + term_edges(func.blocks[source].term).filter(fn(edge) { edge.target == header })
+        }
+    }
+    if entry_edges.len() != 1 {
+        return None
+    }
+    let entry = entry_edges[0]
+    for block in blocks {
+        if block != header && term_edges(func.blocks[block].term).any(fn(edge) { !inside[edge.target] }) {
+            return None
+        }
+    }
+    let branch_cond = match func.blocks[header].term {
+        TBranch { cond, .. } => cond,
+        _ => return None,
+    }
+    let stays_on_then = match func.blocks[header].term {
+        TBranch { then_edge, else_edge, .. } => if inside[then_edge.target] && !inside[else_edge.target] {
+            true
+        } else if !inside[then_edge.target] && inside[else_edge.target] {
+            false
+        } else {
+            return None
+        },
+        _ => return None,
+    }
+    let mut constants = int_constants(func)
+    let test_op = match constants.defs.get(branch_cond) {
+        Some(found) => found,
+        None => return None,
+    }
+    let test = match test_op {
+        OCompare { op, .. } => op,
+        _ => return None,
+    }
+    let iv = match test_op {
+        OCompare { lhs, .. } => lhs,
+        _ => return None,
+    }
+    let bound_value = match test_op {
+        OCompare { rhs, .. } => rhs,
+        _ => return None,
+    }
+    let params = func.blocks[header].params
+    let mut position = -1
+    for at in range(0, params.len()) {
+        if position < 0 && params[at] == iv {
+            position = at
+        }
+    }
+    if position < 0 {
+        return None
+    }
+    let bound = constant_of(mut constants, bound_value)?
+    let init = constant_of(mut constants, entry.args[position])?
+    let back_edge = term_edges(func.blocks[latch].term).find(fn(edge) { edge.target == header })?
+    let next = back_edge.args[position]
+    let step_op = match constants.defs.get(next) {
+        Some(OArith { op, lhs, .. }) if (op == OpAdd || op == OpSub) && lhs == iv => op,
+        _ => return None,
+    }
+    let step_value = match constants.defs.get(next) {
+        Some(OArith { rhs, .. }) => rhs,
+        _ => return None,
+    }
+    let step = constant_of(mut constants, step_value)?
+    let mut value = init
+    let mut trips = 0
+    while compare(test, value, bound)? == stays_on_then {
+        trips += 1
+        if trips > MAX_TRIPS {
+            return None
+        }
+        value = checked_arith(step_op, value, step)?
+    }
+    let loop_size = blocks.map(fn(block) { func.blocks[block].insts.len() + 1 }).sum()
+    let added = trips * loop_size
+    if added > MAX_UNROLLED_INSTS || func_size(func) + added > MAX_FUNC_INSTS {
+        return None
+    }
+    Some(Plan { header: header, latch: latch, blocks: blocks, stays_on_then: stays_on_then, trips: trips })
+}
+
+fn copied_value(copy: Copy, value: Int) -> Int {
+    copy.values.get(value).unwrap_or(value)
+}
+
+fn defined_values(block: IrBlock) -> List[Int] {
+    block.insts.fold(block.params, fn(found, inst) { found + inst.results })
+}
+
+fn make_copy(func: mut Func, plan: Plan, copied: List[Int]) -> Copy {
+    let mut copy = Copy { blocks: empty_map(), values: empty_map() }
+    for block in copied {
+        copy.blocks = copy.blocks.insert(block, func.blocks.len() + copy.blocks.len())
+        for value in defined_values(func.blocks[block]) {
+            func.value_types = func.value_types.push(func.value_types[value])
+            copy.values = copy.values.insert(value, func.value_types.len() - 1)
+        }
+    }
+    let rename = fn(value: Int) -> Int { copied_value(copy, value) }
+    for block in copied {
+        let original = func.blocks[block]
+        let insts = original.insts.map(fn(inst) { Inst { results: inst.results.map(rename), op: map_operands(inst.op, rename) } })
+        let renamed_term = map_term_uses(original.term, rename)
+        let term = with_edges(renamed_term, term_edges(renamed_term).map(fn(edge) {
+            if edge.target != plan.header || block != plan.latch {
+                Edge { target: copy.blocks.get(edge.target).unwrap_or(edge.target), args: edge.args }
+            } else {
+                edge
+            }
+        }))
+        func.blocks = func.blocks.push(IrBlock { params: original.params.map(rename), insts: insts, term: term })
+    }
+    copy
+}
+
+fn identity_copy(plan: Plan) -> Copy {
+    Copy { blocks: plan.blocks.fold(empty_map(), fn(blocks, block) { blocks.insert(block, block) }), values: empty_map() }
+}
+
+fn unroll(start: Func, plan: Plan) -> Func {
+    let mut func = start
+    let originals = func.blocks.len()
+    let mut copies = [identity_copy(plan)]
+    for trip in range(1, plan.trips + 1) {
+        let copied = if trip < plan.trips { plan.blocks } else { [plan.header] }
+        copies = copies.push(make_copy(mut func, plan, copied))
+    }
+    for trip in range(0, copies.len()) {
+        let copy = copies[trip]
+        let header = copy.blocks[plan.header]
+        let stay = match func.blocks[header].term {
+            TBranch { then_edge, else_edge, .. } => if plan.stays_on_then { then_edge } else { else_edge },
+            _ => unreachable("an unrolled loop header ends in a branch"),
+        }
+        let leave = match func.blocks[header].term {
+            TBranch { then_edge, else_edge, .. } => if plan.stays_on_then { else_edge } else { then_edge },
+            _ => unreachable("an unrolled loop header ends in a branch"),
+        }
+        func.blocks[header].term = TJump(if trip < plan.trips { stay } else { leave })
+        if trip < plan.trips {
+            let latch = copy.blocks[plan.latch]
+            let next_header = copies[trip + 1].blocks[plan.header]
+            let term = func.blocks[latch].term
+            func.blocks[latch].term = with_edges(term, term_edges(term).map(fn(edge) {
+                if edge.target == plan.header { Edge { target: next_header, args: edge.args } } else { edge }
+            }))
+        }
+    }
+    let last = copies[copies.len() - 1]
+    let rename = fn(value: Int) -> Int { copied_value(last, value) }
+    for block in range(0, originals) {
+        if !plan.blocks.contains(block) {
+            let original = func.blocks[block]
+            func.blocks[block] = IrBlock {
+                params: original.params,
+                insts: original.insts.map(fn(inst) { Inst { results: inst.results, op: map_operands(inst.op, rename) } }),
+                term: map_term_uses(original.term, rename),
+            }
+        }
+    }
+    func
+}
+
+pub fn fold_literal_text_reads(program: mut IrProgram) -> Unit {
+    program.funcs = program.funcs.map(literal_text_reads_folded)
+}
+
+fn literal_text_reads_folded(start: Func) -> Func {
+    let literals = literal_values(start)
+    if literals.texts.len() + literals.bytes.len() == 0 || !start.blocks.any(fn(block) { block.insts.any(fn(inst) { reads_literal(inst.op, literals) }) }) {
+        return start
+    }
+    let mut constants = int_constants(start)
+    let mut func = start
+    let mut folded_any = false
+    for b in range(0, func.blocks.len()) {
+        for i in range(0, func.blocks[b].insts.len()) {
+            match literal_read(func.blocks[b].insts[i].op, literals, mut constants) {
+                Some(n) => {
+                    func.blocks[b].insts[i].op = OInt(n)
+                    folded_any = true
+                }
+                None => {}
+            }
+        }
+    }
+    if folded_any { merge_func(fold_int_constants(func)) } else { start }
+}
+
+struct Literals {
+    texts: Map[Int, Str],
+    bytes: Map[Int, List[Int]],
+}
+
+fn literal_values(func: Func) -> Literals {
+    let mut literals = Literals { texts: empty_map(), bytes: empty_map() }
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OStr(text) => literals.texts = literals.texts.insert(inst.results[0], text),
+                OBytes(bytes) => literals.bytes = literals.bytes.insert(inst.results[0], bytes),
+                _ => {}
+            }
+        }
+    }
+    literals
+}
+
+fn reads_literal(op: Op, literals: Literals) -> Bool {
+    match op {
+        OBuiltin { name, args, .. } => (name == "byte_len" || name == "raw_byte_at") && args.len() > 0 && (literals.texts.has_key(args[0]) || literals.bytes.has_key(args[0])),
+        _ => false,
+    }
+}
+
+fn literal_read(op: Op, literals: Literals, constants: mut IntConstants) -> Option[Int] {
+    match op {
+        OBuiltin { name, args, .. } if name == "byte_len" && args.len() == 1 => match literals.texts.get(args[0]) {
+            Some(text) => Some(byte_len(text)),
+            None => Some(literals.bytes.get(args[0])?.len()),
+        },
+        OBuiltin { name, args, .. } if name == "raw_byte_at" && args.len() == 2 => {
+            let at = constant_of(mut constants, args[1])?
+            match literals.texts.get(args[0]) {
+                Some(text) => if at >= 0 && at < byte_len(text) { Some(byte_at(text, at)) } else { None },
+                None => literals.bytes.get(args[0])?.get(at),
+            }
+        }
+        _ => None,
+    }
+}
+
+fn fold_int_constants(start: Func) -> Func {
+    let mut func = start
+    let mut constants = int_constants(func)
+    let mut folded: Map[Int, Op] = empty_map()
+    for entry in constants.defs {
+        match entry.value {
+            OArith { .. } => match constant_of(mut constants, entry.key) {
+                Some(n) => folded = folded.insert(entry.key, OInt(n)),
+                None => {}
+            },
+            OCompare { op, lhs, rhs } => {
+                let left = constant_of(mut constants, lhs)
+                let right = constant_of(mut constants, rhs)
+                match left {
+                    Some(l) => match right {
+                        Some(r) => match compare(op, l, r) {
+                            Some(holds) => folded = folded.insert(entry.key, OBool(holds)),
+                            None => {}
+                        },
+                        None => {}
+                    },
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    for b in range(0, func.blocks.len()) {
+        for i in range(0, func.blocks[b].insts.len()) {
+            let results = func.blocks[b].insts[i].results
+            if results.len() == 1 {
+                match folded.get(results[0]) {
+                    Some(op) => func.blocks[b].insts[i].op = op,
+                    None => {}
+                }
+            }
+        }
+    }
+    drop_unused_constants(func)
+}
+
+fn drop_unused_constants(start: Func) -> Func {
+    let mut func = start
+    let mut used = func.value_types.map(fn(_) { false })
+    for block in func.blocks {
+        for inst in block.insts {
+            for value in op_operands(inst.op) {
+                used[value] = true
+            }
+        }
+        for value in term_uses(block.term) {
+            used[value] = true
+        }
+    }
+    for b in range(0, func.blocks.len()) {
+        func.blocks[b].insts = func.blocks[b].insts.filter(fn(inst) { !is_dead_constant(inst, used) })
+    }
+    func
+}
+
+fn is_dead_constant(inst: Inst, used: List[Bool]) -> Bool {
+    let constant = match inst.op {
+        OInt(_) => true,
+        OBool(_) => true,
+        _ => false,
+    }
+    constant && !inst.results.any(fn(value) { used[value] })
+}
+
+fn literal_test_site() -> Site {
+    Site { module_index: 0, at: Span { start: 0, end: 0 }, inlined_at: [] }
+}
+
+fn one_byte_test(text_op: Op) -> Func {
+    let entry = IrBlock { params: [0], insts: [
+        Inst { results: [1], op: text_op },
+        Inst { results: [2], op: OBuiltin { name: "byte_len", args: [1], site: literal_test_site() } },
+        Inst { results: [3], op: OInt(1) },
+        Inst { results: [4], op: OCompare { op: OpEq, lhs: 2, rhs: 3 } },
+    ], term: TBranch { cond: 4, then_edge: Edge { target: 1, args: [] }, else_edge: Edge { target: 2, args: [] } } }
+    let one = IrBlock { params: [], insts: [Inst { results: [5], op: OInt(0) }, Inst { results: [6], op: OBuiltin { name: "raw_byte_at", args: [1, 5], site: literal_test_site() } }], term: TReturn([6]) }
+    let longer = IrBlock { params: [], insts: [Inst { results: [7], op: OInt(-1) }], term: TReturn([7]) }
+    Func { name: "one_byte", module_index: 0, results: [TyInt], value_types: [TyStr, TyStr, TyInt, TyInt, TyBool, TyInt, TyInt, TyInt], blocks: [entry, one, longer], transparent: false, borrowed_params: [], effects: 0 }
+}
+
+test "byte_len and raw_byte_at of a literal fold, and the branch on them goes" {
+    let folded = literal_text_reads_folded(one_byte_test(OStr(",")))
+    assert folded.blocks.len() == 1
+    assert folded.blocks[0].term == TReturn([6])
+    assert folded.blocks[0].insts.any(fn(inst) { inst == Inst { results: [6], op: OInt(44) } })
+    let folded_bytes = literal_text_reads_folded(one_byte_test(OBytes([255])))
+    assert folded_bytes.blocks.len() == 1
+    assert folded_bytes.blocks[0].insts.any(fn(inst) { inst == Inst { results: [6], op: OInt(255) } })
+    let unknown = one_byte_test(OBuiltin { name: "concat", args: [0, 0], site: literal_test_site() })
+    assert literal_text_reads_folded(unknown) == unknown
+}

@@ -1,0 +1,1115 @@
+module regions
+
+import arm64 (Asm, atomic_add, cset, CONTEXT_SPAN, SP, ZR, FP, LR, EQ, NE, HS, LO, LS, GE, new_label, name_label, bind, here, emit, b, bl, b_cond, cbz, cbnz, tbnz, adr_bss, adr_data, data_words, reserve_bss, mov_imm, add_imm, sub_imm, cmp_imm, add, sub, cmp, mov, mov_sp, and, and_imm, orr_imm, logical_immediate, lsl_imm, lsr_imm, ldr, str, ldar, stlr, ldaxr, stlxr, dmb_ish, read_counter, read_counter_frequency, yield_hint, stp, stp_pre, ldp_post, stp_d, ldp_d, add_lsl, mul, umulh, udiv, csel, csinc, blr, ret, brk, context_base, adr_context, reserve_context)
+import rt (forget_text_table, shift_word, start_unshifted_depth, REQUIRED_AFTER_SHIFT, Rt, SortRegions, TASK_TID, TASK_THREAD, THREAD_SELF_SYMBOL, darwin_call, TASK_STOP, TASK_CRITICAL, TASK_PENDING, DEPTH_BASE, SYS_GETPID, SYS_CLONE, UNIT_ABORTED, enter, leave, saved_pairs, syscall)
+import threads (STOP_SIGNAL, DARWIN_STOP_SIGNAL, start_darwin_thread, THREAD_CLONE_FLAGS, UNIT_STOPPED, CANCEL_REQUEST, offset_from, critical_enter, critical_leave, emit_map_task_stack, install_stop_handler, reset_child_context, emit_stop_handler, abandon_stopped_unit)
+
+pub const MAX_REGION_ARGS: Int = 16
+const LIMITED_UNIT_SAVE_BYTES: Int = 32
+pub const REGION_ARGS: Int = 152
+pub const SITE_MIN: Int = 0
+
+const OWNER: Int = 0
+const WORKERS: Int = 8
+const READY: Int = 16
+const STARTED: Int = 24
+const GENERATION: Int = 32
+const SLEEPERS: Int = 40
+const T_PAR: Int = 48
+const CHUNK_TICKS: Int = 56
+const STATE: Int = 64
+const ENTRY: Int = 72
+const BASE: Int = 80
+const END: Int = 88
+const CHUNK: Int = 96
+const UNITS: Int = 104
+const NEXT: Int = 112
+const LOWEST: Int = 120
+const DEPTH: Int = 128
+const COORD_CTX: Int = 136
+const COORD_TID: Int = 144
+const CONTEXTS: Int = 280
+const MAX_WORKERS: Int = 63
+const KEYED: Int = 792
+const UNIT_RECORDS: Int = 800
+const RUNNING: Int = 808
+const STATIC: Int = 816
+pub const WALKS: Int = 824
+pub const WALK_MODE_SHARE: Int = 0
+pub const WALK_MODE_GATHER: Int = 1
+pub const WALK_MODE_CLEAR: Int = 2
+const POOL_BYTES: Int = 824
+const ARENA_POOL_BYTES: Int = 832
+pub const RECORD_BYTES: Int = 32
+const RECORD_SHIFT: Int = 5
+const PROBE_SLOTS: Int = 64
+const KEYED_UNITS: Int = 960
+const CLOSED_BIT: Int = 32
+const COUNT_MASK: Int = 4_294_967_295
+const ALWAYS_WORKERS: Int = 3
+const GATED_MIN: Int = 2
+const ALWAYS_MIN: Int = 1
+const GATED_SORT_MIN: Int = 4096
+const ALWAYS_SORT_MIN: Int = 2
+const NEVER: Int = 9_223_372_036_854_775_807
+const T_PAR_DIVISOR: Int = 10_000
+const T_PAR_PER_WALKED_ITEM: Int = 3_000
+const CHUNK_DIVISOR: Int = 20_000
+const MIN_PROBE_TICKS: Int = 8
+const MIN_PROBE_T_PAR_SHIFT: Int = 5
+const SPIN_ROUNDS: Int = 512
+const AFFINITY_BYTES: Int = 128
+const SYS_SCHED_GETAFFINITY: Int = 123
+const SYS_FUTEX: Int = 98
+const SYS_TGKILL: Int = 131
+const FUTEX_WAIT: Int = 0
+const FUTEX_WAKE: Int = 1
+const WAKE_ALL: Int = 2_147_483_647
+const NAP_NANOS: Int = 1_000_000
+const FLOAT_SAVE_BYTES: Int = 64
+const DARWIN_ONLINE_CPUS: Int = 58
+const NAP_MICROS: Int = 1_000
+
+pub struct Pool {
+    base: Int,
+    take: Int,
+    run: Int,
+    claim: Int,
+    run_unit: Int,
+    determine: Int,
+    start_workers: Int,
+    worker: Int,
+    always: Bool,
+    records: Int,
+}
+
+pub fn new_pool(asm: mut Asm, always: Bool) -> Pool {
+    Pool {
+        base: reserve_bss(mut asm, if asm.arena { ARENA_POOL_BYTES } else { POOL_BYTES }),
+        take: new_label(mut asm),
+        run: new_label(mut asm),
+        claim: new_label(mut asm),
+        run_unit: new_label(mut asm),
+        determine: new_label(mut asm),
+        start_workers: new_label(mut asm),
+        worker: new_label(mut asm),
+        always: always,
+        records: reserve_context(mut asm, (PROBE_SLOTS + KEYED_UNITS) * RECORD_BYTES),
+    }
+}
+
+pub fn running_word(pool: Pool) -> Int {
+    pool.base + RUNNING
+}
+
+pub fn site_words(asm: mut Asm, pool: Pool) -> Int {
+    data_words(mut asm, [if pool.always { ALWAYS_MIN } else { GATED_MIN }, 0])
+}
+
+pub fn sort_regions(asm: mut Asm, pool: Pool) -> SortRegions {
+    SortRegions {
+        driver: new_label(mut asm),
+        take: pool.take,
+        run: pool.run,
+        workers: pool.base + WORKERS,
+        args: pool.base + REGION_ARGS,
+        site: site_words(mut asm, pool),
+        site_min: SITE_MIN,
+        minimum: if pool.always { ALWAYS_SORT_MIN } else { GATED_SORT_MIN },
+        always: pool.always,
+    }
+}
+
+pub fn emit_region_routines(rt: Rt, pool: Pool, asm: mut Asm, workers_root: Int) -> Unit {
+    if !asm.threads {
+        emit_map_task_stack(rt, mut asm)
+        emit_stop_handler(rt, mut asm)
+        bind(mut asm, rt.task_stopped)
+        abandon_stopped_unit(rt, mut asm)
+        emit(mut asm, brk())
+    }
+    for named in [[pool.take, 0], [pool.run, 1], [pool.claim, 2], [pool.run_unit, 3], [pool.determine, 4], [pool.start_workers, 5], [pool.worker, 6]] {
+        name_label(mut asm, named[0], "rt.${routine_name(named[1])}")
+    }
+    emit_take(rt, pool, mut asm)
+    emit_determine(pool, mut asm, workers_root)
+    emit_run(rt, pool, mut asm)
+    emit_run_unit(rt, pool, mut asm)
+    emit_claim(rt, pool, mut asm)
+    emit_start_workers(rt, pool, mut asm)
+    emit_worker(rt, pool, mut asm)
+}
+
+fn routine_name(index: Int) -> Str {
+    ["region_take", "region_run", "region_claim", "region_unit", "region_workers", "region_start", "region_worker"][index]
+}
+
+fn pool_word(asm: mut Asm, rd: Int, pool: Pool, offset: Int) -> Unit {
+    adr_bss(mut asm, rd, pool.base + offset)
+}
+
+fn branch_if_product_at_least(asm: mut Asm, a: Int, b_reg: Int, c: Int, d: Int, target: Int) -> Unit {
+    let below = new_label(mut asm)
+    emit(mut asm, umulh(13, a, b_reg))
+    emit(mut asm, umulh(14, c, d))
+    emit(mut asm, cmp(13, 14))
+    b_cond(mut asm, LO, below)
+    let low_words = new_label(mut asm)
+    b_cond(mut asm, EQ, low_words)
+    b(mut asm, target)
+    bind(mut asm, low_words)
+    emit(mut asm, mul(13, a, b_reg))
+    emit(mut asm, mul(14, c, d))
+    emit(mut asm, cmp(13, 14))
+    b_cond(mut asm, HS, target)
+    bind(mut asm, below)
+}
+
+fn emit_take(rt: Rt, pool: Pool, asm: mut Asm) -> Unit {
+    let pairs = saved_pairs(1)
+    let site = 19
+    let base = 20
+    let busy = new_label(mut asm)
+    let ready = new_label(mut asm)
+    let single = new_label(mut asm)
+    let declined = new_label(mut asm)
+    bind(mut asm, pool.take)
+    enter(mut asm, pairs)
+    emit(mut asm, mov(site, 0))
+    pool_word(mut asm, base, pool, 0)
+    let again = here(mut asm)
+    emit(mut asm, ldaxr(10, base))
+    cbnz(mut asm, 10, busy)
+    mov_imm(mut asm, 11, 1)
+    emit(mut asm, stlxr(12, 11, base))
+    cbnz(mut asm, 12, again)
+    emit(mut asm, ldr(10, base, READY))
+    cbnz(mut asm, 10, ready)
+    bl(mut asm, pool.determine)
+    bind(mut asm, ready)
+    emit(mut asm, ldr(10, base, WORKERS))
+    cbz(mut asm, 10, single)
+    if asm.threads {
+        emit(mut asm, ldr(11, base, RUNNING))
+        emit(mut asm, cmp(11, 10))
+        b_cond(mut asm, GE, declined)
+    }
+    adr_context(mut asm, 14, rt.task)
+    critical_enter(mut asm, 14)
+    mov_imm(mut asm, 0, 1)
+    leave(mut asm, pairs)
+    bind(mut asm, single)
+    emit(mut asm, stlr(ZR, base))
+    mov_imm(mut asm, 10, NEVER)
+    emit(mut asm, str(10, site, SITE_MIN))
+    if asm.threads {
+        b(mut asm, busy)
+        bind(mut asm, declined)
+        emit(mut asm, stlr(ZR, base))
+    }
+    bind(mut asm, busy)
+    mov_imm(mut asm, 0, 0)
+    leave(mut asm, pairs)
+}
+
+fn emit_determine(pool: Pool, asm: mut Asm, workers_root: Int) -> Unit {
+    let base = 20
+    bind(mut asm, pool.determine)
+    enter(mut asm, [])
+    if pool.always {
+        mov_imm(mut asm, 0, ALWAYS_WORKERS + 1)
+    } else {
+        if asm.darwin {
+            online_cpus(mut asm)
+        } else {
+            count_affinity(mut asm)
+        }
+        bl(mut asm, workers_root)
+    }
+    let enough = new_label(mut asm)
+    emit(mut asm, cmp_imm(0, 1))
+    b_cond(mut asm, HS, enough)
+    mov_imm(mut asm, 0, 1)
+    bind(mut asm, enough)
+    mov_imm(mut asm, 9, MAX_WORKERS + 1)
+    emit(mut asm, cmp(0, 9))
+    emit(mut asm, csel(0, 0, 9, LO))
+    emit(mut asm, sub_imm(0, 0, 1))
+    emit(mut asm, str(0, base, WORKERS))
+    emit(mut asm, read_counter_frequency(1))
+    if pool.always {
+        emit(mut asm, str(ZR, base, T_PAR))
+    } else {
+        mov_imm(mut asm, 2, T_PAR_DIVISOR)
+        emit(mut asm, udiv(3, 1, 2))
+        emit(mut asm, str(3, base, T_PAR))
+    }
+    mov_imm(mut asm, 2, CHUNK_DIVISOR)
+    emit(mut asm, udiv(3, 1, 2))
+    emit(mut asm, str(3, base, CHUNK_TICKS))
+    mov_imm(mut asm, 9, shl(1, CLOSED_BIT))
+    emit(mut asm, str(9, base, STATE))
+    mov_imm(mut asm, 9, 1)
+    emit(mut asm, str(9, base, READY))
+    leave(mut asm, [])
+}
+
+fn online_cpus(asm: mut Asm) -> Unit {
+    mov_imm(mut asm, 0, DARWIN_ONLINE_CPUS)
+    darwin_call(mut asm, "_sysconf")
+    emit(mut asm, cmp_imm(0, 1))
+    emit(mut asm, csinc(0, 0, ZR, GE))
+}
+
+fn count_affinity(asm: mut Asm) -> Unit {
+    let words = new_label(mut asm)
+    let counted = new_label(mut asm)
+    let next_word = new_label(mut asm)
+    emit(mut asm, sub_imm(SP, SP, AFFINITY_BYTES))
+    mov_imm(mut asm, 0, 0)
+    mov_imm(mut asm, 1, AFFINITY_BYTES)
+    emit(mut asm, mov_sp(2, SP))
+    syscall(mut asm, SYS_SCHED_GETAFFINITY)
+    mov_imm(mut asm, 3, 0)
+    mov_imm(mut asm, 4, 0)
+    tbnz(mut asm, 0, 63, counted)
+    bind(mut asm, words)
+    emit(mut asm, cmp(4, 0))
+    b_cond(mut asm, HS, counted)
+    emit(mut asm, mov_sp(6, SP))
+    emit(mut asm, add(6, 6, 4))
+    emit(mut asm, ldr(5, 6, 0))
+    let bits = here(mut asm)
+    cbz(mut asm, 5, next_word)
+    emit(mut asm, sub_imm(7, 5, 1))
+    emit(mut asm, and(5, 5, 7))
+    emit(mut asm, add_imm(3, 3, 1))
+    b(mut asm, bits)
+    bind(mut asm, next_word)
+    emit(mut asm, add_imm(4, 4, 8))
+    b(mut asm, words)
+    bind(mut asm, counted)
+    emit(mut asm, add_imm(SP, SP, AFFINITY_BYTES))
+    emit(mut asm, cmp_imm(3, 0))
+    emit(mut asm, csinc(0, 3, ZR, NE))
+}
+
+fn emit_run(rt: Rt, pool: Pool, asm: mut Asm) -> Unit {
+    let pairs = saved_pairs(5)
+    let n = 19
+    let site = 20
+    let base = 21
+    let k = 22
+    let start = 23
+    let segment = 24
+    let spent = 25
+    let stopped = 26
+    let state = 27
+    let slots = 28
+    let probe = new_label(mut asm)
+    let probe_failed = new_label(mut asm)
+    let double = new_label(mut asm)
+    let settle = new_label(mut asm)
+    let parallel = new_label(mut asm)
+    let started = new_label(mut asm)
+    let finish = new_label(mut asm)
+    let stop = new_label(mut asm)
+    bind(mut asm, pool.run)
+    enter(mut asm, pairs)
+    emit(mut asm, mov(n, 1))
+    emit(mut asm, mov(site, 2))
+    pool_word(mut asm, base, pool, 0)
+    emit(mut asm, str(0, base, ENTRY))
+    emit(mut asm, str(3, base, DEPTH))
+    mov_imm(mut asm, 9, 1)
+    emit(mut asm, and(9, 4, 9))
+    emit(mut asm, str(9, base, KEYED))
+    emit(mut asm, lsr_imm(9, 4, 1))
+    emit(mut asm, str(9, base, STATIC))
+    forget_walks_if_static(mut asm, base)
+    mov_imm(mut asm, k, 0)
+    mov_imm(mut asm, stopped, 0)
+    mov_imm(mut asm, slots, 0)
+    if pool.always {
+        b(mut asm, parallel)
+    }
+    cbnz(mut asm, 9, parallel)
+    emit(mut asm, read_counter(start))
+    mov_imm(mut asm, segment, 1)
+    bind(mut asm, probe)
+    emit(mut asm, cmp(segment, n))
+    emit(mut asm, csel(1, segment, n, LO))
+    emit(mut asm, mov(0, k))
+    record_address(mut asm, 3, pool, slots)
+    bl(mut asm, pool.run_unit)
+    cbnz(mut asm, 0, probe_failed)
+    emit(mut asm, add_imm(slots, slots, 1))
+    emit(mut asm, cmp(segment, n))
+    emit(mut asm, csel(k, segment, n, LO))
+    emit(mut asm, read_counter(spent))
+    emit(mut asm, sub(spent, spent, start))
+    emit(mut asm, cmp(k, n))
+    b_cond(mut asm, HS, settle)
+    emit(mut asm, cmp_imm(spent, MIN_PROBE_TICKS))
+    b_cond(mut asm, LO, double)
+    emit(mut asm, ldr(11, base, T_PAR))
+    emit(mut asm, lsl_imm(12, spent, MIN_PROBE_T_PAR_SHIFT))
+    emit(mut asm, cmp(12, 11))
+    b_cond(mut asm, LO, double)
+    emit(mut asm, sub(10, n, k))
+    emit(mut asm, cmp_imm(10, 2))
+    b_cond(mut asm, LO, double)
+    emit(mut asm, ldr(11, base, T_PAR))
+    add_walk_ticks_if_level_b(mut asm, base, 10, 11)
+    branch_if_product_at_least(mut asm, spent, 10, 11, k, parallel)
+    emit(mut asm, lsl_imm(12, n, 1))
+    branch_if_product_at_least(mut asm, spent, 12, 11, k, double)
+    b(mut asm, settle)
+    bind(mut asm, double)
+    emit(mut asm, lsl_imm(segment, segment, 1))
+    b(mut asm, probe)
+    bind(mut asm, settle)
+    emit(mut asm, ldr(11, base, T_PAR))
+    emit(mut asm, mul(12, 11, k))
+    emit(mut asm, cmp_imm(spent, 0))
+    emit(mut asm, csinc(13, spent, ZR, NE))
+    emit(mut asm, lsl_imm(13, 13, 3))
+    emit(mut asm, udiv(12, 12, 13))
+    mov_imm(mut asm, 13, GATED_MIN)
+    emit(mut asm, cmp(12, 13))
+    emit(mut asm, csel(12, 12, 13, HS))
+    emit(mut asm, str(12, site, SITE_MIN))
+    emit(mut asm, mov(0, k))
+    b(mut asm, finish)
+    bind(mut asm, probe_failed)
+    emit(mut asm, cmp_imm(0, UNIT_STOPPED))
+    b_cond(mut asm, EQ, stop)
+    emit(mut asm, mov(0, k))
+    b(mut asm, finish)
+    bind(mut asm, parallel)
+    emit(mut asm, ldr(9, base, STARTED))
+    cbnz(mut asm, 9, started)
+    bl(mut asm, pool.start_workers)
+    emit(mut asm, ldr(9, base, STARTED))
+    cbnz(mut asm, 9, started)
+    emit(mut asm, mov(0, k))
+    b(mut asm, finish)
+    bind(mut asm, started)
+    record_address(mut asm, 9, pool, slots)
+    emit(mut asm, str(9, base, UNIT_RECORDS))
+    share_level_b_args(rt, mut asm, base)
+    open_region(rt, pool, mut asm, n, base, k, spent)
+    enter_arena_if_level_b(rt, mut asm, base)
+    forget_text_table(rt, mut asm, 11)
+    bl(mut asm, pool.claim)
+    let claimed = new_label(mut asm)
+    cbz(mut asm, 0, claimed)
+    mov_imm(mut asm, stopped, 1)
+    bind(mut asm, claimed)
+    close_region(mut asm, base)
+    wait_for_workers(rt, mut asm, base, stopped, state, start, segment, spent)
+    forget_text_table(rt, mut asm, 9)
+    hand_over_arena(rt, mut asm, base, stopped)
+    emit(mut asm, ldr(9, base, LOWEST))
+    emit(mut asm, ldr(10, base, UNITS))
+    emit(mut asm, add(slots, slots, 9))
+    emit(mut asm, mov(0, n))
+    let resumed = new_label(mut asm)
+    emit(mut asm, cmp(9, 10))
+    b_cond(mut asm, HS, resumed)
+    emit(mut asm, ldr(11, base, CHUNK))
+    emit(mut asm, ldr(12, base, BASE))
+    emit(mut asm, mul(0, 9, 11))
+    emit(mut asm, add(0, 0, 12))
+    bind(mut asm, resumed)
+    cbnz(mut asm, stopped, stop)
+    gather_and_clear_level_b(mut asm, base, n)
+    bind(mut asm, finish)
+    emit(mut asm, ldr(9, base, KEYED))
+    emit(mut asm, cmp_imm(9, 0))
+    emit(mut asm, csel(n, 0, slots, EQ))
+    clear_cancel_request(rt, mut asm)
+    emit(mut asm, stlr(ZR, base))
+    adr_context(mut asm, 14, rt.task)
+    critical_leave(rt, mut asm, 14)
+    emit(mut asm, mov(0, n))
+    leave(mut asm, pairs)
+    bind(mut asm, stop)
+    adr_context(mut asm, 14, rt.task)
+    mov_imm(mut asm, 10, 1)
+    emit(mut asm, str(10, 14, TASK_PENDING))
+    emit(mut asm, stlr(ZR, base))
+    critical_leave(rt, mut asm, 14)
+    mov_imm(mut asm, 0, 0)
+    leave(mut asm, pairs)
+}
+
+fn record_address(asm: mut Asm, rd: Int, pool: Pool, slot: Int) -> Unit {
+    adr_context(mut asm, rd, pool.records)
+    emit(mut asm, add_lsl(rd, rd, slot, RECORD_SHIFT))
+}
+
+fn forget_walks_if_static(asm: mut Asm, base: Int) -> Unit {
+    if !asm.arena {
+        return
+    }
+    let dynamic = new_label(mut asm)
+    cbz(mut asm, 9, dynamic)
+    emit(mut asm, str(ZR, base, WALKS))
+    bind(mut asm, dynamic)
+}
+
+fn enter_arena_if_level_b(rt: Rt, asm: mut Asm, base: Int) -> Unit {
+    if !asm.arena {
+        return
+    }
+    let level_a = new_label(mut asm)
+    emit(mut asm, ldr(9, base, WALKS))
+    cbz(mut asm, 9, level_a)
+    context_base(mut asm, 10)
+    adr_context(mut asm, 11, rt.arena)
+    emit(mut asm, str(10, 11, 0))
+    bind(mut asm, level_a)
+}
+
+fn add_walk_ticks_if_level_b(asm: mut Asm, base: Int, items: Int, t_par: Int) -> Unit {
+    if !asm.arena {
+        return
+    }
+    let level_a = new_label(mut asm)
+    emit(mut asm, ldr(12, base, WALKS))
+    cbz(mut asm, 12, level_a)
+    emit(mut asm, mul(12, items, t_par))
+    mov_imm(mut asm, 13, T_PAR_PER_WALKED_ITEM)
+    emit(mut asm, udiv(12, 12, 13))
+    emit(mut asm, add(t_par, t_par, 12))
+    bind(mut asm, level_a)
+}
+
+fn share_level_b_args(rt: Rt, asm: mut Asm, base: Int) -> Unit {
+    if !asm.arena {
+        return
+    }
+    let level_a = new_label(mut asm)
+    emit(mut asm, ldr(9, base, WALKS))
+    cbz(mut asm, 9, level_a)
+    mov_imm(mut asm, 0, WALK_MODE_SHARE)
+    emit(mut asm, blr(9))
+    bl(mut asm, rt.arena_lend)
+    bind(mut asm, level_a)
+}
+
+fn gather_and_clear_level_b(asm: mut Asm, base: Int, resume: Int) -> Unit {
+    if !asm.arena {
+        return
+    }
+    let level_a = new_label(mut asm)
+    emit(mut asm, ldr(9, base, WALKS))
+    cbz(mut asm, 9, level_a)
+    emit(mut asm, mov(resume, 0))
+    mov_imm(mut asm, 0, WALK_MODE_GATHER)
+    emit(mut asm, ldr(1, base, BASE))
+    emit(mut asm, mov(2, resume))
+    emit(mut asm, blr(9))
+    if !asm.threads {
+        emit(mut asm, ldr(9, base, WALKS))
+        mov_imm(mut asm, 0, WALK_MODE_CLEAR)
+        emit(mut asm, blr(9))
+    }
+    emit(mut asm, mov(0, resume))
+    bind(mut asm, level_a)
+}
+
+fn hand_over_arena(rt: Rt, asm: mut Asm, base: Int, stopped: Int) -> Unit {
+    if !asm.arena {
+        return
+    }
+    let index = 13
+    let adopt = 14
+    let level_a = new_label(mut asm)
+    let next = new_label(mut asm)
+    let forget = new_label(mut asm)
+    let done = new_label(mut asm)
+    emit(mut asm, ldr(9, base, WALKS))
+    cbz(mut asm, 9, level_a)
+    adr_context(mut asm, 11, rt.arena)
+    emit(mut asm, str(ZR, 11, 0))
+    emit(mut asm, ldr(9, base, LOWEST))
+    emit(mut asm, ldr(10, base, UNITS))
+    emit(mut asm, cmp(9, 10))
+    emit(mut asm, cset(adopt, HS))
+    emit(mut asm, cmp_imm(stopped, 0))
+    emit(mut asm, csel(adopt, adopt, ZR, EQ))
+    mov_imm(mut asm, index, 0)
+    bind(mut asm, next)
+    emit(mut asm, ldr(9, base, STARTED))
+    emit(mut asm, cmp(index, 9))
+    b_cond(mut asm, HS, done)
+    emit(mut asm, add_lsl(9, base, index, 3))
+    emit(mut asm, ldr(0, 9, CONTEXTS))
+    emit(mut asm, add_imm(index, index, 1))
+    cbz(mut asm, adopt, forget)
+    bl(mut asm, rt.arena_adopt)
+    b(mut asm, next)
+    bind(mut asm, forget)
+    bl(mut asm, rt.arena_forget)
+    b(mut asm, next)
+    bind(mut asm, done)
+    bl(mut asm, rt.arena_return)
+    bind(mut asm, level_a)
+}
+
+fn open_region(rt: Rt, pool: Pool, asm: mut Asm, n: Int, base: Int, k: Int, spent: Int) -> Unit {
+    emit(mut asm, sub(10, n, k))
+    if pool.always {
+        mov_imm(mut asm, 12, 1)
+    } else {
+        let measured = new_label(mut asm)
+        let chunked = new_label(mut asm)
+        emit(mut asm, ldr(12, base, STATIC))
+        cbz(mut asm, 12, measured)
+        mov_imm(mut asm, 12, 1)
+        b(mut asm, chunked)
+        bind(mut asm, measured)
+        emit(mut asm, ldr(11, base, CHUNK_TICKS))
+        emit(mut asm, mul(12, 11, k))
+        emit(mut asm, udiv(12, 12, spent))
+        emit(mut asm, ldr(13, base, STARTED))
+        emit(mut asm, add_imm(13, 13, 1))
+        emit(mut asm, lsl_imm(13, 13, 3))
+        emit(mut asm, udiv(14, 10, 13))
+        emit(mut asm, cmp(12, 14))
+        emit(mut asm, csel(12, 12, 14, LO))
+        emit(mut asm, cmp_imm(12, 0))
+        emit(mut asm, csinc(12, 12, ZR, NE))
+        bind(mut asm, chunked)
+    }
+    let uncapped = new_label(mut asm)
+    emit(mut asm, ldr(14, base, KEYED))
+    cbz(mut asm, 14, uncapped)
+    mov_imm(mut asm, 15, KEYED_UNITS)
+    emit(mut asm, add(13, 10, 15))
+    emit(mut asm, sub_imm(13, 13, 1))
+    emit(mut asm, udiv(13, 13, 15))
+    emit(mut asm, cmp(12, 13))
+    emit(mut asm, csel(12, 12, 13, HS))
+    bind(mut asm, uncapped)
+    emit(mut asm, add(13, 10, 12))
+    emit(mut asm, sub_imm(13, 13, 1))
+    emit(mut asm, udiv(13, 13, 12))
+    emit(mut asm, str(k, base, BASE))
+    emit(mut asm, str(n, base, END))
+    emit(mut asm, str(12, base, CHUNK))
+    emit(mut asm, str(13, base, UNITS))
+    emit(mut asm, str(ZR, base, NEXT))
+    emit(mut asm, str(13, base, LOWEST))
+    context_base(mut asm, 9)
+    emit(mut asm, str(9, base, COORD_CTX))
+    store_coordinator_thread(rt, mut asm, base)
+    emit(mut asm, add_imm(9, base, STATE))
+    emit(mut asm, stlr(ZR, 9))
+    emit(mut asm, ldr(10, base, GENERATION))
+    emit(mut asm, add_imm(10, 10, 1))
+    emit(mut asm, add_imm(9, base, GENERATION))
+    emit(mut asm, stlr(10, 9))
+    emit(mut asm, dmb_ish())
+    if asm.darwin {
+        wake_parked_workers(rt, mut asm, base)
+        return
+    }
+    let woken = new_label(mut asm)
+    emit(mut asm, ldr(10, base, SLEEPERS))
+    cbz(mut asm, 10, woken)
+    emit(mut asm, add_imm(0, base, GENERATION))
+    mov_imm(mut asm, 1, FUTEX_WAKE)
+    mov_imm(mut asm, 2, WAKE_ALL)
+    syscall(mut asm, SYS_FUTEX)
+    bind(mut asm, woken)
+}
+
+fn store_coordinator_thread(rt: Rt, asm: mut Asm, base: Int) -> Unit {
+    let known = new_label(mut asm)
+    adr_context(mut asm, 9, rt.task)
+    if asm.darwin {
+        emit(mut asm, ldr(10, 9, TASK_THREAD))
+        cbnz(mut asm, 10, known)
+        darwin_call(mut asm, THREAD_SELF_SYMBOL)
+    } else {
+        emit(mut asm, ldr(10, 9, TASK_TID))
+        cbnz(mut asm, 10, known)
+        syscall(mut asm, SYS_GETPID)
+    }
+    emit(mut asm, mov(10, 0))
+    bind(mut asm, known)
+    emit(mut asm, str(10, base, COORD_TID))
+}
+
+fn wake_parked_workers(rt: Rt, asm: mut Asm, base: Int) -> Unit {
+    let index = 13
+    let context = 14
+    let done = new_label(mut asm)
+    mov_imm(mut asm, index, 0)
+    let next = here(mut asm)
+    emit(mut asm, ldr(9, base, STARTED))
+    emit(mut asm, cmp(index, 9))
+    b_cond(mut asm, HS, done)
+    emit(mut asm, add_lsl(9, base, index, 3))
+    emit(mut asm, ldr(context, 9, CONTEXTS))
+    emit(mut asm, add_imm(index, index, 1))
+    offset_from(mut asm, 9, context, rt.parked)
+    emit(mut asm, ldr(10, 9, 0))
+    cbz(mut asm, 10, next)
+    take_word(mut asm, 10, 9)
+    cbz(mut asm, 10, next)
+    offset_from(mut asm, 0, context, rt.join_semaphore)
+    emit(mut asm, ldr(0, 0, 0))
+    darwin_call(mut asm, "_semaphore_signal")
+    b(mut asm, next)
+    bind(mut asm, done)
+}
+
+fn take_word(asm: mut Asm, rd: Int, address: Int) -> Unit {
+    let again = here(mut asm)
+    emit(mut asm, ldaxr(rd, address))
+    emit(mut asm, stlxr(12, ZR, address))
+    cbnz(mut asm, 12, again)
+}
+
+fn signal_thread(rt: Rt, asm: mut Asm, context: Int) -> Unit {
+    if asm.darwin {
+        offset_from(mut asm, 9, context, rt.task + TASK_THREAD)
+        emit(mut asm, ldr(0, 9, 0))
+        mov_imm(mut asm, 1, DARWIN_STOP_SIGNAL)
+        darwin_call(mut asm, "_pthread_kill")
+        return
+    }
+    syscall(mut asm, SYS_GETPID)
+    offset_from(mut asm, 9, context, rt.task + TASK_TID)
+    emit(mut asm, ldr(1, 9, 0))
+    mov_imm(mut asm, 2, STOP_SIGNAL)
+    syscall(mut asm, SYS_TGKILL)
+}
+
+fn close_region(asm: mut Asm, base: Int) -> Unit {
+    emit(mut asm, add_imm(9, base, STATE))
+    let again = here(mut asm)
+    emit(mut asm, ldaxr(10, 9))
+    emit(mut asm, orr_imm(11, 10, logical_immediate(shl(1, CLOSED_BIT)).unwrap_or(0)))
+    emit(mut asm, stlxr(12, 11, 9))
+    cbnz(mut asm, 12, again)
+}
+
+fn wait_for_workers(rt: Rt, asm: mut Asm, base: Int, stopped: Int, state: Int, context: Int, index: Int, signalled: Int) -> Unit {
+    let nap = data_words(mut asm, [0, NAP_NANOS])
+    let waited = new_label(mut asm)
+    let scan = new_label(mut asm)
+    let scanned = new_label(mut asm)
+    let wait = here(mut asm)
+    emit(mut asm, add_imm(9, base, STATE))
+    emit(mut asm, ldar(state, 9))
+    emit(mut asm, and_imm(10, state, logical_immediate(COUNT_MASK).unwrap_or(0)))
+    cbz(mut asm, 10, waited)
+    if asm.threads {
+        adr_context(mut asm, 9, rt.task)
+        emit(mut asm, ldr(10, 9, TASK_STOP))
+        emit(mut asm, cmp_imm(10, 1))
+        b_cond(mut asm, NE, scan)
+        mov_imm(mut asm, stopped, 1)
+        emit(mut asm, add_imm(9, base, LOWEST))
+        emit(mut asm, stlr(ZR, 9))
+    }
+    bind(mut asm, scan)
+    mov_imm(mut asm, signalled, 0)
+    mov_imm(mut asm, index, 0)
+    let next = here(mut asm)
+    emit(mut asm, ldr(9, base, STARTED))
+    emit(mut asm, cmp(index, 9))
+    b_cond(mut asm, HS, scanned)
+    emit(mut asm, add_lsl(9, base, index, 3))
+    emit(mut asm, ldr(context, 9, CONTEXTS))
+    emit(mut asm, add_imm(index, index, 1))
+    offset_from(mut asm, 9, context, rt.current_unit)
+    emit(mut asm, ldr(10, 9, 0))
+    emit(mut asm, add_imm(9, base, LOWEST))
+    emit(mut asm, ldar(11, 9))
+    emit(mut asm, cmp(10, 11))
+    b_cond(mut asm, LS, next)
+    offset_from(mut asm, 9, context, rt.task + TASK_STOP)
+    mov_imm(mut asm, 10, CANCEL_REQUEST)
+    emit(mut asm, stlr(10, 9))
+    signal_thread(rt, mut asm, context)
+    mov_imm(mut asm, signalled, 1)
+    b(mut asm, next)
+    bind(mut asm, scanned)
+    let nap_now = new_label(mut asm)
+    cbnz(mut asm, signalled, nap_now)
+    emit(mut asm, yield_hint())
+    b(mut asm, wait)
+    bind(mut asm, nap_now)
+    if asm.darwin {
+        mov_imm(mut asm, 0, NAP_MICROS)
+        darwin_call(mut asm, "_usleep")
+    } else {
+        emit(mut asm, add_imm(0, base, STATE))
+        mov_imm(mut asm, 1, FUTEX_WAIT)
+        emit(mut asm, mov(2, state))
+        adr_data(mut asm, 3, nap)
+        syscall(mut asm, SYS_FUTEX)
+    }
+    b(mut asm, wait)
+    bind(mut asm, waited)
+}
+
+fn clear_cancel_request(rt: Rt, asm: mut Asm) -> Unit {
+    let clean = new_label(mut asm)
+    let real = new_label(mut asm)
+    adr_context(mut asm, 9, rt.task)
+    emit(mut asm, ldr(10, 9, TASK_STOP))
+    emit(mut asm, cmp_imm(10, CANCEL_REQUEST))
+    b_cond(mut asm, NE, clean)
+    emit(mut asm, add_imm(11, 9, TASK_STOP))
+    mov_imm(mut asm, 13, 0)
+    let again = here(mut asm)
+    emit(mut asm, ldaxr(10, 11))
+    emit(mut asm, cmp_imm(10, CANCEL_REQUEST))
+    b_cond(mut asm, NE, real)
+    emit(mut asm, stlxr(12, 13, 11))
+    cbnz(mut asm, 12, again)
+    emit(mut asm, str(ZR, 9, TASK_PENDING))
+    emit(mut asm, ldar(10, 11))
+    cbz(mut asm, 10, clean)
+    bind(mut asm, real)
+    mov_imm(mut asm, 10, 1)
+    emit(mut asm, str(10, 9, TASK_PENDING))
+    bind(mut asm, clean)
+}
+
+fn emit_run_unit(rt: Rt, pool: Pool, asm: mut Asm) -> Unit {
+    let pairs = saved_pairs(5)
+    let restore = new_label(mut asm)
+    bind(mut asm, pool.run_unit)
+    enter(mut asm, pairs)
+    emit(mut asm, sub_imm(SP, SP, FLOAT_SAVE_BYTES))
+    for at in range(0, 4) {
+        emit(mut asm, stp_d(8 + 2 * at, 9 + 2 * at, SP, 16 * at))
+    }
+    adr_context(mut asm, 9, rt.task)
+    emit(mut asm, ldr(10, 9, TASK_CRITICAL))
+    let limited = asm.max_memory > 0
+    if limited {
+        shift_word(rt, mut asm, 13, 14)
+        emit(mut asm, ldr(14, 13, 0))
+        emit(mut asm, ldr(12, 13, REQUIRED_AFTER_SHIFT))
+        emit(mut asm, sub_imm(SP, SP, LIMITED_UNIT_SAVE_BYTES))
+        emit(mut asm, stp(10, 14, SP, 0))
+        emit(mut asm, str(12, SP, 16))
+    } else {
+        emit(mut asm, stp_pre(10, 10, SP, -16))
+    }
+    pool_word(mut asm, 11, pool, 0)
+    emit(mut asm, ldr(28, 11, DEPTH))
+    if limited {
+        start_unshifted_depth(mut asm, 28, 13, 14)
+    }
+    emit(mut asm, ldr(12, 11, ENTRY))
+    emit(mut asm, add_imm(2, 11, REGION_ARGS))
+    emit(mut asm, mov_sp(10, SP))
+    adr_context(mut asm, 9, rt.unit_stack)
+    emit(mut asm, str(10, 9, 0))
+    adr_context(mut asm, 9, rt.task)
+    emit(mut asm, str(ZR, 9, TASK_CRITICAL))
+    emit(mut asm, blr(12))
+    mov_imm(mut asm, 0, 0)
+    bind(mut asm, restore)
+    if limited {
+        shift_word(rt, mut asm, 13, 12)
+        emit(mut asm, ldr(12, SP, 8))
+        emit(mut asm, str(12, 13, 0))
+        emit(mut asm, ldr(12, SP, 16))
+        emit(mut asm, str(12, 13, REQUIRED_AFTER_SHIFT))
+    }
+    emit(mut asm, ldr(10, SP, 0))
+    adr_context(mut asm, 9, rt.task)
+    emit(mut asm, str(10, 9, TASK_CRITICAL))
+    adr_context(mut asm, 9, rt.unit_stack)
+    emit(mut asm, str(ZR, 9, 0))
+    emit(mut asm, add_imm(SP, SP, if limited { LIMITED_UNIT_SAVE_BYTES } else { 16 }))
+    for at in range(0, 4) {
+        emit(mut asm, ldp_d(8 + 2 * at, 9 + 2 * at, SP, 16 * at))
+    }
+    emit(mut asm, add_imm(SP, SP, FLOAT_SAVE_BYTES))
+    leave(mut asm, pairs)
+    bind(mut asm, rt.abandon_unit)
+    adr_context(mut asm, 9, rt.unit_stack)
+    emit(mut asm, ldr(10, 9, 0))
+    emit(mut asm, mov_sp(SP, 10))
+    b(mut asm, restore)
+}
+
+fn emit_claim(rt: Rt, pool: Pool, asm: mut Asm) -> Unit {
+    let pairs = saved_pairs(2)
+    let base = 19
+    let result = 20
+    let unit = 21
+    let worker = 22
+    let done = new_label(mut asm)
+    let cleared = new_label(mut asm)
+    let aborted = new_label(mut asm)
+    bind(mut asm, pool.claim)
+    enter(mut asm, pairs)
+    pool_word(mut asm, base, pool, 0)
+    mov_imm(mut asm, result, 0)
+    adr_context(mut asm, 9, rt.region_worker)
+    emit(mut asm, ldr(worker, 9, 0))
+    let next = here(mut asm)
+    emit(mut asm, add_imm(9, base, NEXT))
+    let again = here(mut asm)
+    emit(mut asm, ldaxr(10, 9))
+    emit(mut asm, add_imm(11, 10, 1))
+    emit(mut asm, stlxr(12, 11, 9))
+    cbnz(mut asm, 12, again)
+    emit(mut asm, mov(unit, 10))
+    emit(mut asm, ldr(11, base, UNITS))
+    emit(mut asm, cmp(unit, 11))
+    b_cond(mut asm, HS, done)
+    emit(mut asm, add_imm(9, base, LOWEST))
+    emit(mut asm, ldar(11, 9))
+    emit(mut asm, cmp(unit, 11))
+    b_cond(mut asm, HS, done)
+    cbz(mut asm, worker, cleared)
+    adr_context(mut asm, 9, rt.task)
+    emit(mut asm, str(ZR, 9, TASK_STOP))
+    emit(mut asm, str(ZR, 9, TASK_PENDING))
+    bind(mut asm, cleared)
+    adr_context(mut asm, 9, rt.current_unit)
+    emit(mut asm, add_imm(10, unit, 1))
+    emit(mut asm, str(10, 9, 0))
+    emit(mut asm, ldr(11, base, CHUNK))
+    emit(mut asm, ldr(12, base, BASE))
+    emit(mut asm, mul(0, unit, 11))
+    emit(mut asm, add(0, 0, 12))
+    emit(mut asm, add(1, 0, 11))
+    emit(mut asm, ldr(13, base, END))
+    emit(mut asm, cmp(1, 13))
+    emit(mut asm, csel(1, 1, 13, LO))
+    emit(mut asm, ldr(3, base, UNIT_RECORDS))
+    emit(mut asm, add_lsl(3, 3, unit, RECORD_SHIFT))
+    bl(mut asm, pool.run_unit)
+    adr_context(mut asm, 9, rt.current_unit)
+    emit(mut asm, str(ZR, 9, 0))
+    cbz(mut asm, 0, next)
+    emit(mut asm, cmp_imm(0, UNIT_ABORTED))
+    b_cond(mut asm, EQ, aborted)
+    emit(mut asm, cmp_imm(0, UNIT_STOPPED))
+    b_cond(mut asm, NE, next)
+    mov_imm(mut asm, result, UNIT_STOPPED)
+    emit(mut asm, add_imm(9, base, LOWEST))
+    emit(mut asm, stlr(ZR, 9))
+    b(mut asm, next)
+    bind(mut asm, aborted)
+    emit(mut asm, add_imm(9, base, LOWEST))
+    let lower = here(mut asm)
+    emit(mut asm, ldaxr(10, 9))
+    emit(mut asm, cmp(unit, 10))
+    b_cond(mut asm, HS, next)
+    emit(mut asm, stlxr(11, unit, 9))
+    cbnz(mut asm, 11, lower)
+    cbz(mut asm, worker, next)
+    cancel_coordinator(rt, mut asm, base, unit, next)
+    b(mut asm, next)
+    bind(mut asm, done)
+    emit(mut asm, mov(0, result))
+    leave(mut asm, pairs)
+}
+
+fn cancel_coordinator(rt: Rt, asm: mut Asm, base: Int, unit: Int, skip: Int) -> Unit {
+    emit(mut asm, ldr(12, base, COORD_CTX))
+    offset_from(mut asm, 13, 12, rt.current_unit)
+    emit(mut asm, ldr(13, 13, 0))
+    emit(mut asm, add_imm(14, unit, 1))
+    emit(mut asm, cmp(13, 14))
+    b_cond(mut asm, LS, skip)
+    offset_from(mut asm, 13, 12, rt.task + TASK_STOP)
+    mov_imm(mut asm, 11, CANCEL_REQUEST)
+    let again = here(mut asm)
+    emit(mut asm, ldaxr(10, 13))
+    cbnz(mut asm, 10, skip)
+    emit(mut asm, stlxr(14, 11, 13))
+    cbnz(mut asm, 14, again)
+    if asm.darwin {
+        emit(mut asm, ldr(0, base, COORD_TID))
+        mov_imm(mut asm, 1, DARWIN_STOP_SIGNAL)
+        darwin_call(mut asm, "_pthread_kill")
+        return
+    }
+    syscall(mut asm, SYS_GETPID)
+    emit(mut asm, ldr(1, base, COORD_TID))
+    mov_imm(mut asm, 2, STOP_SIGNAL)
+    syscall(mut asm, SYS_TGKILL)
+}
+
+fn emit_start_workers(rt: Rt, pool: Pool, asm: mut Asm) -> Unit {
+    let pairs = saved_pairs(2)
+    let base = 19
+    let wanted = 20
+    let index = 21
+    let child = 22
+    let done = new_label(mut asm)
+    let failed = new_label(mut asm)
+    let in_child = new_label(mut asm)
+    bind(mut asm, pool.start_workers)
+    enter(mut asm, pairs)
+    pool_word(mut asm, base, pool, 0)
+    install_stop_handler(rt, mut asm)
+    emit(mut asm, ldr(wanted, base, WORKERS))
+    mov_imm(mut asm, index, 0)
+    let next = here(mut asm)
+    emit(mut asm, cmp(index, wanted))
+    b_cond(mut asm, HS, done)
+    bl(mut asm, rt.map_task_stack)
+    tbnz(mut asm, 0, 63, failed)
+    emit(mut asm, mov(child, 0))
+    reset_child_context(rt, mut asm, child)
+    offset_from(mut asm, 9, child, rt.unit_stack)
+    emit(mut asm, str(ZR, 9, 0))
+    mov_imm(mut asm, 10, 1)
+    emit(mut asm, str(10, 9, 8))
+    emit(mut asm, str(ZR, 9, 16))
+    emit(mut asm, str(ZR, 9, 24))
+    offset_from(mut asm, 9, child, rt.task)
+    emit(mut asm, str(10, 9, TASK_CRITICAL))
+    emit(mut asm, add_lsl(9, base, index, 3))
+    emit(mut asm, str(child, 9, CONTEXTS))
+    if asm.darwin {
+        start_darwin_thread(rt, mut asm, child, in_child, failed)
+    } else {
+        mov_imm(mut asm, 0, THREAD_CLONE_FLAGS)
+        mov_imm(mut asm, 1, CONTEXT_SPAN - 16)
+        emit(mut asm, add(1, child, 1))
+        offset_from(mut asm, 2, child, rt.task + TASK_TID)
+        offset_from(mut asm, 3, child, rt.translator_area)
+        emit(mut asm, mov(4, 2))
+        syscall(mut asm, SYS_CLONE)
+        cbz(mut asm, 0, in_child)
+        tbnz(mut asm, 0, 63, failed)
+    }
+    emit(mut asm, add_imm(index, index, 1))
+    emit(mut asm, add_imm(9, base, STARTED))
+    emit(mut asm, stlr(index, 9))
+    b(mut asm, next)
+    bind(mut asm, failed)
+    emit(mut asm, str(index, base, WORKERS))
+    bind(mut asm, done)
+    leave(mut asm, pairs)
+    bind(mut asm, in_child)
+    b(mut asm, pool.worker)
+}
+
+fn emit_worker(rt: Rt, pool: Pool, asm: mut Asm) -> Unit {
+    let base = 19
+    let seen = 20
+    let rounds = 21
+    let wait = new_label(mut asm)
+    let woke = new_label(mut asm)
+    bind(mut asm, pool.worker)
+    emit(mut asm, mov(FP, ZR))
+    mov_imm(mut asm, 28, DEPTH_BASE)
+    pool_word(mut asm, base, pool, 0)
+    let round = here(mut asm)
+    emit(mut asm, add_imm(9, base, GENERATION))
+    emit(mut asm, ldar(seen, 9))
+    emit(mut asm, add_imm(9, base, STATE))
+    let enter_again = here(mut asm)
+    emit(mut asm, ldaxr(10, 9))
+    tbnz(mut asm, 10, CLOSED_BIT, wait)
+    emit(mut asm, add_imm(11, 10, 1))
+    emit(mut asm, stlxr(12, 11, 9))
+    cbnz(mut asm, 12, enter_again)
+    forget_text_table(rt, mut asm, 11)
+    join_arena_if_level_b(rt, mut asm, base)
+    bl(mut asm, pool.claim)
+    leave_arena(rt, mut asm)
+    emit(mut asm, add_imm(9, base, STATE))
+    atomic_add(mut asm, 9, -1)
+    bind(mut asm, wait)
+    mov_imm(mut asm, rounds, SPIN_ROUNDS)
+    let spin = here(mut asm)
+    emit(mut asm, add_imm(9, base, GENERATION))
+    emit(mut asm, ldar(10, 9))
+    emit(mut asm, cmp(10, seen))
+    b_cond(mut asm, NE, round)
+    emit(mut asm, yield_hint())
+    emit(mut asm, sub_imm(rounds, rounds, 1))
+    cbnz(mut asm, rounds, spin)
+    if asm.darwin {
+        park_on_semaphore(rt, mut asm, base, seen, wait)
+        return
+    }
+    emit(mut asm, add_imm(9, base, SLEEPERS))
+    atomic_add(mut asm, 9, 1)
+    emit(mut asm, dmb_ish())
+    emit(mut asm, add_imm(9, base, GENERATION))
+    emit(mut asm, ldar(10, 9))
+    emit(mut asm, cmp(10, seen))
+    b_cond(mut asm, NE, woke)
+    emit(mut asm, add_imm(0, base, GENERATION))
+    mov_imm(mut asm, 1, FUTEX_WAIT)
+    emit(mut asm, mov(2, seen))
+    mov_imm(mut asm, 3, 0)
+    syscall(mut asm, SYS_FUTEX)
+    bind(mut asm, woke)
+    emit(mut asm, add_imm(9, base, SLEEPERS))
+    atomic_add(mut asm, 9, -1)
+    b(mut asm, wait)
+}
+
+fn join_arena_if_level_b(rt: Rt, asm: mut Asm, base: Int) -> Unit {
+    if !asm.arena {
+        return
+    }
+    let level_a = new_label(mut asm)
+    emit(mut asm, ldr(10, base, WALKS))
+    cbz(mut asm, 10, level_a)
+    emit(mut asm, ldr(10, base, COORD_CTX))
+    bind(mut asm, level_a)
+    adr_context(mut asm, 11, rt.arena)
+    emit(mut asm, str(10, 11, 0))
+}
+
+fn leave_arena(rt: Rt, asm: mut Asm) -> Unit {
+    if !asm.arena {
+        return
+    }
+    adr_context(mut asm, 11, rt.arena)
+    emit(mut asm, str(ZR, 11, 0))
+}
+
+fn park_on_semaphore(rt: Rt, asm: mut Asm, base: Int, seen: Int, wait: Int) -> Unit {
+    let reclaim = new_label(mut asm)
+    adr_context(mut asm, 9, rt.parked)
+    mov_imm(mut asm, 10, 1)
+    emit(mut asm, str(10, 9, 0))
+    emit(mut asm, dmb_ish())
+    emit(mut asm, add_imm(9, base, GENERATION))
+    emit(mut asm, ldar(10, 9))
+    emit(mut asm, cmp(10, seen))
+    b_cond(mut asm, NE, reclaim)
+    let sleep = here(mut asm)
+    wait_own_semaphore(rt, mut asm)
+    adr_context(mut asm, 9, rt.parked)
+    emit(mut asm, ldar(10, 9))
+    cbnz(mut asm, 10, sleep)
+    b(mut asm, wait)
+    bind(mut asm, reclaim)
+    adr_context(mut asm, 9, rt.parked)
+    take_word(mut asm, 10, 9)
+    cbnz(mut asm, 10, wait)
+    wait_own_semaphore(rt, mut asm)
+    b(mut asm, wait)
+}
+
+fn wait_own_semaphore(rt: Rt, asm: mut Asm) -> Unit {
+    adr_context(mut asm, 0, rt.join_semaphore)
+    emit(mut asm, ldr(0, 0, 0))
+    darwin_call(mut asm, "_semaphore_wait")
+}

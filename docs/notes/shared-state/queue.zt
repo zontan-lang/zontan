@@ -1,0 +1,95 @@
+module queue
+
+import std.io (print)
+import std.time (sleep_millis)
+import std.task (spawn, Task)
+import shared (Shared, Change, share, change, wait_until, wait_within)
+
+const ROOM: Int = 100
+
+struct Jobs {
+    waiting: List[Str],
+    done: List[Str],
+    left: Int,
+    ticks: Int,
+}
+
+fn offer(jobs: Jobs, job: Str) -> Option[Change[Jobs, Unit]] {
+    if jobs.waiting.len() >= ROOM {
+        return None
+    }
+    let mut next = jobs
+    next.waiting = next.waiting.push(job)
+    Some(Change { state: next, reply: () })
+}
+
+fn claim(jobs: Jobs) -> Option[Change[Jobs, Str]] {
+    match jobs.waiting {
+        [] => None,
+        [first, ..rest] => {
+            let mut next = jobs
+            next.waiting = rest
+            Some(Change { state: next, reply: first })
+        }
+    }
+}
+
+fn finish(jobs: Jobs, line: Str) -> Change[Jobs, Unit] {
+    let mut next = jobs
+    next.done = next.done.push(line)
+    next.left -= 1
+    Change { state: next, reply: () }
+}
+
+fn next_line(jobs: Jobs) -> Option[Change[Jobs, Option[Str]]] {
+    match jobs.done {
+        [] => if jobs.left == 0 { Some(Change { state: jobs, reply: None }) } else { None },
+        [first, ..rest] => {
+            let mut next = jobs
+            next.done = rest
+            Some(Change { state: next, reply: Some(first) })
+        }
+    }
+}
+
+fn tick(jobs: Jobs) -> Change[Jobs, Unit] {
+    let mut next = jobs
+    next.ticks += 1
+    Change { state: next, reply: () }
+}
+
+fn work(jobs: Shared[Jobs]) -> Unit uses task {
+    while true {
+        let job = jobs.wait_until(claim)
+        let line = "${job}: ${job.len()}"
+        jobs.change(fn(j) { finish(j, line) })
+    }
+}
+
+fn tick_forever(jobs: Shared[Jobs]) -> Unit uses time, task {
+    while true {
+        sleep_millis(1000)
+        jobs.change(tick)
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io, time, task {
+    let names = ["a", "bb", "ccc"]
+    let jobs = share(Jobs { waiting: [], done: [], left: names.len(), ticks: 0 })
+    let ticker = spawn(fn() { tick_forever(jobs) })
+    let mut workers: List[Task[Unit]] = []
+    for _ in range(0, 2) {
+        workers = workers.push(spawn(fn() { work(jobs) }))
+    }
+    for name in names {
+        jobs.wait_until(fn(j) { offer(j, name) })
+    }
+    while true {
+        match jobs.wait_within(5000, next_line) {
+            Some(Some(line)) => print(line),
+            Some(None) => break,
+            None => return Err("no result for 5 s"),
+        }
+    }
+    Ok(())
+}

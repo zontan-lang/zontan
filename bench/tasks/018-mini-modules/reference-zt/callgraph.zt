@@ -1,0 +1,116 @@
+module callgraph
+
+import checks (builtin_arity)
+import nodes (Expr, FnDecl, Problem, Program, Stmt, functions, top_level)
+import walk (all_statements, statement_exprs)
+
+pub struct CallGraph {
+    functions: List[FnDecl],
+    callees: Map[Str, List[Str]],
+    top_level_calls: List[Str],
+}
+
+fn calls_in(expr: Expr, names: mut List[Str]) -> Unit {
+    match expr {
+        Num(_) => {}
+        Var { .. } => {}
+        Call { name, args, .. } => {
+            if builtin_arity(name).is_none() && !names.contains(name) {
+                names = names.push(name)
+            }
+            for arg in args {
+                calls_in(arg, mut names)
+            }
+        }
+        Unary { operand, .. } => calls_in(operand, mut names),
+        Binary { left, right, .. } => {
+            calls_in(left, mut names)
+            calls_in(right, mut names)
+        }
+        Cond { condition, then, otherwise, .. } => {
+            calls_in(condition, mut names)
+            calls_in(then, mut names)
+            calls_in(otherwise, mut names)
+        }
+    }
+}
+
+fn calls_in_block(statements: List[Stmt]) -> List[Str] {
+    let mut names: List[Str] = []
+    for statement in all_statements(statements) {
+        for expr in statement_exprs(statement) {
+            calls_in(expr, mut names)
+        }
+    }
+    names
+}
+
+pub fn call_graph(program: Program) -> CallGraph {
+    let mut callees: Map[Str, List[Str]] = empty_map()
+    for function in program.functions() {
+        callees = callees.insert(function.name, calls_in_block(function.body))
+    }
+    CallGraph { functions: program.functions(), callees: callees, top_level_calls: calls_in_block(program.top_level()) }
+}
+
+fn is_called_from_elsewhere(graph: CallGraph, name: Str) -> Bool {
+    if graph.top_level_calls.contains(name) {
+        return true
+    }
+    graph.callees.entries().any(fn(entry) { entry.key != name && entry.value.contains(name) })
+}
+
+fn reaches(graph: CallGraph, start: Str, target: Str) -> Bool {
+    let mut seen: List[Str] = []
+    let mut pending = graph.callees.get(start).unwrap_or([])
+    while pending.len() > 0 {
+        let name = pending[pending.len() - 1]
+        pending = pending.take(pending.len() - 1)
+        if name == target {
+            return true
+        }
+        if !seen.contains(name) {
+            seen = seen.push(name)
+            pending = pending + graph.callees.get(name).unwrap_or([])
+        }
+    }
+    false
+}
+
+pub fn graph_warnings(graph: CallGraph) -> List[Problem] {
+    let mut warnings: List[Problem] = []
+    for function in graph.functions {
+        if !graph.is_called_from_elsewhere(function.name) {
+            warnings = warnings.push(Problem { pos: function.pos, message: "unused function ${function.name}" })
+        }
+        if graph.reaches(function.name, function.name) {
+            warnings = warnings.push(Problem { pos: function.pos, message: "recursive function ${function.name}" })
+        }
+    }
+    warnings
+}
+
+fn prints_directly(statements: List[Stmt]) -> Bool {
+    all_statements(statements).any(fn(statement) {
+        match statement {
+            Print { .. } => true,
+            _ => false,
+        }
+    })
+}
+
+pub fn pure_functions(graph: CallGraph) -> List[Str] {
+    let mut impure = graph.functions.filter(fn(f) { prints_directly(f.body) }).map(fn(f) { f.name })
+    let mut changed = true
+    while changed {
+        changed = false
+        for entry in graph.callees {
+            let known = impure
+            if !known.contains(entry.key) && entry.value.any(fn(callee) { known.contains(callee) }) {
+                impure = impure.push(entry.key)
+                changed = true
+            }
+        }
+    }
+    graph.callees.keys().filter(fn(name) { !impure.contains(name) })
+}

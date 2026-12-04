@@ -1,0 +1,121 @@
+module archive
+
+import std.io (print)
+import std.env (args)
+import std.time (monotonic_nanos)
+import std.fs (read_file, read_bytes, list_dir, lstat, remove_file, remove_dir, FsError)
+import std.archive (list_archive, extract_archive, create_archive, unzip, zip, untar, tar)
+
+fn shown(error: FsError) -> Str {
+    "${error}"
+}
+
+fn remove_tree(path: Str) -> Result[Unit, FsError] uses fs {
+    let info = match lstat(path) {
+        Ok(found) => found,
+        Err(_) => return Ok(()),
+    }
+    if !info.is_dir {
+        return remove_file(path)
+    }
+    for name in list_dir(path)? {
+        remove_tree("${path}/${name}")?
+    }
+    remove_dir(path)
+}
+
+fn size_of(path: Str) -> Result[Int, Str] uses fs {
+    Ok(lstat(path).map_err(shown)?.size)
+}
+
+fn listed_bytes(path: Str) -> Result[Int, Str] uses fs {
+    let mut total = 0
+    for info in list_archive(path)? {
+        total += info.size + byte_len(info.name)
+    }
+    Ok(total)
+}
+
+fn memory_zip(path: Str) -> Result[Int, Str] uses fs {
+    let entries = unzip(read_bytes(path).map_err(shown)?)?
+    Ok(zip(entries)?.len())
+}
+
+fn memory_tar(path: Str) -> Result[Int, Str] uses fs {
+    let entries = untar(read_bytes(path).map_err(shown)?)?
+    Ok(tar(entries)?.len())
+}
+
+fn one_run(row: Str, tree: Str, work: Str) -> Result[Int, Str] uses fs {
+    let dest = "${work}/out"
+    let zip_path = "${work}/a.zip"
+    let tar_path = "${work}/a.tar"
+    let tgz_path = "${work}/a.tgz"
+    if row == "create-zip" {
+        create_archive(zip_path, tree)?
+        return size_of(zip_path)
+    }
+    if row == "create-tar" {
+        create_archive(tar_path, tree)?
+        return size_of(tar_path)
+    }
+    if row == "create-tgz" {
+        create_archive(tgz_path, tree)?
+        return size_of(tgz_path)
+    }
+    if row == "list-zip" {
+        return listed_bytes(zip_path)
+    }
+    if row == "list-tar" {
+        return listed_bytes(tar_path)
+    }
+    if row == "list-tgz" {
+        return listed_bytes(tgz_path)
+    }
+    if row == "extract-zip" || row == "extract-tar" || row == "extract-tgz" {
+        remove_tree(dest).map_err(shown)?
+        let source = if row == "extract-zip" { zip_path } else if row == "extract-tar" { tar_path } else { tgz_path }
+        extract_archive(source, dest)?
+        return Ok(0)
+    }
+    if row == "memory-zip" {
+        return memory_zip(zip_path)
+    }
+    if row == "memory-tar" {
+        return memory_tar(tar_path)
+    }
+    Err("unknown row ${row}")
+}
+
+fn peak_kilobytes() -> Int uses fs {
+    match read_file("/proc/self/status") {
+        Ok(text) => {
+            for line in text.split("\n") {
+                if line.starts_with("VmHWM:") {
+                    return to_int(line.split(" ").filter(fn(part) { part != "" })[1]).unwrap_or(0)
+                }
+            }
+            0
+        },
+        Err(_) => 0,
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs, time {
+    let given = args()
+    if given.len() != 4 {
+        return Err("usage: archive <row> <tree> <work> <runs>")
+    }
+    let runs = to_int(given[3]).unwrap_or(1)
+    let mut seconds: List[Int] = []
+    let mut result = 0
+    for _ in range(0, runs) {
+        let started = monotonic_nanos()
+        result = one_run(given[0], given[1], given[2])?
+        seconds = seconds.push(monotonic_nanos() - started)
+    }
+    let ordered = seconds.sort_by(fn(a, b) { a < b })
+    let median = ordered[ordered.len() / 2]
+    print("${given[0]}\t${median / 1000}\t${result}\t${peak_kilobytes()}")
+    Ok(())
+}

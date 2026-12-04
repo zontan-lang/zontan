@@ -1,0 +1,532 @@
+module web_dom
+
+import std.native (object_at, object_address)
+
+pub const CREATE_ELEMENT: Int = 1
+pub const CREATE_TEXT: Int = 2
+pub const SET_TEXT: Int = 3
+pub const SET_ATTR: Int = 4
+pub const REMOVE_ATTR: Int = 5
+pub const SET_FLAG: Int = 6
+pub const LISTEN: Int = 7
+pub const UNLISTEN: Int = 8
+pub const INSERT: Int = 9
+pub const REMOVE: Int = 10
+pub const CLEAR: Int = 11
+
+pub const MOUNT: Int = 0
+pub const APPEND: Int = 0
+
+const FREE: Int = 0
+const ELEMENT: Int = 1
+const TEXT: Int = 2
+const ROOT: Int = 3
+const DETACHED: Int = -1
+
+pub struct DomNode {
+    kind: Int,
+    name: Str,
+    parent: Int,
+    children: List[Int],
+    attr_names: List[Str],
+    attr_values: List[Str],
+    flags: List[Str],
+    events: List[Str],
+    handlers: List[Int],
+}
+
+pub struct Dom {
+    nodes: List[DomNode],
+}
+
+fn blank(kind: Int, name: Str) -> DomNode {
+    DomNode { kind: kind, name: name, parent: DETACHED, children: [], attr_names: [], attr_values: [], flags: [], events: [], handlers: [] }
+}
+
+pub fn new_dom() -> Dom {
+    Dom { nodes: [blank(ROOT, "body")] }
+}
+
+fn text_at(address: Int) -> Str {
+    object_at(address)
+}
+
+fn live(dom: Dom, id: Int) -> Int {
+    if id < 0 || id >= dom.nodes.len() || dom.nodes[id].kind == FREE {
+        unreachable("patch names node ${id}, which does not exist")
+    }
+    id
+}
+
+fn element(dom: Dom, id: Int) -> Int {
+    if dom.nodes[live(dom, id)].kind != ELEMENT {
+        unreachable("patch names node ${id} as an element")
+    }
+    id
+}
+
+pub fn apply(dom: mut Dom, ops: List[Int]) -> Unit {
+    let mut at = 0
+    while at < ops.len() {
+        let op = ops[at]
+        if op == CREATE_ELEMENT {
+            create(mut dom, ops[at + 1], blank(ELEMENT, text_at(ops[at + 2])))
+            at += 3
+        } else if op == CREATE_TEXT {
+            create(mut dom, ops[at + 1], blank(TEXT, text_at(ops[at + 2])))
+            at += 3
+        } else if op == SET_TEXT {
+            let id = live(dom, ops[at + 1])
+            if dom.nodes[id].kind != TEXT {
+                unreachable("SET_TEXT on element ${id}")
+            }
+            dom.nodes[id].name = text_at(ops[at + 2])
+            at += 3
+        } else if op == SET_ATTR {
+            set_attr(mut dom, element(dom, ops[at + 1]), text_at(ops[at + 2]), text_at(ops[at + 3]))
+            at += 4
+        } else if op == REMOVE_ATTR {
+            remove_attr(mut dom, element(dom, ops[at + 1]), text_at(ops[at + 2]))
+            at += 3
+        } else if op == SET_FLAG {
+            set_flag(mut dom, element(dom, ops[at + 1]), text_at(ops[at + 2]), ops[at + 3] != 0)
+            at += 4
+        } else if op == LISTEN {
+            listen(mut dom, element(dom, ops[at + 1]), ops[at + 2], text_at(ops[at + 3]))
+            at += 4
+        } else if op == UNLISTEN {
+            unlisten(mut dom, element(dom, ops[at + 1]), ops[at + 2], text_at(ops[at + 3]))
+            at += 4
+        } else if op == INSERT {
+            insert_node(mut dom, ops[at + 1], live(dom, ops[at + 2]), ops[at + 3])
+            at += 4
+        } else if op == REMOVE {
+            remove_node(mut dom, live(dom, ops[at + 1]))
+            at += 2
+        } else if op == CLEAR {
+            clear_node(mut dom, element(dom, ops[at + 1]))
+            at += 2
+        } else {
+            unreachable("unknown patch operation ${op} at ${at}")
+        }
+    }
+}
+
+fn create(dom: mut Dom, id: Int, node: DomNode) -> Unit {
+    if id <= MOUNT || id > dom.nodes.len() {
+        unreachable("patch creates node ${id} out of order")
+    }
+    if id == dom.nodes.len() {
+        dom.nodes = dom.nodes.push(node)
+        return
+    }
+    if dom.nodes[id].kind != FREE {
+        unreachable("patch creates node ${id}, which is in use")
+    }
+    dom.nodes[id] = node
+}
+
+fn position(names: List[Str], name: Str) -> Int {
+    for i in range(0, names.len()) {
+        if names[i] == name {
+            return i
+        }
+    }
+    -1
+}
+
+pub fn set_attr(dom: mut Dom, id: Int, name: Str, value: Str) -> Unit {
+    let found = position(dom.nodes[id].attr_names, name)
+    if found >= 0 {
+        dom.nodes[id].attr_values[found] = value
+    } else {
+        dom.nodes[id].attr_names = dom.nodes[id].attr_names.push(name)
+        dom.nodes[id].attr_values = dom.nodes[id].attr_values.push(value)
+    }
+}
+
+fn remove_attr(dom: mut Dom, id: Int, name: Str) -> Unit {
+    let found = position(dom.nodes[id].attr_names, name)
+    if found < 0 {
+        unreachable("REMOVE_ATTR of `${name}`, which node ${id} does not have")
+    }
+    dom.nodes[id].attr_names = without(dom.nodes[id].attr_names, found)
+    dom.nodes[id].attr_values = without(dom.nodes[id].attr_values, found)
+}
+
+fn without[T](items: List[T], index: Int) -> List[T] {
+    items.take(index) + items.drop(index + 1)
+}
+
+pub fn set_flag(dom: mut Dom, id: Int, name: Str, on: Bool) -> Unit {
+    let found = position(dom.nodes[id].flags, name)
+    if on && found < 0 {
+        dom.nodes[id].flags = dom.nodes[id].flags.push(name)
+    } else if !on && found >= 0 {
+        dom.nodes[id].flags = without(dom.nodes[id].flags, found)
+    }
+}
+
+fn listen(dom: mut Dom, id: Int, handler: Int, event: Str) -> Unit {
+    if position(dom.nodes[id].events, event) >= 0 {
+        unreachable("LISTEN for `${event}` twice on node ${id}")
+    }
+    dom.nodes[id].events = dom.nodes[id].events.push(event)
+    dom.nodes[id].handlers = dom.nodes[id].handlers.push(handler)
+}
+
+fn unlisten(dom: mut Dom, id: Int, handler: Int, event: Str) -> Unit {
+    let found = position(dom.nodes[id].events, event)
+    if found < 0 || dom.nodes[id].handlers[found] != handler {
+        unreachable("UNLISTEN of handler ${handler} for `${event}`, which node ${id} does not have")
+    }
+    dom.nodes[id].events = without(dom.nodes[id].events, found)
+    dom.nodes[id].handlers = without(dom.nodes[id].handlers, found)
+}
+
+fn index_in(items: List[Int], wanted: Int) -> Int {
+    for i in range(0, items.len()) {
+        if items[i] == wanted {
+            return i
+        }
+    }
+    -1
+}
+
+fn detach(dom: mut Dom, id: Int) -> Unit {
+    let parent = dom.nodes[id].parent
+    if parent == DETACHED {
+        return
+    }
+    dom.nodes[parent].children = without(dom.nodes[parent].children, index_in(dom.nodes[parent].children, id))
+    dom.nodes[id].parent = DETACHED
+}
+
+fn insert_node(dom: mut Dom, parent: Int, id: Int, before: Int) -> Unit {
+    let kind = dom.nodes[live(dom, parent)].kind
+    if kind != ELEMENT && kind != ROOT {
+        unreachable("INSERT into text node ${parent}")
+    }
+    let mut up = parent
+    while up != DETACHED {
+        if up == id {
+            unreachable("INSERT of node ${id} into its own subtree")
+        }
+        up = dom.nodes[up].parent
+    }
+    detach(mut dom, id)
+    let siblings = dom.nodes[parent].children
+    let at = if before == APPEND { siblings.len() } else { index_in(siblings, before) }
+    if at < 0 {
+        unreachable("INSERT before node ${before}, which is not a child of ${parent}")
+    }
+    dom.nodes[parent].children = siblings.take(at) + [id] + siblings.drop(at)
+    dom.nodes[id].parent = parent
+}
+
+fn remove_node(dom: mut Dom, id: Int) -> Unit {
+    detach(mut dom, id)
+    release(mut dom, id)
+}
+
+fn clear_node(dom: mut Dom, id: Int) -> Unit {
+    for child in dom.nodes[id].children {
+        release(mut dom, child)
+    }
+    dom.nodes[id].children = []
+}
+
+fn release(dom: mut Dom, id: Int) -> Unit {
+    for child in dom.nodes[id].children {
+        release(mut dom, child)
+    }
+    dom.nodes[id] = blank(FREE, "")
+}
+
+pub fn escape_text(text: Str) -> Str {
+    if !needs_escape(text, false) {
+        return text
+    }
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+pub fn escape_attr(text: Str) -> Str {
+    if !needs_escape(text, true) {
+        return text
+    }
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+fn needs_escape(text: Str, quote: Bool) -> Bool {
+    for i in range(0, text.byte_len()) {
+        let b = text.byte_at(i)
+        if b == 38 || b == 60 || b == 62 || (quote && b == 34) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_void(tag: Str) -> Bool {
+    ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"].contains(tag)
+}
+
+pub fn open_tag(tag: Str, names: List[Str], values: List[Str], flags: List[Str]) -> Str {
+    let mut out = "<" + tag
+    let order = range(0, names.len()).sort_by(fn(a, b) { names[a] < names[b] })
+    for i in order {
+        out += " " + names[i] + "=\"" + escape_attr(values[i]) + "\""
+    }
+    for flag in flags.sort() {
+        out += " " + flag
+    }
+    out + ">"
+}
+
+pub fn dom_html(dom: Dom) -> Str {
+    let mut out = ""
+    for child in dom.nodes[MOUNT].children {
+        node_html(dom, child, mut out)
+    }
+    out
+}
+
+pub fn element_html(dom: Dom, id: Int) -> Str {
+    let mut out = ""
+    node_html(dom, id, mut out)
+    out
+}
+
+fn node_html(dom: Dom, id: Int, out: mut Str) -> Unit {
+    let node = dom.nodes[id]
+    if node.kind == TEXT {
+        out += escape_text(node.name)
+        return
+    }
+    out += open_tag(node.name, node.attr_names, node.attr_values, node.flags)
+    if is_void(node.name) {
+        return
+    }
+    for child in node.children {
+        node_html(dom, child, mut out)
+    }
+    out += "</" + node.name + ">"
+}
+
+pub fn text_content(dom: Dom, id: Int) -> Str {
+    let node = dom.nodes[id]
+    if node.kind == TEXT {
+        return node.name
+    }
+    node.children.map(fn(child) { text_content(dom, child) }).join("")
+}
+
+pub fn attr_of(dom: Dom, id: Int, name: Str) -> Option[Str] {
+    let found = position(dom.nodes[id].attr_names, name)
+    if found < 0 { None } else { Some(dom.nodes[id].attr_values[found]) }
+}
+
+pub fn has_flag(dom: Dom, id: Int, name: Str) -> Bool {
+    position(dom.nodes[id].flags, name) >= 0
+}
+
+pub fn tag_of(dom: Dom, id: Int) -> Str {
+    dom.nodes[id].name
+}
+
+pub fn listens(dom: Dom, id: Int, event: Str) -> Bool {
+    position(dom.nodes[id].events, event) >= 0
+}
+
+pub fn parent_of(dom: Dom, id: Int) -> Int {
+    dom.nodes[id].parent
+}
+
+pub fn handler_of(dom: Dom, id: Int, event: Str) -> Int {
+    let at = position(dom.nodes[id].events, event)
+    if at < 0 { 0 } else { dom.nodes[id].handlers[at] }
+}
+
+pub const SCRIPT_COMMANDS: Str = "click, input, submit, key, fire, window, visit, respond, drop, wait, item or show"
+
+pub fn split_word(text: Str) -> List[Str] {
+    let at = text.index_of(" ")
+    match at {
+        Some(space) => [text.slice(0, space), text.slice(space + 1, text.len())],
+        None => [text, ""],
+    }
+}
+
+pub fn unescape(text: Str) -> Result[Str, Str] {
+    if !text.contains("\\") {
+        return Ok(text)
+    }
+    let mut out = ""
+    let chars = text.chars()
+    let mut at = 0
+    while at < chars.len() {
+        let c = chars[at]
+        if c != "\\" {
+            out += c
+            at += 1
+            continue
+        }
+        let escaped = if at + 1 < chars.len() { chars[at + 1] } else { "" }
+        if escaped == "n" {
+            out += "\n"
+        } else if escaped == "t" {
+            out += "\t"
+        } else if escaped == "\\" {
+            out += "\\"
+        } else {
+            return Err("`\\${escaped}` is not an escape; use \\n, \\t or \\\\")
+        }
+        at += 2
+    }
+    Ok(out)
+}
+
+pub fn needs(word: Str, what: Str, value: Str) -> Result[Str, Str] {
+    if value == "" {
+        return Err("`${word}` needs ${what}")
+    }
+    Ok(value)
+}
+
+pub fn whole_number(word: Str, text: Str) -> Result[Int, Str] {
+    match text.to_int() {
+        Some(value) if value >= 0 => Ok(value),
+        _ => Err("`${word}` needs a whole number, not `${text}`"),
+    }
+}
+
+pub struct Selector {
+    tag: Str,
+    id: Str,
+    classes: List[Str],
+}
+
+fn selector_char(c: Str) -> Bool {
+    c.is_alpha() || c.is_digit() || c == "-" || c == "_"
+}
+
+pub fn parse_selector(text: Str) -> Selector {
+    let mut selector = Selector { tag: "", id: "", classes: [] }
+    let chars = text.chars()
+    let mut at = 0
+    let mut part = ""
+    let mut sigil = ""
+    while at <= chars.len() {
+        let c = if at < chars.len() { chars[at] } else { "" }
+        if c != "" && selector_char(c) {
+            part += c
+            at += 1
+            continue
+        }
+        if part == "" && (at > 0 || c == "") {
+            unreachable("selector `${text}`: expected a name at character ${at + 1}; use `#id`, `.class`, `tag` or one compound like `button.primary`")
+        }
+        if sigil == "#" {
+            selector.id = part
+        } else if sigil == "." {
+            selector.classes = selector.classes.push(part)
+        } else if part != "" {
+            selector.tag = part.lower()
+        }
+        if c == "" {
+            break
+        }
+        if c != "#" && c != "." {
+            unreachable("selector `${text}`: `${c}` is not supported; use `#id`, `.class`, `tag` or one compound like `button.primary`")
+        }
+        sigil = c
+        part = ""
+        at += 1
+    }
+    selector
+}
+
+fn matches(dom: Dom, id: Int, selector: Selector) -> Bool {
+    let node = dom.nodes[id]
+    if node.kind != ELEMENT {
+        return false
+    }
+    if selector.tag != "" && node.name.lower() != selector.tag {
+        return false
+    }
+    if selector.id != "" && attr_of(dom, id, "id") != Some(selector.id) {
+        return false
+    }
+    if selector.classes.len() == 0 {
+        return true
+    }
+    let classes = attr_of(dom, id, "class").unwrap_or("").split(" ")
+    selector.classes.all(fn(wanted) { classes.contains(wanted) })
+}
+
+fn first_match(dom: Dom, id: Int, selector: Selector) -> Int {
+    if matches(dom, id, selector) {
+        return id
+    }
+    for child in dom.nodes[id].children {
+        let found = first_match(dom, child, selector)
+        if found != DETACHED {
+            return found
+        }
+    }
+    DETACHED
+}
+
+pub fn select(dom: Dom, text: Str) -> Int {
+    let found = first_match(dom, MOUNT, parse_selector(text))
+    if found == DETACHED {
+        unreachable("no element matches `${text}`; ${ids_on_page(dom)}")
+    }
+    found
+}
+
+fn ids_on_page(dom: Dom) -> Str {
+    let mut ids: List[Str] = []
+    collect_ids(dom, MOUNT, mut ids)
+    if ids.len() == 0 { "the page has no ids" } else { "ids on the page: " + ids.join(", ") }
+}
+
+fn collect_ids(dom: Dom, id: Int, ids: mut List[Str]) -> Unit {
+    match attr_of(dom, id, "id") {
+        Some(name) => ids = ids.push("#" + name),
+        None => {}
+    }
+    for child in dom.nodes[id].children {
+        collect_ids(dom, child, mut ids)
+    }
+}
+
+pub fn live_count(dom: Dom) -> Int {
+    dom.nodes.filter(fn(node) { node.kind != FREE }).len()
+}
+
+test "a patch list builds, moves and removes nodes" {
+    let mut dom = new_dom()
+    let ul = "ul"
+    let li = "li"
+    let a = "first item"
+    let b = "second"
+    apply(mut dom, [
+        CREATE_ELEMENT, 1, object_address(ul),
+        CREATE_ELEMENT, 2, object_address(li),
+        CREATE_TEXT, 3, object_address(a),
+        INSERT, 2, 3, APPEND,
+        CREATE_ELEMENT, 4, object_address(li),
+        CREATE_TEXT, 5, object_address(b),
+        INSERT, 4, 5, APPEND,
+        INSERT, 1, 2, APPEND,
+        INSERT, 1, 4, APPEND,
+        INSERT, MOUNT, 1, APPEND,
+    ])
+    assert dom_html(dom) == "<ul><li>first item</li><li>second</li></ul>"
+    apply(mut dom, [INSERT, 1, 4, 2])
+    assert dom_html(dom) == "<ul><li>second</li><li>first item</li></ul>"
+    apply(mut dom, [REMOVE, 2])
+    assert dom_html(dom) == "<ul><li>second</li></ul>"
+    assert live_count(dom) == 4
+}

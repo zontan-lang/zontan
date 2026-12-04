@@ -1,0 +1,445 @@
+module wasm_engine_cases
+
+import std.io (print)
+import std.env (args)
+import std.fs (write_executable)
+import wasm_load (load_module)
+import wasm_encode (I32, I64, F64, END, ELSE, DROP, SELECT, UNREACHABLE, I32_EQZ, I32_AND, I64_EQ, I64_NE, I64_LT_S, I64_LT_U, I64_ADD, I64_SUB, I64_MUL, I64_DIV_S, I64_REM_S, I64_SHL, I64_SHR_S, I64_SHR_U, I64_ROTL, I64_TRUNC_F64_S, I64_EXTEND_I32_U, I32_WRAP_I64, I64_EQZ, F64_ADD, F64_MUL, F64_DIV, F64_CONVERT_I64_S, WasmModule, Body, FuncType, FuncName, func_type, new_module, import_func, reserve, define, export_func, export_memory, new_body, new_local, emit, finish, local_get, local_set, local_tee, call, i32_const, i64_const, f64_const, load, store, load8, store8, memory_copy, memory_fill, begin_block, begin_loop, begin_if, br, br_if)
+
+const MIN_INT: Int = -9_223_372_036_854_775_807 - 1
+const MANY: Int = 10
+const ROTATED: Int = 11
+const ROTATION: Int = 9
+const REGISTER_PARAMS: Int = 8
+const ROTATED_FLOAT: Int = 9
+const HIGH_GARBAGE: Int = -4_294_967_296
+const FAR_OFFSET: Int = 40_000
+const NARROW_FAR_OFFSET: Int = 5_000
+const BIG_FRAME_LOCALS: Int = 30_000
+
+struct Cases {
+    m: WasmModule,
+    exit: Int,
+    names: List[FuncName],
+}
+
+fn new_cases() -> Cases {
+    let mut m = new_module()
+    let exit = import_func(mut m, "env", "exit", func_type([I32], []))
+    Cases { m: m, exit: exit, names: [] }
+}
+
+fn add_func(c: mut Cases, name: Str, ty: FuncType, body: Body) -> Int {
+    let index = reserve(mut c.m)
+    define(mut c.m, index, ty, body)
+    c.names = c.names.push(FuncName { index: index, name: name })
+    index
+}
+
+fn binary(c: mut Cases, name: Str, op: Int) -> Int {
+    let mut b = new_body([I64, I64])
+    emit(mut b, local_get(0) + local_get(1) + [op])
+    add_func(mut c, name, func_type([I64, I64], [I64]), b)
+}
+
+fn expect(c: Cases, check: Int, value: List[Int], wanted: Int) -> List[Int] {
+    value + i64_const(wanted) + [I64_NE] + begin_if() + i32_const(check) + call(c.exit) + [END]
+}
+
+fn many_params(c: mut Cases) -> Int {
+    let params = range(0, MANY).map(fn(i) { if i % 3 == 2 { F64 } else { I64 } })
+    let mut b = new_body(params)
+    let mut code = i64_const(0)
+    for i in range(0, MANY) {
+        let weighted = if params[i] == F64 { local_get(i) + [I64_TRUNC_F64_S] } else { local_get(i) }
+        code = code + i64_const(100) + [I64_MUL] + weighted + [I64_ADD]
+    }
+    emit(mut b, code)
+    add_func(mut c, "many_params", func_type(params, [I64]), b)
+}
+
+fn many_results(c: mut Cases) -> Int {
+    let results = range(0, MANY).map(fn(i) { if i % 4 == 3 { F64 } else { I64 } })
+    let mut b = new_body([I64])
+    for i in range(0, MANY) {
+        if results[i] == F64 {
+            emit(mut b, local_get(0) + i64_const(i) + [I64_ADD, F64_CONVERT_I64_S])
+        } else {
+            emit(mut b, local_get(0) + i64_const(i) + [I64_ADD])
+        }
+    }
+    add_func(mut c, "many_results", func_type([I64], results), b)
+}
+
+fn rotated_type(i: Int) -> Int {
+    if i == ROTATED_FLOAT { F64 } else { I64 }
+}
+
+fn rotated_source(result: Int) -> Int {
+    (result + ROTATION) % ROTATED
+}
+
+fn rotate_stack_params(c: mut Cases) -> Int {
+    let params = range(0, ROTATED).map(rotated_type)
+    let results = range(0, ROTATED).map(fn(i) { rotated_type(rotated_source(i)) })
+    let mut b = new_body(params)
+    for i in range(0, REGISTER_PARAMS) {
+        emit(mut b, local_get(i) + [DROP])
+    }
+    for i in range(0, ROTATED) {
+        emit(mut b, local_get(rotated_source(i)))
+    }
+    add_func(mut c, "rotate_stack_params", func_type(params, results), b)
+}
+
+fn rotated_checks(c: Cases, rotate: Int) -> List[Int] {
+    let mut code: List[Int] = []
+    for i in range(0, ROTATED) {
+        code = code + (if rotated_type(i) == F64 { f64_const(to_float(i + 1) + 0.5) } else { i64_const(i + 1) })
+    }
+    code = code + call(rotate)
+    for i in range(0, ROTATED) {
+        let back = ROTATED - 1 - i
+        let source = rotated_source(back)
+        if rotated_type(source) == F64 {
+            code = code + [I64_TRUNC_F64_S]
+        }
+        code = code + i64_const(source + 1) + [I64_NE] + begin_if() + i32_const(38 + back) + call(c.exit) + [END]
+    }
+    code
+}
+
+fn swap_and_merge(c: mut Cases) -> Int {
+    let mut b = new_body([I64, I64])
+    let a = 0
+    let d = 1
+    let t = new_local(mut b, I64)
+    emit(mut b, local_get(a) + local_get(d) + local_set(a) + local_set(d))
+    emit(mut b, local_get(a) + i64_const(1000) + [I64_MUL] + local_get(d) + [I64_ADD] + local_set(t))
+    emit(mut b, local_get(t))
+    add_func(mut c, "swap", func_type([I64, I64], [I64]), b)
+}
+
+fn right_first(c: mut Cases) -> Int {
+    let mut b = new_body([I64, I64])
+    let x = new_local(mut b, I64)
+    let y = new_local(mut b, I64)
+    let verdict = new_local(mut b, I32)
+    emit(mut b, i32_const(0) + local_set(verdict) + begin_block())
+    emit(mut b, local_get(1) + local_tee(x) + local_get(0) + local_tee(y) + [I64_LT_S] + local_tee(verdict) + br_if(0))
+    emit(mut b, [END] + local_get(verdict) + begin_if() + i64_const(1) + local_set(x) + [ELSE] + i64_const(2) + local_set(x) + [END])
+    emit(mut b, local_get(x))
+    add_func(mut c, "right_first", func_type([I64, I64], [I64]), b)
+}
+
+fn min_into(c: mut Cases) -> Int {
+    let mut b = new_body([I64, I64, I64])
+    let target = new_local(mut b, I64)
+    emit(mut b, local_get(0) + local_get(1) + [I64_ADD] + local_tee(target) + local_get(2) + local_get(target) + local_get(2) + [I64_LT_U, SELECT] + local_set(target))
+    emit(mut b, local_get(target))
+    add_func(mut c, "min_into", func_type([I64, I64, I64], [I64]), b)
+}
+
+fn both_below(c: mut Cases) -> Int {
+    let mut b = new_body([I64, I64, I64, I64])
+    let n = new_local(mut b, I64)
+    emit(mut b, begin_block() + begin_loop() + local_get(0) + local_get(1) + [I64_LT_U] + local_get(2) + local_get(3) + [I64_LT_U, I32_AND, I32_EQZ] + br_if(1))
+    emit(mut b, local_get(0) + i64_const(1) + [I64_ADD] + local_set(0) + local_get(n) + i64_const(1) + [I64_ADD] + local_set(n) + br(0) + [END, END])
+    emit(mut b, local_get(n))
+    add_func(mut c, "both_below", func_type([I64, I64, I64, I64], [I64]), b)
+}
+
+fn flags_clobbered(c: mut Cases) -> Int {
+    let mut b = new_body([I64, I64, I64, I64])
+    let t = new_local(mut b, I64)
+    emit(mut b, local_get(0) + local_get(1) + [I64_LT_S])
+    emit(mut b, local_get(2) + local_get(3) + [I64_SUB] + local_tee(t) + i64_const(0) + [I64_LT_S, DROP])
+    emit(mut b, begin_if() + local_get(t) + i64_const(100) + [I64_ADD] + local_set(t) + [END] + local_get(t))
+    add_func(mut c, "flags_clobbered", func_type([I64, I64, I64, I64], [I64]), b)
+}
+
+fn identity(c: mut Cases) -> Int {
+    let mut b = new_body([I64])
+    emit(mut b, local_get(0))
+    add_func(mut c, "identity", func_type([I64], [I64]), b)
+}
+
+fn select_spilled(c: mut Cases, id: Int) -> Int {
+    let mut b = new_body([I64, I64, I64])
+    emit(mut b, local_get(0) + i64_const(1) + [I64_ADD] + local_get(1) + i64_const(2) + [I64_ADD])
+    emit(mut b, local_get(2) + call(id) + [I32_WRAP_I64, SELECT])
+    add_func(mut c, "select_spilled", func_type([I64, I64, I64], [I64]), b)
+}
+
+fn far_offsets(c: mut Cases) -> Int {
+    let mut b = new_body([I64, I64])
+    emit(mut b, local_get(0) + [I32_WRAP_I64] + local_get(1) + store(FAR_OFFSET))
+    emit(mut b, local_get(0) + [I32_WRAP_I64] + local_get(1) + store8(NARROW_FAR_OFFSET))
+    emit(mut b, local_get(0) + [I32_WRAP_I64] + load(FAR_OFFSET) + i64_const(1000) + [I64_MUL])
+    emit(mut b, local_get(0) + [I32_WRAP_I64] + load8(NARROW_FAR_OFFSET) + [I64_ADD])
+    add_func(mut c, "far_offsets", func_type([I64, I64], [I64]), b)
+}
+
+fn wrapped_store_value(c: mut Cases) -> Int {
+    let mut b = new_body([I64])
+    emit(mut b, local_get(0) + [I32_WRAP_I64] + local_get(0) + [I32_WRAP_I64] + load(0) + i64_const(1) + [I64_ADD] + store(0))
+    emit(mut b, local_get(0) + [I32_WRAP_I64] + load(0))
+    add_func(mut c, "wrapped_store_value", func_type([I64], [I64]), b)
+}
+
+fn pair(c: mut Cases) -> Int {
+    let mut b = new_body([I64])
+    emit(mut b, local_get(0) + i64_const(1) + [I64_ADD] + local_get(0) + i64_const(2) + [I64_ADD])
+    add_func(mut c, "pair", func_type([I64], [I64, I64]), b)
+}
+
+fn pair_into_locals(c: mut Cases, two: Int) -> Int {
+    let mut b = new_body([I64])
+    let x = new_local(mut b, I64)
+    let y = new_local(mut b, I64)
+    emit(mut b, local_get(0) + call(two) + local_set(y) + local_set(x))
+    emit(mut b, local_get(x) + i64_const(10) + [I64_MUL] + local_get(y) + [I64_ADD])
+    add_func(mut c, "pair_into_locals", func_type([I64], [I64]), b)
+}
+
+fn shared_home(c: mut Cases) -> Int {
+    let mut b = new_body([I64])
+    let first = new_local(mut b, I64)
+    let second = new_local(mut b, I64)
+    emit(mut b, local_get(0) + i64_const(3) + [I64_MUL] + local_set(first))
+    emit(mut b, local_get(first) + local_get(0) + i64_const(5) + [I64_ADD] + local_set(second) + local_get(second) + [I64_ADD])
+    add_func(mut c, "shared_home", func_type([I64], [I64]), b)
+}
+
+fn through_const(c: mut Cases) -> Int {
+    let mut b = new_body([I64, I64])
+    let t = new_local(mut b, I64)
+    let k = new_local(mut b, I64)
+    emit(mut b, local_get(0) + local_get(1) + [I64_SUB] + local_set(t) + i64_const(7) + local_set(k) + local_get(t))
+    emit(mut b, local_get(k) + [I64_MUL])
+    add_func(mut c, "through_const", func_type([I64, I64], [I64]), b)
+}
+
+fn clobber_callers(c: mut Cases) -> Int {
+    let mut b = new_body([I64])
+    let mut code = local_get(0)
+    let mut locals: List[Int] = []
+    for i in range(0, 6) {
+        let l = new_local(mut b, I64)
+        locals = locals.push(l)
+        code = code + local_get(0) + i64_const(i + 11) + [I64_MUL] + local_set(l)
+    }
+    for l in locals {
+        code = code + local_get(l) + [I64_ADD]
+    }
+    emit(mut b, code)
+    add_func(mut c, "clobber_callers", func_type([I64], [I64]), b)
+}
+
+fn caller_saved_across_call(c: mut Cases, clobber: Int) -> Int {
+    let mut b = new_body([I64])
+    let t = new_local(mut b, I64)
+    emit(mut b, local_get(0) + i64_const(9) + [I64_ADD] + local_set(t))
+    emit(mut b, local_get(t) + local_get(0) + call(clobber) + [I64_SUB])
+    add_func(mut c, "caller_saved_across_call", func_type([I64], [I64]), b)
+}
+
+fn copy_checks(c: Cases) -> List[Int] {
+    let mut code = i32_const(1000) + i32_const(171) + i32_const(50) + memory_fill()
+    code = code + expect(c, 50, i32_const(1000) + load(0), -6_076_574_518_398_440_533)
+    code = code + expect(c, 51, i32_const(1042) + load(0), -6_076_574_518_398_440_533)
+    code = code + expect(c, 52, i32_const(1050) + load8(0), 0)
+    for i in range(0, 80) {
+        code = code + i32_const(2000 + i) + i64_const(i) + store8(0)
+    }
+    code = code + i32_const(2003) + i32_const(2000) + i32_const(70) + memory_copy()
+    code = code + expect(c, 53, i32_const(2003) + load8(0), 0)
+    code = code + expect(c, 54, i32_const(2072) + load8(0), 69)
+    code = code + expect(c, 55, i32_const(2073) + load8(0), 73)
+    code = code + i32_const(2000) + i32_const(2005) + i32_const(70) + memory_copy()
+    code = code + expect(c, 56, i32_const(2000) + load8(0), 2)
+    code = code + expect(c, 57, i32_const(2067) + load8(0), 69)
+    code = code + expect(c, 58, i32_const(2069) + load8(0), 74)
+    code
+}
+
+fn values_module() -> List[Int] {
+    let mut c = new_cases()
+    let rem = binary(mut c, "rem", I64_REM_S)
+    let div = binary(mut c, "div", I64_DIV_S)
+    let shl = binary(mut c, "shl", I64_SHL)
+    let shr_s = binary(mut c, "shr_s", I64_SHR_S)
+    let shr_u = binary(mut c, "shr_u", I64_SHR_U)
+    let rotl = binary(mut c, "rotl", I64_ROTL)
+    let params = many_params(mut c)
+    let results = many_results(mut c)
+    let swap = swap_and_merge(mut c)
+    let first = right_first(mut c)
+    let min = min_into(mut c)
+    let below = both_below(mut c)
+    let rotate = rotate_stack_params(mut c)
+    let clobbered = flags_clobbered(mut c)
+    let id = identity(mut c)
+    let selected = select_spilled(mut c, id)
+    let far = far_offsets(mut c)
+    let bumped = wrapped_store_value(mut c)
+    let two = pair(mut c)
+    let paired = pair_into_locals(mut c, two)
+    let shared = shared_home(mut c)
+    let through = through_const(mut c)
+    let clobber = clobber_callers(mut c)
+    let across = caller_saved_across_call(mut c, clobber)
+    let mut b = new_body([])
+    let temp = new_local(mut b, I64)
+    let f = new_local(mut b, F64)
+    let mut code: List[Int] = []
+    code = code + expect(c, 1, i64_const(MIN_INT) + i64_const(-1) + call(rem), 0)
+    code = code + expect(c, 2, i64_const(-7) + i64_const(2) + call(rem), -1)
+    code = code + expect(c, 3, i64_const(-7) + i64_const(2) + call(div), -3)
+    code = code + expect(c, 4, i64_const(1) + i64_const(65) + call(shl), 2)
+    code = code + expect(c, 5, i64_const(-8) + i64_const(65) + call(shr_s), -4)
+    code = code + expect(c, 6, i64_const(-1) + i64_const(127) + call(shr_u), 1)
+    code = code + expect(c, 7, i64_const(1) + i64_const(64) + call(rotl), 1)
+    code = code + expect(c, 8, i64_const(1) + i64_const(-1) + call(rotl), MIN_INT)
+    code = code + expect(c, 9, i64_const(-7) + i64_const(2) + [I64_REM_S], -1)
+    code = code + expect(c, 10, i64_const(1) + i64_const(65) + [I64_SHL], 2)
+    code = code + expect(c, 11, f64_const(2.9) + local_tee(f) + [I64_TRUNC_F64_S], 2)
+    code = code + expect(c, 12, f64_const(-2.9) + [I64_TRUNC_F64_S], -2)
+    code = code + i32_const(200) + i64_const(255) + store8(0)
+    code = code + expect(c, 13, i32_const(200) + load8(0), 255)
+    for i in range(0, 8) {
+        code = code + i32_const(300 + i) + i64_const(i + 1) + store8(0)
+    }
+    code = code + i32_const(302) + i32_const(300) + i32_const(6) + memory_copy()
+    code = code + expect(c, 14, i32_const(300) + load(0), 433_757_350_076_154_369)
+    code = code + i32_const(300) + i32_const(302) + i32_const(6) + memory_copy()
+    code = code + expect(c, 15, i32_const(300) + load(0), 433_759_557_723_030_017)
+    let mut args: List[Int] = []
+    for i in range(0, MANY) {
+        args = args + (if i % 3 == 2 { f64_const(to_float(i + 1) + 0.5) } else { i64_const(i + 1) })
+    }
+    code = code + expect(c, 16, args + call(params), 1_020_304_050_607_080_910)
+    code = code + i64_const(5) + call(results)
+    for i in range(0, MANY) {
+        let back = MANY - 1 - i
+        if back % 4 == 3 {
+            code = code + [I64_TRUNC_F64_S]
+        }
+        code = code + i64_const(5 + back) + [I64_NE] + begin_if() + i32_const(17 + back) + call(c.exit) + [END]
+    }
+    code = code + expect(c, 30, i64_const(3) + i64_const(4) + call(swap), 4003)
+    code = code + expect(c, 31, i64_const(5) + i64_const(3) + call(first), 1)
+    code = code + expect(c, 32, i64_const(3) + i64_const(5) + call(first), 2)
+    code = code + expect(c, 33, i64_const(3) + i64_const(4) + i64_const(5) + call(min), 5)
+    code = code + expect(c, 34, i64_const(1) + i64_const(1) + i64_const(9) + call(min), 2)
+    code = code + expect(c, 35, i64_const(0) + i64_const(5) + i64_const(0) + i64_const(1) + call(below), 5)
+    code = code + expect(c, 36, i64_const(0) + i64_const(5) + i64_const(2) + i64_const(1) + call(below), 0)
+    code = code + i64_const(7) + local_set(temp)
+    code = code + expect(c, 37, local_get(temp) + local_get(temp) + [I64_MUL], 49)
+    code = code + rotated_checks(c, rotate)
+    code = code + expect(c, 60, i64_const(1) + i64_const(2) + i64_const(5) + i64_const(9) + call(clobbered), 96)
+    code = code + expect(c, 61, i64_const(2) + i64_const(1) + i64_const(5) + i64_const(9) + call(clobbered), -4)
+    code = code + expect(c, 62, i64_const(10) + i64_const(20) + i64_const(1) + call(selected), 11)
+    code = code + expect(c, 63, i64_const(10) + i64_const(20) + i64_const(0) + call(selected), 22)
+    code = code + expect(c, 64, i64_const(HIGH_GARBAGE + 256) + i64_const(77) + call(far), 77_077)
+    code = code + expect(c, 65, i32_const(256 + FAR_OFFSET) + load(0), 77)
+    code = code + i32_const(3000) + i64_const(41) + store(0)
+    code = code + expect(c, 66, i64_const(HIGH_GARBAGE + 3000) + call(bumped), 42)
+    code = code + expect(c, 67, i64_const(4) + call(paired), 56)
+    code = code + expect(c, 68, i64_const(4) + call(shared), 21)
+    code = code + expect(c, 69, i64_const(10) + i64_const(4) + call(through), 42)
+    code = code + expect(c, 70, i64_const(2) + call(across), -153)
+    code = code + copy_checks(c)
+    emit(mut b, code)
+    let start = add_func(mut c, "start", func_type([], []), b)
+    export_func(mut c.m, "start", start)
+    export_memory(mut c.m, "memory")
+    c.m.names = c.names
+    finish(c.m)
+}
+
+fn trap_module(body: List[Int]) -> List[Int] {
+    let mut c = new_cases()
+    let mut h = new_body([I64, I64])
+    emit(mut h, body)
+    let helper = add_func(mut c, "helper", func_type([I64, I64], [I64]), h)
+    let mut b = new_body([])
+    emit(mut b, i64_const(MIN_INT) + i64_const(0) + call(helper) + [DROP])
+    let start = add_func(mut c, "start", func_type([], []), b)
+    export_func(mut c.m, "start", start)
+    export_memory(mut c.m, "memory")
+    c.m.names = c.names
+    finish(c.m)
+}
+
+fn deep_frame_module() -> List[Int] {
+    let mut c = new_cases()
+    let recurse = reserve(mut c.m)
+    let mut b = new_body([I64])
+    let mut locals = []
+    for _ in range(0, BIG_FRAME_LOCALS) {
+        locals = locals.push(new_local(mut b, I64))
+    }
+    for local in locals {
+        emit(mut b, local_get(0) + i64_const(local) + [I64_ADD] + local_set(local))
+    }
+    emit(mut b, local_get(0) + i64_const(1) + [I64_ADD] + call(recurse))
+    for local in locals {
+        emit(mut b, local_get(local) + [I64_ADD])
+    }
+    define(mut c.m, recurse, func_type([I64], [I64]), b)
+    c.names = c.names.push(FuncName { index: recurse, name: "recurse" })
+    let mut start = new_body([])
+    emit(mut start, i64_const(0) + call(recurse) + [DROP])
+    let entry = add_func(mut c, "start", func_type([], []), start)
+    export_func(mut c.m, "start", entry)
+    export_memory(mut c.m, "memory")
+    c.m.names = c.names
+    finish(c.m)
+}
+
+pub fn engine_case(name: Str) -> Option[List[Int]] {
+    if name == "values" {
+        Some(values_module())
+    } else if name == "div_zero" {
+        Some(trap_module(local_get(0) + local_get(1) + [I64_DIV_S]))
+    } else if name == "div_overflow" {
+        Some(trap_module(local_get(0) + local_get(1) + i64_const(1) + [I64_SUB, I64_DIV_S]))
+    } else if name == "rem_zero" {
+        Some(trap_module(local_get(0) + local_get(1) + [I64_REM_S]))
+    } else if name == "trunc_nan" {
+        Some(trap_module(local_get(1) + [F64_CONVERT_I64_S] + local_get(1) + [F64_CONVERT_I64_S, F64_DIV, I64_TRUNC_F64_S]))
+    } else if name == "trunc_big" {
+        Some(trap_module(local_get(0) + [F64_CONVERT_I64_S] + f64_const(-2.0) + [F64_MUL, I64_TRUNC_F64_S]))
+    } else if name == "unreachable" {
+        Some(trap_module([UNREACHABLE]))
+    } else if name == "deep_frame" {
+        Some(deep_frame_module())
+    } else {
+        None
+    }
+}
+
+pub fn engine_case_names() -> List[Str] {
+    ["values", "div_zero", "div_overflow", "rem_zero", "trunc_nan", "trunc_big", "unreachable", "deep_frame"]
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs {
+    let given = args()
+    if given.len() != 2 {
+        return Err("usage: wasm_engine_cases <case> <out.wasm>; cases: ${engine_case_names().join(", ")}")
+    }
+    let bytes = engine_case(given[0]).ok_or("no case ${given[0]}")?
+    write_executable(given[1], bytes).map_err(fn(_) { "cannot write ${given[1]}" })?
+    print("wrote ${given[1]}")
+    Ok(())
+}
+
+test "every engine case is a valid module" {
+    for name in engine_case_names() {
+        match engine_case(name) {
+            Some(bytes) => assert(load_module(bytes).is_ok()),
+            None => assert(false),
+        }
+    }
+}

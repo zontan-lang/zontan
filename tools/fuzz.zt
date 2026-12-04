@@ -1,0 +1,2173 @@
+module fuzz
+
+import std.fs (write_file, FsError)
+import std.env (args)
+
+const USAGE: Str = "usage: zontan run tools/fuzz.zt <seed> <count> <dir> [wasm] (seed >= 0, count >= 0; wasm: only what the wasm backend builds)"
+const SIZE_CAP: Int = 200
+const GRID_ROWS_CAP: Int = 24
+const INPUT_LINES: Int = 6
+const BURST_BYTES: Int = 8_000_000
+const BURSTY_PERCENT: Int = 20
+const MASK32: Int = 4294967295
+const MIX32_MULTIPLIER: Int = 73244475
+
+enum Ty {
+    TyInt,
+    TyFloat,
+    TyBool,
+    TyStr,
+    TyInts,
+    TyFloats,
+    TyPoints,
+    TyIntMap,
+    TyGrid,
+    TyStrs,
+    TyStrMap,
+    TyShape,
+    TyShapes,
+    TyRecords,
+    TyOptInt,
+    TyResInt,
+    TyIntFn,
+    TyBytes,
+}
+
+fn value_types(wasm: Bool) -> List[Ty] {
+    without_bytes(wasm, [
+        TyInt, TyFloat, TyBool, TyStr, TyInts, TyFloats, TyPoints, TyIntMap, TyGrid, TyStrs, TyStrMap, TyShape,
+        TyShapes, TyRecords, TyOptInt, TyResInt, TyBytes,
+    ])
+}
+
+fn param_types(wasm: Bool) -> List[Ty] {
+    without_bytes(wasm, [TyInt, TyFloat, TyStr, TyInts, TyPoints, TyGrid, TyStrs, TyStrMap, TyShape, TyRecords, TyOptInt, TyBytes])
+}
+
+fn return_types(wasm: Bool) -> List[Ty] {
+    without_bytes(wasm, [TyInt, TyFloat, TyStr, TyInts, TyGrid, TyStrs, TyShape, TyRecords, TyOptInt, TyResInt, TyBytes])
+}
+
+fn mut_target_types(wasm: Bool) -> List[Ty] {
+    without_bytes(wasm, [TyInt, TyInts, TyPoints, TyStr, TyGrid, TyStrs, TyStrMap, TyRecords, TyBytes])
+}
+
+fn without_bytes(wasm: Bool, types: List[Ty]) -> List[Ty] {
+    if wasm { types.filter(fn(ty) { ty != TyBytes }) } else { types }
+}
+
+fn text_lines() -> List[Str] {
+    [" 12 ", "ab", "x,y,z", "", "-3", "Zon tan", "7a", "  "]
+}
+
+fn ty_name(ty: Ty) -> Str {
+    match ty {
+        TyInt => "Int",
+        TyFloat => "Float",
+        TyBool => "Bool",
+        TyStr => "Str",
+        TyInts => "List[Int]",
+        TyFloats => "List[Float]",
+        TyPoints => "List[P]",
+        TyIntMap => "Map[Int, Int]",
+        TyGrid => "List[List[Int]]",
+        TyStrs => "List[Str]",
+        TyStrMap => "Map[Str, Int]",
+        TyShape => "E",
+        TyShapes => "List[E]",
+        TyRecords => "List[Q]",
+        TyOptInt => "Option[Int]",
+        TyResInt => "Result[Int, Str]",
+        TyIntFn => "fn(Int) -> Int",
+        TyBytes => "Bytes",
+    }
+}
+
+fn is_list(ty: Ty) -> Bool {
+    ty == TyInts || ty == TyFloats || ty == TyPoints || ty == TyGrid || ty == TyStrs || ty == TyShapes ||
+        ty == TyRecords
+}
+
+fn size_cap(ty: Ty) -> Option[Int] {
+    if ty == TyGrid {
+        Some(GRID_ROWS_CAP)
+    } else if ty == TyStr || ty == TyBytes || ty == TyIntMap || ty == TyStrMap || is_list(ty) {
+        Some(SIZE_CAP)
+    } else {
+        None
+    }
+}
+
+fn mix32(x: Int) -> Int {
+    let a = band(bxor(x, shr(x, 16)) * MIX32_MULTIPLIER, MASK32)
+    let b = band(bxor(a, shr(a, 16)) * MIX32_MULTIPLIER, MASK32)
+    bxor(b, shr(b, 16))
+}
+
+fn seeded(seed: Int, index: Int) -> Int {
+    let state = mix32(bxor(mix32(band(seed, MASK32)), band(index, MASK32)))
+    if state == 0 { 1 } else { state }
+}
+
+pub struct Var {
+    name: Str,
+    ty: Ty,
+    assignable: Bool,
+}
+
+pub struct Callee {
+    name: Str,
+    params: List[Ty],
+    ret: Ty,
+}
+
+pub struct MutCallee {
+    name: Str,
+    target: Ty,
+}
+
+pub struct Gen {
+    rng: Int,
+    scopes: List[List[Var]],
+    pure_fns: List[Callee],
+    mut_fns: List[MutCallee],
+    counter: Int,
+    loop_depth: Int,
+    block_depth: Int,
+    budget: Int,
+    can_print: Bool,
+    in_function: Option[Ty],
+    in_main: Bool,
+    bursty: Bool,
+    lines: List[Str],
+    indent: Int,
+    wasm: Bool,
+}
+
+fn new_gen(state: Int, wasm: Bool) -> Gen {
+    Gen {
+        rng: state,
+        scopes: [],
+        pure_fns: [],
+        mut_fns: [],
+        counter: 0,
+        loop_depth: 0,
+        block_depth: 0,
+        budget: 0,
+        can_print: false,
+        in_function: None,
+        in_main: false,
+        bursty: false,
+        lines: [],
+        indent: 0,
+        wasm: wasm,
+    }
+}
+
+fn next_random(g: mut Gen) -> Int {
+    let mut x = g.rng
+    x = bxor(x, shl(band(x, 524287), 13))
+    x = bxor(x, shr(x, 17))
+    x = bxor(x, shl(band(x, 134217727), 5))
+    g.rng = x
+    x
+}
+
+fn below(g: mut Gen, n: Int) -> Int {
+    g.next_random() % n
+}
+
+fn unless_wasm(g: Gen, k: Int, bytes_only: List[Int], instead: Int) -> Int {
+    if g.wasm && bytes_only.contains(k) { instead } else { k }
+}
+
+fn chance(g: mut Gen, percent: Int) -> Bool {
+    g.next_random() % 100 < percent
+}
+
+fn int_in(g: mut Gen, lo: Int, hi: Int) -> Int {
+    lo + g.next_random() % (hi - lo + 1)
+}
+
+fn pick[T](g: mut Gen, items: List[T]) -> T {
+    items[g.below(items.len())]
+}
+
+fn fresh(g: mut Gen, prefix: Str) -> Str {
+    g.counter += 1
+    "${prefix}${g.counter}"
+}
+
+fn indentation(depth: Int) -> Str {
+    range(0, depth).map(fn(_) { "    " }).join("")
+}
+
+fn emit(g: mut Gen, text: Str) -> Unit {
+    g.lines = g.lines.push(indentation(g.indent) + text)
+}
+
+fn emit_all(g: mut Gen, texts: List[Str]) -> Unit {
+    for text in texts {
+        g.emit(text)
+    }
+}
+
+fn binding(name: Str, ty: Ty) -> Var {
+    Var { name: name, ty: ty, assignable: false }
+}
+
+fn declare(g: mut Gen, name: Str, ty: Ty, assignable: Bool) -> Unit {
+    let last = g.scopes.len() - 1
+    g.scopes[last] = g.scopes[last].push(Var { name: name, ty: ty, assignable: assignable })
+}
+
+fn push_scope(g: mut Gen, bindings: List[Var]) -> Unit {
+    g.scopes = g.scopes.push(bindings)
+}
+
+fn pop_scope(g: mut Gen) -> Unit {
+    g.scopes = g.scopes.take(g.scopes.len() - 1)
+}
+
+fn visible_vars(g: Gen) -> List[Var] {
+    let mut found: List[Var] = []
+    for scope in g.scopes {
+        found = found + scope
+    }
+    found
+}
+
+fn names_of_type(g: Gen, ty: Ty) -> List[Str] {
+    visible_vars(g).filter(fn(v) { v.ty == ty }).map(fn(v) { v.name })
+}
+
+fn assignable_vars(g: Gen) -> List[Var] {
+    visible_vars(g).filter(fn(v) { v.assignable })
+}
+
+fn assignable_names_of_type(g: Gen, ty: Ty) -> List[Str] {
+    assignable_vars(g).filter(fn(v) { v.ty == ty }).map(fn(v) { v.name })
+}
+
+fn var_of(g: mut Gen, ty: Ty) -> Option[Str] {
+    let names = names_of_type(g, ty)
+    if names.len() == 0 { None } else { Some(g.pick(names)) }
+}
+
+fn var_or(g: mut Gen, ty: Ty, fallback: Str) -> Str {
+    match g.var_of(ty) {
+        Some(name) => name,
+        None => fallback,
+    }
+}
+
+fn scoped_expr(g: mut Gen, bindings: List[Var], ty: Ty, depth: Int) -> Str {
+    g.push_scope(bindings)
+    let text = g.expr(ty, depth)
+    g.pop_scope()
+    text
+}
+
+fn lambda(g: mut Gen, params: List[Ty], result: Ty, depth: Int) -> Str {
+    let mut names: List[Str] = []
+    let mut bindings: List[Var] = []
+    for ty in params {
+        let name = g.fresh("p")
+        names = names.push(name)
+        bindings = bindings.push(binding(name, ty))
+    }
+    let body = g.scoped_expr(bindings, result, depth)
+    "fn(${names.join(", ")}) { ${body} }"
+}
+
+fn expr(g: mut Gen, ty: Ty, depth: Int) -> Str {
+    if depth == 0 || g.chance(30) {
+        return g.leaf(ty)
+    }
+    let d = depth - 1
+    match ty {
+        TyInt => g.int_expr(d),
+        TyFloat => g.float_expr(d),
+        TyBool => g.bool_expr(d),
+        TyStr => g.str_expr(d),
+        TyInts => g.ints_expr(d),
+        TyFloats => g.floats_expr(d),
+        TyPoints => g.points_expr(d),
+        TyIntMap => g.map_expr(d),
+        TyGrid => g.grid_expr(d),
+        TyStrs => g.strs_expr(d),
+        TyStrMap => g.str_map_expr(d),
+        TyShape => g.shape_expr(d),
+        TyShapes => g.shapes_expr(d),
+        TyRecords => g.records_expr(d),
+        TyOptInt => g.opt_expr(d),
+        TyResInt => g.res_expr(d),
+        TyIntFn => g.int_fn(d),
+        TyBytes => g.bytes_expr(d),
+    }
+}
+
+fn int_fn(g: mut Gen, depth: Int) -> Str {
+    let p = g.fresh("p")
+    let body = g.scoped_expr([binding(p, TyInt)], TyInt, depth)
+    "fn(${p}: Int) -> Int { (${body}) % 100003 }"
+}
+
+fn leaf(g: mut Gen, ty: Ty) -> Str {
+    if g.chance(65) {
+        match g.var_of(ty) {
+            Some(name) => return name,
+            None => {}
+        }
+    }
+    g.literal(ty)
+}
+
+fn literal(g: mut Gen, ty: Ty) -> Str {
+    match ty {
+        TyInt => {
+            let n = g.int_in(-20, 60)
+            if n < 0 { "(${n})" } else { to_str(n) }
+        }
+        TyFloat => g.pick(["0.5", "1.25", "(-2.0)", "3.0", "0.1", "10.0", "(-0.75)", "0.0"]),
+        TyBool => g.pick(["true", "false"]),
+        TyStr => g.pick(["\"ab\"", "\"x,y,z\"", "\"\"", "\" pad \"", "\"Zon\"", "\"42\"", "\"-7\""]),
+        TyInts => g.literal_list(TyInts, 1 + g.below(4)),
+        TyFloats => g.literal_list(TyFloats, 1 + g.below(3)),
+        TyPoints => g.literal_list(TyPoints, 1 + g.below(3)),
+        TyIntMap => "empty_map().insert(${g.literal(TyInt)}, ${g.literal(TyInt)})",
+        TyGrid => g.grid_literal(),
+        TyStrs => g.literal_list(TyStrs, 1 + g.below(3)),
+        TyStrMap => "empty_map().insert(${g.literal(TyStr)}, ${g.literal(TyInt)})",
+        TyShape => match g.below(3) {
+            0 => "A(${g.literal(TyInt)})",
+            1 => "B { x: ${g.literal(TyInt)}, s: ${g.literal(TyStr)} }",
+            _ => "C",
+        },
+        TyShapes => g.literal_list(TyShapes, 1 + g.below(3)),
+        TyRecords => g.literal_list(TyRecords, 2 + g.below(6)),
+        TyOptInt => if g.chance(70) { "Some(${g.literal(TyInt)})" } else { "nothing()" },
+        TyResInt => if g.chance(70) { "okay(${g.literal(TyInt)})" } else { "fail(${g.literal(TyStr)})" },
+        TyIntFn => g.int_fn(1),
+        TyBytes => g.pick(["b\"\"", "b\"ab\"", "b\"\\x00\\xff\"", "b\"x,y\"", "b\"\\x80\\n,\"", "b\"0123456789\"", "b\"\\\\\\\"\""]),
+    }
+}
+
+fn grid_literal(g: mut Gen) -> Str {
+    if g.chance(15) {
+        return "wide(${g.int_in(0, 5)}, ${g.int_in(0, 200)})"
+    }
+    if g.chance(50) {
+        return "grid(${g.int_in(0, 5)}, ${g.int_in(0, 6)}, ${g.int_in(0, 50)})"
+    }
+    g.literal_list(TyGrid, 1 + g.below(3))
+}
+
+fn literal_list(g: mut Gen, list_ty: Ty, count: Int) -> Str {
+    let mut items: List[Str] = []
+    for _ in range(0, count) {
+        items = items.push(g.literal_item(list_ty))
+    }
+    "[${items.join(", ")}]"
+}
+
+fn literal_item(g: mut Gen, list_ty: Ty) -> Str {
+    match list_ty {
+        TyInts => g.literal(TyInt),
+        TyFloats => g.literal(TyFloat),
+        TyPoints => g.point(0),
+        TyGrid => g.literal(TyInts),
+        TyStrs => g.literal(TyStr),
+        TyShapes => g.literal(TyShape),
+        TyRecords => g.record(0),
+        _ => unreachable("literal_item needs a list type"),
+    }
+}
+
+fn record(g: mut Gen, depth: Int) -> Str {
+    "Q { name: ${g.expr(TyStr, depth)}, n: ${g.expr(TyInt, depth)} }"
+}
+
+fn point(g: mut Gen, depth: Int) -> Str {
+    "P { a: ${g.expr(TyInt, depth)}, b: ${g.expr(TyInt, depth)}, f: ${g.expr(TyFloat, depth)}, h: ${g.expr(TyFloat, depth)}, ok: ${g.expr(TyBool, depth)} }"
+}
+
+fn infix(g: mut Gen, ty: Ty, op: Str, d: Int) -> Str {
+    "(${g.expr(ty, d)} ${op} ${g.expr(ty, d)})"
+}
+
+fn conditional(g: mut Gen, ty: Ty, d: Int) -> Str {
+    "(if ${g.expr(TyBool, d)} { ${g.expr(ty, d)} } else { ${g.expr(ty, d)} })"
+}
+
+fn guarded(g: mut Gen, list_ty: Ty, suffix: Str, fallback: Str, d: Int) -> Str {
+    match g.var_of(list_ty) {
+        None => fallback,
+        Some(list) => {
+            let index = g.expr(TyInt, d)
+            "(if ${list}.len() > 0 { ${list}[nonneg(${index}) % ${list}.len()]${suffix} } else { ${fallback} })"
+        }
+    }
+}
+
+fn guarded_cell(g: mut Gen, d: Int) -> Str {
+    let fallback = g.expr(TyInt, d)
+    match g.var_of(TyGrid) {
+        None => fallback,
+        Some(grid_name) => {
+            let i = g.leaf(TyInt)
+            let j = g.leaf(TyInt)
+            let row = "${grid_name}[nonneg(${i}) % ${grid_name}.len()]"
+            "(if ${grid_name}.len() > 0 && ${row}.len() > 0 { ${row}[nonneg(${j}) % ${row}.len()] } else { ${fallback} })"
+        }
+    }
+}
+
+fn shape_match(g: mut Gen, result: Ty, d: Int) -> Str {
+    let shape = g.expr(TyShape, d)
+    let v = g.fresh("v")
+    let x = g.fresh("v")
+    let s = g.fresh("v")
+    let a = g.scoped_expr([binding(v, TyInt)], result, d)
+    let b = g.scoped_expr([binding(x, TyInt), binding(s, TyStr)], result, d)
+    let c = g.expr(result, d)
+    "(match (${shape}) { A(${v}) => ${a}, B { x: ${x}, s: ${s} } => ${b}, C => ${c} })"
+}
+
+fn call_returning(g: mut Gen, ty: Ty, d: Int) -> Option[Str] {
+    let candidates = g.pure_fns.filter(fn(c) { c.ret == ty })
+    if candidates.len() == 0 {
+        return None
+    }
+    let callee = g.pick(candidates)
+    let mut call_args: List[Str] = []
+    for param in callee.params {
+        call_args = call_args.push(g.expr(param, d))
+    }
+    Some("${callee.name}(${call_args.join(", ")})")
+}
+
+fn call_or_leaf(g: mut Gen, ty: Ty, d: Int) -> Str {
+    match g.call_returning(ty, d) {
+        Some(call) => call,
+        None => g.leaf(ty),
+    }
+}
+
+fn int_expr(g: mut Gen, d: Int) -> Str {
+    let k = g.below(33)
+    match g.unless_wasm(k, [31], 32) {
+        k if k <= 1 => g.infix(TyInt, "+", d),
+        k if k <= 3 => g.infix(TyInt, "-", d),
+        k if k <= 5 => "((${g.expr(TyInt, d)} % 3001) * (${g.expr(TyInt, d)} % 3001))",
+        6 => "(${g.expr(TyInt, d)} / (${g.expr(TyInt, d)} % 7 + 8))",
+        7 => "(${g.expr(TyInt, d)} % (${g.expr(TyInt, d)} % 5 + 6))",
+        8 => g.negated_or_nonneg(d),
+        9 => "${g.pick(["min", "max"])}(${g.expr(TyInt, d)}, ${g.expr(TyInt, d)})",
+        10 => g.conditional(TyInt, d),
+        11 => "${g.expr(TyInts, d)}.${g.pick(["len", "sum"])}()",
+        k if k <= 13 => {
+            let fallback = g.expr(TyInt, d)
+            g.guarded(TyInts, "", fallback, d)
+        }
+        14 => g.folded_ints(d),
+        15 => {
+            let fallback = g.expr(TyInt, d)
+            let field = g.pick([".a", ".b"])
+            g.guarded(TyPoints, field, fallback, d)
+        }
+        16 => "${g.expr(TyIntMap, d)}.get(${g.expr(TyInt, d)}).unwrap_or(${g.expr(TyInt, d)})",
+        17 => g.int_from_str(d),
+        18 => "to_int(min(max(${g.expr(TyFloat, d)}, -100000.0), 100000.0))",
+        19 => g.bit_op(d),
+        20 => g.map_lookup_match(d),
+        21 => "${g.expr(g.pick([TyPoints, TyIntMap, TyFloats]), d)}.len()",
+        22 => if g.chance(15) { g.unguarded_index(d) } else { g.call_or_leaf(TyInt, d) },
+        23 => g.int_from_grid(d),
+        24 => g.shape_match(TyInt, d),
+        25 => g.int_from_option(d),
+        26 => g.int_from_result(d),
+        27 => g.int_from_str_map(d),
+        28 => g.int_from_records(d),
+        29 => g.int_fn_call(d),
+        30 => if g.below(2) == 0 { "${g.expr(TyStrs, d)}.len()" } else { "${g.expr(TyShapes, d)}.len()" },
+        31 => g.int_from_bytes(d),
+        _ => g.call_or_leaf(TyInt, d),
+    }
+}
+
+fn negated_or_nonneg(g: mut Gen, d: Int) -> Str {
+    let f = g.pick(["nonneg", "-"])
+    let e = g.expr(TyInt, d)
+    if f == "-" { "(-${e})" } else { "nonneg(${e})" }
+}
+
+fn folded_ints(g: mut Gen, d: Int) -> Str {
+    let list = g.expr(TyInts, d)
+    let init = g.expr(TyInt, d)
+    let acc = g.fresh("p")
+    let x = g.fresh("p")
+    let scale = g.literal(TyInt)
+    let step = g.scoped_expr([binding(acc, TyInt), binding(x, TyInt)], TyInt, d)
+    "${list}.fold(${init}, fn(${acc}, ${x}) { (${acc} + (${x} % 3001) * ${scale} + ${step}) % 10007 })"
+}
+
+fn int_from_str(g: mut Gen, d: Int) -> Str {
+    match g.below(4) {
+        0 => "${g.expr(TyStr, d)}.len()",
+        1 => "to_int(${g.expr(TyStr, d)}).unwrap_or(${g.expr(TyInt, d)})",
+        2 => "edge_find(${g.expr(TyStr, d)}, ${g.expr(TyInt, d)})",
+        _ => "${g.expr(TyStr, d)}.split(\",\").len()",
+    }
+}
+
+fn bit_op(g: mut Gen, d: Int) -> Str {
+    match g.below(9) {
+        0 => "${g.pick(["band", "bor", "bxor"])}(${g.expr(TyInt, d)}, ${g.expr(TyInt, d)})",
+        1 => "shl(${g.expr(TyInt, d)} % 1000, ${g.below(6)})",
+        2 => "shr(${g.expr(TyInt, d)}, ${g.below(6)})",
+        3 => "(${g.pick(["shl", "shr", "ushr"])}(${g.expr(TyInt, d)}, ${g.below(64)}) % 100003)",
+        4 => "(${g.pick(["wrapping_add", "wrapping_sub", "wrapping_mul"])}(${g.expr(TyInt, d)}, ${g.expr(TyInt, d)}) % 100003)",
+        5 => "${g.pick(["count_ones", "leading_zeros", "trailing_zeros"])}(${g.expr(TyInt, d)})",
+        6 => "(bnot(${g.expr(TyInt, d)}) % 100003)",
+        7 => "band(${g.expr(TyInt, d)}, ${g.pick(["0xff", "0b1010_1010", "0xffff_ffff", "0x7fff_ffff_ffff_ffff", "0x8000_0000_0000_0001"])})",
+        _ => "${g.pick(["shl", "shr", "ushr"])}(${g.expr(TyInt, d)}, nonneg(${g.expr(TyInt, d)}) % 64)",
+    }
+}
+
+fn map_lookup_match(g: mut Gen, d: Int) -> Str {
+    let bound = g.fresh("v")
+    let fallback = g.expr(TyInt, d)
+    let map = g.expr(TyIntMap, d)
+    let index = g.expr(TyInt, d)
+    let used = g.scoped_expr([binding(bound, TyInt)], TyInt, d)
+    "(match ${map}.get(${index}) { Some(${bound}) => ${bound} + ${used}, None => ${fallback} })"
+}
+
+fn unguarded_index(g: mut Gen, d: Int) -> Str {
+    let list = match g.var_of(TyInts) {
+        Some(name) => name,
+        None => g.literal(TyInts),
+    }
+    "${list}[${g.expr(TyInt, d)}]"
+}
+
+fn int_from_grid(g: mut Gen, d: Int) -> Str {
+    match g.below(3) {
+        0 => g.guarded_cell(d),
+        1 => "${g.expr(TyGrid, d)}.len()",
+        _ => "${g.expr(TyGrid, d)}.map(fn(r) { r.sum() }).sum()",
+    }
+}
+
+fn int_from_option(g: mut Gen, d: Int) -> Str {
+    let option = g.expr(TyOptInt, d)
+    let fallback = g.expr(TyInt, d)
+    if g.chance(50) {
+        return "${option}.unwrap_or(${fallback})"
+    }
+    let v = g.fresh("v")
+    "(match ${option} { Some(${v}) => ${v} * 2, None => ${fallback} })"
+}
+
+fn int_from_result(g: mut Gen, d: Int) -> Str {
+    let result = g.expr(TyResInt, d)
+    if g.chance(50) {
+        return "${result}.unwrap_or(${g.expr(TyInt, d)})"
+    }
+    let v = g.fresh("v")
+    let m = g.fresh("v")
+    "(match ${result} { Ok(${v}) => ${v}, Err(${m}) => ${m}.len() })"
+}
+
+fn int_from_str_map(g: mut Gen, d: Int) -> Str {
+    match g.below(3) {
+        0 => "${g.expr(TyStrMap, d)}.get(${g.expr(TyStr, d)}).unwrap_or(${g.expr(TyInt, d)})",
+        1 => "${g.expr(TyStrMap, d)}.len()",
+        _ => "${g.expr(TyStrMap, d)}.values().sum()",
+    }
+}
+
+fn int_from_records(g: mut Gen, d: Int) -> Str {
+    match g.below(3) {
+        0 => {
+            let fallback = g.expr(TyInt, d)
+            g.guarded(TyRecords, ".n", fallback, d)
+        }
+        1 => "${g.expr(TyRecords, d)}.len()",
+        _ => "${g.expr(TyRecords, d)}.map(fn(q) { q.n }).sum()",
+    }
+}
+
+fn int_fn_call(g: mut Gen, d: Int) -> Str {
+    match g.var_of(TyIntFn) {
+        Some(f) => "${f}(${g.expr(TyInt, d)})",
+        None => "${g.expr(TyStrs, d)}.fold(0, fn(acc, w) { acc + w.len() })",
+    }
+}
+
+fn float_expr(g: mut Gen, d: Int) -> Str {
+    match g.below(13) {
+        k if k <= 3 => g.infix(TyFloat, g.pick(["+", "-", "*", "/"]), d),
+        4 => "to_float(${g.expr(TyInt, d)})",
+        5 => "sqrt(abs(${g.expr(TyFloat, d)}))",
+        6 => "${g.pick(["floor", "ceil", "round", "abs"])}(${g.expr(TyFloat, d)})",
+        7 => "${g.pick(["min", "max"])}(${g.expr(TyFloat, d)}, ${g.expr(TyFloat, d)})",
+        8 => "${g.expr(TyFloats, d)}.sum()",
+        9 => "to_float(${g.expr(TyFloats, d)}.len())",
+        10 => {
+            let x = g.expr(TyFloat, d)
+            "(${x} * ${x})"
+        }
+        11 => g.conditional(TyFloat, d),
+        _ => g.call_or_leaf(TyFloat, d),
+    }
+}
+
+fn bool_expr(g: mut Gen, d: Int) -> Str {
+    let k = g.below(18)
+    match g.unless_wasm(k, [15, 16], 17) {
+        k if k <= 2 => {
+            let ty = g.pick(without_bytes(g.wasm, [TyInt, TyInt, TyFloat, TyStr, TyBytes]))
+            g.infix(ty, g.pick(["<", "<=", ">", ">=", "==", "!="]), d)
+        }
+        3 => {
+            let ty = g.pick(value_types(g.wasm))
+            g.infix(ty, g.pick(["==", "!="]), d)
+        }
+        4 => g.infix(TyBool, "&&", d),
+        5 => g.infix(TyBool, "||", d),
+        6 => "!${g.expr(TyBool, d)}",
+        7 => "${g.expr(TyInts, d)}.contains(${g.expr(TyInt, d)})",
+        8 => {
+            let list = g.expr(TyInts, d)
+            let f = g.pick(["any", "all"])
+            "${list}.${f}(${g.lambda([TyInt], TyBool, d)})"
+        }
+        9 => "${g.expr(TyIntMap, d)}.has_key(${g.expr(TyInt, d)})",
+        10 => "(${g.expr(TyStr, d)}.len() > ${g.below(4)})",
+        11 => g.word_membership(d),
+        12 => "${g.expr(TyStrMap, d)}.has_key(${g.expr(TyStr, d)})",
+        13 => if g.below(2) == 0 {
+            "${g.expr(TyOptInt, d)}.${g.pick(["is_some", "is_none"])}()"
+        } else {
+            "${g.expr(TyResInt, d)}.${g.pick(["is_ok", "is_err"])}()"
+        },
+        14 => g.shape_match(TyBool, d),
+        15 => "${g.expr(TyBytes, d)}.${g.pick(["starts_with", "ends_with", "contains"])}(${g.expr(TyBytes, d)})",
+        16 => "constant_time_equal(${g.expr(TyBytes, d)}, ${g.expr(TyBytes, d)})",
+        _ => {
+            let class = g.pick(["is_digit", "is_alpha", "is_space"])
+            let c = g.fresh("p")
+            "${g.expr(TyStr, d)}.chars().any(fn(${c}) { ${c}.${class}() })"
+        }
+    }
+}
+
+fn word_membership(g: mut Gen, d: Int) -> Str {
+    let words = g.expr(TyStrs, d)
+    let word = g.expr(TyStr, d)
+    if g.chance(50) {
+        return "${words}.contains(${word})"
+    }
+    let p = g.fresh("p")
+    "${words}.any(fn(${p}) { ${p} == ${word} })"
+}
+
+fn str_expr(g: mut Gen, d: Int) -> Str {
+    let k = g.below(18)
+    match g.unless_wasm(k, [13, 14, 16], 17) {
+        k if k <= 1 => g.infix(TyStr, "+", d),
+        2 => "to_str(${g.expr(g.pick(value_types(g.wasm)), d)})",
+        3 => g.interpolated(),
+        k if k <= 5 => "${g.expr(TyStr, d)}.trim()",
+        6 => "${g.expr(TyInts, d)}.map(fn(x) { to_str(x) }).join(\",\")",
+        7 => "${g.expr(TyStr, d)}.chars().join(\"-\")",
+        8 => {
+            let fallback = g.expr(TyStr, d)
+            match g.var_of(TyStr) {
+                Some(s) => "(if ${s}.len() >= 2 { ${s}.split(\",\").join(\"+\") } else { ${fallback} })",
+                None => fallback,
+            }
+        }
+        9 => "${g.expr(TyStrs, d)}.join(\"${g.pick(["", "+", ", "])}\")",
+        10 => {
+            let fallback = g.expr(TyStr, d)
+            g.guarded(TyStrs, "", fallback, d)
+        }
+        11 => g.shape_match(TyStr, d),
+        12 => {
+            let fallback = g.expr(TyStr, d)
+            g.guarded(TyRecords, ".name", fallback, d)
+        }
+        13 => "to_text(${g.expr(TyBytes, d)}).unwrap_or(${g.expr(TyStr, d)})",
+        14 => "${g.pick(["hex", "base64", "base64_url"])}(${g.expr(g.pick([TyBytes, TyStr]), d)})",
+        15 => "${g.pick(["edge_cut", "edge_pad", "edge_replace"])}(${g.expr(TyStr, d)}, ${g.expr(TyInt, d)})",
+        16 => "web_flip(${g.expr(TyInt, d)}, ${g.expr(TyInt, d)})",
+        _ => g.call_or_leaf(TyStr, d),
+    }
+}
+
+fn decoded_round_trip(g: mut Gen, d: Int) -> Str {
+    let data = g.expr(TyBytes, d)
+    match g.below(3) {
+        0 => "from_hex(hex(${data})).unwrap_or(b\"?\")",
+        1 => "from_base64(base64(${data})).unwrap_or(b\"?\")",
+        _ => "from_base64(base64_url(${data})).unwrap_or(b\"?\")",
+    }
+}
+
+fn bytes_expr(g: mut Gen, d: Int) -> Str {
+    match g.below(15) {
+        k if k <= 1 => g.infix(TyBytes, "+", d),
+        13 => "edge_bytes(${g.expr(TyBytes, d)}, ${g.expr(TyInt, d)})",
+        2 => "${g.expr(TyBytes, d)}.push(nonneg(${g.expr(TyInt, d)}) % 256)",
+        3 => "to_bytes(${g.expr(TyStr, d)})",
+        4 => {
+            let p = g.fresh("p")
+            "to_bytes(${g.expr(TyInts, d)}.map(fn(${p}) { nonneg(${p}) % 256 }))"
+        }
+        5 => "head_bytes(${g.expr(TyBytes, d)}, ${g.expr(TyInt, d)})",
+        6 => "${g.expr(TyBytes, d)}.split(${g.pick(["b\",\"", "b\"\\x00\"", "b\"ab\""])})[0]",
+        7 => g.conditional(TyBytes, d),
+        8 => "${g.pick(["be16", "le16", "be32", "le32", "be64", "le64"])}(nonneg(${g.expr(TyInt, d)}) % 30000)",
+        9 => g.decoded_round_trip(d),
+        10 => "${g.pick(["from_hex", "from_base64"])}(${g.expr(TyStr, d)}).unwrap_or(${g.expr(TyBytes, d)})",
+        11 => "${g.pick(["md5", "sha1", "sha256", "sha384", "sha512"])}(${g.expr(g.pick([TyBytes, TyStr]), d)})",
+        12 => "${g.pick(["hmac_sha1", "hmac_sha256", "hmac_sha384", "hmac_sha512"])}(${g.expr(TyBytes, d)}, ${g.expr(TyBytes, d)})",
+        _ => g.call_or_leaf(TyBytes, d),
+    }
+}
+
+fn int_from_bytes(g: mut Gen, d: Int) -> Str {
+    match g.below(5) {
+        0 => "${g.expr(TyBytes, d)}.len()",
+        1 => "${g.expr(TyBytes, d)}.get(${g.expr(TyInt, d)}).unwrap_or(${g.expr(TyInt, d)})",
+        2 => "${g.pick(["be16", "le16", "be32", "le32"])}(${g.expr(TyBytes, d)} + b\"\\x01\\x80\\xff\\x7f\", 0)",
+        3 => "(${g.pick(["be64", "le64"])}(b\"\\x00\\x01\\x02\\x03\\xf4\\xf5\\xf6\\xf7\" + ${g.expr(TyBytes, d)}, 0) % 100003)",
+        _ => "byte_total(${g.expr(TyBytes, d)})",
+    }
+}
+
+fn interpolated(g: mut Gen) -> Str {
+    let a = g.var_or(TyInt, "to_str(0)")
+    let b = g.var_or(g.pick(value_types(g.wasm)), "to_str(1)")
+    "\"<\${${a}}|\${${b}}>\""
+}
+
+fn ints_expr(g: mut Gen, d: Int) -> Str {
+    match g.below(19) {
+        k if k <= 1 => "${g.expr(TyInts, d)}.push(${g.expr(TyInt, d)})",
+        2 => "(${g.expr(TyInts, d)}.take(8) + ${g.expr(TyInts, d)}.take(8))",
+        3 => {
+            let list = if g.below(3) == 0 { "range(${g.int_in(-3, 3)}, ${g.expr(TyInt, d)} % 9)" } else { g.expr(TyInts, d) }
+            "${list}.map(${g.lambda([TyInt], TyInt, d)})"
+        }
+        4 => {
+            let list = g.expr(TyInts, d)
+            "${list}.filter(${g.lambda([TyInt], TyBool, d)})"
+        }
+        5 => "${g.expr(TyInts, d)}.${g.pick(["take", "drop"])}(nonneg(${g.expr(TyInt, d)}) % 5)",
+        6 => "${g.expr(TyInts, d)}.sort()",
+        7 => {
+            let list = g.expr(TyInts, d)
+            let a = g.fresh("p")
+            let b = g.fresh("p")
+            "${list}.sort_by(fn(${a}, ${b}) { ${a} ${g.pick(["<", ">"])} ${b} })"
+        }
+        8 => "range(${g.int_in(-2, 3)}, nonneg(${g.expr(TyInt, d)}) % 12)",
+        9 => "${g.expr(TyIntMap, d)}.${g.pick(["keys", "values"])}()",
+        10 => {
+            let points = g.expr(TyPoints, d)
+            let p = g.fresh("p")
+            "${points}.map(fn(${p}) { ${p}.${g.pick(["a", "b"])} })"
+        }
+        11 => "${g.expr(TyStr, d)}.chars().map(fn(c) { c.len() })",
+        12 => {
+            let fallback = g.expr(TyInts, d)
+            g.guarded(TyGrid, "", fallback, d)
+        }
+        13 => "${g.expr(TyGrid, d)}.map(fn(r) { r.len() })",
+        14 => "${g.expr(TyRecords, d)}.map(fn(q) { q.n })",
+        15 => "${g.expr(TyStrMap, d)}.values()",
+        16 => {
+            let list = g.expr(TyInts, d)
+            match g.var_of(TyIntFn) {
+                Some(f) => "${list}.map(${f})",
+                None => "${list}.take(6).concat(${g.expr(TyInts, d)}.take(6))",
+            }
+        }
+        _ => g.call_or_leaf(TyInts, d),
+    }
+}
+
+fn floats_expr(g: mut Gen, d: Int) -> Str {
+    match g.below(6) {
+        k if k <= 1 => "${g.expr(TyFloats, d)}.push(${g.expr(TyFloat, d)})",
+        2 => {
+            let list = g.expr(TyInts, d)
+            "${list}.map(${g.lambda([TyInt], TyFloat, d)})"
+        }
+        3 => {
+            let list = g.expr(TyFloats, d)
+            "${list}.map(${g.lambda([TyFloat], TyFloat, d)})"
+        }
+        4 => "${g.expr(TyFloats, d)}.take(nonneg(${g.expr(TyInt, d)}) % 4)",
+        _ => {
+            let list = g.expr(TyFloats, d)
+            "${list}.filter(${g.lambda([TyFloat], TyBool, d)})"
+        }
+    }
+}
+
+fn points_expr(g: mut Gen, d: Int) -> Str {
+    match g.below(7) {
+        5 => match g.var_of(TyPoints) {
+            Some(source) => {
+                let index = g.expr(TyInt, d)
+                let target = g.expr(TyPoints, d)
+                "if ${source}.len() > 0 { ${target}.push(${source}[nonneg(${index}) % ${source}.len()]) } else { ${target} }"
+            }
+            None => "${g.expr(TyPoints, d)}.push(${g.point(d)})",
+        },
+        6 => {
+            let points = g.expr(TyPoints, d)
+            let p = g.fresh("p")
+            let q = g.fresh("p")
+            let field = g.pick(["a", "b"])
+            "${points}.sort_by(fn(${p}, ${q}) { [${q}, ${p}][1].${field} < ${q}.${field} })"
+        }
+        k if k <= 1 => "${g.expr(TyPoints, d)}.push(${g.point(d)})",
+        2 => {
+            let list = g.expr(TyInts, d)
+            let x = g.fresh("p")
+            g.push_scope([binding(x, TyInt)])
+            let made = g.point(d)
+            g.pop_scope()
+            "${list}.map(fn(${x}) { ${made} })"
+        }
+        3 => {
+            let points = g.expr(TyPoints, d)
+            let p = g.fresh("p")
+            let q = g.fresh("p")
+            let field = g.pick(["a", "b"])
+            "${points}.sort_by(fn(${p}, ${q}) { ${p}.${field} < ${q}.${field} })"
+        }
+        _ => {
+            let points = g.expr(TyPoints, d)
+            let p = g.fresh("p")
+            "${points}.filter(fn(${p}) { ${p}.a > ${g.expr(TyInt, d)} })"
+        }
+    }
+}
+
+fn map_expr(g: mut Gen, d: Int) -> Str {
+    if g.chance(70) {
+        "${g.expr(TyIntMap, d)}.insert(${g.expr(TyInt, d)}, ${g.expr(TyInt, d)})"
+    } else {
+        "${g.expr(TyIntMap, d)}.remove(${g.expr(TyInt, d)})"
+    }
+}
+
+fn grid_expr(g: mut Gen, d: Int) -> Str {
+    match g.below(7) {
+        k if k <= 1 => "${g.expr(TyGrid, d)}.push(${g.expr(TyInts, d)})",
+        2 => "grid(${g.expr(TyInt, d)}, ${g.expr(TyInt, d)}, ${g.expr(TyInt, d)})",
+        3 => "${g.expr(TyInts, d)}.map(fn(x) { range(0, nonneg(x) % 5) })",
+        4 => {
+            let rows = g.expr(TyGrid, d)
+            let r = g.fresh("p")
+            let x = g.fresh("p")
+            let cell = g.scoped_expr([binding(x, TyInt)], TyInt, d)
+            "${rows}.map(fn(${r}) { ${r}.map(fn(${x}) { (${cell}) % 10007 }) })"
+        }
+        5 => "${g.expr(TyGrid, d)}.filter(fn(r) { r.len() > ${g.below(3)} })",
+        _ => g.call_or_leaf(TyGrid, d),
+    }
+}
+
+fn strs_expr(g: mut Gen, d: Int) -> Str {
+    match g.below(13) {
+        k if k <= 1 => "${g.expr(TyStrs, d)}.push(${g.expr(TyStr, d)})",
+        2 => "${g.expr(TyStr, d)}.split(\",\")",
+        11 => "edge_split(${g.expr(TyStr, d)}, ${g.expr(TyInt, d)})",
+        3 => "${g.expr(TyStr, d)}.chars()",
+        4 => "${g.expr(TyStrs, d)}.sort()",
+        5 => "${g.expr(TyInts, d)}.map(fn(x) { to_str(x) })",
+        6 => "${g.expr(TyStrs, d)}.filter(fn(w) { w.len() > ${g.below(3)} })",
+        7 => {
+            let words = g.expr(TyStrs, d)
+            let w = g.fresh("p")
+            let body = g.scoped_expr([binding(w, TyStr)], TyStr, d)
+            "${words}.map(fn(${w}) { ${body} })"
+        }
+        8 => "${g.expr(TyStrMap, d)}.keys()",
+        9 => "${g.expr(TyRecords, d)}.map(fn(q) { q.name })",
+        10 => "(${g.expr(TyStrs, d)}.take(6) + ${g.expr(TyStrs, d)}.take(6))",
+        _ => g.call_or_leaf(TyStrs, d),
+    }
+}
+
+fn str_map_expr(g: mut Gen, d: Int) -> Str {
+    match g.below(6) {
+        k if k <= 2 => "${g.expr(TyStrMap, d)}.insert(${g.expr(TyStr, d)}, ${g.expr(TyInt, d)})",
+        3 => "${g.expr(TyStrMap, d)}.remove(${g.expr(TyStr, d)})",
+        4 => "${g.expr(TyStrs, d)}.fold(${g.expr(TyStrMap, d)}, fn(acc, w) { acc.insert(w, acc.get(w).unwrap_or(0) + 1) })",
+        _ => g.leaf(TyStrMap),
+    }
+}
+
+fn shape_expr(g: mut Gen, d: Int) -> Str {
+    match g.below(7) {
+        0 => "A(${g.expr(TyInt, d)})",
+        1 => "B { x: ${g.expr(TyInt, d)}, s: ${g.expr(TyStr, d)} }",
+        2 => g.conditional(TyShape, d),
+        3 => "bump(${g.expr(TyShape, d)}, ${g.expr(TyInt, d)})",
+        4 => {
+            let fallback = g.expr(TyShape, d)
+            g.guarded(TyShapes, "", fallback, d)
+        }
+        _ => g.call_or_leaf(TyShape, d),
+    }
+}
+
+fn shapes_expr(g: mut Gen, d: Int) -> Str {
+    match g.below(6) {
+        k if k <= 1 => "${g.expr(TyShapes, d)}.push(${g.expr(TyShape, d)})",
+        2 => "${g.expr(TyInts, d)}.map(fn(x) { if x % 3 == 0 { C } else if x % 3 == 1 { A(x) } else { B { x: x, s: to_str(x) } } })",
+        3 => "${g.expr(TyShapes, d)}.filter(fn(e) { e != C })",
+        4 => {
+            let shapes = g.expr(TyShapes, d)
+            "${shapes}.map(fn(e) { bump(e, ${g.leaf(TyInt)}) })"
+        }
+        _ => g.leaf(TyShapes),
+    }
+}
+
+fn record_order(g: mut Gen) -> Str {
+    let name_first = g.chance(50)
+    let first = if name_first { "name" } else { "n" }
+    let second = if name_first { "n" } else { "name" }
+    let first_less = g.strict_field_order(first)
+    if g.chance(40) {
+        return first_less
+    }
+    let second_less = g.strict_field_order(second)
+    match g.below(6) {
+        0 => "q.${first} ${g.pick(["<=", ">="])} r.${first}",
+        1 => "${first_less} || (q.${second} == r.${second} && q.${first} != r.${first})",
+        2 => "q.n % 3 != r.n % 3",
+        _ => "${first_less} || (q.${first} == r.${first} && ${second_less})",
+    }
+}
+
+fn strict_field_order(g: mut Gen, field: Str) -> Str {
+    let op = g.pick(["<", ">"])
+    if g.chance(50) { "r.${field} ${op} q.${field}" } else { "q.${field} ${op} r.${field}" }
+}
+
+fn records_expr(g: mut Gen, d: Int) -> Str {
+    match g.below(6) {
+        k if k <= 1 => "${g.expr(TyRecords, d)}.push(${g.record(d)})",
+        2 => "${g.expr(TyStrs, d)}.map(fn(w) { Q { name: w, n: w.len() } })",
+        3 => {
+            let less = g.record_order()
+            "${g.expr(TyRecords, d)}.sort_by(fn(q, r) { ${less} })"
+        }
+        4 => "${g.expr(TyRecords, d)}.filter(fn(q) { q.n > ${g.leaf(TyInt)} })",
+        _ => g.call_or_leaf(TyRecords, d),
+    }
+}
+
+fn opt_expr(g: mut Gen, d: Int) -> Str {
+    match g.below(10) {
+        0 => "Some(${g.expr(TyInt, d)})",
+        1 => "${g.expr(TyIntMap, d)}.get(${g.expr(TyInt, d)})",
+        2 => "${g.expr(TyStrMap, d)}.get(${g.expr(TyStr, d)})",
+        3 => {
+            let list = g.expr(TyInts, d)
+            "${list}.find(${g.lambda([TyInt], TyBool, d)})"
+        }
+        4 => "to_int(${g.expr(TyStr, d)})",
+        5 => g.conditional(TyOptInt, d),
+        6 => "half(${g.expr(TyInt, d)})",
+        7 => {
+            let option = g.expr(TyOptInt, d)
+            if g.chance(50) {
+                "${option}.map(${g.lambda([TyInt], TyInt, d)})"
+            } else {
+                "${option}.and_then(fn(x) { half(x) })"
+            }
+        }
+        _ => g.call_or_leaf(TyOptInt, d),
+    }
+}
+
+fn res_expr(g: mut Gen, d: Int) -> Str {
+    match g.below(7) {
+        0 => "okay(${g.expr(TyInt, d)})",
+        1 => "${g.expr(TyOptInt, d)}.ok_or(${g.expr(TyStr, d)})",
+        2 => g.conditional(TyResInt, d),
+        3 => "checked(${g.expr(TyInt, d)})",
+        4 => "${g.expr(TyResInt, d)}.map_err(fn(m) { m + \"!\" })",
+        _ => g.call_or_leaf(TyResInt, d),
+    }
+}
+
+fn block(g: mut Gen, bindings: List[Var], count: Int) -> Unit {
+    g.indent += 1
+    g.block_depth += 1
+    g.push_scope(bindings)
+    g.statements(count)
+    g.pop_scope()
+    g.block_depth -= 1
+    g.indent -= 1
+}
+
+fn statements(g: mut Gen, count: Int) -> Unit {
+    for _ in range(0, count) {
+        g.statement()
+    }
+}
+
+fn nested_size(g: mut Gen) -> Int {
+    1 + g.below(4)
+}
+
+fn statement(g: mut Gen) -> Unit {
+    if g.budget == 0 {
+        return
+    }
+    g.budget -= 1
+    let nested_ok = g.block_depth < 3
+    let k = g.below(29)
+    if k <= 4 {
+        g.let_statement()
+    } else if k <= 8 {
+        g.assignment()
+    } else if k <= 10 {
+        g.item_assignment()
+    } else if k == 11 && nested_ok {
+        g.if_statement()
+    } else if k == 12 && nested_ok {
+        g.for_range()
+    } else if k == 13 && nested_ok {
+        g.for_collection()
+    } else if k == 14 && nested_ok {
+        g.while_loop()
+    } else if k == 15 {
+        g.match_statement()
+    } else if k == 16 {
+        g.mut_call()
+    } else if k == 17 && g.can_print {
+        g.print_statement()
+    } else if k == 18 && g.loop_depth > 0 {
+        g.loop_exit()
+    } else if k == 19 && g.in_function.is_some() && g.block_depth > 0 {
+        g.early_return()
+    } else if (k == 20 || k == 21) && nested_ok {
+        g.list_sweep()
+    } else if k == 22 && nested_ok {
+        g.grid_sweep()
+    } else if k == 23 {
+        g.try_statement()
+    } else if k == 24 && nested_ok {
+        g.text_scan()
+    } else if k == 25 && nested_ok {
+        g.row_build()
+    } else if k == 26 && g.in_main && !g.wasm {
+        g.task_round_trip()
+    } else if k == 27 && g.in_main && !g.wasm {
+        g.shared_round_trip()
+    } else if k == 28 && g.in_main && g.bursty && g.loop_depth == 0 {
+        g.burst_round()
+    } else {
+        g.let_statement()
+    }
+}
+
+fn let_statement(g: mut Gen) -> Unit {
+    let ty = if g.chance(8) { TyIntFn } else { g.pick(value_types(g.wasm)) }
+    let name = g.fresh("v")
+    let value = g.expr(ty, 3)
+    let mutable = ty != TyIntFn && g.chance(60)
+    let keyword = if mutable { "let mut" } else { "let" }
+    g.emit("${keyword} ${name}: ${ty_name(ty)} = ${value}")
+    g.declare(name, ty, mutable)
+}
+
+fn emit_under(g: mut Gen, header: Str, body: List[Str]) -> Unit {
+    g.emit(header)
+    g.indent += 1
+    g.emit_all(body)
+    g.indent -= 1
+    g.emit("}")
+}
+
+fn capped(g: mut Gen, target: Var, assignment: Str) -> Unit {
+    match size_cap(target.ty) {
+        Some(cap) => g.emit_under("if ${target.name}.len() < ${cap} {", [assignment]),
+        None => g.emit(assignment),
+    }
+}
+
+fn assignment(g: mut Gen) -> Unit {
+    let targets = assignable_vars(g)
+    if targets.len() == 0 {
+        return g.let_statement()
+    }
+    let target = g.pick(targets)
+    let text = g.assignment_text(target.name, target.ty)
+    g.capped(target, text)
+}
+
+fn assignment_text(g: mut Gen, name: Str, ty: Ty) -> Str {
+    match ty {
+        TyInt => match g.below(4) {
+            0 => "${name} = (${name} + ${g.expr(TyInt, 2)}) % 100003",
+            1 => "${name} += ${g.literal(TyInt)}",
+            2 => "${name} -= ${g.literal(TyInt)}",
+            _ => "${name} = ${g.expr(TyInt, 3)}",
+        },
+        TyFloat => match g.below(3) {
+            0 => "${name} += ${g.expr(TyFloat, 2)}",
+            1 => "${name} *= 0.5",
+            _ => "${name} = ${g.expr(TyFloat, 3)}",
+        },
+        TyStr => if g.below(2) == 0 { "${name} += ${g.expr(TyStr, 1)}" } else { "${name} = ${g.expr(TyStr, 2)}" },
+        TyBytes => match g.below(6) {
+            0 => "${name} = ${name}.push(nonneg(${g.expr(TyInt, 1)}) % 256)",
+            1 => "${name} = ${name} + ${g.expr(TyBytes, 1)}",
+            k if k <= 3 => "if ${name}.len() > 0 { ${name}[nonneg(${g.expr(TyInt, 1)}) % ${name}.len()] = nonneg(${g.expr(TyInt, 1)}) % 256 }",
+            4 if g.chance(20) => "${name}[${g.expr(TyInt, 1)}] = ${g.expr(TyInt, 1)}",
+            _ => "${name} = ${g.expr(TyBytes, 2)}",
+        },
+        TyIntMap => match g.below(3) {
+            0 => "${name}[${g.expr(TyInt, 1)}] = ${g.expr(TyInt, 2)}",
+            1 => "${name} = ${name}.insert(${g.expr(TyInt, 1)}, ${g.expr(TyInt, 2)})",
+            _ => "${name} = ${name}.remove(${g.expr(TyInt, 1)})",
+        },
+        TyStrMap => match g.below(4) {
+            0 => "${name}[${g.expr(TyStr, 1)}] = ${g.expr(TyInt, 2)}",
+            1 => {
+                let key = g.leaf(TyStr)
+                "${name}[${key}] = (${name}.get(${key}).unwrap_or(0) + 1) % 100003"
+            }
+            2 => "${name} = ${name}.insert(${g.expr(TyStr, 1)}, ${g.expr(TyInt, 2)})",
+            _ => "${name} = ${name}.remove(${g.expr(TyStr, 1)})",
+        },
+        list_ty if is_list(list_ty) => {
+            let element = g.pushed_element(list_ty)
+            if g.below(3) <= 1 { "${name} = ${name}.push(${element})" } else { "${name} = ${g.expr(list_ty, 2)}" }
+        }
+        other => "${name} = ${g.expr(other, 2)}",
+    }
+}
+
+fn pushed_element(g: mut Gen, list_ty: Ty) -> Str {
+    match list_ty {
+        TyInts => g.expr(TyInt, 2),
+        TyFloats => g.expr(TyFloat, 2),
+        TyPoints => g.point(1),
+        TyGrid => g.expr(TyInts, 1),
+        TyStrs => g.expr(TyStr, 1),
+        TyShapes => g.expr(TyShape, 1),
+        _ => g.record(1),
+    }
+}
+
+fn item_assignment(g: mut Gen) -> Unit {
+    let lists = assignable_vars(g).filter(fn(v) { is_list(v.ty) })
+    if lists.len() == 0 {
+        return g.assignment()
+    }
+    let target = g.pick(lists)
+    let name = target.name
+    let index = g.expr(TyInt, 1)
+    if target.ty == TyGrid {
+        return g.cell_assignment(name, index)
+    }
+    let place = "${name}[nonneg(${index}) % ${name}.len()]"
+    let text = g.item_assignment_text(place, target.ty)
+    g.emit_under("if ${name}.len() > 0 {", [text])
+}
+
+fn item_assignment_text(g: mut Gen, place: Str, list_ty: Ty) -> Str {
+    match list_ty {
+        TyInts => if g.below(2) == 0 { "${place} = ${g.expr(TyInt, 2)}" } else { "${place} += ${g.literal(TyInt)}" },
+        TyFloats => "${place} = ${g.expr(TyFloat, 2)}",
+        TyPoints => {
+            let field = g.pick(["a", "b"])
+            if g.below(4) == 0 {
+                let op = g.pick(["+", "*", "-"])
+                let scale = g.expr(TyFloat, 1)
+                "${place} = P { a: ${place}.a, b: ${place}.b, f: ${place}.f ${op} ${scale}, h: ${place}.h ${op} ${scale}, ok: !${place}.ok }"
+            } else if g.below(2) == 0 {
+                "${place}.${field} = ${g.expr(TyInt, 2)}"
+            } else {
+                "${place}.${field} += ${g.literal(TyInt)}"
+            }
+        }
+        TyStrs => if g.below(2) == 0 { "${place} = ${g.expr(TyStr, 2)}" } else { "${place} += ${g.literal(TyStr)}" },
+        TyShapes => "${place} = ${g.expr(TyShape, 2)}",
+        _ => match g.below(3) {
+            0 => "${place}.name = ${g.expr(TyStr, 2)}",
+            1 => "${place}.name += ${g.literal(TyStr)}",
+            _ => "${place}.n += ${g.literal(TyInt)}",
+        },
+    }
+}
+
+fn cell_assignment(g: mut Gen, grid_name: Str, index: Str) -> Unit {
+    let row = g.fresh("r")
+    let column = g.expr(TyInt, 1)
+    let cell = "${grid_name}[${row}][nonneg(${column}) % ${grid_name}[${row}].len()]"
+    let text = match g.below(4) {
+        0 => "${cell} = ${g.expr(TyInt, 2)}",
+        1 => "${cell} += ${g.literal(TyInt)}",
+        2 => "${grid_name}[${row}] = ${grid_name}[${row}].push(${g.expr(TyInt, 2)})",
+        _ => "${grid_name}[${row}] = ${g.expr(TyInts, 2)}",
+    }
+    g.emit_under("if ${grid_name}.len() > 0 {", [
+        "let ${row} = nonneg(${index}) % ${grid_name}.len()",
+        "if ${grid_name}[${row}].len() > 0 && ${grid_name}[${row}].len() < ${SIZE_CAP} {",
+        "    ${text}",
+        "}",
+    ])
+}
+
+fn if_statement(g: mut Gen) -> Unit {
+    g.emit("if ${g.expr(TyBool, 2)} {")
+    g.block([], g.nested_size())
+    if g.chance(50) {
+        g.emit("} else {")
+        g.block([], g.nested_size())
+    }
+    g.emit("}")
+}
+
+fn looped(g: mut Gen, header: Str, bindings: List[Var], prelude: List[Str]) -> Unit {
+    g.emit(header)
+    g.loop_depth += 1
+    g.indent += 1
+    g.emit_all(prelude)
+    g.indent -= 1
+    g.block(bindings, g.nested_size())
+    g.loop_depth -= 1
+    g.emit("}")
+}
+
+fn for_range(g: mut Gen) -> Unit {
+    let i = g.fresh("i")
+    let start = g.int_in(-1, 2)
+    let end = if g.chance(50) { to_str(g.int_in(0, 12)) } else { "nonneg(${g.expr(TyInt, 1)}) % 10" }
+    g.looped("for ${i} in range(${start}, ${end}) {", [binding(i, TyInt)], [])
+}
+
+fn for_collection(g: mut Gen) -> Unit {
+    let x = g.fresh("x")
+    match g.below(8) {
+        k if k <= 1 => g.for_numbers(x),
+        2 => g.for_entries(x, TyIntMap, TyInt),
+        3 => match g.var_of(TyInts) {
+            None => g.for_range(),
+            Some(list) => g.for_fields(x, "${list}.enumerate()", "index", TyInt, "item", TyInt),
+        },
+        4 => g.looped("for ${x} in ${g.expr(TyStr, 1)}.chars() {", [binding(x, TyStr)], []),
+        5 => g.for_items(x),
+        6 => match g.var_of(TyRecords) {
+            None => g.for_range(),
+            Some(records) => g.for_fields(x, records, "name", TyStr, "n", TyInt),
+        },
+        _ => g.for_entries(x, TyStrMap, TyStr),
+    }
+}
+
+fn for_numbers(g: mut Gen, x: Str) -> Unit {
+    let ty = g.pick([TyInts, TyFloats, TyPoints])
+    match g.var_of(ty) {
+        None => g.for_range(),
+        Some(list) => if ty == TyPoints {
+            g.for_fields(x, list, "a", TyInt, "b", TyInt)
+        } else {
+            let element = if ty == TyInts { TyInt } else { TyFloat }
+            g.looped("for ${x} in ${list} {", [binding(x, element)], [])
+        },
+    }
+}
+
+fn for_entries(g: mut Gen, x: Str, map_ty: Ty, key_ty: Ty) -> Unit {
+    match g.var_of(map_ty) {
+        None => g.for_range(),
+        Some(map) => g.for_fields(x, map, "key", key_ty, "value", TyInt),
+    }
+}
+
+fn for_items(g: mut Gen, x: Str) -> Unit {
+    let choice = g.below(3)
+    let list_ty = [TyStrs, TyGrid, TyShapes][choice]
+    let element = [TyStr, TyInts, TyShape][choice]
+    match g.var_of(list_ty) {
+        None => g.for_range(),
+        Some(list) => g.looped("for ${x} in ${list} {", [binding(x, element)], []),
+    }
+}
+
+fn for_fields(g: mut Gen, x: Str, source: Str, first: Str, first_ty: Ty, second: Str, second_ty: Ty) -> Unit {
+    let a = g.fresh("v")
+    let b = g.fresh("v")
+    g.looped(
+        "for ${x} in ${source} {",
+        [binding(a, first_ty), binding(b, second_ty)],
+        ["let ${a} = ${x}.${first}", "let ${b} = ${x}.${second}"],
+    )
+}
+
+fn sweep_start(g: mut Gen, back: Int) -> Int {
+    if g.chance(97) { back + g.below(2) } else { g.below(back) }
+}
+
+fn list_sweep(g: mut Gen) -> Unit {
+    let lists = assignable_names_of_type(g, TyInts)
+    if lists.len() == 0 {
+        return g.for_range()
+    }
+    let v = g.pick(lists)
+    let back = 1 + g.below(2)
+    let start = g.sweep_start(back)
+    let i = g.fresh("i")
+    let here = "${v}[${i}]"
+    let prev = "${v}[${i} - ${back}]"
+    let outer = g.leaf(TyInt)
+    let k = g.int_in(2, 40)
+    let body = match g.below(5) {
+        0 => ["${here} = (${here} + (${prev} % 3001) * ${k} + ${outer} % 100) % 10007"],
+        1 => [
+            "if ${here} < ${k} {",
+            "    ${here} = (${prev} + 1) % 10007",
+            "} else {",
+            "    ${here} = max(${here}, ${prev}) % 10007",
+            "}",
+        ],
+        2 => ["if ${here} % 2 == 0 {", "    ${here} = (${prev} * 2) % 10007", "}"],
+        3 => ["${here} = (${prev} + ${v}[${i} - 1] + ${i}) % 10007"],
+        _ => [
+            "${here} = (${prev} + ${here}) % 10007",
+            "if ${here} > ${k} {",
+            "    ${v}[${i} - 1] = ${here} % 7",
+            "}",
+        ],
+    }
+    let stepped = g.chance(25)
+    if stepped {
+        g.emit("let mut ${i} = ${start}")
+        g.emit("while ${i} < ${v}.len() {")
+    } else {
+        g.emit("for ${i} in range(${start}, ${v}.len()) {")
+    }
+    g.indent += 1
+    g.emit_all(body)
+    if stepped {
+        g.emit("${i} += ${g.int_in(1, 3)}")
+    }
+    g.indent -= 1
+    if !stepped && g.chance(30) {
+        g.loop_depth += 1
+        g.block([binding(i, TyInt)], 1 + g.below(2))
+        g.loop_depth -= 1
+    }
+    g.emit("}")
+}
+
+fn scan_text(g: mut Gen) -> Str {
+    let pieces = ["ab", " ", "é", "日本", "42", "x y", "  ", "Zé9", "-", ""]
+    let mut text = ""
+    for _ in range(0, 1 + g.below(5)) {
+        text += g.pick(pieces)
+    }
+    match g.var_of(TyStr) {
+        Some(name) => if g.chance(50) { "(${name} + \"${text}\")" } else { "\"${text}\"" },
+        None => "\"${text}\"",
+    }
+}
+
+fn text_scan(g: mut Gen) -> Unit {
+    let cs = g.fresh("cs")
+    let i = g.fresh("i")
+    let run = g.fresh("run")
+    let last = g.fresh("t")
+    let total = g.fresh("n")
+    let text = g.scan_text()
+    let at = "${cs}[${i}]"
+    let keep = match g.below(4) {
+        0 => "${at} != \" \"",
+        1 => "${at}.is_alpha()",
+        2 => "${at}.is_digit()",
+        _ => "!${at}.is_space()",
+    }
+    let start = if g.chance(80) { 0 } else { g.int_in(1, 3) }
+    let over = if g.chance(95) { "" } else { " + 1" }
+    let k = g.int_in(2, 40)
+    g.emit_all([
+        "let ${cs} = ${text}.chars()",
+        "let mut ${i} = ${start}",
+        "let mut ${last} = \"\"",
+        "let mut ${total} = 0",
+        "while ${i} < ${cs}.len() {",
+        "    if ${keep} {",
+        "        let mut ${run} = \"\"",
+        "        while ${i} < ${cs}.len()${over} && ${keep} {",
+        "            ${run} = ${run} + ${at}",
+        "            ${i} += 1",
+        "        }",
+        "        ${total} = (${total} + ${run}.len() * ${k}) % 10007",
+        "        ${last} = ${run}",
+        "    } else {",
+        "        ${i} += 1",
+        "    }",
+        "}",
+    ])
+    g.declare(last, TyStr, false)
+    g.declare(total, TyInt, false)
+}
+
+fn row_build(g: mut Gen) -> Unit {
+    let row = g.fresh("row")
+    let best = g.fresh("n")
+    let step = g.fresh("n")
+    let j = g.fresh("i")
+    let start = g.int_in(-1, 2)
+    let end = if g.chance(50) { to_str(g.int_in(0, 12)) } else { "nonneg(${g.expr(TyInt, 1)}) % 10" }
+    let op = if g.chance(70) { "min" } else { "max" }
+    let k = g.int_in(1, 9)
+    let last = "${row}[${row}.len() - 1]"
+    let first = "${g.leaf(TyInt)} % 1000"
+    let seed = "${g.leaf(TyInt)} % 1000"
+    let carried = match g.below(3) {
+        0 => "${op}(${step}, ${op}(${best} + ${k}, ${j} - ${k}))",
+        1 => "${op}(${op}(${best} + 1, ${step}), ${last} - ${k})",
+        _ => "${op}(${j} * ${k}, ${op}(${step}, ${op}(${last}, ${best} - 1)))",
+    }
+    g.emit_all([
+        "let mut ${row}: List[Int] = [${first}]",
+        "let mut ${best} = ${seed}",
+        "for ${j} in range(${start}, ${end}) {",
+        "    let ${step} = (${j} * ${k} + ${last}) % 10007",
+        "    ${best} = ${carried}",
+        "    ${row} = ${row}.push(${op}(${step}, ${op}(${best}, ${last} + 1)))",
+        "}",
+    ])
+    g.declare(row, TyInts, true)
+    g.declare(best, TyInt, false)
+}
+
+fn grid_sweep(g: mut Gen) -> Unit {
+    let grids = assignable_names_of_type(g, TyGrid)
+    if grids.len() == 0 {
+        return g.list_sweep()
+    }
+    let m = g.pick(grids)
+    if g.chance(30) {
+        return g.row_sweep(m)
+    }
+    let si = g.sweep_start(1)
+    let sj = g.sweep_start(1)
+    let i = g.fresh("i")
+    let j = g.fresh("i")
+    let here = "${m}[${i}][${j}]"
+    let up = "${m}[${i} - 1][${j}]"
+    let left = "${m}[${i}][${j} - 1]"
+    let diagonal = "${m}[${i} - 1][${j} - 1]"
+    let outer = g.leaf(TyInt)
+    let k = g.int_in(2, 9)
+    let body = match g.below(4) {
+        0 => [
+            "if (${i} * ${k} + ${j}) % 3 == nonneg(${outer}) % 3 {",
+            "    ${here} = (${diagonal} + 1) % 10007",
+            "} else {",
+            "    ${here} = max(${up}, ${left})",
+            "}",
+        ],
+        1 => ["${here} = (${here} * 3 + ${up} + ${m}.len()) % 10007"],
+        2 => ["${here} = (${left} + ${here} + ${i}) % 10007"],
+        _ => ["if ${j} < ${m}[${i} - 1].len() {", "    ${here} = (${here} + ${up} * ${k}) % 10007", "}"],
+    }
+    let columns = if si > 0 && g.chance(80) { "min(${m}[${i}].len(), ${m}[${i} - 1].len())" } else { "${m}[${i}].len()" }
+    g.emit("for ${i} in range(${si}, ${m}.len()) {")
+    g.emit("    for ${j} in range(${sj}, ${columns}) {")
+    g.indent += 2
+    g.emit_all(body)
+    g.indent -= 2
+    g.emit("    }")
+    g.emit("}")
+}
+
+fn row_sweep(g: mut Gen, m: Str) -> Unit {
+    let r = g.fresh("r")
+    let j = g.fresh("i")
+    let chosen = g.leaf(TyInt)
+    let k = g.int_in(1, 9)
+    g.emit_all([
+        "if ${m}.len() > 1 {",
+        "    let ${r} = nonneg(${chosen}) % (${m}.len() - 1) + 1",
+        "    for ${j} in range(0, min(${m}[${r}].len(), ${m}[${r} - 1].len())) {",
+        "        ${m}[${r}][${j}] = (${m}[${r}][${j}] + ${m}[${r} - 1][${j}] + ${k}) % 10007",
+        "    }",
+        "}",
+    ])
+}
+
+fn try_wrapper(g: mut Gen) -> Option[Ty] {
+    match g.in_function {
+        Some(TyOptInt) => Some(TyOptInt),
+        Some(TyResInt) => Some(TyResInt),
+        None => if g.in_main && g.chance(20) { Some(TyResInt) } else { None },
+        _ => None,
+    }
+}
+
+fn try_statement(g: mut Gen) -> Unit {
+    match g.try_wrapper() {
+        None => g.let_statement(),
+        Some(wrapper) => {
+            let name = g.fresh("v")
+            g.emit("let ${name} = ${g.expr(wrapper, 2)}?")
+            g.declare(name, TyInt, false)
+        }
+    }
+}
+
+fn task_round_trip(g: mut Gen) -> Unit {
+    let ty = g.pick(value_types(g.wasm))
+    let name = g.fresh("v")
+    let tag = g.fresh("t")
+    let work = g.expr(ty, 3)
+    let fallback = g.literal(ty)
+    g.emit_all([
+        "let mut ${name}: ${ty_name(ty)} = match wait(spawn(fn() { ${work} })) {",
+        "    Ok(back) => back,",
+        "    Err(problem) => {",
+        "        print(\"${tag} \${problem}\")",
+        "        ${fallback}",
+        "    },",
+        "}",
+    ])
+    g.declare(name, ty, true)
+}
+
+fn plain_scoped_expr(g: mut Gen, bindings: List[Var], ty: Ty, depth: Int) -> Str {
+    let all_scopes = g.scopes
+    g.scopes = all_scopes.map(fn(scope) { scope.filter(fn(v) { v.ty != TyIntFn }) })
+    let text = g.scoped_expr(bindings, ty, depth)
+    g.scopes = all_scopes
+    text
+}
+
+fn shared_round_trip(g: mut Gen) -> Unit {
+    let state_ty = g.pick(value_types(g.wasm))
+    let reply_ty = g.pick(value_types(g.wasm))
+    let state = g.fresh("s")
+    let old = g.fresh("p")
+    let now = g.fresh("p")
+    let replied = g.fresh("v")
+    let seen = g.fresh("v")
+    let seed = g.plain_scoped_expr([], state_ty, 3)
+    let next = g.plain_scoped_expr([binding(old, state_ty)], state_ty, 3)
+    let reply = g.plain_scoped_expr([binding(old, state_ty)], reply_ty, 2)
+    let looked = g.plain_scoped_expr([binding(now, state_ty)], state_ty, 2)
+    let made = "Change { state: ${next}, reply: ${reply} }"
+    let asked = match g.below(3) {
+        0 => "change(${state}, fn(${old}) { ${made} })",
+        1 => "wait_until(${state}, fn(${old}) { Some(${made}) })",
+        _ => {
+            let refused = g.plain_scoped_expr([binding(old, state_ty)], TyBool, 2)
+            "match wait_within(${state}, 0, fn(${old}) { if ${refused} { None } else { Some(${made}) } }) { Some(back) => back, None => ${g.literal(reply_ty)} }"
+        },
+    }
+    g.emit_all([
+        "let ${state} = share(${seed})",
+        "let mut ${replied}: ${ty_name(reply_ty)} = ${asked}",
+        "let mut ${seen}: ${ty_name(state_ty)} = inspect(${state}, fn(${now}) { ${looked} })",
+    ])
+    g.declare(replied, reply_ty, true)
+    g.declare(seen, state_ty, true)
+}
+
+fn burst_round(g: mut Gen) -> Unit {
+    let salt = g.fresh("s")
+    let kept = g.fresh("k")
+    let intact = g.fresh("v")
+    let size = g.pick([1_288, 1_536, 4_096, 16_384, 70_000, 131_072, 600_000])
+    let count = g.int_in(1, BURST_BYTES / size)
+    let keep = g.pick([1, 2, 7, 64, count + 1])
+    let ints = g.chance(30)
+    let made = if ints { "burst_ints(${count}, ${size / 8}, ${keep}, ${salt})" } else { "burst_strs(${count}, ${size}, ${keep}, ${salt})" }
+    let checked = if ints { "ints_intact(${kept}, ${size / 8}, ${keep}, ${salt})" } else { "strs_intact(${kept}, ${size}, ${keep}, ${salt})" }
+    g.emit_all([
+        "let ${salt}: Int = ${g.expr(TyInt, 2)}",
+        "let ${kept} = ${made}",
+        "sleep_millis(1)",
+        "let mut ${intact}: Bool = ${checked}",
+    ])
+    g.declare(salt, TyInt, false)
+    g.declare(intact, TyBool, true)
+}
+
+fn while_loop(g: mut Gen) -> Unit {
+    let w = g.fresh("w")
+    let limit = g.int_in(0, 9)
+    g.emit("let mut ${w} = 0")
+    g.declare(w, TyInt, false)
+    g.looped("while ${w} < ${limit} {", [], ["${w} += 1"])
+}
+
+fn match_statement(g: mut Gen) -> Unit {
+    let targets = assignable_names_of_type(g, TyInt)
+    if targets.len() == 0 {
+        return g.let_statement()
+    }
+    let target = g.pick(targets)
+    let bound = g.fresh("v")
+    let other = g.fresh("v")
+    let used = g.scoped_expr([binding(bound, TyInt)], TyInt, 1)
+    let add_bound = "${target} = (${target} + ${bound} + ${used}) % 100003,"
+    let arms = match g.below(3) {
+        0 => {
+            g.emit("match ${g.expr(TyOptInt, 2)} {")
+            ["Some(${bound}) => ${add_bound}", "None => {}"]
+        }
+        1 => {
+            g.emit("match ${g.expr(TyResInt, 2)} {")
+            ["Ok(${bound}) => ${add_bound}", "Err(${other}) => ${target} = (${target} + ${other}.len()) % 100003,"]
+        }
+        _ => {
+            g.emit("match (${g.expr(TyShape, 2)}) {")
+            ["A(${bound}) => ${add_bound}", "B { x: ${bound}, .. } => ${target} = (${target} + ${bound}) % 100003,", "C => {}"]
+        }
+    }
+    g.indent += 1
+    g.emit_all(arms)
+    g.indent -= 1
+    g.emit("}")
+}
+
+fn mut_call(g: mut Gen) -> Unit {
+    if g.mut_fns.len() == 0 {
+        return g.assignment()
+    }
+    let callee = g.pick(g.mut_fns)
+    let targets = assignable_names_of_type(g, callee.target)
+    if targets.len() == 0 {
+        return g.assignment()
+    }
+    let target = g.pick(targets)
+    g.emit("${callee.name}(mut ${target}, ${g.expr(TyInt, 2)})")
+}
+
+fn print_statement(g: mut Gen) -> Unit {
+    let ty = g.pick(value_types(g.wasm))
+    let value = match g.var_of(ty) {
+        Some(name) => name,
+        None => g.literal(ty),
+    }
+    let tag = g.fresh("t")
+    g.emit("print(\"${tag} \${${value}}\")")
+}
+
+fn loop_exit(g: mut Gen) -> Unit {
+    let cond = g.expr(TyBool, 1)
+    g.emit("if ${cond} { ${g.pick(["break", "continue"])} }")
+}
+
+fn early_return(g: mut Gen) -> Unit {
+    match g.in_function {
+        None => {}
+        Some(ret) => {
+            let cond = g.expr(TyBool, 1)
+            g.emit_under("if ${cond} {", ["return ${g.expr(ret, 1)}"])
+        }
+    }
+}
+
+fn mutable_copies(g: mut Gen, params: List[Var]) -> Unit {
+    for param in params {
+        if g.chance(50) {
+            let name = g.fresh("v")
+            g.emit("let mut ${name}: ${ty_name(param.ty)} = ${param.name}")
+            g.declare(name, param.ty, true)
+        }
+    }
+}
+
+fn pure_function(g: mut Gen) -> Unit {
+    let name = g.fresh("f")
+    let ret = g.pick(return_types(g.wasm))
+    let mut params: List[Var] = []
+    for _ in range(0, 1 + g.below(3)) {
+        let param = g.fresh("a")
+        params = params.push(binding(param, g.pick(param_types(g.wasm))))
+    }
+    let signature = params.map(fn(p) { "${p.name}: ${ty_name(p.ty)}" }).join(", ")
+    g.emit("fn ${name}(${signature}) -> ${ty_name(ret)} {")
+    g.indent += 1
+    g.push_scope(params)
+    g.in_function = Some(ret)
+    g.budget = 4 + g.below(8)
+    g.mutable_copies(params)
+    g.statements(12)
+    g.emit(g.expr(ret, 3))
+    g.in_function = None
+    g.pop_scope()
+    g.indent -= 1
+    g.emit_all(["}", ""])
+    g.pure_fns = g.pure_fns.push(Callee { name: name, params: params.map(fn(p) { p.ty }), ret: ret })
+}
+
+fn mut_function(g: mut Gen) -> Unit {
+    let name = g.fresh("m")
+    let target_ty = g.pick(mut_target_types(g.wasm))
+    let target = g.fresh("a")
+    let n = g.fresh("a")
+    g.emit("fn ${name}(${target}: mut ${ty_name(target_ty)}, ${n}: Int) -> Unit {")
+    g.indent += 1
+    g.push_scope([Var { name: target, ty: target_ty, assignable: true }, binding(n, TyInt)])
+    g.in_function = None
+    g.budget = 2 + g.below(6)
+    g.statements(8)
+    g.pop_scope()
+    g.indent -= 1
+    g.emit_all(["}", ""])
+    g.mut_fns = g.mut_fns.push(MutCallee { name: name, target: target_ty })
+}
+
+fn recursive_functions(g: mut Gen) -> Unit {
+    let tail = g.fresh("r")
+    let mul = g.int_in(2, 40)
+    g.emit_all([
+        "fn ${tail}(n: Int, acc: Int) -> Int {",
+        "    if n <= 0 {",
+        "        return acc",
+        "    }",
+        "    ${tail}(n - 1, (acc * ${mul} + n) % 10007)",
+        "}",
+        "",
+    ])
+    g.pure_fns = g.pure_fns.push(Callee { name: tail, params: [TyInt, TyInt], ret: TyInt })
+    let build = g.fresh("r")
+    let step = g.int_in(1, 9)
+    g.emit_all([
+        "fn ${build}(n: Int) -> List[Int] {",
+        "    if n <= 0 || n > 40 { [] } else { ${build}(n - 1).push(n * ${step}) }",
+        "}",
+        "",
+    ])
+    g.pure_fns = g.pure_fns.push(Callee { name: build, params: [TyInt], ret: TyInts })
+}
+
+fn main_function(g: mut Gen) -> Unit {
+    g.emit_all([
+        "fn read_lines() -> List[Str] uses io {",
+        "    let mut lines: List[Str] = []",
+        "    while true {",
+        "        match read_line() {",
+        "            Some(line) => lines = lines.push(line),",
+        "            None => break,",
+        "        }",
+        "    }",
+        "    lines",
+        "}",
+        "",
+        if g.wasm { "fn main() -> Result[Unit, Str] uses io {" } else { "fn main() -> Result[Unit, Str] uses io, task, time {" },
+    ])
+    g.indent += 1
+    g.push_scope([])
+    g.in_main = true
+    g.bursty = !g.wasm && g.chance(BURSTY_PERCENT)
+    g.emit("let lines = read_lines()")
+    g.declare("lines", TyStrs, false)
+    g.emit("let ins = lines.map(fn(line) { to_int(line.trim()).unwrap_or(0) })")
+    g.declare("ins", TyInts, false)
+    let text = g.fresh("v")
+    g.emit("let mut ${text} = if lines.len() > 5 { lines[5] } else { \"\" }")
+    g.declare(text, TyStr, true)
+    for index in range(0, 3) {
+        let name = g.fresh("v")
+        g.emit("let mut ${name} = if ins.len() > ${index} { ins[${index}] } else { ${index} }")
+        g.declare(name, TyInt, true)
+    }
+    let float = g.fresh("v")
+    g.emit("let mut ${float} = to_float(if ins.len() > 3 { ins[3] } else { 1 }) * 0.25")
+    g.declare(float, TyFloat, true)
+    let list = g.fresh("v")
+    g.emit("let mut ${list} = ins.drop(4)")
+    g.declare(list, TyInts, true)
+    g.can_print = true
+    g.budget = 25 + g.below(25)
+    g.statements(60)
+    for name in g.scopes[0].filter(fn(v) { v.ty != TyIntFn }).map(fn(v) { v.name }) {
+        g.emit("print(\"${name} = \${${name}}\")")
+    }
+    g.emit("Ok(())")
+    g.pop_scope()
+    g.indent -= 1
+    g.emit("}")
+}
+
+fn program_imports(wasm: Bool) -> List[Str] {
+    if wasm {
+        return ["import std.io (print, read_line)"]
+    }
+    [
+        "import std.io (print, read_line)",
+        "import std.task (spawn, wait, share, inspect, change, wait_until, wait_within, Change)",
+        "import std.time (sleep_millis)",
+        "import std.crypto (hex, from_hex, base64, base64_url, from_base64, constant_time_equal, md5, sha1, sha256, sha384, sha512, hmac_sha1, hmac_sha256, hmac_sha384, hmac_sha512)",
+        "import std.web (Html, Attr, el, text, attr, flag, key, on_click, step, app, open, click, html)",
+    ]
+}
+
+fn program_header(module_name: Str, wasm: Bool) -> List[Str] {
+    ["module ${module_name}", ""] + program_imports(wasm) + [
+        "",
+        "struct P {",
+        "    a: Int,",
+        "    b: Int,",
+        "    f: Float,",
+        "    h: Float,",
+        "    ok: Bool,",
+        "}",
+        "",
+        "struct Q {",
+        "    name: Str,",
+        "    n: Int,",
+        "}",
+        "",
+        "enum E {",
+        "    A(Int),",
+        "    B { x: Int, s: Str },",
+        "    C,",
+        "}",
+        "",
+        "fn nonneg(x: Int) -> Int {",
+        "    if x < 0 { 0 - x } else { x }",
+        "}",
+        "",
+        "fn edge_points(n: Int) -> List[Int] {",
+        "    [0, n, n / 2, max(n - 1, 0), min(1, n)]",
+        "}",
+        "",
+        "fn edge_cut(s: Str, k: Int) -> Str {",
+        "    let points = edge_points(s.len())",
+        "    let a = points[nonneg(k % 1000) % 5]",
+        "    let b = points[nonneg(k % 1000) / 5 % 5]",
+        "    s.slice(min(a, b), max(a, b))",
+        "}",
+        "",
+        "fn edge_pad(s: Str, k: Int) -> Str {",
+        "    let widths = [-1, 0, s.len(), s.len() + 1, s.len() + 3]",
+        "    let w = widths[nonneg(k % 1000) % 5]",
+        "    let fill = [\"*\", \"é\", \" \"][nonneg(k % 1000) / 5 % 3]",
+        "    if k % 2 == 0 { s.pad_left(w, fill) } else { s.pad_right(w, fill) }",
+        "}",
+        "",
+        "fn edge_parts(s: Str) -> List[Str] {",
+        "    [\"\", s, s + \"x\", \"é\", edge_cut(s, 5), \",\"]",
+        "}",
+        "",
+        "fn edge_replace(s: Str, k: Int) -> Str {",
+        "    let parts = edge_parts(s)",
+        "    s.replace(parts[nonneg(k % 1000) % 6], parts[nonneg(k % 1000) / 6 % 6])",
+        "}",
+        "",
+        "fn edge_find(s: Str, k: Int) -> Int {",
+        "    s.index_of(edge_parts(s)[nonneg(k % 1000) % 6]).unwrap_or(-1)",
+        "}",
+        "",
+        "fn edge_split(s: Str, k: Int) -> List[Str] {",
+        "    let seps = [\",\", \"ab\", s + \"!\", \"é\", \" \", edge_cut(s, k) + \",\"]",
+        "    s.split(seps[nonneg(k % 1000) % 6])",
+        "}",
+        "",
+    ]
+}
+
+fn program_prelude() -> List[Str] {
+    [
+        "fn grid(rows: Int, cols: Int, seed: Int) -> List[List[Int]] {",
+        "    let mut table: List[List[Int]] = []",
+        "    for i in range(0, nonneg(rows) % 6) {",
+        "        let mut row: List[Int] = []",
+        "        for j in range(0, nonneg(cols) % 7) {",
+        "            row = row.push((i * 31 + j * 17 + seed % 1000) % 97)",
+        "        }",
+        "        table = table.push(row)",
+        "    }",
+        "    table",
+        "}",
+        "",
+        "fn wide(rows: Int, seed: Int) -> List[List[Int]] {",
+        "    let mut row: List[Int] = []",
+        "    for j in range(0, 120 + nonneg(seed) % 90) {",
+        "        row = row.push(if j % 37 == nonneg(seed) % 37 { j } else { 0 })",
+        "    }",
+        "    let mut table: List[List[Int]] = []",
+        "    for _ in range(0, nonneg(rows) % 6) {",
+        "        table = table.push(row)",
+        "    }",
+        "    table",
+        "}",
+        "",
+        "fn bump(e: E, n: Int) -> E {",
+        "    match e {",
+        "        A(v) => B { x: (v + n) % 10007, s: to_str(n % 10) },",
+        "        B { x, s } => if s.len() > 3 { C } else { B { x: x - n % 100, s: s + \"!\" } },",
+        "        C => A(n % 100),",
+        "    }",
+        "}",
+        "",
+    ]
+}
+
+fn bytes_prelude() -> List[Str] {
+    [
+        "fn head_bytes(data: Bytes, n: Int) -> Bytes {",
+        "    let end = min(nonneg(n) % 9, data.len())",
+        "    data.slice(end / 2, end)",
+        "}",
+        "",
+        "fn edge_bytes(data: Bytes, k: Int) -> Bytes {",
+        "    let points = edge_points(data.len())",
+        "    let a = points[nonneg(k % 1000) % 5]",
+        "    let b = points[nonneg(k % 1000) / 5 % 5]",
+        "    let cut = data.slice(min(a, b), max(a, b))",
+        "    let parts = data.split(cut + b\"!\")",
+        "    parts[parts.len() - 1] + cut",
+        "}",
+        "",
+        "fn byte_total(data: Bytes) -> Int {",
+        "    let mut total = 0",
+        "    for x in data {",
+        "        total = (total * 7 + x) % 100003",
+        "    }",
+        "    total",
+        "}",
+        "",
+    ]
+}
+
+fn result_prelude() -> List[Str] {
+    [
+        "fn nothing() -> Option[Int] {",
+        "    None",
+        "}",
+        "",
+        "fn half(n: Int) -> Option[Int] {",
+        "    if n % 2 == 0 { Some(n / 2) } else { None }",
+        "}",
+        "",
+        "fn okay(n: Int) -> Result[Int, Str] {",
+        "    Ok(n)",
+        "}",
+        "",
+        "fn fail(message: Str) -> Result[Int, Str] {",
+        "    Err(message)",
+        "}",
+        "",
+        "fn checked(n: Int) -> Result[Int, Str] {",
+        "    if n > 5000 || n < -5000 { Err(\"out of range: \${n}\") } else { Ok(n * 2) }",
+        "}",
+        "",
+    ]
+}
+
+fn program_prelude_for(wasm: Bool) -> List[Str] {
+    if wasm {
+        return program_prelude() + result_prelude()
+    }
+    program_prelude() + bytes_prelude() + result_prelude() + web_prelude() + burst_prelude()
+}
+
+fn burst_prelude() -> List[Str] {
+    [
+        "fn burst_strs(count: Int, size: Int, keep: Int, salt: Int) -> List[Str] {",
+        "    let pieces = range(0, count).map(fn(i) { pad_left(\"\${i}-\${salt}\", size, \"x\") })",
+        "    range(0, count).filter(fn(i) { i % keep == 0 }).map(fn(i) { pieces[i] })",
+        "}",
+        "",
+        "fn strs_intact(kept: List[Str], size: Int, keep: Int, salt: Int) -> Bool {",
+        "    range(0, kept.len()).all(fn(j) { kept[j] == pad_left(\"\${j * keep}-\${salt}\", size, \"x\") })",
+        "}",
+        "",
+        "fn burst_row(i: Int, width: Int, salt: Int) -> List[Int] {",
+        "    range(0, width).map(fn(j) { if j == i % width { i + salt } else { 0 } })",
+        "}",
+        "",
+        "fn burst_ints(count: Int, width: Int, keep: Int, salt: Int) -> List[List[Int]] {",
+        "    let rows = range(0, count).map(fn(i) { burst_row(i, width, salt) })",
+        "    range(0, count).filter(fn(i) { i % keep == 0 }).map(fn(i) { rows[i] })",
+        "}",
+        "",
+        "fn ints_intact(kept: List[List[Int]], width: Int, keep: Int, salt: Int) -> Bool {",
+        "    range(0, kept.len()).all(fn(j) {",
+        "        let mut twin = kept[j]",
+        "        twin[width - 1] = twin[width - 1] + 0",
+        "        twin == burst_row(j * keep, width, salt) && kept[j] == burst_row(j * keep, width, salt)",
+        "    })",
+        "}",
+        "",
+    ]
+}
+
+fn web_prelude() -> List[Str] {
+    [
+        "fn web_tree(seed: Int, depth: Int, id: Str) -> Html[Int] {",
+        "    let k = nonneg(seed % 1000)",
+        "    if depth == 0 || k % 5 == 0 {",
+        "        return text([\"\", \"a\", \"x<y\", \"é\", id][k % 5])",
+        "    }",
+        "    let base: List[Attr[Int]] = [attr(\"class\", \"c\${k % 3}\"), flag(\"hidden\", k % 2 == 0), on_click(k)].take(k % 4)",
+        "    let attrs = if id == \"\" { base } else { base.push(key(id)) }",
+        "    let keyed = k % 3 == 0",
+        "    let children = range(0, k / 7 % 5).map(fn(i) { web_tree(seed / 3 + i * 7 + 1, depth - 1, if keyed { \"\${(i * 3 + k) % 5}\" } else { \"\" }) })",
+        "    el([\"div\", \"p\", \"span\", \"ul\"][k / 3 % 4], attrs, children)",
+        "}",
+        "",
+        "fn web_flip(a: Int, b: Int) -> Str {",
+        "    let view = fn(m: Int) -> Html[Int] { el(\"main\", [attr(\"id\", \"r\"), on_click(1)], [web_tree(if m == 0 { a } else { b }, 3, \"\")]) }",
+        "    let page = open(app(step(0), fn(m, msg) { step(msg) }, view))",
+        "    html(page.click(\"#r\"))",
+        "}",
+        "",
+    ]
+}
+
+fn prelude_callees(wasm: Bool) -> List[Callee] {
+    let all = [
+        Callee { name: "grid", params: [TyInt, TyInt, TyInt], ret: TyGrid },
+        Callee { name: "wide", params: [TyInt, TyInt], ret: TyGrid },
+        Callee { name: "bump", params: [TyShape, TyInt], ret: TyShape },
+        Callee { name: "half", params: [TyInt], ret: TyOptInt },
+        Callee { name: "checked", params: [TyInt], ret: TyResInt },
+        Callee { name: "head_bytes", params: [TyBytes, TyInt], ret: TyBytes },
+    ]
+    if wasm { all.filter(fn(c) { c.ret != TyBytes && !c.params.contains(TyBytes) }) } else { all }
+}
+
+fn program(g: mut Gen, module_name: Str) -> Str {
+    g.emit_all(program_header(module_name, g.wasm))
+    g.emit_all(program_prelude_for(g.wasm))
+    g.pure_fns = g.pure_fns + prelude_callees(g.wasm)
+    g.recursive_functions()
+    for _ in range(0, 1 + g.below(3)) {
+        g.pure_function()
+    }
+    for _ in range(0, g.below(3)) {
+        g.mut_function()
+    }
+    g.main_function()
+    g.lines.join("\n") + "\n"
+}
+
+fn input_text(g: mut Gen) -> Str {
+    let mut lines: List[Str] = []
+    for _ in range(0, INPUT_LINES) {
+        lines = lines.push(to_str(g.int_in(-50, 99)))
+    }
+    for _ in range(0, 2) {
+        let at = 4 + g.below(lines.len() - 3)
+        lines = lines.take(at) + [g.pick(text_lines())] + lines.drop(at)
+    }
+    lines.map(fn(line) { "${line}\n" }).join("")
+}
+
+pub struct Case {
+    module_name: Str,
+    source: Str,
+    input: Str,
+}
+
+pub fn generate(seed: Int, index: Int) -> Case {
+    generate_for(seed, index, false)
+}
+
+pub fn generate_for(seed: Int, index: Int, wasm: Bool) -> Case {
+    let module_name = "fuzz_${seed}_${index}"
+    let mut g = new_gen(seeded(seed, index), wasm)
+    let input = g.input_text()
+    let source = g.program(module_name)
+    Case { module_name: module_name, source: source, input: input }
+}
+
+pub struct Request {
+    seed: Int,
+    count: Int,
+    dir: Str,
+    wasm: Bool,
+}
+
+fn request_of(argv: List[Str]) -> Option[Request] {
+    match argv {
+        [seed_text, count_text, dir] => request_with(seed_text, count_text, dir, false),
+        [seed_text, count_text, dir, "wasm"] => request_with(seed_text, count_text, dir, true),
+        _ => None,
+    }
+}
+
+fn request_with(seed_text: Str, count_text: Str, dir: Str, wasm: Bool) -> Option[Request] {
+    let seed = to_int(seed_text)?
+    let count = to_int(count_text)?
+    if seed < 0 || count < 0 { None } else { Some(Request { seed: seed, count: count, dir: dir, wasm: wasm }) }
+}
+
+fn describe(error: FsError) -> Str {
+    match error {
+        NotFound(path) => "${path}: not found",
+        PermissionDenied(path) => "${path}: permission denied",
+        Other(reason) => reason,
+    }
+}
+
+fn write_case(dir: Str, case: Case) -> Result[Unit, Str] uses fs {
+    write_file("${dir}/${case.module_name}.zt", case.source).map_err(describe)?
+    write_file("${dir}/${case.module_name}.in", case.input).map_err(describe)
+}
+
+fn main() -> Result[Unit, Str] uses fs, env {
+    let request = request_of(args()).ok_or(USAGE)?
+    for index in range(0, request.count) {
+        write_case(request.dir, generate_for(request.seed, index, request.wasm))?
+    }
+    Ok(())
+}
+
+test "generation is deterministic in seed and index" {
+    assert generate(7, 3).source == generate(7, 3).source
+    assert generate(7, 3).input == generate(7, 3).input
+    assert generate(7, 3).source != generate(7, 4).source
+    assert generate(7, 3).source != generate(8, 3).source
+}
+
+test "random state stays a nonzero 32-bit value" {
+    let mut g = new_gen(seeded(123456789012, 5), false)
+    for _ in range(0, 10000) {
+        let x = g.next_random()
+        assert x > 0 && x <= MASK32
+    }
+}
+
+test "wasm cases leave out Bytes, std.crypto, std.task and std.web" {
+    for index in range(0, 40) {
+        let source = generate_for(3, index, true).source
+        assert !source.contains("Bytes") && !source.contains("std.crypto") && !source.contains("spawn") && !source.contains("std.web") && !has_bytes_literal(source)
+    }
+}
+
+fn has_bytes_literal(source: Str) -> Bool {
+    [" b\"", "(b\"", "[b\"", "{b\""].any(fn(opening) { source.contains(opening) })
+}
+
+test "a bytes literal is told apart from a string ending in b" {
+    assert has_bytes_literal("let x = b\"ab\"")
+    assert has_bytes_literal("f(b\"\")")
+    assert !has_bytes_literal("let x = \"ab\"")
+}

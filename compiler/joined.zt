@@ -1,0 +1,277 @@
+module joined
+
+import ast (BinaryOp)
+import types (Ty)
+import ir (Site, Op, Inst, Func, IrProgram, term_edges, term_own_uses, term_uses, op_operands, new_value)
+
+
+struct Plan {
+    web: List[Bool],
+    sep: Str,
+}
+
+pub fn build_joined_text(program: mut IrProgram) -> Unit {
+    program.funcs = program.funcs.map(join_func).map(wrap_joins)
+}
+
+struct Wrap {
+    result: Int,
+    items: Int,
+    sep: Int,
+    pre: Option[Int],
+    post: Option[Int],
+    site: Site,
+}
+
+fn use_counts(func: Func) -> List[Int] {
+    let mut counts = func.value_types.map(fn(_) { 0 })
+    for block in func.blocks {
+        for inst in block.insts {
+            for value in op_operands(inst.op) {
+                counts[value] += 1
+            }
+        }
+        for value in term_uses(block.term) {
+            counts[value] += 1
+        }
+    }
+    counts
+}
+
+fn wrap_joins(start: Func) -> Func {
+    let mut func = start
+    let counts = use_counts(func)
+    for b in range(0, func.blocks.len()) {
+        let insts = func.blocks[b].insts
+        func.blocks[b].insts = wrapped_block(mut func, insts, counts)
+    }
+    func
+}
+
+fn wrapped_block(func: mut Func, insts: List[Inst], counts: List[Int]) -> List[Inst] {
+    let mut out: List[Inst] = []
+    let mut pending: List[Wrap] = []
+    for inst in insts {
+        let grown = grown_wrap(func, inst, pending)
+        let fused_from = match grown {
+            Some(g) => g.from,
+            None => -1,
+        }
+        pending = pending.filter(fn(p) { p.result != fused_from })
+        for value in op_operands(inst.op) {
+            match pending.find(fn(p) { p.result == value }) {
+                Some(p) => {
+                    flush(mut func, mut out, p)
+                    pending = pending.filter(fn(other) { other.result != value })
+                }
+                None => {}
+            }
+        }
+        match grown {
+            Some(g) => if counts[g.wrap.result] == 1 {
+                pending = pending.push(g.wrap)
+            } else {
+                flush(mut func, mut out, g.wrap)
+            },
+            None => out = out.push(inst),
+        }
+    }
+    for p in pending {
+        flush(mut func, mut out, p)
+    }
+    out
+}
+
+struct Grown {
+    wrap: Wrap,
+    from: Int,
+}
+
+fn grown_wrap(func: Func, inst: Inst, pending: List[Wrap]) -> Option[Grown] {
+    if inst.results.len() != 1 || func.value_types[inst.results[0]] != TyStr {
+        return None
+    }
+    let result = inst.results[0]
+    match inst.op {
+        OBuiltin { name, args, site } if name == "join" => Some(Grown { wrap: Wrap { result: result, items: args[0], sep: args[1], pre: None, post: None, site: site }, from: -1 }),
+        OConcat { lhs, rhs } => match pending.find(fn(w) { w.result == rhs && w.pre == None && w.post == None }) {
+            Some(w) => Some(Grown { wrap: Wrap { result: result, items: w.items, sep: w.sep, pre: Some(lhs), post: None, site: w.site }, from: rhs }),
+            None => {
+                let w = pending.find(fn(w) { w.result == lhs && w.post == None })?
+                Some(Grown { wrap: Wrap { result: result, items: w.items, sep: w.sep, pre: w.pre, post: Some(rhs), site: w.site }, from: lhs })
+            }
+        },
+        _ => None,
+    }
+}
+
+fn flush(func: mut Func, out: mut List[Inst], w: Wrap) -> Unit {
+    if w.pre == None && w.post == None {
+        out = out.push(Inst { results: [w.result], op: OBuiltin { name: "join", args: [w.items, w.sep], site: w.site } })
+        return
+    }
+    let pre = given_or_empty(mut func, mut out, w.pre)
+    let post = given_or_empty(mut func, mut out, w.post)
+    out = out.push(Inst { results: [w.result], op: OBuiltin { name: "join_wrapped", args: [pre, w.items, w.sep, post], site: w.site } })
+}
+
+fn given_or_empty(func: mut Func, out: mut List[Inst], given: Option[Int]) -> Int {
+    match given {
+        Some(value) => value,
+        None => emitted(mut func, mut out, TyStr, OStr("")),
+    }
+}
+
+fn join_func(start: Func) -> Func {
+    let mut func = start
+    for root in empty_text_lists(func) {
+        match plan_for(func, root) {
+            Some(plan) => func = rewrite(func, plan),
+            None => {}
+        }
+    }
+    func
+}
+
+fn empty_text_lists(func: Func) -> List[Int] {
+    let mut found: List[Int] = []
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OList(items) if items.len() == 0 && func.value_types[inst.results[0]] == TyList(TyStr) => found = found.push(inst.results[0]),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+fn constant_texts(func: Func) -> Map[Int, Str] {
+    let mut texts: Map[Int, Str] = empty_map()
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OStr(text) => texts = texts.insert(inst.results[0], text),
+                _ => {}
+            }
+        }
+    }
+    texts
+}
+
+fn plan_for(func: Func, root: Int) -> Option[Plan] {
+    let texts = constant_texts(func)
+    let mut web = func.value_types.map(fn(_) { false })
+    web[root] = true
+    let mut sep: Option[Str] = None
+    let mut changed = true
+    while changed {
+        changed = false
+        for block in func.blocks {
+            for inst in block.insts {
+                if !op_operands(inst.op).any(fn(value) { web[value] }) {
+                    continue
+                }
+                match inst.op {
+                    OBuiltin { name, args, .. } if name == "push" && !web[args[1]] => {
+                        if !web[inst.results[0]] {
+                            web[inst.results[0]] = true
+                            changed = true
+                        }
+                    }
+                    OBuiltin { name, args, .. } if name == "join" && !web[args[1]] => {
+                        let text = texts.get(args[1])?
+                        match sep {
+                            Some(found) => if found != text {
+                                return None
+                            },
+                            None => sep = Some(text),
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            if term_own_uses(block.term).any(fn(value) { web[value] }) {
+                return None
+            }
+            for edge in term_edges(block.term) {
+                for position in range(0, edge.args.len()) {
+                    let param = func.blocks[edge.target].params[position]
+                    if web[edge.args[position]] && !web[param] {
+                        web[param] = true
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    for block in func.blocks {
+        for edge in term_edges(block.term) {
+            let params = func.blocks[edge.target].params
+            for position in range(0, edge.args.len()) {
+                if web[params[position]] && !web[edge.args[position]] {
+                    return None
+                }
+            }
+        }
+    }
+    if func.blocks[0].params.any(fn(param) { web[param] }) {
+        return None
+    }
+    Some(Plan { web: web, sep: sep? })
+}
+
+fn rewrite(start: Func, plan: Plan) -> Func {
+    let mut func = start
+    for value in range(0, plan.web.len()) {
+        if plan.web[value] {
+            func.value_types[value] = TyStr
+        }
+    }
+    for b in range(0, func.blocks.len()) {
+        let insts = func.blocks[b].insts
+        let mut out: List[Inst] = []
+        for inst in insts {
+            match inst.op {
+                OList(_) if plan.web[inst.results[0]] => out = out.push(Inst { results: inst.results, op: OStr("") }),
+                OBuiltin { name, args, .. } if name == "push" && plan.web[args[0]] => append(mut func, mut out, inst.results, args[0], args[1], plan.sep),
+                OBuiltin { name, args, site } if name == "join" && plan.web[args[0]] => {
+                    let finished = without_trailing_sep(mut func, mut out, args[0], plan.sep, site)
+                    out = out.push(Inst { results: inst.results, op: finished })
+                }
+                _ => out = out.push(inst),
+            }
+        }
+        func.blocks[b].insts = out
+    }
+    func
+}
+
+fn without_trailing_sep(func: mut Func, out: mut List[Inst], text: Int, sep: Str, site: Site) -> Op {
+    if sep == "" {
+        let nothing = emitted(mut func, mut out, TyStr, OStr(""))
+        return OConcat { lhs: text, rhs: nothing }
+    }
+    let length = emitted(mut func, mut out, TyInt, OBuiltin { name: "byte_len", args: [text], site: site })
+    let sep_length = emitted(mut func, mut out, TyInt, OInt(byte_len(sep)))
+    let zero = emitted(mut func, mut out, TyInt, OInt(0))
+    let shortened = emitted(mut func, mut out, TyInt, OArith { op: OpSub, lhs: length, rhs: sep_length, site: site })
+    let end = emitted(mut func, mut out, TyInt, OBuiltin { name: "max", args: [shortened, zero], site: site })
+    OBuiltin { name: "raw_byte_slice", args: [text, zero, end], site: site }
+}
+
+fn append(func: mut Func, out: mut List[Inst], results: List[Int], text: Int, piece: Int, sep: Str) -> Unit {
+    if sep == "" {
+        out = out.push(Inst { results: results, op: OConcat { lhs: text, rhs: piece } })
+        return
+    }
+    let joined_text = emitted(mut func, mut out, TyStr, OConcat { lhs: text, rhs: piece })
+    let sep_text = emitted(mut func, mut out, TyStr, OStr(sep))
+    out = out.push(Inst { results: results, op: OConcat { lhs: joined_text, rhs: sep_text } })
+}
+
+fn emitted(func: mut Func, out: mut List[Inst], ty: Ty, op: Op) -> Int {
+    let value = new_value(mut func, ty)
+    out = out.push(Inst { results: [value], op: op })
+    value
+}

@@ -1,0 +1,60 @@
+#!/bin/sh
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+cache=${ZONTAN_CACHE:-$HOME/.cache/zontan}
+sources_key=$(cat "$root"/compiler/*.zt | cksum | tr ' ' -)
+build_dir="$cache/$sources_key"
+source="$root/compiler/zontan.zt"
+KEPT_BUILDS=4
+
+say() {
+    if [ -t 2 ]; then echo "zontan: $1" >&2; fi
+}
+
+run_logged() {
+    if ! env -u ZONTAN_STD_DIR "$@" > "$work/log" 2>&1; then
+        cat "$work/log" >&2
+        exit 1
+    fi
+}
+
+host="$(uname -s)-$(uname -m)"
+
+seed() {
+    case $host in
+        Darwin-arm64) run_logged "$root/bootstrap/zontan-macos-arm64" "$@" ;;
+        Linux-aarch64) run_logged "$root/bootstrap/zontan-linux-arm64" "$@" ;;
+        Linux-x86_64) run_logged "$root/bootstrap/zontan-linux-x86-64" "$@" ;;
+        *) echo "zontan: unsupported host $host (supported: Darwin-arm64, Linux-aarch64, Linux-x86_64)" >&2; exit 1 ;;
+    esac
+}
+
+build_native() {
+    seed build "$source" -o "$work/stage1"
+    run_logged "$work/stage1" build "$source" -o "$work/zontan"
+}
+
+publish() {
+    mkdir -p "$build_dir"
+    for file in "$@"; do mv "$work/$file" "$build_dir/$file"; done
+    ls -t "$cache" | grep -v '^work\.' | tail -n +"$((KEPT_BUILDS + 1))" | while read -r stale; do
+        rm -rf "${cache:?}/$stale"
+    done
+}
+
+build_with() {
+    say "building the compiler from compiler/ into $build_dir"
+    mkdir -p "$cache"
+    work=$(mktemp -d "$cache/work.XXXXXX")
+    trap 'rm -rf "$work"' EXIT
+    "build_$1"
+    shift
+    publish "$@"
+    rm -rf "$work"
+    trap - EXIT
+}
+
+[ -x "$build_dir/zontan" ] || build_with native zontan
+export ZONTAN_ENGINE="${ZONTAN_ENGINE:-$build_dir/zontan}"
+exec "$build_dir/zontan" "$@"

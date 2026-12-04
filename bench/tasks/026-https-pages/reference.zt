@@ -1,0 +1,136 @@
+module main
+
+import std.io (print, eprint)
+import std.env (args, exit, getenv)
+import std.fs (read_file)
+import std.net (http_request, set_ca_certs, HttpResponse, NetError)
+import std.json (parse_json, field, as_str, as_int, as_list, is_null, Json)
+
+const CERTIFICATE_EXIT: Int = 3
+
+enum Problem {
+    Certificate(Str),
+    Failure(Str),
+}
+
+struct Row {
+    id: Int,
+    name: Str,
+    qty: Int,
+}
+
+struct Page {
+    entries: List[Row],
+    next: Option[Str],
+}
+
+fn from_net(url: Str, e: NetError) -> Problem {
+    match e {
+        BadCertificate(text) => Certificate(text),
+        other => Failure("GET ${url}: ${to_str(other)}"),
+    }
+}
+
+fn trust_only(path: Str) -> Result[Unit, Problem] uses fs, net {
+    let pem = read_file(path).map_err(fn(e) { Failure("${path}: ${to_str(e)}") })?
+    set_ca_certs(pem).map_err(fn(e) { from_net(path, e) })
+}
+
+fn get_page(url: Str, token: Str) -> Result[Str, Problem] uses net {
+    let response = http_request("GET", url, ["Authorization: Bearer ${token}"], "").map_err(fn(e) { from_net(url, e) })?
+    if response.status != 200 {
+        return Err(Failure("GET ${url}: status ${response.status}"))
+    }
+    Ok(response.body)
+}
+
+fn entry(url: Str, raw: Json) -> Result[Row, Problem] {
+    let bad = Failure("${url}: an item has a missing or wrongly typed field")
+    let id = raw.field("id").and_then(as_int).ok_or(bad)?
+    let name = raw.field("name").and_then(as_str).ok_or(bad)?
+    let qty = raw.field("qty").and_then(as_int).ok_or(bad)?
+    Ok(Row { id: id, name: name, qty: qty })
+}
+
+fn parse_page(url: Str, body: Str) -> Result[Page, Problem] {
+    let document = parse_json(body).map_err(fn(e) { Failure("${url}: ${e}") })?
+    let raw_items = document.field("items").and_then(as_list).ok_or(Failure("${url}: no items list"))?
+    let mut entries: List[Row] = []
+    for raw in raw_items {
+        entries = entries.push(entry(url, raw)?)
+    }
+    let following = match document.field("next") {
+        None => None,
+        Some(value) => if is_null(value) {
+            None
+        } else {
+            Some(as_str(value).ok_or(Failure("${url}: next is neither a string nor null"))?)
+        },
+    }
+    Ok(Page { entries: entries, next: following })
+}
+
+fn collect(first: Str, token: Str) -> Result[List[Row], Problem] uses net {
+    let mut entries: List[Row] = []
+    let mut url = Some(first)
+    while true {
+        match url {
+            Some(current) => {
+                let page = parse_page(current, get_page(current, token)?)?
+                entries = entries.concat(page.entries)
+                url = page.next
+            },
+            None => break,
+        }
+    }
+    Ok(entries)
+}
+
+fn run(ca_path: Str, first: Str) -> Result[List[Row], Problem] uses fs, env, net {
+    let token = getenv("API_TOKEN").unwrap_or("")
+    if token.len() == 0 {
+        return Err(Failure("set API_TOKEN to the bearer token"))
+    }
+    trust_only(ca_path)?
+    collect(first, token)
+}
+
+fn summary(entries: List[Row]) -> List[Str] {
+    let lines = entries.map(fn(e) { "${e.id} ${e.name} ${e.qty}" })
+    lines.push("total: ${entries.len()} items, ${entries.map(fn(e) { e.qty }).sum()} units")
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs, net {
+    let given = args()
+    if given.len() != 3 || given[0] != "--ca" {
+        eprint("usage: pages --ca <pem_file> <url>")
+        exit(2)
+    }
+    match run(given[1], given[2]) {
+        Err(Certificate(text)) => {
+            eprint("certificate: ${text}")
+            exit(CERTIFICATE_EXIT)
+        },
+        Err(Failure(text)) => {
+            eprint("error: ${text}")
+            exit(1)
+        },
+        Ok(entries) => {
+            for line in summary(entries) {
+                print(line)
+            }
+            Ok(())
+        },
+    }
+}
+
+test "summarizes entries" {
+    let entries = [Row { id: 1, name: "pen", qty: 3 }, Row { id: 2, name: "ink", qty: 10 }]
+    assert summary(entries) == ["1 pen 3", "2 ink 10", "total: 2 items, 13 units"]
+    assert summary([]) == ["total: 0 items, 0 units"]
+}
+
+test "parses a page" {
+    let page = parse_page("u", "{\"items\": [{\"id\": 1, \"name\": \"a\", \"qty\": 2}], \"next\": null}")
+    assert page == Ok(Page { entries: [Row { id: 1, name: "a", qty: 2 }], next: None })
+}

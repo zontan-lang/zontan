@@ -1,0 +1,602 @@
+module asm
+
+const STACK_LIMIT: Int = 16
+const STEP_LIMIT: Int = 10000
+const HEX: Str = "0123456789abcdef"
+
+enum Inner {
+    InReg(Int),
+    InNum(Int),
+    InName(Str),
+}
+
+enum Operand {
+    Reg(Int),
+    Num(Int),
+    Name(Str),
+    Mem(Inner),
+}
+
+struct Line {
+    number: Int,
+    label: Option[Str],
+    mnemonic: Option[Str],
+    pieces: List[Str],
+    operands: List[Operand],
+    error: Option[Str],
+    address: Int,
+}
+
+struct Place {
+    is_code: Bool,
+    value: Int,
+}
+
+struct Split {
+    label: Option[Str],
+    statement: Str,
+}
+
+struct Machine {
+    regs: List[Int],
+    memory: Map[Int, Int],
+    z: Bool,
+    c: Bool,
+    n: Bool,
+    stack: List[Int],
+    output: List[Str],
+}
+
+enum Next {
+    Goto(Int),
+    Stop,
+    StackFault,
+}
+
+fn is_ws(c: Str) -> Bool {
+    c == " " || c == "\t"
+}
+
+fn trim_ws(s: Str) -> Str {
+    let cs = s.chars()
+    let mut start = 0
+    while start < cs.len() && is_ws(cs[start]) {
+        start += 1
+    }
+    let mut end = cs.len()
+    while end > start && is_ws(cs[end - 1]) {
+        end -= 1
+    }
+    s.slice(start, end)
+}
+
+fn register_index(text: Str) -> Option[Int] {
+    match text.lower() {
+        "r0" => Some(0),
+        "r1" => Some(1),
+        "r2" => Some(2),
+        "r3" => Some(3),
+        _ => None,
+    }
+}
+
+fn is_word_char(c: Str) -> Bool {
+    c == "_" || c.is_alpha() || c.is_digit()
+}
+
+fn is_label_name(text: Str) -> Bool {
+    let cs = text.chars()
+    match cs {
+        [] => false,
+        [first, ..rest] => {
+            register_index(text).is_none() && (first == "_" || first.is_alpha()) && rest.all(is_word_char)
+        }
+    }
+}
+
+fn char_code(c: Str) -> Option[Int] {
+    let printable = " !\"#\$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    printable.chars().enumerate().find(fn(e) { e.item == c }).map(fn(e) { e.index + 32 })
+}
+
+fn hex_digit(c: Str) -> Option[Int] {
+    HEX.chars().enumerate().find(fn(e) { e.item == c.lower() }).map(fn(e) { e.index })
+}
+
+fn parse_hex(digits: List[Str]) -> Option[Int] {
+    if digits.len() == 0 {
+        return None
+    }
+    let mut value = 0
+    for d in digits {
+        value = value * 16 + hex_digit(d)?
+    }
+    Some(value)
+}
+
+fn parse_number(text: Str) -> Option[Int] {
+    let cs = text.chars()
+    if cs.len() == 3 && cs[0] == "'" && cs[2] == "'" {
+        return char_code(cs[1])
+    }
+    if text.starts_with("0x") {
+        return parse_hex(cs.drop(2))
+    }
+    let digits = if text.starts_with("-") { cs.drop(1) } else { cs }
+    if digits.len() == 0 || !digits.all(is_digit) {
+        return None
+    }
+    let mut value = 0
+    for d in digits {
+        value = value * 10 + to_int(d).unwrap_or(0)
+    }
+    if text.starts_with("-") { Some(-value) } else { Some(value) }
+}
+
+fn classify_inner(text: Str) -> Option[Inner] {
+    match register_index(text) {
+        Some(r) => return Some(InReg(r)),
+        None => (),
+    }
+    match parse_number(text) {
+        Some(n) => return Some(InNum(n)),
+        None => (),
+    }
+    if is_label_name(text) { Some(InName(text)) } else { None }
+}
+
+fn classify(text: Str) -> Option[Operand] {
+    match classify_inner(text) {
+        Some(InReg(r)) => return Some(Reg(r)),
+        Some(InNum(n)) => return Some(Num(n)),
+        Some(InName(s)) => return Some(Name(s)),
+        None => (),
+    }
+    if text.len() >= 2 && text.starts_with("[") && text.ends_with("]") {
+        return classify_inner(trim_ws(text.slice(1, text.len() - 1))).map(fn(i) { Mem(i) })
+    }
+    None
+}
+
+fn in_range(op: Operand) -> Bool {
+    match op {
+        Num(n) => n >= -128 && n <= 255,
+        Mem(InNum(n)) => n >= 0 && n <= 255,
+        _ => true,
+    }
+}
+
+fn signature(mnemonic: Str, count: Int) -> Option[Str] {
+    match mnemonic {
+        "nop" => Some(""),
+        "halt" => Some(""),
+        "ret" => Some(""),
+        "mov" => Some("RV"),
+        "add" => Some("RV"),
+        "adc" => Some("RV"),
+        "sub" => Some("RV"),
+        "cmp" => Some("RV"),
+        "and" => Some("RV"),
+        "or" => Some("RV"),
+        "xor" => Some("RV"),
+        "ld" => Some("RM"),
+        "st" => Some("MR"),
+        "inc" => Some("R"),
+        "dec" => Some("R"),
+        "shl" => Some("R"),
+        "shr" => Some("R"),
+        "push" => Some("R"),
+        "pop" => Some("R"),
+        "jmp" => Some("L"),
+        "jz" => Some("L"),
+        "jnz" => Some("L"),
+        "jc" => Some("L"),
+        "jnc" => Some("L"),
+        "jn" => Some("L"),
+        "call" => Some("L"),
+        "out" => Some("V"),
+        ".byte" => Some(range(0, max(1, count)).map(fn(i) { "B" }).join("")),
+        _ => None,
+    }
+}
+
+fn allowed(op: Operand, slot: Str) -> Bool {
+    match op {
+        Reg(_) => slot == "R" || slot == "V",
+        Num(_) => slot == "V" || slot == "B",
+        Name(_) => slot == "V" || slot == "L",
+        Mem(_) => slot == "M",
+    }
+}
+
+fn split_line(text: Str) -> Result[Split, Str] {
+    let cut = text.split(";")[0]
+    let body = trim_ws(cut)
+    let parts = body.split(":")
+    match parts {
+        [statement] => Ok(Split { label: None, statement: statement }),
+        [label, statement] => {
+            let name = trim_ws(label)
+            if is_label_name(name) {
+                Ok(Split { label: Some(name), statement: trim_ws(statement) })
+            } else {
+                Err("syntax")
+            }
+        }
+        _ => Err("syntax"),
+    }
+}
+
+fn new_line(number: Int) -> Line {
+    Line { number: number, label: None, mnemonic: None, pieces: [], operands: [], error: None, address: 0 }
+}
+
+fn set_statement(line: mut Line, statement: Str) -> Unit {
+    let cs = statement.chars()
+    let mut cut = 0
+    while cut < cs.len() && !is_ws(cs[cut]) {
+        cut += 1
+    }
+    let rest = trim_ws(statement.slice(cut, cs.len()))
+    line.mnemonic = Some(statement.slice(0, cut).lower())
+    line.pieces = if rest == "" { [] } else { rest.split(",").map(trim_ws) }
+}
+
+fn read_lines(source: Str) -> List[Line] {
+    let mut lines: List[Line] = []
+    let mut defined: Map[Str, Bool] = empty_map()
+    for entry in source.split("\n").enumerate() {
+        let mut line = new_line(entry.index + 1)
+        match split_line(entry.item) {
+            Err(kind) => line.error = Some(kind),
+            Ok(split) => {
+                match split.label {
+                    Some(name) if defined.has_key(name) => line.error = Some("label"),
+                    Some(name) => {
+                        defined = defined.insert(name, true)
+                        line.label = Some(name)
+                    }
+                    None => (),
+                }
+                if split.statement != "" {
+                    set_statement(mut line, split.statement)
+                }
+            }
+        }
+        lines = lines.push(line)
+    }
+    lines
+}
+
+fn assign_places(lines: mut List[Line]) -> Map[Str, Place] {
+    let mut labels: Map[Str, Place] = empty_map()
+    let mut pending: List[Str] = []
+    let mut index = 0
+    let mut address = 0
+    let mut updated: List[Line] = []
+    for line in lines {
+        let mut line = line
+        match line.label {
+            Some(name) => pending = pending.push(name),
+            None => (),
+        }
+        match line.mnemonic {
+            None => (),
+            Some(m) => {
+                line.address = address
+                let place = if m == ".byte" {
+                    Place { is_code: false, value: address }
+                } else {
+                    Place { is_code: true, value: index }
+                }
+                for name in pending {
+                    labels = labels.insert(name, place)
+                }
+                pending = []
+                if m == ".byte" {
+                    address += line.pieces.len()
+                } else {
+                    index += 1
+                }
+            }
+        }
+        updated = updated.push(line)
+    }
+    for name in pending {
+        labels = labels.insert(name, Place { is_code: true, value: index })
+    }
+    lines = updated
+    labels
+}
+
+fn check_operands(line: mut Line) -> Result[Unit, Str] {
+    let mnemonic = line.mnemonic.unwrap_or("")
+    let slots = signature(mnemonic, line.pieces.len()).ok_or("mnemonic")?
+    if line.pieces.any(fn(p) { p == "" }) {
+        return Err("syntax")
+    }
+    if line.pieces.len() != slots.len() {
+        return Err("operand")
+    }
+    let slot_list = slots.chars()
+    let mut operands: List[Operand] = []
+    for entry in line.pieces.enumerate() {
+        let op = classify(entry.item).ok_or("syntax")?
+        if !allowed(op, slot_list[entry.index]) {
+            return Err("operand")
+        }
+        if !in_range(op) {
+            return Err("range")
+        }
+        operands = operands.push(op)
+    }
+    line.operands = operands
+    if mnemonic == ".byte" && line.address + line.pieces.len() > 256 {
+        return Err("range")
+    }
+    Ok(())
+}
+
+fn lookup(labels: Map[Str, Place], name: Str, want_code: Bool) -> Result[Int, Str] {
+    match labels.get(name) {
+        Some(place) if place.is_code == want_code => Ok(place.value),
+        _ => Err("label"),
+    }
+}
+
+fn resolve(line: mut Line, labels: Map[Str, Place]) -> Result[Unit, Str] {
+    let slots = signature(line.mnemonic.unwrap_or(""), line.operands.len()).unwrap_or("").chars()
+    let mut resolved: List[Operand] = []
+    for entry in line.operands.enumerate() {
+        let op = match entry.item {
+            Name(name) => Num(lookup(labels, name, slots[entry.index] == "L")?),
+            Mem(InName(name)) => Mem(InNum(lookup(labels, name, false)?)),
+            other => other,
+        }
+        resolved = resolved.push(op)
+    }
+    line.operands = resolved
+    Ok(())
+}
+
+fn has_statement(line: Line) -> Bool {
+    line.error.is_none() && line.mnemonic.is_some()
+}
+
+struct Program {
+    lines: List[Line],
+    memory: Map[Int, Int],
+}
+
+fn assemble(source: Str) -> Result[Program, Str] {
+    let mut lines = read_lines(source)
+    let labels = assign_places(mut lines)
+    let mut checked: List[Line] = []
+    for line in lines {
+        let mut line = line
+        if has_statement(line) {
+            match check_operands(mut line) {
+                Err(kind) => line.error = Some(kind),
+                Ok(_) => (),
+            }
+        }
+        if has_statement(line) {
+            match resolve(mut line, labels) {
+                Err(kind) => line.error = Some(kind),
+                Ok(_) => (),
+            }
+        }
+        checked = checked.push(line)
+    }
+    for line in checked {
+        match line.error {
+            Some(kind) => return Err("error ${line.number}: ${kind}"),
+            None => (),
+        }
+    }
+    let mut memory: Map[Int, Int] = empty_map()
+    let mut program: List[Line] = []
+    for line in checked {
+        match line.mnemonic {
+            Some(".byte") => {
+                for entry in line.operands.enumerate() {
+                    memory = memory.insert(line.address + entry.index, byte_of(operand_number(entry.item)))
+                }
+            }
+            Some(_) => program = program.push(line),
+            None => (),
+        }
+    }
+    Ok(Program { lines: program, memory: memory })
+}
+
+fn operand_number(op: Operand) -> Int {
+    match op {
+        Num(n) => n,
+        _ => 0,
+    }
+}
+
+fn byte_of(n: Int) -> Int {
+    ((n % 256) + 256) % 256
+}
+
+fn bit_op(op: Str, a: Int, b: Int) -> Int {
+    let mut result = 0
+    let mut weight = 1
+    let mut x = a
+    let mut y = b
+    for i in range(0, 8) {
+        let p = x % 2
+        let q = y % 2
+        let bit = match op {
+            "and" => p * q,
+            "or" => max(p, q),
+            _ => (p + q) % 2,
+        }
+        result += bit * weight
+        weight *= 2
+        x /= 2
+        y /= 2
+    }
+    result
+}
+
+fn value_of(m: Machine, op: Operand) -> Int {
+    match op {
+        Reg(r) => m.regs[r],
+        Num(n) => byte_of(n),
+        _ => 0,
+    }
+}
+
+fn address_of(m: Machine, op: Operand) -> Int {
+    match op {
+        Mem(InReg(r)) => m.regs[r],
+        Mem(InNum(n)) => n,
+        _ => 0,
+    }
+}
+
+fn reg_of(op: Operand) -> Int {
+    match op {
+        Reg(r) => r,
+        _ => 0,
+    }
+}
+
+fn set_reg(m: mut Machine, r: Int, v: Int) -> Unit {
+    m.regs = m.regs.take(r) + [v] + m.regs.drop(r + 1)
+}
+
+fn set_result(m: mut Machine, full: Int) -> Int {
+    let result = byte_of(full)
+    m.z = result == 0
+    m.n = result >= 128
+    result
+}
+
+fn target(op: Operand) -> Int {
+    operand_number(op)
+}
+
+fn step(m: mut Machine, line: Line, pc: Int) -> Next {
+    let op = line.mnemonic.unwrap_or("")
+    let args = line.operands
+    match op {
+        "halt" => Stop,
+        "nop" => Goto(pc + 1),
+        "mov" => {
+            m.set_reg(reg_of(args[0]), value_of(m, args[1]))
+            Goto(pc + 1)
+        }
+        "ld" => {
+            m.set_reg(reg_of(args[0]), m.memory.get(address_of(m, args[1])).unwrap_or(0))
+            Goto(pc + 1)
+        }
+        "st" => {
+            m.memory = m.memory.insert(address_of(m, args[0]), m.regs[reg_of(args[1])])
+            Goto(pc + 1)
+        }
+        o if ["add", "adc", "sub", "cmp", "and", "or", "xor"].contains(o) => arith(mut m, op, args, pc),
+        o if ["inc", "dec", "shl", "shr"].contains(o) => unary(mut m, op, reg_of(args[0]), pc),
+        o if o == "push" || o == "call" => {
+            if m.stack.len() == STACK_LIMIT {
+                return StackFault
+            }
+            if op == "push" {
+                m.stack = m.stack.push(m.regs[reg_of(args[0])])
+                Goto(pc + 1)
+            } else {
+                m.stack = m.stack.push(pc + 1)
+                Goto(target(args[0]))
+            }
+        }
+        o if o == "pop" || o == "ret" => {
+            if m.stack.len() == 0 {
+                return StackFault
+            }
+            let top = m.stack[m.stack.len() - 1]
+            m.stack = m.stack.take(m.stack.len() - 1)
+            if op == "ret" {
+                Goto(top)
+            } else {
+                m.set_reg(reg_of(args[0]), top)
+                Goto(pc + 1)
+            }
+        }
+        "out" => {
+            m.output = m.output.push(to_str(value_of(m, args[0])))
+            Goto(pc + 1)
+        }
+        _ => {
+            let taken = match op {
+                "jmp" => true,
+                "jz" => m.z,
+                "jnz" => !m.z,
+                "jc" => m.c,
+                "jnc" => !m.c,
+                _ => m.n,
+            }
+            if taken { Goto(target(args[0])) } else { Goto(pc + 1) }
+        }
+    }
+}
+
+fn arith(m: mut Machine, op: Str, args: List[Operand], pc: Int) -> Next {
+    let r = reg_of(args[0])
+    let a = m.regs[r]
+    let b = value_of(m, args[1])
+    let carry_in = if op == "adc" && m.c { 1 } else { 0 }
+    let adds = op == "add" || op == "adc"
+    let subtracts = op == "sub" || op == "cmp"
+    let full = if adds { a + b + carry_in } else if subtracts { a - b } else { bit_op(op, a, b) }
+    m.c = if adds { full > 255 } else { subtracts && a < b }
+    let result = m.set_result(full)
+    if op != "cmp" {
+        m.set_reg(r, result)
+    }
+    Goto(pc + 1)
+}
+
+fn unary(m: mut Machine, op: Str, r: Int, pc: Int) -> Next {
+    let a = m.regs[r]
+    let full = match op {
+        "inc" => a + 1,
+        "dec" => a - 1,
+        "shl" => a * 2,
+        _ => a / 2,
+    }
+    if op == "shl" {
+        m.c = a >= 128
+    }
+    if op == "shr" {
+        m.c = a % 2 == 1
+    }
+    let result = m.set_result(full)
+    m.set_reg(r, result)
+    Goto(pc + 1)
+}
+
+pub fn run(source: Str) -> List[Str] {
+    let program = match assemble(source) {
+        Ok(p) => p,
+        Err(message) => return [message],
+    }
+    let mut m = Machine { regs: [0, 0, 0, 0], memory: program.memory, z: false, c: false, n: false, stack: [], output: [] }
+    let mut pc = 0
+    let mut steps = 0
+    while pc < program.lines.len() {
+        let line = program.lines[pc]
+        if steps == STEP_LIMIT {
+            return m.output.push("error ${line.number}: limit")
+        }
+        steps += 1
+        match step(mut m, line, pc) {
+            Goto(next) => pc = next,
+            Stop => return m.output,
+            StackFault => return m.output.push("error ${line.number}: stack"),
+        }
+    }
+    m.output
+}

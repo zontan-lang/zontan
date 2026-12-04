@@ -1,0 +1,180 @@
+module main
+
+import std.io (eprint)
+import std.env (args, exit, wait_signal, wait_signal_within, Signal)
+import std.fs (read_file, write_file, FsError)
+import std.net (listen, serve, set_timeout, read_request, write_response, Conn, HttpRequest)
+import std.task (Shared, Change, share, change, inspect, spawn, stop)
+
+struct Tally {
+    allowed: Map[Str, Bool],
+    counts: Map[Str, Int],
+}
+
+struct Reply {
+    status: Int,
+    body: Str,
+}
+
+fn usage() -> Int uses io, env {
+    eprint("usage: tally <port> <config> <state>")
+    exit(2)
+}
+
+fn parse_port(text: Str) -> Int uses io, env {
+    match to_int(text) {
+        Some(port) if port >= 1 && port <= 65535 && text.chars().all(is_digit) => port,
+        _ => usage(),
+    }
+}
+
+fn is_name_char(c: Str) -> Bool {
+    (c >= "a" && c <= "z") || is_digit(c) || c == "_" || c == "-"
+}
+
+fn valid_name(name: Str) -> Bool {
+    name.len() >= 1 && name.len() <= 32 && name.chars().all(is_name_char)
+}
+
+fn valid_count(text: Str) -> Bool {
+    text.len() >= 1 && text.chars().all(is_digit) && !text.starts_with("0")
+}
+
+fn fs_text(e: FsError) -> Str {
+    match e {
+        NotFound(path) => "${path}: not found",
+        PermissionDenied(path) => "${path}: permission denied",
+        Other(reason) => reason,
+    }
+}
+
+fn is_blank(c: Str) -> Bool {
+    c == " " || c == "\t" || c == "\r"
+}
+
+fn trim_blanks(line: Str) -> Str {
+    let chars = line.chars()
+    let mut start = 0
+    let mut end = chars.len()
+    while start < end && is_blank(chars[start]) {
+        start += 1
+    }
+    while end > start && is_blank(chars[end - 1]) {
+        end -= 1
+    }
+    chars.slice(start, end).join("")
+}
+
+fn load_config(path: Str) -> Result[Map[Str, Bool], Str] uses fs {
+    let text = read_file(path).map_err(fs_text)?
+    let mut names: Map[Str, Bool] = empty_map()
+    for line in text.split("\n") {
+        let name = trim_blanks(line)
+        if name == "" {
+            continue
+        }
+        if !valid_name(name) {
+            return Err("${path}: not a name: `${name}`")
+        }
+        names = names.insert(name, true)
+    }
+    Ok(names)
+}
+
+fn load_state(path: Str) -> Result[Map[Str, Int], Str] uses fs {
+    let mut counts: Map[Str, Int] = empty_map()
+    let text = match read_file(path) {
+        Ok(found) => found,
+        Err(NotFound(_)) => return Ok(counts),
+        Err(other) => return Err(fs_text(other)),
+    }
+    for line in text.split("\n") {
+        if line == "" {
+            continue
+        }
+        let parts = line.split(" ")
+        if parts.len() != 2 || !valid_name(parts[0]) || !valid_count(parts[1]) || counts.has_key(parts[0]) {
+            return Err("${path}: bad line: `${line}`")
+        }
+        let count = to_int(parts[1]).ok_or("${path}: count too large: `${line}`")?
+        counts = counts.insert(parts[0], count)
+    }
+    Ok(counts)
+}
+
+fn hit(tally: mut Tally, name: Str) -> Reply {
+    if !tally.allowed.has_key(name) {
+        return Reply { status: 403, body: "not allowed" }
+    }
+    let count = tally.counts.get(name).unwrap_or(0) + 1
+    tally.counts = tally.counts.insert(name, count)
+    Reply { status: 200, body: "${count}" }
+}
+
+fn route(tally: mut Tally, request: HttpRequest) -> Reply {
+    if request.method == "POST" && request.path.starts_with("/hit/") {
+        let name = request.path.slice(5, request.path.len())
+        if !valid_name(name) {
+            return Reply { status: 400, body: "bad name" }
+        }
+        return hit(mut tally, name)
+    }
+    if request.method == "GET" && request.path.starts_with("/count/") {
+        let name = request.path.slice(7, request.path.len())
+        if !valid_name(name) {
+            return Reply { status: 400, body: "bad name" }
+        }
+        return Reply { status: 200, body: "${tally.counts.get(name).unwrap_or(0)}" }
+    }
+    Reply { status: 404, body: "not found" }
+}
+
+fn answer(tally: Tally, request: HttpRequest) -> Change[Tally, Reply] {
+    let mut next = tally
+    let reply = route(mut next, request)
+    Change { state: next, reply: reply }
+}
+
+fn handle(conn: Conn, tally: Shared[Tally]) -> Unit uses net, task {
+    match set_timeout(conn, 2000).and_then(fn(_) { read_request(conn) }) {
+        Ok(request) => {
+            let reply = tally.change(fn(t) { answer(t, request) })
+            let _ = write_response(conn, reply.status, ["Content-Type: text/plain", "Connection: close"], reply.body)
+        }
+        Err(_) => {}
+    }
+}
+
+fn allow(tally: Shared[Tally], names: Map[Str, Bool]) -> Unit uses task {
+    tally.change(fn(t) { Change { state: Tally { allowed: names, counts: t.counts }, reply: () } })
+}
+
+fn state_text(tally: Tally) -> Str {
+    tally.counts.keys().sort().filter(fn(name) { tally.counts[name] >= 1 }).map(fn(name) { "${name} ${tally.counts[name]}\n" }).join("")
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs, net, task {
+    let _ = wait_signal_within([Hangup, Interrupt, Terminate], 0)
+    let argv = args()
+    if argv.len() != 3 {
+        let _ = usage()
+    }
+    let port = parse_port(argv[0])
+    let config = argv[1]
+    let state = argv[2]
+    let allowed = load_config(config)?
+    let counts = load_state(state)?
+    let listener = listen("127.0.0.1", port).map_err(fn(e) { "cannot listen on port ${port}: ${to_str(e)}" })?
+    let tally = share(Tally { allowed: allowed, counts: counts })
+    let server = spawn(fn() { serve(listener, 64, fn(conn) { handle(conn, tally) }) })
+    while wait_signal([Hangup, Interrupt, Terminate]) == Hangup {
+        match load_config(config) {
+            Ok(names) => allow(tally, names),
+            Err(reason) => eprint("reload failed, keeping the old names: ${reason}"),
+        }
+    }
+    stop(server)
+    let text = tally.inspect(state_text)
+    write_file(state, text).map_err(fs_text)?
+    Ok(())
+}

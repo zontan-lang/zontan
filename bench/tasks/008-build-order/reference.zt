@@ -1,0 +1,98 @@
+module build
+
+pub enum BuildError {
+    BadLine(Int),
+    DuplicateTarget { name: Str, line: Int },
+    UnknownDependency { target: Str, dependency: Str },
+    Cycle(List[Str]),
+    UnknownTarget(Str),
+}
+
+struct Rule {
+    target: Str,
+    deps: List[Str],
+}
+
+pub fn build_order(text: Str) -> Result[List[Str], BuildError] {
+    order_rules(parse_rules(text)?)
+}
+
+pub fn affected(text: Str, changed: List[Str]) -> Result[List[Str], BuildError] {
+    let rules = parse_rules(text)?
+    let order = order_rules(rules)?
+    for name in changed {
+        if !order.contains(name) {
+            return Err(UnknownTarget(name))
+        }
+    }
+    let mut hit: Map[Str, Bool] = empty_map()
+    for rule in sort_by_order(rules, order) {
+        if changed.contains(rule.target) || rule.deps.any(fn(d) { hit.has_key(d) }) {
+            hit = hit.insert(rule.target, true)
+        }
+    }
+    Ok(order.filter(fn(t) { hit.has_key(t) }))
+}
+
+fn sort_by_order(rules: List[Rule], order: List[Str]) -> List[Rule] {
+    order.map(fn(t) { rules.find(fn(r) { r.target == t }).unwrap_or(Rule { target: t, deps: [] }) })
+}
+
+fn parse_rules(text: Str) -> Result[List[Rule], BuildError] {
+    let mut rules: List[Rule] = []
+    let mut seen: Map[Str, Int] = empty_map()
+    for numbered in text.split("\n").enumerate() {
+        let line = numbered.index + 1
+        let trimmed = numbered.item.trim()
+        if trimmed == "" || trimmed.starts_with("#") {
+            continue
+        }
+        let parts = trimmed.split(":")
+        if parts.len() < 2 {
+            return Err(BadLine(line))
+        }
+        let target = parts[0].trim()
+        let deps = unique(parts.drop(1).join(":").split(" ").filter(fn(d) { d != "" }))
+        if !is_name(target) || !deps.all(is_name) {
+            return Err(BadLine(line))
+        }
+        if seen.has_key(target) {
+            return Err(DuplicateTarget { name: target, line: line })
+        }
+        seen = seen.insert(target, line)
+        rules = rules.push(Rule { target: target, deps: deps })
+    }
+    for rule in rules {
+        for dep in rule.deps {
+            if !seen.has_key(dep) {
+                return Err(UnknownDependency { target: rule.target, dependency: dep })
+            }
+        }
+    }
+    Ok(rules)
+}
+
+fn unique(names: List[Str]) -> List[Str] {
+    names.fold([], fn(kept, n) { if kept.contains(n) { kept } else { kept.push(n) } })
+}
+
+fn is_name(name: Str) -> Bool {
+    name != "" && name.chars().all(fn(c) { c.is_digit() || c == "_" || c == "-" || (c.is_alpha() && c == c.lower()) })
+}
+
+fn order_rules(rules: List[Rule]) -> Result[List[Str], BuildError] {
+    let mut built: Map[Str, Bool] = empty_map()
+    let mut order: List[Str] = []
+    let mut remaining = rules
+    while remaining.len() > 0 {
+        let ready = remaining.filter(fn(r) { r.deps.all(fn(d) { built.has_key(d) }) }).map(fn(r) { r.target }).sort()
+        let next = match ready.get(0) {
+            Some(t) => t,
+            None => return Err(Cycle(remaining.map(fn(r) { r.target }).sort())),
+        }
+        order = order.push(next)
+        built = built.insert(next, true)
+        remaining = remaining.filter(fn(r) { r.target != next })
+    }
+    Ok(order)
+}

@@ -1,0 +1,137 @@
+module table
+
+import std.web (Html, Step, App, el, text, attr, key, on_click, lazy, step, app, start, open, click)
+
+fn adjectives() -> List[Str] {
+    ["pretty", "large", "big", "small", "tall", "short", "long", "handsome", "plain", "quaint", "clean", "elegant", "easy", "angry", "crazy", "helpful", "mushy", "odd", "unsightly", "adorable", "important", "inexpensive", "cheap", "expensive", "fancy"]
+}
+fn colours() -> List[Str] {
+    ["red", "yellow", "blue", "green", "pink", "brown", "purple", "brown", "white", "black", "orange"]
+}
+fn nouns() -> List[Str] {
+    ["table", "chair", "house", "bbq", "desk", "car", "pony", "cookie", "sandwich", "burger", "pizza", "mouse", "keyboard"]
+}
+
+const LIST_SIZE: Int = 1000
+const BIG_LIST_SIZE: Int = 10000
+
+struct Row {
+    id: Int,
+    label: Str,
+}
+
+struct Model {
+    rows: List[Row],
+    selected: Int,
+    next_id: Int,
+}
+
+enum Msg {
+    Run,
+    RunLots,
+    Add,
+    Update,
+    Clear,
+    Swap,
+    Select(Int),
+    Remove(Int),
+}
+
+struct Words {
+    adjectives: List[Str],
+    colours: List[Str],
+    nouns: List[Str],
+}
+
+fn label_for(words: Words, id: Int) -> Str {
+    let mixed = id * 48271 % 2147483647
+    "${words.adjectives[mixed % 25]} ${words.colours[mixed / 25 % 11]} ${words.nouns[mixed / 275 % 13]}"
+}
+
+fn build_rows(first_id: Int, count: Int) -> List[Row] {
+    let words = Words { adjectives: adjectives(), colours: colours(), nouns: nouns() }
+    range(first_id, first_id + count).map(fn(id) { Row { id: id, label: label_for(words, id) } })
+}
+
+fn rows_added(model: Model, count: Int, keep: List[Row]) -> Model {
+    Model { rows: keep + build_rows(model.next_id, count), selected: model.selected, next_id: model.next_id + count }
+}
+
+fn relabelled(index: Int, row: Row) -> Row {
+    if index % 10 == 0 { Row { id: row.id, label: row.label + " !!!" } } else { row }
+}
+
+fn swapped(rows: List[Row]) -> List[Row] {
+    if rows.len() < 999 {
+        return rows
+    }
+    let mut next = rows
+    next[1] = rows[998]
+    next[998] = rows[1]
+    next
+}
+
+fn update(model: Model, msg: Msg) -> Step[Model, Msg] {
+    let next = match msg {
+        Run => rows_added(model, LIST_SIZE, []),
+        RunLots => rows_added(model, BIG_LIST_SIZE, []),
+        Add => rows_added(model, LIST_SIZE, model.rows),
+        Update => Model { rows: model.rows.enumerate().map(fn(pair) { relabelled(pair.index, pair.item) }), selected: model.selected, next_id: model.next_id },
+        Clear => Model { rows: [], selected: model.selected, next_id: model.next_id },
+        Swap => Model { rows: swapped(model.rows), selected: model.selected, next_id: model.next_id },
+        Select(id) => Model { rows: model.rows, selected: id, next_id: model.next_id },
+        Remove(id) => Model { rows: model.rows.filter(fn(row) { row.id != id }), selected: model.selected, next_id: model.next_id },
+    }
+    step(next)
+}
+
+struct Line {
+    row: Row,
+    selected: Bool,
+}
+
+fn row_view(line: Line) -> Html[Msg] {
+    let row = line.row
+    el("tr", [key("${row.id}"), attr("class", if line.selected { "danger" } else { "" })], [
+        el("td", [attr("class", "col-id")], [text("${row.id}")]),
+        el("td", [attr("class", "col-label")], [el("a", [attr("class", "lbl"), on_click(Select(row.id))], [text(row.label)])]),
+        el("td", [attr("class", "col-remove")], [el("a", [attr("class", "rm"), on_click(Remove(row.id))], [text("x")])]),
+    ])
+}
+
+fn button(id: Str, caption: Str, msg: Msg) -> Html[Msg] {
+    el("button", [attr("id", id), attr("type", "button"), on_click(msg)], [text(caption)])
+}
+
+fn view(model: Model) -> Html[Msg] {
+    el("div", [attr("class", "container")], [
+        el("div", [attr("class", "jumbotron")], [
+            el("h1", [], [text("Zontan keyed")]),
+            button("run", "Create 1,000 rows", Run),
+            button("runlots", "Create 10,000 rows", RunLots),
+            button("add", "Append 1,000 rows", Add),
+            button("update", "Update every 10th row", Update),
+            button("clear", "Clear", Clear),
+            button("swaprows", "Swap rows", Swap),
+        ]),
+        el("table", [attr("class", "table")], [
+            el("tbody", [attr("id", "tbody")], model.rows.map(fn(row) { lazy(row_view, Line { row: row, selected: row.id == model.selected }) })),
+        ]),
+    ])
+}
+
+fn table() -> App[Model, Msg] {
+    app(step(Model { rows: [], selected: 0, next_id: 1 }), update, view)
+}
+
+fn main() -> Result[Unit, Str] uses web {
+    start(table())
+}
+
+test "run, select, swap, remove and clear" {
+    let page = open(table()).click("#run").click("#swaprows")
+    assert page.model.rows.len() == 1000
+    assert page.model.rows[1].id == 999
+    let page = page.click("#clear")
+    assert page.model.rows.len() == 0
+}

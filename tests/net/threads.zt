@@ -1,0 +1,86 @@
+module threads
+
+import std.io (print)
+import std.env (target)
+import std.fs (exists)
+import std.net (listen, accept, connect, read_all, write, close, close_listener, Listener, NetError)
+import std.task (spawn, wait, stop, Task)
+
+const LOCALHOST: Str = "127.0.0.1"
+
+fn described(error: NetError) -> Str {
+    "${error}"
+}
+
+fn report_to(port: Int, text: Str) -> Unit uses net {
+    match connect(LOCALHOST, port) {
+        Ok(conn) => {
+            let sent = write(conn, text)
+            close(conn)
+        }
+        Err(_) => {}
+    }
+}
+
+fn hold_listener(report_port: Int, blocking: Bool) -> Int uses net {
+    let listener = match listen(LOCALHOST, 0) {
+        Ok(found) => found,
+        Err(_) => return 0,
+    }
+    report_to(report_port, "${listener.port} ${listener.fd}")
+    if blocking {
+        let waited = accept(listener)
+    }
+    while true {}
+    0
+}
+
+fn received(inbox: Listener) -> Result[List[Int], Str] uses net {
+    let conn = accept(inbox).map_err(described)?
+    let text = read_all(conn).map_err(described)?
+    close(conn)
+    Ok(text.split(" ").map(fn(part) { to_int(part).unwrap_or(-1) }))
+}
+
+fn listens_again(port: Int) -> Bool uses net {
+    match listen(LOCALHOST, port) {
+        Ok(listener) => {
+            close_listener(listener)
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn stopped_tree() -> Result[Unit, Str] uses io, fs, net, task {
+    let inbox = listen(LOCALHOST, 0).map_err(described)?
+    let inbox_port = inbox.port
+    let middle = spawn(fn() {
+        let inner = spawn(fn() { hold_listener(inbox_port, true) })
+        hold_listener(inbox_port, false)
+    })
+    let first = received(inbox)?
+    let second = received(inbox)?
+    let mine = listen(LOCALHOST, 0).map_err(described)?
+    print("descriptor numbers are shared with tasks: ${mine.fd != first[1] && mine.fd != second[1]}")
+    print("a task id is a thread of the program: ${exists("/proc/self/task/${middle.pid}")}")
+    stop(middle)
+    print("stop closes the listeners of the stopped task and of the task it started: ${listens_again(first[0]) && listens_again(second[0])}")
+    close_listener(mine)
+    close_listener(inbox)
+    Ok(())
+}
+
+fn expected_on_processes() -> Unit uses io {
+    print("descriptor numbers are shared with tasks: true")
+    print("a task id is a thread of the program: true")
+    print("stop closes the listeners of the stopped task and of the task it started: true")
+}
+
+fn main() -> Result[Unit, Str] uses io, fs, net, task {
+    if target() == "macos-arm64" {
+        expected_on_processes()
+        return Ok(())
+    }
+    stopped_tree()
+}

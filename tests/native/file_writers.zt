@@ -1,0 +1,158 @@
+module file_writers
+
+import std.io (print)
+import std.fs (create, write, write_bytes, close, append_file, read_file, read_bytes, make_dir, remove_file, exists, File, FsError)
+import std.task (spawn, wait)
+
+const ROOT: Str = "/tmp/zontan-fixture-file-writers"
+const OPENS: Int = 5000
+
+struct Sink {
+    file: File,
+    label: Str,
+}
+
+fn shown(error: FsError) -> Str {
+    "${error}"
+}
+
+fn path_of(name: Str) -> Str {
+    "${ROOT}/${name}"
+}
+
+fn contents(name: Str) -> Result[Str, Str] uses fs {
+    read_file(path_of(name)).map_err(shown)
+}
+
+fn round_trip() -> Result[Unit, Str] uses io, fs {
+    let out = create(path_of("round.txt")).map_err(shown)?
+    for i in range(0, 3) {
+        write(out, "line ${i}\n").map_err(shown)?
+    }
+    write_bytes(out, b"\x41\x42\xff\n").map_err(shown)?
+    write(out, "").map_err(shown)?
+    close(out).map_err(shown)?
+    print("round trip: ${read_bytes(path_of("round.txt")).map_err(shown)?}")
+    Ok(())
+}
+
+fn closed_twice() -> Result[Unit, Str] uses io, fs {
+    let out = create(path_of("closed.txt")).map_err(shown)?
+    write(out, "kept\n").map_err(shown)?
+    let copy = out
+    close(copy).map_err(shown)?
+    match close(out) {
+        Ok(_) => print("second close succeeded"),
+        Err(error) => print("second close: ${error}"),
+    }
+    match write(out, "lost\n") {
+        Ok(_) => print("write after close succeeded"),
+        Err(error) => print("write after close: ${error}"),
+    }
+    match write_bytes(out, b"lost") {
+        Ok(_) => print("write_bytes after close succeeded"),
+        Err(error) => print("write_bytes after close: ${error}"),
+    }
+    print("closed: ${contents("closed.txt")?}")
+    Ok(())
+}
+
+fn record(sink: Sink, text: Str) -> Result[Unit, Str] uses fs {
+    write(sink.file, "${sink.label}: ${text}\n").map_err(shown)
+}
+
+fn sink_in_struct() -> Result[Unit, Str] uses io, fs {
+    let sink = Sink { file: create(path_of("sink.txt")).map_err(shown)?, label: "log" }
+    let sinks = [sink, sink]
+    record(sink, "first")?
+    record(sinks[1], "second")?
+    close(sinks[0].file).map_err(shown)?
+    print("sink: ${contents("sink.txt")?}")
+    Ok(())
+}
+
+fn write_unclosed(name: Str, i: Int) -> Result[Unit, Str] uses fs {
+    let out = create(path_of(name)).map_err(shown)?
+    write(out, "file ${i}\n").map_err(shown)?
+    Ok(())
+}
+
+fn descriptors_are_reused() -> Result[Unit, Str] uses io, fs {
+    for i in range(0, OPENS) {
+        write_unclosed("reused.txt", i)?
+    }
+    print("reused after ${OPENS} unclosed files: ${contents("reused.txt")?}")
+    Ok(())
+}
+
+fn large_writes() -> Result[Unit, Str] uses io, fs {
+    let out = create(path_of("large.txt")).map_err(shown)?
+    let mut expected = 0
+    for i in range(0, 20000) {
+        let line = "${i}\n"
+        write(out, line).map_err(shown)?
+        expected += line.byte_len()
+    }
+    let big = range(0, 200000).map(fn(i) { if i % 100 == 99 { "\n" } else { "x" } }).join("")
+    write(out, big).map_err(shown)?
+    write(out, "tail\n").map_err(shown)?
+    close(out).map_err(shown)?
+    let text = contents("large.txt")?
+    let lines = text.split("\n")
+    print("large: ${text.byte_len()} bytes, want ${expected + big.byte_len() + 5}, line 12345 is ${lines[12345]}, last ${lines[lines.len() - 2]}")
+    Ok(())
+}
+
+fn appended() -> Result[Unit, Str] uses io, fs {
+    let path = path_of("append.txt")
+    if exists(path) {
+        remove_file(path).map_err(shown)?
+    }
+    for word in ["one", "two", "three"] {
+        append_file(path, "${word}\n").map_err(shown)?
+    }
+    print("appended: ${contents("append.txt")?}")
+    Ok(())
+}
+
+fn open_errors() -> Unit uses io, fs {
+    for path in [ROOT, path_of("missing/dir.txt"), to_text(b"bad\0name").unwrap_or("")] {
+        match create(path) {
+            Ok(_) => print("unexpected file for ${path}"),
+            Err(error) => print("create error: ${error}"),
+        }
+    }
+    match append_file(path_of("missing/dir.txt"), "x") {
+        Ok(_) => print("unexpected append"),
+        Err(error) => print("append error: ${error}"),
+    }
+}
+
+fn shared_with_task() -> Result[Unit, Str] uses io, fs, task {
+    let out = create(path_of("task.txt")).map_err(shown)?
+    write(out, "parent before spawn\n").map_err(shown)?
+    let child = spawn(fn() {
+        let written = write(out, "child, never closed\n")
+        is_ok(written)
+    })
+    let child_wrote = wait(child)
+    write(out, "parent after wait: ${child_wrote}\n").map_err(shown)?
+    close(out).map_err(shown)?
+    print("task: ${contents("task.txt")?}")
+    Ok(())
+}
+
+fn main() -> Result[Unit, Str] uses io, fs, task {
+    if !exists(ROOT) {
+        make_dir(ROOT).map_err(shown)?
+    }
+    round_trip()?
+    closed_twice()?
+    sink_in_struct()?
+    descriptors_are_reused()?
+    large_writes()?
+    appended()?
+    open_errors()
+    shared_with_task()?
+    Ok(())
+}

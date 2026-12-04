@@ -1,0 +1,187 @@
+module optimize
+
+import arith (apply_binary, apply_builtin, apply_unary, is_division)
+import checks (builtin_arity)
+import nodes (Expr, FnDecl, Item, Pos, Problem, Program, Stmt)
+import walk (program_exprs)
+
+fn is_nonzero_number(expr: Expr) -> Bool {
+    match expr {
+        Num(value) => value != 0,
+        _ => false,
+    }
+}
+
+fn numbers(exprs: List[Expr]) -> Option[List[Int]] {
+    let mut values: List[Int] = []
+    for expr in exprs {
+        match expr {
+            Num(value) => values = values.push(value),
+            _ => return None,
+        }
+    }
+    Some(values)
+}
+
+fn may_have_effects(expr: Expr) -> Bool {
+    match expr {
+        Num(_) => false,
+        Var { .. } => false,
+        Call { name, args, .. } => builtin_arity(name).is_none() || args.any(may_have_effects),
+        Unary { operand, .. } => may_have_effects(operand),
+        Binary { op, left, right, .. } => {
+            if is_division(op) && !is_nonzero_number(right) {
+                return true
+            }
+            may_have_effects(left) || may_have_effects(right)
+        }
+    }
+}
+
+fn simplify(op: Str, left: Expr, right: Expr, pos: Pos) -> Expr {
+    if op == "+" && right == Num(0) {
+        return left
+    }
+    if op == "+" && left == Num(0) {
+        return right
+    }
+    if op == "-" && right == Num(0) {
+        return left
+    }
+    if op == "*" && right == Num(1) {
+        return left
+    }
+    if op == "*" && left == Num(1) {
+        return right
+    }
+    if op == "*" && right == Num(0) && !may_have_effects(left) {
+        return Num(0)
+    }
+    if op == "*" && left == Num(0) && !may_have_effects(right) {
+        return Num(0)
+    }
+    if op == "/" && right == Num(1) {
+        return left
+    }
+    if op == "%" && right == Num(1) && !may_have_effects(left) {
+        return Num(0)
+    }
+    Binary { op: op, left: left, right: right, pos: pos }
+}
+
+fn fold_binary(op: Str, left: Expr, right: Expr, pos: Pos) -> Expr {
+    let divides_by_zero = is_division(op) && right == Num(0)
+    match [left, right] {
+        [Num(a), Num(b)] if !divides_by_zero => return Num(apply_binary(op, a, b)),
+        _ => {}
+    }
+    if op == "&&" && left == Num(0) {
+        return Num(0)
+    }
+    if op == "||" && is_nonzero_number(left) {
+        return Num(1)
+    }
+    simplify(op, left, right, pos)
+}
+
+fn fold_expr(expr: Expr) -> Expr {
+    match expr {
+        Num(_) => expr,
+        Var { .. } => expr,
+        Unary { op, operand } => {
+            match fold_expr(operand) {
+                Num(value) => Num(apply_unary(op, value)),
+                folded => Unary { op: op, operand: folded },
+            }
+        }
+        Binary { op, left, right, pos } => fold_binary(op, fold_expr(left), fold_expr(right), pos),
+        Call { name, args, pos } => {
+            let folded = args.map(fold_expr)
+            match numbers(folded) {
+                Some(values) if builtin_arity(name).is_some() => Num(apply_builtin(name, values)),
+                _ => Call { name: name, args: folded, pos: pos },
+            }
+        }
+    }
+}
+
+fn fold_condition(condition: Expr, pos: Pos, warnings: mut List[Problem]) -> Expr {
+    let folded = fold_expr(condition)
+    match folded {
+        Num(_) => warnings = warnings.push(Problem { pos: pos, message: "constant condition" }),
+        _ => {}
+    }
+    folded
+}
+
+fn optimize_block(statements: List[Stmt], warnings: mut List[Problem]) -> List[Stmt] {
+    let mut optimized: List[Stmt] = []
+    for statement in statements {
+        optimized = optimized.push(optimize_statement(statement, mut warnings))
+    }
+    optimized
+}
+
+fn optimize_statement(statement: Stmt, warnings: mut List[Problem]) -> Stmt {
+    match statement {
+        Let { name, value, pos, name_pos } => Let { name: name, value: fold_expr(value), pos: pos, name_pos: name_pos },
+        Assign { name, value, pos } => Assign { name: name, value: fold_expr(value), pos: pos },
+        Print { value, pos } => Print { value: fold_expr(value), pos: pos },
+        Return { value, pos } => Return { value: fold_expr(value), pos: pos },
+        CallStmt { call, pos } => CallStmt { call: fold_expr(call), pos: pos },
+        If { condition, then_body, else_body, pos } => {
+            let folded = fold_condition(condition, pos, mut warnings)
+            let else_folded = match else_body {
+                Some(body) => Some(optimize_block(body, mut warnings)),
+                None => None,
+            }
+            If { condition: folded, then_body: optimize_block(then_body, mut warnings), else_body: else_folded, pos: pos }
+        }
+        While { condition, body, pos } => {
+            let folded = fold_condition(condition, pos, mut warnings)
+            While { condition: folded, body: optimize_block(body, mut warnings), pos: pos }
+        }
+    }
+}
+
+pub fn optimize_program(program: Program, warnings: mut List[Problem]) -> Program {
+    let mut items: List[Item] = []
+    for item in program.items {
+        match item {
+            Function(f) => {
+                let body = optimize_block(f.body, mut warnings)
+                items = items.push(Function(FnDecl { name: f.name, params: f.params, body: body, pos: f.pos }))
+            }
+            Statement(statement) => items = items.push(Statement(optimize_statement(statement, mut warnings))),
+        }
+    }
+    Program { items: items }
+}
+
+fn zero_divisions(expr: Expr, warnings: mut List[Problem]) -> Unit {
+    match expr {
+        Num(_) => {}
+        Var { .. } => {}
+        Unary { operand, .. } => zero_divisions(operand, mut warnings),
+        Binary { op, left, right, pos } => {
+            if is_division(op) && right == Num(0) {
+                warnings = warnings.push(Problem { pos: pos, message: "division by zero" })
+            }
+            zero_divisions(left, mut warnings)
+            zero_divisions(right, mut warnings)
+        }
+        Call { args, .. } => {
+            for arg in args {
+                zero_divisions(arg, mut warnings)
+            }
+        }
+    }
+}
+
+pub fn division_warnings(program: Program) -> List[Problem] {
+    let mut warnings: List[Problem] = []
+    for expr in program_exprs(program) {
+        zero_divisions(expr, mut warnings)
+    }
+    warnings
+}

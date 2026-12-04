@@ -1,0 +1,59 @@
+module https
+
+import std.io (print)
+import std.fs (read_file)
+import std.env (getenv)
+import std.crypto (sha256, hex)
+import std.net (http_get, http_post, connect_tls, set_ca_certs, write_request, read_response, close, HttpResponse, NetError)
+
+fn error_text(error: NetError) -> Str {
+    match error {
+        BadCertificate(message) => "BadCertificate(${message})",
+        BadResponse(message) => "BadResponse(${message})",
+        BadRequest(message) => "BadRequest(${message})",
+        Closed(message) => "Closed(${message})",
+        Timeout(message) => "Timeout(${message})",
+        NetOther(message) => "NetOther(${message})",
+        Refused(message) => "Refused(${message})",
+        _ => "another error",
+    }
+}
+
+fn masked(text: Str, port: Int) -> Str {
+    text.replace(":${port}", ":PORT")
+}
+
+fn summary(result: Result[HttpResponse, NetError], port: Int) -> Str {
+    match result {
+        Ok(response) => "${response.status} ${response.body.trim()}",
+        Err(error) => masked(error_text(error), port),
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io, fs, env, net {
+    let port = getenv("FIXTURE_PORT").unwrap_or("").to_int().unwrap_or(0)
+    let ca_path = getenv("FIXTURE_CA").unwrap_or("")
+    if port == 0 || ca_path == "" {
+        return Err("set FIXTURE_PORT and FIXTURE_CA (tests/tls/run.sh does)")
+    }
+    let base = "https://good.localhost:${port}"
+    print("embedded roots: ${summary(http_get("${base}/x"), port)}")
+    set_ca_certs(read_file(ca_path).map_err(fn(e) { "cannot read ${ca_path}" })?).map_err(fn(e) { error_text(e) })?
+    print("get: ${summary(http_get("${base}/x"), port)}")
+    print("scheme case: ${summary(http_get("HTTPS://good.localhost:${port}/case"), port)}")
+    print("IP literal: ${summary(http_get("https://127.0.0.1:${port}/ip"), port)}")
+    print("post: ${summary(http_post("${base}/items", "text/plain", "pen ✓"), port)}")
+    print("HTTP/1.0: ${summary(http_get("https://http10.localhost:${port}/"), port)}")
+    print("untrusted: ${summary(http_get("https://untrusted.localhost:${port}/"), port)}")
+    match http_get("https://big.localhost:${port}/") {
+        Ok(response) => print("big: ${response.status} ${byte_len(response.body)} bytes, sha256 ${hex(sha256(response.body))}"),
+        Err(error) => print("big: ${masked(error_text(error), port)}"),
+    }
+    let conn = connect_tls("good.localhost", port).map_err(fn(e) { error_text(e) })?
+    for path in ["/one", "/two"] {
+        write_request(conn, "GET", "${base}${path}", [], "").map_err(fn(e) { error_text(e) })?
+        print("keep-alive ${path}: ${summary(read_response(conn, "GET"), port)}")
+    }
+    close(conn)
+    Ok(())
+}

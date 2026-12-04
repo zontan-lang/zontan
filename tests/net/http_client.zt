@@ -1,0 +1,151 @@
+module http_client
+
+import std.io (print)
+import std.net (connect, listen, accept, read, write, close, close_listener, Conn, Listener, NetError)
+import std.net (http_get, http_post, http_request, write_request, read_response, HttpResponse)
+
+fn visible(text: Str) -> Str {
+    text.replace("\r\n", "|")
+}
+
+fn head_end(text: Str) -> Int {
+    let parts = text.split("\r\n\r\n")
+    if parts.len() < 2 { -1 } else { byte_len(parts[0]) + 4 }
+}
+
+fn declared_length(head: Str) -> Int {
+    let mut length = 0
+    for line in head.split("\r\n") {
+        if line.lower().starts_with("content-length: ") {
+            length = line.split(": ")[1].to_int().unwrap_or(0)
+        }
+    }
+    length
+}
+
+fn request_from(server: Conn) -> Result[Str, NetError] uses net {
+    let mut text = read(server)?
+    while head_end(text) < 0 {
+        text += read(server)?
+    }
+    let wanted = head_end(text) + declared_length(text)
+    while byte_len(text) < wanted {
+        text += read(server)?
+    }
+    Ok(text)
+}
+
+fn exchange(listener: Listener, method: Str, url: Str, headers: List[Str], body: Str, reply: Str) -> Result[HttpResponse, NetError] uses net, io {
+    let client = connect("127.0.0.1", listener.port)?
+    write_request(client, method, url, headers, body)?
+    let server = accept(listener)?
+    print(masked("  sent: ${visible(request_from(server)?)}", listener.port))
+    write(server, reply)?
+    close(server)
+    let response = read_response(client, method)
+    close(client)
+    response
+}
+
+fn summary(response: HttpResponse) -> Str {
+    let headers = response.headers.entries().map(fn(entry) { "${entry.key}=${entry.value}" }).join(" ")
+    "${response.status} [${headers}] \"${response.body}\""
+}
+
+fn masked(text: Str, port: Int) -> Str {
+    text.replace(":${port}", ":PORT")
+}
+
+fn show(port: Int, label: Str, result: Result[HttpResponse, NetError]) -> Unit uses io {
+    match result {
+        Ok(response) => print("${label}: ${summary(response)}"),
+        Err(error) => print(masked("${label}: err ${error}", port)),
+    }
+}
+
+fn keep_alive(listener: Listener) -> Result[Unit, NetError] uses net, io {
+    let client = connect("127.0.0.1", listener.port)?
+    write_request(client, "GET", "http://localhost:${listener.port}/one", [], "")?
+    let server = accept(listener)?
+    print(masked("  sent: ${visible(request_from(server)?)}", listener.port))
+    write(server, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none")?
+    print("  first: ${summary(read_response(client, "GET")?)}")
+    write_request(client, "GET", "http://localhost:${listener.port}/two", [], "")?
+    print(masked("  sent: ${visible(request_from(server)?)}", listener.port))
+    write(server, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\ntwo\r\n0\r\n\r\n")?
+    print("  second: ${summary(read_response(client, "GET")?)}")
+    close(server)
+    close(client)
+    Ok(())
+}
+
+fn main() -> Result[Unit, Str] uses net, io {
+    let listener = match listen("127.0.0.1", 0) {
+        Ok(found) => found,
+        Err(error) => return Err("listen failed: ${error}"),
+    }
+    let port = listener.port
+    let base = "http://127.0.0.1:${port}"
+    print("sized:")
+    let sized = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Tag: a\r\nx-tag: b\r\nContent-Length: 9\r\n\r\nhello ✓"
+    show(port, "  got", exchange(listener, "GET", "${base}/greet", ["Accept: text/plain"], "", sized))
+    print("post:")
+    let created = "HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok"
+    show(port, "  got", exchange(listener, "POST", "${base}/items", ["Content-Type: application/json"], "{\"name\": \"pen ✓\"}", created))
+    print("chunked:")
+    let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, Chunked\r\n\r\n4;note=x\r\nhalf\r\n8\r\n way ✓\r\n0\r\nX-Trailer: t\r\n\r\n"
+    show(port, "  got", exchange(listener, "GET", "${base}/stream", [], "", chunked))
+    print("continue then ok:")
+    let continued = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone"
+    show(port, "  got", exchange(listener, "PUT", "${base}/doc", [], "text", continued))
+    print("head:")
+    show(port, "  got", exchange(listener, "HEAD", "${base}/", [], "", "HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n"))
+    print("no content:")
+    show(port, "  got", exchange(listener, "DELETE", "${base}/doc", [], "", "HTTP/1.1 204 No Content\r\n\r\n"))
+    print("until close:")
+    show(port, "  got", exchange(listener, "GET", "${base}/old", [], "", "HTTP/1.0 200 OK\nServer: old\n\nline one\nline two"))
+    print("folded header:")
+    show(port, "  got", exchange(listener, "GET", "${base}/fold", [], "", "HTTP/1.1 200 OK\r\nX-Long: a\r\n  b\r\nContent-Length: 0\r\n\r\n"))
+    print("encoded target:")
+    show(port, "  got", exchange(listener, "GET", "${base}/a b?q=café#frag", [], "", "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
+    show(port, "  got", exchange(listener, "GET", "http://localhost:${port}?x=1", ["Host: example.test"], "", "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"))
+    print("untidy headers:")
+    show(port, "  got", exchange(listener, "GET", "${base}/plain#frag", ["x-a:b", "X-B:   c  ", "connection:\tclose"], "", "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
+    print("keep alive:")
+    match keep_alive(listener) {
+        Ok(_) => {}
+        Err(error) => print("  err ${error}"),
+    }
+    print("bad responses:")
+    show(port, "  garbage", exchange(listener, "GET", "${base}/", [], "", "garbage\r\n\r\n"))
+    show(port, "  short body", exchange(listener, "GET", "${base}/", [], "", "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc"))
+    show(port, "  bad chunk", exchange(listener, "GET", "${base}/", [], "", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"))
+    show(port, "  huge chunk", exchange(listener, "GET", "${base}/", [], "", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nabc"))
+    show(port, "  bad length", exchange(listener, "GET", "${base}/", [], "", "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n"))
+    show(port, "  bad header", exchange(listener, "GET", "${base}/", [], "", "HTTP/1.1 200 OK\r\nno colon here\r\n\r\n"))
+    show(port, "  https default port", exchange(listener, "GET", "HTTPS://example.com:443/x", [], "", "HTTP/1.1 204 No Content\r\n\r\n"))
+    show(port, "  https port 80", exchange(listener, "GET", "https://example.com:80/x", [], "", "HTTP/1.1 204 No Content\r\n\r\n"))
+    close_listener(listener)
+    print("bad requests:")
+    show(port, "  https no host", http_get("https:///path"))
+    show(port, "  scheme", http_get("ftp://example.com/"))
+    show(port, "  no host", http_get("http:///path"))
+    show(port, "  user info", http_get("http://me:secret@example.com/"))
+    show(port, "  port", http_get("http://example.com:99999/"))
+    show(port, "  port text", http_get("http://example.com:http/"))
+    show(port, "  ipv6", http_get("http://::1/"))
+    show(port, "  bracket", http_get("http://[::1/"))
+    show(port, "  bracket suffix", http_get("http://[::1]x/"))
+    show(port, "  bracket port", http_get("http://[::1]:99999/"))
+    show(port, "  control", http_get("http://example.com/a\nb"))
+    show(port, "  host control", http_get("http://a\r\nX-Evil:1/"))
+    show(port, "  host space", http_get("http://a b/"))
+    show(port, "  method", http_request("GE T", "http://example.com/", [], ""))
+    show(port, "  injection", http_post("http://example.com/", "text/plain\r\nX-Evil: 1", "x"))
+    show(port, "  no colon", http_request("GET", "http://example.com/", ["Accept"], ""))
+    show(port, "  length", http_request("POST", "http://example.com/", ["Content-Length: 1"], "x"))
+    print("network errors:")
+    show(port, "  closed port", http_get("${base}/"))
+    show(port, "  no such host", http_get("http://nothing.invalid/"))
+    Ok(())
+}

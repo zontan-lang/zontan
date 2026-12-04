@@ -1,0 +1,196 @@
+module bytes
+
+import types (Ty, AdtDef, AdtKind, Payload, FieldDef, VariantDef)
+import ir (Site, Op, Term, Inst, Func, IrProgram, new_value, map_operands, map_term_uses)
+import legalize (TRUNCATE_TEXT, no_site)
+
+pub const BYTES_TEXT: Str = "bytes_text"
+
+pub fn bytes_builtins() -> List[Str] {
+    ["bytes_at", "byte_char", "bytes_slice", "bytes_from_list", "bytes_get", "bytes_to_text", "bytes_of_list", BYTES_TEXT, "next_chunk",
+        "read_chunks", "read_chunks_input", "print_bytes", "net_read_bytes", "net_write_bytes", BYTES_SET] + http_bytes_builtins()
+}
+
+pub fn http_bytes_builtins() -> List[Str] {
+    ["http_get_bytes", "http_post_bytes", "http_request_bytes", "write_request_bytes", "read_response_bytes", "read_request_bytes", "write_response_bytes"]
+}
+
+pub const BYTES_SET: Str = "bytes_set"
+
+pub fn binary_int_names() -> List[Str] {
+    ["be16", "be32", "be64", "le16", "le32", "le64"]
+}
+
+pub fn binary_int_width(name: Str) -> Int {
+    to_int(byte_slice(name, 2, 4)).unwrap_or(0) / 8
+}
+
+pub fn lower_bytes(program: mut IrProgram) -> Unit {
+    for f in range(0, program.funcs.len()) {
+        program.funcs[f] = lowered_func(program.funcs[f])
+    }
+}
+
+fn lowered_func(start: Func) -> Func {
+    let mut func = start
+    for b in range(0, func.blocks.len()) {
+        let mut out: List[Inst] = []
+        for inst in func.blocks[b].insts {
+            lower_inst(mut func, inst, mut out)
+        }
+        func.blocks[b].insts = out
+    }
+    func
+}
+
+fn without_aliases(start: Func, aliases: Map[Int, Int]) -> Func {
+    if aliases.len() == 0 {
+        return start
+    }
+    let mut func = start
+    let resolve = fn(value: Int) -> Int { aliases.get(value).unwrap_or(value) }
+    for b in range(0, func.blocks.len()) {
+        func.blocks[b].insts = func.blocks[b].insts.map(fn(inst) { Inst { results: inst.results, op: map_operands(inst.op, resolve) } })
+        func.blocks[b].term = map_term_uses(func.blocks[b].term, resolve)
+    }
+    func
+}
+
+fn renamed(name: Str) -> Option[Str] {
+    if name == "len" {
+        Some("byte_len")
+    } else if name == "get" {
+        Some("bytes_get")
+    } else if name == "slice" {
+        Some("bytes_slice")
+    } else if name == "to_text" {
+        Some("bytes_to_text")
+    } else if name == "starts_with" || name == "ends_with" || name == "contains" {
+        Some("${name}_text")
+    } else {
+        None
+    }
+}
+
+fn lower_inst(func: mut Func, inst: Inst, out: mut List[Inst]) -> Unit {
+    let types = func.value_types
+    match inst.op {
+        OSetIndex { base, index, value, site } if types[base] == TyBytes => {
+            out = out.push(Inst { results: inst.results, op: OBuiltin { name: BYTES_SET, args: [base, index, value], site: site } })
+        }
+        OIndex { base, index, site } if types[base] == TyBytes => {
+            out = out.push(Inst { results: inst.results, op: OBuiltin { name: "bytes_at", args: [base, index], site: site } })
+        }
+        OBuiltin { name, args, site } if args.len() > 0 && name == "to_bytes" && types[args[0]] != TyStr => {
+            out = out.push(Inst { results: inst.results, op: OBuiltin { name: "bytes_from_list", args: args, site: site } })
+        }
+        OBuiltin { name, args, site } if args.len() == 2 && name == "push" && types[args[0]] == TyBytes => {
+            let byte = new_value(mut func, TyBytes)
+            out = out.push(Inst { results: [byte], op: OBuiltin { name: "byte_char", args: [args[1]], site: site } })
+            out = out.push(Inst { results: inst.results, op: OConcat { lhs: args[0], rhs: byte } })
+        }
+        OBuiltin { name, args, site } if args.len() > 0 && types[args[0]] == TyBytes && renamed(name) != None => {
+            out = out.push(Inst { results: inst.results, op: OBuiltin { name: renamed(name).unwrap_or(name), args: args, site: site } })
+        }
+        _ => out = out.push(inst),
+    }
+}
+
+pub fn erase_bytes(program: mut IrProgram) -> Unit {
+    for f in range(0, program.funcs.len()) {
+        program.funcs[f] = erased_func(program.funcs[f])
+    }
+    program.adts = program.adts.map(erased_adt)
+}
+
+fn erased_func(start: Func) -> Func {
+    let mut func = start
+    let mut aliases: Map[Int, Int] = empty_map()
+    for b in range(0, func.blocks.len()) {
+        let mut out: List[Inst] = []
+        for inst in func.blocks[b].insts {
+            match inst.op {
+                OBuiltin { name, args, .. } if name == "to_bytes" && args.len() == 1 => aliases = aliases.insert(inst.results[0], args[0]),
+                _ => shown_inst(mut func, inst, mut out),
+            }
+        }
+        func.blocks[b].insts = out
+    }
+    func = without_aliases(func, aliases)
+    func.value_types = func.value_types.map(erased)
+    func.results = func.results.map(erased)
+    func
+}
+
+fn shown_inst(func: mut Func, inst: Inst, out: mut List[Inst]) -> Unit {
+    let types = func.value_types
+    match inst.op {
+        OBuiltin { name, args, site } if name == "to_str" && args.len() == 1 && types[args[0]] == TyBytes => {
+            out = out.push(Inst { results: inst.results, op: OBuiltin { name: BYTES_TEXT, args: args, site: site } })
+        }
+        OShow { value, limit } if types[value] == TyBytes => {
+            let text = new_value(mut func, TyStr)
+            let limit_value = new_value(mut func, TyInt)
+            out = out.push(Inst { results: [text], op: OBuiltin { name: BYTES_TEXT, args: [value], site: no_site() } })
+            out = out.push(Inst { results: [limit_value], op: OInt(limit) })
+            out = out.push(Inst { results: inst.results, op: OBuiltin { name: TRUNCATE_TEXT, args: [text, limit_value], site: no_site() } })
+        }
+        _ => out = out.push(inst),
+    }
+}
+
+pub fn erased(ty: Ty) -> Ty {
+    match ty {
+        TyBytes => TyStr,
+        TyList(element) => TyList(erased(element)),
+        TyMap(key, value) => TyMap(erased(key), erased(value)),
+        TyFn(params, ret) => TyFn(params.map(erased), erased(ret)),
+        TyAdt(id, args) => TyAdt(id, args.map(erased)),
+        TyTuple(items) => TyTuple(items.map(erased)),
+        _ => ty,
+    }
+}
+
+fn erased_field(field: FieldDef) -> FieldDef {
+    FieldDef { name: field.name, ty: erased(field.ty) }
+}
+
+fn erased_payload(payload: Payload) -> Payload {
+    match payload {
+        DefUnit => DefUnit,
+        DefTuple(types) => DefTuple(types.map(erased)),
+        DefRecord(fields) => DefRecord(fields.map(erased_field)),
+    }
+}
+
+fn erased_adt(def: AdtDef) -> AdtDef {
+    let kind = match def.kind {
+        AdtStruct(fields) => AdtStruct(fields.map(erased_field)),
+        AdtEnum(variants) => AdtEnum(variants.map(fn(variant) { VariantDef { name: variant.name, payload: erased_payload(variant.payload) } })),
+    }
+    AdtDef { name: def.name, params: def.params, kind: kind }
+}
+
+pub fn mentions_bytes(program: IrProgram) -> Bool {
+    program.funcs.any(fn(func) { func.value_types.any(holds_bytes) || func.blocks.any(fn(block) { block.insts.any(fn(inst) { is_bytes_op(inst.op) }) }) })
+}
+
+fn is_bytes_op(op: Op) -> Bool {
+    match op {
+        OBytes(_) => true,
+        OBuiltin { name, .. } => bytes_builtins().contains(name),
+        _ => false,
+    }
+}
+
+fn holds_bytes(ty: Ty) -> Bool {
+    match ty {
+        TyBytes => true,
+        TyList(element) => holds_bytes(element),
+        TyMap(key, value) => holds_bytes(key) || holds_bytes(value),
+        TyFn(params, ret) => params.any(holds_bytes) || holds_bytes(ret),
+        TyAdt(_, args) => args.any(holds_bytes),
+        TyTuple(items) => items.any(holds_bytes),
+        _ => false,
+    }
+}

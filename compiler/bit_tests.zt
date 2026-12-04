@@ -1,0 +1,189 @@
+module bit_tests
+
+import ast (BinaryOp)
+import types (Ty)
+import ir (Op, Inst, Term, Func, IrProgram, Site, new_value, value_use_counts)
+import unroll (predecessors)
+import dominance (Dominators, dominators_of, dominates)
+import version (Scope, scope_of, int_value)
+
+struct KnownLowZeros {
+    region: Int,
+    value: Int,
+    bits: Int,
+}
+
+pub fn use_bit_tests(program: mut IrProgram) -> Unit {
+    program.funcs = program.funcs.map(fn(func) { halve_known_multiples(remainders_as_masks(func)) })
+}
+
+fn power_of_two_exponent(scope: Scope, value: Int) -> Option[Int] {
+    let n = int_value(scope, value)?
+    if n >= 2 && band(n, n - 1) == 0 { Some(trailing_zeros(n)) } else { None }
+}
+
+fn is_zero(scope: Scope, value: Int) -> Bool {
+    int_value(scope, value) == Some(0)
+}
+
+fn zero_tested(scope: Scope, op: Op) -> Option[Int] {
+    match op {
+        OCompare { op, lhs, rhs } if op == OpEq || op == OpNotEq => if is_zero(scope, rhs) {
+            Some(lhs)
+        } else if is_zero(scope, lhs) {
+            Some(rhs)
+        } else {
+            None
+        },
+        _ => None,
+    }
+}
+
+fn zero_test_counts(func: Func, scope: Scope) -> List[Int] {
+    let mut counts = func.value_types.map(fn(_) { 0 })
+    for block in func.blocks {
+        for inst in block.insts {
+            match zero_tested(scope, inst.op) {
+                Some(tested) => counts[tested] += 1,
+                None => {}
+            }
+        }
+    }
+    counts
+}
+
+fn remainders_as_masks(start: Func) -> Func {
+    let mut func = start
+    let scope = scope_of(func)
+    let counts = value_use_counts(func)
+    let zero_tests = zero_test_counts(func, scope)
+    for b in range(0, func.blocks.len()) {
+        let mut insts: List[Inst] = []
+        for inst in func.blocks[b].insts {
+            let masked = match inst.op {
+                OArith { op, lhs, rhs, site } if op == OpRem && counts[inst.results[0]] == zero_tests[inst.results[0]] => match power_of_two_exponent(scope, rhs) {
+                    Some(bits) => Some(MaskedRemainder { dividend: lhs, mask: shl(1, bits) - 1, site: site }),
+                    None => None,
+                },
+                _ => None,
+            }
+            match masked {
+                Some(found) => {
+                    let mask = new_value(mut func, TyInt)
+                    insts = insts.push(Inst { results: [mask], op: OInt(found.mask) })
+                    insts = insts.push(Inst { results: inst.results, op: OBuiltin { name: "band", args: [found.dividend, mask], site: found.site } })
+                }
+                None => insts = insts.push(inst),
+            }
+        }
+        func.blocks[b].insts = insts
+    }
+    func
+}
+
+struct Halved {
+    dividend: Int,
+    divisor: Int,
+    site: Site,
+}
+
+struct MaskedRemainder {
+    dividend: Int,
+    mask: Int,
+    site: Site,
+}
+
+fn low_mask_bits(scope: Scope, value: Int) -> Option[Int] {
+    let n = int_value(scope, value)?
+    if n >= 1 && band(n, wrapping_add(n, 1)) == 0 { Some(64 - leading_zeros(n)) } else { None }
+}
+
+fn masked_value(scope: Scope, tested: Int) -> Option[KnownLowZeros] {
+    match scope.defs.get(tested) {
+        Some(OBuiltin { name, args, .. }) if name == "band" && args.len() == 2 => match low_mask_bits(scope, args[1]) {
+            Some(bits) => Some(KnownLowZeros { region: 0, value: args[0], bits: bits }),
+            None => match low_mask_bits(scope, args[0]) {
+                Some(bits) => Some(KnownLowZeros { region: 0, value: args[1], bits: bits }),
+                None => None,
+            },
+        },
+        _ => None,
+    }
+}
+
+fn fact_at(scope: Scope, preds: List[List[Int]], b: Int, term: Term) -> Option[KnownLowZeros] {
+    let branch = match term {
+        TBranch { cond, then_edge, else_edge } if then_edge.target != else_edge.target => Split { cond: cond, then_target: then_edge.target, else_target: else_edge.target },
+        _ => return None,
+    }
+    let compared = scope.defs.get(branch.cond)?
+    let equal = match compared {
+        OCompare { op, .. } => op == OpEq,
+        _ => return None,
+    }
+    let region = if equal { branch.then_target } else { branch.else_target }
+    if region == b || preds[region].len() != 1 {
+        return None
+    }
+    let fact = masked_value(scope, zero_tested(scope, compared)?)?
+    Some(KnownLowZeros { region: region, value: fact.value, bits: fact.bits })
+}
+
+struct Split {
+    cond: Int,
+    then_target: Int,
+    else_target: Int,
+}
+
+fn known_low_zeros(func: Func, scope: Scope, preds: List[List[Int]]) -> List[KnownLowZeros] {
+    let mut found: List[KnownLowZeros] = []
+    for b in range(0, func.blocks.len()) {
+        match fact_at(scope, preds, b, func.blocks[b].term) {
+            Some(fact) => found = found.push(fact),
+            None => {}
+        }
+    }
+    found
+}
+
+fn halving_shift(scope: Scope, doms: Dominators, facts: List[KnownLowZeros], block: Int, op: Op) -> Option[Int] {
+    let divided = match op {
+        OArith { op, lhs, rhs, site } if op == OpDiv => Halved { dividend: lhs, divisor: rhs, site: site },
+        _ => return None,
+    }
+    let dividend = divided.dividend
+    let bits = power_of_two_exponent(scope, divided.divisor)?
+    let known = facts.any(fn(fact) { fact.value == dividend && fact.bits >= bits && dominates(doms, fact.region, block) })
+    if known { Some(bits) } else { None }
+}
+
+fn halve_known_multiples(start: Func) -> Func {
+    let mut func = start
+    let scope = scope_of(func)
+    let preds = predecessors(func)
+    let facts = known_low_zeros(func, scope, preds)
+    if facts.len() == 0 {
+        return func
+    }
+    let doms = dominators_of(func, preds)
+    for b in range(0, func.blocks.len()) {
+        let mut insts: List[Inst] = []
+        for inst in func.blocks[b].insts {
+            match halving_shift(scope, doms, facts, b, inst.op) {
+                Some(bits) => {
+                    let amount = new_value(mut func, TyInt)
+                    match inst.op {
+                        OArith { lhs, site, .. } => {
+                            insts = insts.push(Inst { results: [amount], op: OInt(bits) })
+                            insts = insts.push(Inst { results: inst.results, op: OBuiltin { name: "shr", args: [lhs, amount], site: site } })
+                        }
+                        _ => insts = insts.push(inst),
+                    }
+                }
+                None => insts = insts.push(inst),
+            }
+        }
+        func.blocks[b].insts = insts
+    }
+    func
+}

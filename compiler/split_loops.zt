@@ -1,0 +1,313 @@
+module split_loops
+
+import ast (BinaryOp)
+import types (Ty)
+import ir (Op, Inst, Func, IrProgram, Site, term_edges, term_own_uses, op_operands, new_value)
+
+struct Plan {
+    text: Int,
+    separator: Int,
+    pieces: Int,
+    count: Int,
+    test: Int,
+    at: Int,
+    item: Int,
+    site: Site,
+    steps: List[Int],
+}
+
+enum Use {
+    UseInst(Int),
+    UseEdgeArg { target: Int, position: Int },
+    UseOther,
+}
+
+struct IndexedBy {
+    base: Int,
+    at: Int,
+}
+
+pub struct ParamAt {
+    block: Int,
+    position: Int,
+}
+
+pub struct InstAt {
+    block: Int,
+    index: Int,
+}
+
+pub fn fuse_split_loops(program: mut IrProgram) -> Unit {
+    program.funcs = program.funcs.map(fuse_all).map(limit_indexed_splits)
+}
+
+fn limit_indexed_splits(start: Func) -> Func {
+    let mut func = start
+    for b in range(0, func.blocks.len()) {
+        let mut rewritten: List[Inst] = []
+        for inst in func.blocks[b].insts {
+            let limit = match inst.op {
+                OBuiltin { name, args, .. } if name == "split" && args.len() == 2 => pieces_needed(func, inst.results[0]),
+                _ => None,
+            }
+            match limit {
+                Some(count) => match inst.op {
+                    OBuiltin { name, args, site } => {
+                        let counted = new_value(mut func, TyInt)
+                        rewritten = rewritten.push(Inst { results: [counted], op: OInt(count) })
+                        rewritten = rewritten.push(Inst { results: inst.results, op: OBuiltin { name: name, args: args.push(counted), site: site } })
+                    }
+                    _ => rewritten = rewritten.push(inst),
+                },
+                None => rewritten = rewritten.push(inst),
+            }
+        }
+        func.blocks[b].insts = rewritten
+    }
+    func
+}
+
+fn pieces_needed(func: Func, pieces: Int) -> Option[Int] {
+    let mut needed = 0
+    for found in uses_of(func, pieces) {
+        let user = match found {
+            UseInst(user) => user,
+            _ => return None,
+        }
+        let index = match defining_op(func, user) {
+            Some(OIndex { base, index, .. }) if base == pieces => index,
+            _ => return None,
+        }
+        match defining_op(func, index) {
+            Some(OInt(k)) if k >= 0 => needed = max(needed, k + 1),
+            _ => return None,
+        }
+    }
+    if needed == 0 { None } else { Some(needed) }
+}
+
+fn fuse_all(start: Func) -> Func {
+    let mut func = start
+    let mut fusing = true
+    while fusing {
+        match next_fusable(func) {
+            Some(found) => fuse(mut func, found),
+            None => fusing = false,
+        }
+    }
+    func
+}
+
+fn uses_of(func: Func, wanted: Int) -> List[Use] {
+    let mut found: List[Use] = []
+    for block in func.blocks {
+        for inst in block.insts {
+            let user = if inst.results.len() == 1 { UseInst(inst.results[0]) } else { UseOther }
+            for operand in op_operands(inst.op) {
+                if operand == wanted {
+                    found = found.push(user)
+                }
+            }
+        }
+        for value in term_own_uses(block.term) {
+            if value == wanted {
+                found = found.push(UseOther)
+            }
+        }
+        for edge in term_edges(block.term) {
+            for position in range(0, edge.args.len()) {
+                if edge.args[position] == wanted {
+                    found = found.push(UseEdgeArg { target: edge.target, position: position })
+                }
+            }
+        }
+    }
+    found
+}
+
+pub fn defining_op(func: Func, value: Int) -> Option[Op] {
+    for block in func.blocks {
+        for inst in block.insts {
+            if inst.results == [value] {
+                return Some(inst.op)
+            }
+        }
+    }
+    None
+}
+
+pub fn locate_def(func: Func, value: Int) -> InstAt {
+    for b in range(0, func.blocks.len()) {
+        let insts = func.blocks[b].insts
+        for i in range(0, insts.len()) {
+            if insts[i].results == [value] {
+                return InstAt { block: b, index: i }
+            }
+        }
+    }
+    unreachable("the plan names defined values")
+}
+
+pub fn param_position(func: Func, value: Int) -> Option[ParamAt] {
+    for b in range(0, func.blocks.len()) {
+        let params = func.blocks[b].params
+        for p in range(0, params.len()) {
+            if params[p] == value {
+                return Some(ParamAt { block: b, position: p })
+            }
+        }
+    }
+    None
+}
+
+pub fn is_int(func: Func, value: Int, wanted: Int) -> Bool {
+    match defining_op(func, value) {
+        Some(OInt(n)) => n == wanted,
+        _ => false,
+    }
+}
+
+fn single_byte_text(func: Func, value: Int) -> Option[Int] {
+    match defining_op(func, value) {
+        Some(OStr(text)) if byte_len(text) == 1 => Some(byte_at(text, 0)),
+        _ => None,
+    }
+}
+
+fn next_fusable(func: Func) -> Option[Plan] {
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OBuiltin { name, args, .. } if name == "split" && args.len() == 2 => {
+                    let found = plan(func, inst.results[0], args)
+                    if found.is_some() {
+                        return found
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn is_count(func: Func, value: Int) -> Bool {
+    match defining_op(func, value) {
+        Some(OBuiltin { name, .. }) => name == "len",
+        _ => false,
+    }
+}
+
+fn only_inst_uses(func: Func, value: Int, wanted: Int) -> List[Int] {
+    let mut users: List[Int] = []
+    for found in uses_of(func, value) {
+        match found {
+            UseInst(user) => users = users.push(user),
+            _ => return [],
+        }
+    }
+    if users.len() == wanted { users } else { [] }
+}
+
+fn plan(func: Func, pieces: Int, args: List[Int]) -> Option[Plan] {
+    let text = args[0]
+    let separator = single_byte_text(func, args[1])?
+    let piece_users = only_inst_uses(func, pieces, 2)
+    if piece_users.len() != 2 {
+        return None
+    }
+    let counted_first = is_count(func, piece_users[0])
+    let count = if counted_first { piece_users[0] } else { piece_users[1] }
+    let item = if counted_first { piece_users[1] } else { piece_users[0] }
+    let site = match defining_op(func, count) {
+        Some(OBuiltin { site, .. }) => site,
+        _ => return None,
+    }
+    let indexed = match defining_op(func, item) {
+        Some(OIndex { base, index, .. }) => IndexedBy { base: base, at: index },
+        _ => return None,
+    }
+    let at = indexed.at
+    let count_users = only_inst_uses(func, count, 1)
+    if count_users.len() != 1 {
+        return None
+    }
+    let test = count_users[0]
+    let compares_at_with_count = match defining_op(func, test) {
+        Some(OCompare { op: OpLt, lhs, rhs }) => lhs == at && rhs == count,
+        _ => false,
+    }
+    if !compares_at_with_count || indexed.base != pieces {
+        return None
+    }
+    let header = param_position(func, at)?
+    let mut steps: List[Int] = []
+    for found in uses_of(func, at) {
+        match found {
+            UseInst(user) if user == test || user == item => {}
+            UseInst(user) if is_step(func, user, at) && only_feeds(func, user, header) => steps = steps.push(user),
+            _ => return None,
+        }
+    }
+    for block in func.blocks {
+        for edge in term_edges(block.term) {
+            if edge.target == header.block {
+                let arg = edge.args[header.position]
+                if !steps.contains(arg) && !is_int(func, arg, 0) {
+                    return None
+                }
+            }
+        }
+    }
+    if steps.len() == 0 {
+        return None
+    }
+    Some(Plan { text: text, separator: separator, pieces: pieces, count: count, test: test, at: at, item: item, site: site, steps: steps })
+}
+
+fn is_step(func: Func, value: Int, at: Int) -> Bool {
+    match defining_op(func, value) {
+        Some(OArith { op: OpAdd, lhs, rhs, .. }) => lhs == at && is_int(func, rhs, 1),
+        _ => false,
+    }
+}
+
+fn only_feeds(func: Func, value: Int, header: ParamAt) -> Bool {
+    uses_of(func, value).all(fn(found) { found == UseEdgeArg { target: header.block, position: header.position } })
+}
+
+fn fuse(func: mut Func, plan: Plan) -> Unit {
+    let counted = locate_def(func, plan.count)
+    func.blocks[counted.block].insts[counted.index].op = OBuiltin { name: "byte_len", args: [plan.text], site: plan.site }
+    let tested = locate_def(func, plan.test)
+    match func.blocks[tested.block].insts[tested.index].op {
+        OCompare { lhs, rhs, .. } => func.blocks[tested.block].insts[tested.index].op = OCompare { op: OpLtEq, lhs: lhs, rhs: rhs },
+        _ => {}
+    }
+    let byte = new_value(mut func, TyInt)
+    let end = new_value(mut func, TyInt)
+    for step in plan.steps {
+        let stepped = locate_def(func, step)
+        match func.blocks[stepped.block].insts[stepped.index].op {
+            OArith { op, rhs, site, .. } => func.blocks[stepped.block].insts[stepped.index].op = OArith { op: op, lhs: end, rhs: rhs, site: site },
+            _ => {}
+        }
+    }
+    let scan = [
+        Inst { results: [byte], op: OInt(plan.separator) },
+        Inst { results: [end], op: OBuiltin { name: "find_byte", args: [plan.text, byte, plan.at], site: plan.site } },
+        Inst { results: [plan.item], op: OBuiltin { name: "raw_byte_slice", args: [plan.text, plan.at, end], site: plan.site } },
+    ]
+    for b in range(0, func.blocks.len()) {
+        let kept = func.blocks[b].insts.filter(fn(inst) { inst.results != [plan.pieces] })
+        let mut spliced: List[Inst] = []
+        for inst in kept {
+            if inst.results == [plan.item] {
+                spliced = spliced + scan
+            } else {
+                spliced = spliced.push(inst)
+            }
+        }
+        func.blocks[b].insts = spliced
+    }
+}
