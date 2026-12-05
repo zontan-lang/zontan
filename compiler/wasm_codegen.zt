@@ -15,7 +15,7 @@ import words (WORD_ADD, WORD_SUB, WORD_ROTR, FUNNEL_SHR, ADD_CARRY, CARRY_OUT, S
 import wasm_structure (Node, structure)
 import wasm_encode (I32, I64, F64, I64_CLZ, I64_CTZ, I64_POPCNT, ELSE, END, DROP, SELECT, UNREACHABLE, RETURN, I32_EQZ, I32_ADD, I32_AND, I32_OR, I64_EQZ, I64_EQ, I64_NE, I64_LT_S, I64_LT_U, I64_GT_S, I64_GT_U, I64_LE_S, I64_LE_U, I64_GE_S, I64_GE_U, F64_EQ, F64_NE, F64_LT, F64_GT, F64_LE, F64_GE, I64_ADD, I64_SUB, I64_MUL, I64_DIV_S, I64_REM_S, I64_AND, I64_OR, I64_XOR, I64_SHL, I64_SHR_S, I64_SHR_U, F64_ABS, F64_NEG, F64_CEIL, F64_FLOOR, F64_TRUNC, F64_SQRT, F64_ADD, F64_SUB, F64_MUL, F64_DIV, F64_COPYSIGN, I32_EQ, I32_WRAP_I64, I64_EXTEND_I32_S, I64_EXTEND_I32_U, I64_TRUNC_F64_S, F64_CONVERT_I64_S, I64_REINTERPRET_F64, F64_REINTERPRET_I64, FuncType, Body, FuncName, custom_section, text_bytes, func_type, type_of, reserve, define, export_func, local_get, local_set, local_tee, global_get, global_set, call, call_indirect, i32_const, i64_const, f64_const, load, store, load8, store8, load_as, store_as, addr, begin_block, begin_loop, begin_if, begin_if_result, br, br_if, new_body, new_local, emit, next_call_at, map_bodies)
 import wasm_compact (compact_body)
-import wasm_rt (NO_WEB, WEB_SLOT_COUNT, web_import_list, alloc_fixed, count_to_bytes, USER, RUNTIME, DEPTH, RANDOM_STATE, RANDOM_SEEDED, CLOCK, ENTROPY, EXIT, ARG_COUNT, ARG_LEN, ARG_COPY, OPEN, READ_FD, WRITE_FD, CLOSE, FCHMOD, EXEC, ACCESS, MKDIR, UNLINK, RMDIR, GETDENTS, SLEEP, SPAWN_TEST, WAIT_TEST, NO_CALLER, Routine, SortOrder, Key, Codegen, Generated, new_codegen, func_of, slot_of, rt_func, runtime_func, str_const, static_object, site_id, caller_chain, finish_module, inc_rc, dec_rc, shared, release, item_address, room_to_push, room_for_item, counted_start, counted_end, depth_exceeded, routine, map_routine, sort_routine, keyed_sort_routine)
+import wasm_rt (NO_WEB, WEB_SLOT_COUNT, web_import_list, alloc_fixed, count_to_bytes, USER, RUNTIME, DEPTH, RANDOM_STATE, RANDOM_SEEDED, CLOCK, ENTROPY, EXIT, ARG_COUNT, ARG_LEN, ARG_COPY, OPEN, READ_FD, WRITE_FD, CLOSE, FCHMOD, EXEC, ACCESS, MKDIR, UNLINK, RMDIR, GETDENTS, SLEEP, SPAWN_TEST, WAIT_TEST, NO_CALLER, Routine, SortOrder, Key, Codegen, Generated, new_codegen, func_of, slot_of, rt_func, runtime_func, str_const, static_object, site_id, return_site_id, inlined_callers_site_id, caller_chain, finish_module, inc_rc, dec_rc, shared, release, item_address, room_to_push, room_for_item, counted_start, counted_end, depth_exceeded, routine, map_routine, sort_routine, keyed_sort_routine)
 
 const ENOSYS_RESULT: Int = -38
 
@@ -326,7 +326,7 @@ fn gen_thunk(cg: mut Codegen, p: Int, f: Int, captures: Int) -> Result[Generated
     let mut b = new_body(ty.params)
     let item = new_local(mut b, I64)
     let abort = rt_func(mut cg, RAbort)
-    emit(mut b, depth_exceeded(depth) + begin_if() + local_get(site) + i64_const(cg.statics.overflow) + i64_const(NO_CALLER) + local_get(depth) + call(abort) + [UNREACHABLE, END])
+    emit(mut b, depth_exceeded(local_get(depth)) + begin_if() + local_get(site) + i64_const(cg.statics.overflow) + i64_const(NO_CALLER) + local_get(depth) + call(abort) + [UNREACHABLE, END])
     emit(mut b, local_get(depth) + i32_const(1) + [I32_ADD])
     let params = func_params(func)
     for index in range(0, params.len()) {
@@ -622,8 +622,8 @@ fn inline_sort(fg: mut FuncGen, args: List[Int], site: Site) -> Unit {
         None => {
             let sort = func_of(mut fg.cg, KeySort(SortBy(I64)))
             let ids = site_ids(mut fg, site)
-            put(mut fg, local_get(DEPTH_PARAM) + global_set(DEPTH) + local_get(items) + vget(fg, args[1]) + i64_const(ids.site) + i64_const(flag) + i64_const(flag))
-            next_call_at(mut fg.b, ids.site)
+            put(mut fg, depth_at(fg, site) + global_set(DEPTH) + local_get(items) + vget(fg, args[1]) + i64_const(ids.site) + i64_const(flag) + i64_const(flag))
+            next_call_at(mut fg.b, return_site_id(mut fg.cg, fg.p, site))
             put(mut fg, call(sort))
         }
     }
@@ -753,11 +753,19 @@ fn abort_if(fg: mut FuncGen, cond: List[Int], builder: Str, args: List[Arg], sit
     put(mut fg, call(builder_func) + i64_const(ids.caller) + local_get(DEPTH_PARAM) + call(abort) + [UNREACHABLE, END])
 }
 
+fn depth_at(fg: FuncGen, site: Site) -> List[Int] {
+    let levels = if fg.p == USER { site.inlined_at.len() } else { 0 }
+    if levels == 0 {
+        return local_get(DEPTH_PARAM)
+    }
+    local_get(DEPTH_PARAM) + i32_const(levels) + [I32_ADD]
+}
+
 fn check_depth(fg: mut FuncGen, site: Site) -> Unit {
     let ids = site_ids(mut fg, site)
     let abort = rt_func(mut fg.cg, RAbort)
     let overflow = fg.cg.statics.overflow
-    put(mut fg, depth_exceeded(DEPTH_PARAM) + begin_if() + i64_const(ids.site) + i64_const(overflow) + i64_const(ids.caller) + local_get(DEPTH_PARAM) + call(abort) + [UNREACHABLE, END])
+    put(mut fg, depth_exceeded(depth_at(fg, site)) + begin_if() + i64_const(ids.site) + i64_const(overflow) + i64_const(ids.caller) + local_get(DEPTH_PARAM) + call(abort) + [UNREACHABLE, END])
 }
 
 fn gen_nodes(fg: mut FuncGen, nodes: List[Node]) -> Result[Unit, Str] {
@@ -980,12 +988,12 @@ fn value_code(fg: mut FuncGen, inst: Inst) -> Result[Bool, Str] {
             let sig = func_type(params, [fn_result(ty_of(fg, callee))?])
             let ty = type_of(mut fg.cg.wasm, sig)
             let ids = site_ids(mut fg, site)
-            let mut code = vget(fg, callee) + i64_const(ids.site) + local_get(DEPTH_PARAM)
+            let mut code = vget(fg, callee) + i64_const(ids.site) + depth_at(fg, site)
             for arg in args {
                 code = code + vget(fg, arg)
             }
             put(mut fg, code + vaddr(fg, callee) + load(8) + [I32_WRAP_I64])
-            next_call_at(mut fg.b, ids.site)
+            next_call_at(mut fg.b, return_site_id(mut fg.cg, fg.p, site))
             put(mut fg, call_indirect(ty))
         }
         OBuiltin { name, args, site } => return builtin(mut fg, name, args, site),
@@ -1384,7 +1392,7 @@ fn set_index(fg: mut FuncGen, base: Int, index: Int, value: Int, site: Site, res
 fn call_code(fg: mut FuncGen, func: Int, args: List[Int], site: Site, results: List[Int]) -> Unit {
     let callee = fg.program.funcs[func]
     let tracked = fg.p == USER && !callee.transparent
-    put(mut fg, local_get(DEPTH_PARAM))
+    put(mut fg, depth_at(fg, site))
     if tracked {
         check_depth(mut fg, site)
         put(mut fg, i32_const(1) + [I32_ADD])
@@ -1393,8 +1401,9 @@ fn call_code(fg: mut FuncGen, func: Int, args: List[Int], site: Site, results: L
         put(mut fg, vget(fg, arg))
     }
     if tracked {
-        let ids = site_ids(mut fg, site)
-        next_call_at(mut fg.b, ids.site)
+        next_call_at(mut fg.b, return_site_id(mut fg.cg, fg.p, site))
+    } else if fg.p == USER && site.inlined_at.len() > 0 {
+        next_call_at(mut fg.b, inlined_callers_site_id(mut fg.cg, fg.p, site))
     }
     let target = func_of(mut fg.cg, KeyFunc { p: fg.p, f: func })
     put(mut fg, call(target))
@@ -1465,9 +1474,9 @@ fn net_builtins() -> List[Str] {
         "connect", "listen", "accept", "read", "read_all", "write", "set_timeout", "close", "close_listener", "http_get",
         "http_post", "http_request", "write_request", "read_response", "read_request", "write_response", "sys_socket",
         "http_get_bytes", "http_post_bytes", "http_request_bytes", "write_request_bytes", "read_response_bytes", "read_request_bytes", "write_response_bytes",
-        "sys_connect", "sys_bind", "sys_listen", "sys_accept", "sys_getsockname", "sys_setsockopt", "sys_send", "serve",
+        "sys_connect", "sys_bind", "sys_listen", "sys_accept", "sys_getsockname", "sys_setsockopt", "sys_send", "sys_sendto", "sys_recvfrom", "serve",
         "connect_tls", "set_ca_certs", "start_tls", "task_identity", "tls_slots", "connection_task", "serve_reap", "own_fd",
-        "disown_fd",
+        "disown_fd", "udp_bind", "udp_connect", "send", "send_to", "receive_from", "udp_set_timeout", "udp_close", "connect_unix", "listen_unix",
     ] + tls_hooks().map(fn(pair) { pair[0] })
 }
 
@@ -1691,8 +1700,8 @@ fn builtin(fg: mut FuncGen, name: Str, args: List[Int], site: Site) -> Result[Bo
         let map_func = func_of(mut fg.cg, key)
         let flag = flag_of(fg, args[0])
         let ids = site_ids(mut fg, site)
-        put(mut fg, local_get(DEPTH_PARAM) + global_set(DEPTH) + vget(fg, args[0]) + vget(fg, args[1]) + i64_const(ids.site) + i64_const(flag))
-        next_call_at(mut fg.b, ids.site)
+        put(mut fg, depth_at(fg, site) + global_set(DEPTH) + vget(fg, args[0]) + vget(fg, args[1]) + i64_const(ids.site) + i64_const(flag))
+        next_call_at(mut fg.b, return_site_id(mut fg.cg, fg.p, site))
         put(mut fg, call(map_func))
     } else if name == "sort" && element == Some(TyInt) {
         let sort = func_of(mut fg.cg, KeySort(SortInt))
@@ -1722,8 +1731,8 @@ fn builtin(fg: mut FuncGen, name: Str, args: List[Int], site: Site) -> Result[Bo
         let flag = flag_of(fg, args[0])
         let owned_args = flag != 0 && !borrows_args(fg.program, fg.func, args[1])
         let ids = site_ids(mut fg, site)
-        put(mut fg, local_get(DEPTH_PARAM) + global_set(DEPTH) + vget(fg, args[0]) + vget(fg, args[1]) + i64_const(ids.site) + i64_const(flag) + i64_const(if owned_args { 1 } else { 0 }))
-        next_call_at(mut fg.b, ids.site)
+        put(mut fg, depth_at(fg, site) + global_set(DEPTH) + vget(fg, args[0]) + vget(fg, args[1]) + i64_const(ids.site) + i64_const(flag) + i64_const(if owned_args { 1 } else { 0 }))
+        next_call_at(mut fg.b, return_site_id(mut fg.cg, fg.p, site))
         put(mut fg, call(sort))
     } else if (name == "max" || name == "min") && (first == Some(TyInt) || first == Some(TyFloat)) {
         min_max(mut fg, name == "max", args)

@@ -1,0 +1,121 @@
+module unix
+
+import std.io (print)
+import std.fs (exists, remove_file, write_file)
+import std.net (connect_unix, listen_unix, accept, read, write, close, close_listener, serve, read_request, write_response, write_request, read_response, set_timeout, NetError)
+import std.rand (random_int)
+import std.unicode (from_code_point)
+import std.task (spawn, wait, stop)
+
+fn describe(error: NetError, path: Str) -> Str {
+    let text = match error {
+        Refused(_) => "Refused",
+        Timeout(_) => "Timeout",
+        Closed(_) => "Closed",
+        AddressInUse(_) => "AddressInUse",
+        Unreachable(_) => "Unreachable",
+        BadAddress(reason) => "BadAddress(${reason})",
+        BadRequest(reason) => "BadRequest(${reason})",
+        BadResponse(reason) => "BadResponse(${reason})",
+        NetOther(reason) => "NetOther(${reason})",
+        BadCertificate(reason) => "BadCertificate(${reason})",
+    }
+    if path == "" { text } else { text.replace(path, "PATH") }
+}
+
+fn shown[T](result: Result[T, NetError], path: Str, ok: fn(T) -> Str) -> Str {
+    match result {
+        Ok(value) => "ok ${ok(value)}",
+        Err(error) => "err ${describe(error, path)}",
+    }
+}
+
+fn padded(prefix: Str, size: Int) -> Str {
+    let mut path = prefix
+    while path.len() < size {
+        path = path + "x"
+    }
+    path
+}
+
+fn ask(path: Str) -> Result[Str, NetError] uses net {
+    let conn = connect_unix(path)?
+    set_timeout(conn, 5000)?
+    write(conn, "hello")?
+    let reply = read(conn)?
+    close(conn)
+    Ok("${reply}, peer is the path: ${conn.peer == path}")
+}
+
+fn echo(path: Str) -> Result[Unit, NetError] uses net, io, task, fs {
+    let listener = listen_unix(path)?
+    print("listener port: ${listener.port}, path made: ${exists(path)}")
+    let task = spawn(fn() { ask(path) })
+    let conn = accept(listener)?
+    set_timeout(conn, 5000)?
+    let got = read(conn)?
+    write(conn, "${got}!")?
+    print("server side peer is the path: ${conn.peer == path}")
+    match wait(task) {
+        Ok(Ok(text)) => print("client got ${text}"),
+        Ok(Err(error)) => print("client failed: ${describe(error, path)}"),
+        Err(problem) => print("client task failed: ${problem}"),
+    }
+    close(conn)
+    print("again on the same path: ${shown(listen_unix(path), path, fn(_) { "listening" })}")
+    close_listener(listener)
+    print("path removed by close_listener: ${!exists(path)}")
+    Ok(())
+}
+
+fn http(path: Str) -> Result[Unit, NetError] uses net, io, task {
+    let listener = listen_unix(path)?
+    let server = spawn(fn() {
+        serve(listener, 1, fn(conn) {
+            match read_request(conn) {
+                Ok(request) => {
+                    let sent = write_response(conn, 200, ["Content-Type: text/plain"], "${request.method} ${request.path}")
+                }
+                Err(_) => {}
+            }
+        })
+    })
+    let conn = connect_unix(path)?
+    set_timeout(conn, 5000)?
+    write_request(conn, "GET", "http://localhost/containers/json", [], "")?
+    let response = read_response(conn, "GET")?
+    print("http over a unix socket: ${response.status} ${response.body}")
+    close(conn)
+    stop(server)
+    close_listener(listener)
+    Ok(())
+}
+
+fn limits(dir: Str) -> Unit uses net, io, fs {
+    let longest = padded("${dir}/", 103)
+    let too_long = padded("${dir}/", 104)
+    let longest_result = listen_unix(longest)
+    print("path of ${longest.len()} bytes: ${shown(longest_result, longest, fn(_) { "listening" })}")
+    match longest_result {
+        Ok(listener) => close_listener(listener),
+        Err(_) => {}
+    }
+    print("path of ${too_long.len()} bytes: ${shown(listen_unix(too_long), too_long, fn(_) { "listening" })}")
+    print("connect, too long: ${shown(connect_unix(too_long), too_long, fn(_) { "connected" })}")
+    print("empty path: ${shown(listen_unix(""), "", fn(_) { "listening" })}")
+    print("abstract name: ${shown(connect_unix(from_code_point(0).unwrap_or("") + "hidden"), "", fn(_) { "connected" })}")
+    let stale = "${dir}/s${random_int(0, 1_000_000_000)}"
+    let written = write_file(stale, "not a socket")
+    print("existing path: ${shown(listen_unix(stale), stale, fn(_) { "listening" })}")
+    let removed = remove_file(stale)
+    print("missing path: ${shown(connect_unix(stale), stale, fn(_) { "connected" })}")
+}
+
+fn main() -> Result[Unit, Str] uses net, io, task, fs, rand {
+    let dir = "/tmp"
+    let tag = random_int(0, 1_000_000_000)
+    print("echo: ${shown(echo("${dir}/zt-unix-${tag}-echo"), "", fn(_) { "done" })}")
+    print("http: ${shown(http("${dir}/zt-unix-${tag}-http"), "", fn(_) { "done" })}")
+    limits(dir)
+    Ok(())
+}

@@ -46,7 +46,45 @@ import std.process (run, command)
 - To run several programs at once call `run` inside tasks: `spawn(fn() { run(cmd) })` (see `zontan doc std.task`).
 - `run` needs the `process` effect; `command` is pure. Building a program that calls `run` for wasm is an error.
 
-A whole program:
+## Programs that keep running: `start`
+
+```
+import std.process (command, start, start_with_input, next_event, next_event_within, write, close_input, wait, stop, send_signal, Child, ChildEvent)
+```
+
+| Item | Meaning |
+|---|---|
+| `start(cmd) -> Result[Child, Str] uses process` | Starts the program and returns at once; the child reads `cmd.stdin`, then end of input |
+| `start_with_input(cmd) -> Result[Child, Str] uses process` | Same, but its input stays open after `cmd.stdin`: `write` sends more, `close_input` ends it |
+| `next_event(child) -> ChildEvent uses process` | Blocks until the next line of either stream, or the exit |
+| `next_event_within(child, millis) -> Option[ChildEvent] uses process` | Same, `None` when nothing came within `millis` |
+| `write(child, text) -> Result[Unit, Str] uses process` | Sends text to the child's input (`Err` on a child from plain `start` or after `close_input`) |
+| `close_input(child) -> Unit uses process` | Ends the child's input; calling it twice is fine |
+| `wait(child) -> Output uses process` | Waits for the exit; `stdout` and `stderr` hold every line not yet taken |
+| `stop(child) -> Unit uses process` | Kills the child (`SIGKILL`) and reaps it; calling it twice is fine |
+| `send_signal(child, signal) -> Unit uses process` | Sends a `Signal` of std.env (`Terminate`, `Interrupt`, `Hangup`, ...) |
+
+`enum ChildEvent { Stdout(Str), Stderr(Str), Exited(Int) }`; `Child` has a read-only field `pid`.
+
+- One loop reads both streams: a child never blocks on a full stderr pipe while the program waits for stdout. Each
+  line comes without its ending (`\n` or `\r\n`); a last line without a newline comes at the end of the stream;
+  invalid UTF-8 becomes U+FFFD. Lines of one stream keep their order; the order between the two streams is the order
+  the program saw them, not always the order the child wrote them.
+- `Exited(status)` comes after every line; `status` is `run`'s. After it, `next_event` returns it again. Output a
+  grandchild writes after the child's exit is dropped, so `sh -c 'server &'` cannot hold the program.
+- Memory stays bounded however long the child runs: nothing is read between calls, so a child that writes more
+  than a pipe holds (64 KiB) waits until the program asks for the next event. Read in a task when the program has
+  other work.
+- `start` then `wait` gives the same `Output` as `run`. `timeout_millis` is an `Err` with `start`: use
+  `next_event_within`, then `stop`. A gentle stop is `send_signal(child, Terminate)`, then `next_event_within`,
+  then `stop` if it did not exit.
+- A child belongs to the task that started it: using it from another task aborts at that call. When a task or
+  `main` ends in any way (return, `exit`, abort, `stop` of the task), the children it did not wait for are killed
+  and reaped. No child outlives the program, unless the program itself is killed by `SIGKILL`.
+- A task's result cannot hold a `Child` (E0224). At most 1024 children run at once without `wait` or `stop`.
+- With `show_output: true` the child writes to this program's stdout and stderr; the only event is `Exited`.
+
+A whole program with `run`:
 
 ```
 module main
@@ -98,5 +136,94 @@ fn main() -> Result[Unit, Str] uses io, process, env {
         exit(1)
     }
     return Ok(())
+}
+```
+
+A supervisor: two programs at once, their lines prefixed, one restarted when it exits, both stopped at the end:
+
+```
+module supervisor
+
+import std.io (print)
+import std.env (Signal)
+import std.task (spawn, wait)
+import std.process (command, start, start_with_input, next_event, next_event_within, write, wait, stop, send_signal, Child, ChildEvent, Command)
+
+const RESTARTS: Int = 2
+
+fn prefixed(name: Str, event: ChildEvent) -> Str {
+    match event {
+        Stdout(line) => "[${name}] ${line}",
+        Stderr(line) => "[${name} err] ${line}",
+        Exited(status) => "[${name}] exited ${status}",
+    }
+}
+
+fn is_exit(event: ChildEvent) -> Bool {
+    match event {
+        Exited(_) => true,
+        _ => false,
+    }
+}
+
+fn until_exit(name: Str, child: Child) -> List[Str] uses process {
+    let mut lines = []
+    let mut done = false
+    while !done {
+        let event = next_event(child)
+        lines = lines.push(prefixed(name, event))
+        done = is_exit(event)
+    }
+    lines
+}
+
+fn worker() -> Command {
+    command("sh", ["-c", "echo working; echo 'disk almost full' >&2; exit 1"])
+}
+
+fn supervise_worker() -> Result[List[Str], Str] uses process {
+    let mut lines = []
+    for run in range(0, RESTARTS + 1) {
+        let child = start(worker())?
+        lines = lines.concat(until_exit("worker", child))
+        if run < RESTARTS {
+            lines = lines.push("restarting worker")
+        }
+    }
+    Ok(lines)
+}
+
+fn ask(echo: Child, text: Str) -> Result[Str, Str] uses process {
+    write(echo, "${text}\n")?
+    match next_event_within(echo, 2000) {
+        Some(event) => Ok(prefixed("echo", event)),
+        None => Err("echo did not answer within 2 s"),
+    }
+}
+
+fn supervise_echo() -> Result[List[Str], Str] uses process {
+    let echo = start_with_input(command("cat", []))?
+    let mut lines = []
+    for text in ["ping 1", "ping 2"] {
+        lines = lines.push(ask(echo, text)?)
+    }
+    send_signal(echo, Terminate)
+    match next_event_within(echo, 2000) {
+        Some(event) => lines = lines.push(prefixed("echo", event)),
+        None => stop(echo),
+    }
+    Ok(lines)
+}
+
+fn main() -> Result[Unit, Str] uses io, process, task {
+    let workers = spawn(fn() { supervise_worker() })
+    let echoes = spawn(fn() { supervise_echo() })
+    for line in wait(workers)?? {
+        print(line)
+    }
+    for line in wait(echoes)?? {
+        print(line)
+    }
+    Ok(())
 }
 ```

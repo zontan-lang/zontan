@@ -458,6 +458,7 @@ fn elide_borrowed_projections(func: Func, modes: mut List[List[List[ModeUse]]], 
             in_term[value] = true
         }
     }
+    let owned = owned_somewhere(modes, in_term)
     let mut roots: Map[Int, Int] = empty_map()
     for b in range(0, func.blocks.len()) {
         let insts = func.blocks[b].insts
@@ -497,7 +498,7 @@ fn elide_borrowed_projections(func: Func, modes: mut List[List[List[ModeUse]]], 
                     }
                 }
             }
-            if local != total_uses[result] || !only_borrowed || !root_kept {
+            if local != total_uses[result] || !only_borrowed || !root_kept || (moves_a_part_out(insts, later, result, owned) && field_put_back(insts, at)) {
                 continue
             }
             for u in later {
@@ -509,6 +510,36 @@ fn elide_borrowed_projections(func: Func, modes: mut List[List[List[ModeUse]]], 
         modes[b] = block_modes
     }
     roots
+}
+
+fn owned_somewhere(modes: List[List[List[ModeUse]]], in_term: List[Bool]) -> List[Bool] {
+    let mut owned = in_term
+    for block_modes in modes {
+        for inst_modes in block_modes {
+            for found in inst_modes {
+                if found.mode == Consume {
+                    owned[found.value] = true
+                }
+            }
+        }
+    }
+    owned
+}
+
+fn moves_a_part_out(insts: List[Inst], later: List[Int], value: Int, owned: List[Bool]) -> Bool {
+    later.any(fn(u) {
+        match projected_base(insts[u].op) {
+            Some(base) => base == value && owned[insts[u].results[0]],
+            None => false,
+        }
+    })
+}
+
+fn field_put_back(insts: List[Inst], at: Int) -> Bool {
+    match insts[at].op {
+        OField { base, index } => puts_field_back(insts, at + 1, base, index),
+        _ => false,
+    }
 }
 
 fn union_into(set: Map[Int, Bool], values: List[Int]) -> Map[Int, Bool] {
@@ -1255,4 +1286,20 @@ fn insert_in_func(start: Func, borrows: List[List[Int]], adts: List[AdtDef], vie
     func.blocks = func.blocks + split_blocks
     func.blocks[0].insts = owned_on_entry + func.blocks[0].insts
     func
+}
+
+test "a field whose parts move out in the same block is taken from its base, not borrowed with each part copied" {
+    let pair = TyTuple([TyList(TyStr), TyList(TyStr)])
+    let holder = TyTuple([TyInt, pair])
+    let insts = [
+        Inst { results: [1], op: OField { base: 0, index: 1 } },
+        Inst { results: [2], op: OField { base: 1, index: 0 } },
+        Inst { results: [3], op: OField { base: 1, index: 1 } },
+        Inst { results: [4], op: OTuple([3, 2]) },
+        Inst { results: [5], op: OSetField { base: 0, index: 1, value: 4 } },
+    ]
+    let entry = IrBlock { params: [0], insts: insts, term: TReturn([5]) }
+    let func = Func { name: "swap", module_index: 0, results: [holder], value_types: [holder, pair, TyList(TyStr), TyList(TyStr), pair, holder], blocks: [entry], transparent: false, borrowed_params: [], effects: 0 }
+    let ops = insert_in_func(func, [], [], []).blocks[0].insts.map(fn(inst) { inst.op })
+    assert ops.any(fn(op) { match op { OTakeField { base, index, .. } => base == 0 && index == 1, _ => false } })
 }

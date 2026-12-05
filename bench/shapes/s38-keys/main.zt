@@ -1,0 +1,143 @@
+module main
+
+import std.io (print, raw_mode, read_key, terminal_size, Key)
+import std.unicode (from_code_point)
+
+const ESCAPE_CODE: Int = 27
+const DEFAULT_COLUMNS: Int = 80
+const DEFAULT_ROWS: Int = 24
+const HEADER_ROWS: Int = 2
+
+struct Todo {
+    items: List[Str],
+    done: List[Bool],
+    selected: Int,
+    typed: List[Str],
+    typing: Bool,
+    columns: Int,
+    rows: Int,
+    frames: Int,
+    quit: Bool,
+}
+
+fn screen_size(todo: mut Todo) -> Unit uses io {
+    match terminal_size() {
+        Some(size) => {
+            todo.columns = size.columns
+            todo.rows = size.rows
+        },
+        None => {
+            todo.columns = DEFAULT_COLUMNS
+            todo.rows = DEFAULT_ROWS
+        },
+    }
+}
+
+fn clear_screen() -> Str {
+    let escape = from_code_point(ESCAPE_CODE).unwrap_or("")
+    escape + "[H" + escape + "[2J"
+}
+
+fn fit(line: Str, columns: Int) -> Str {
+    if line.chars().len() <= columns { line } else { line.chars().take(columns).join("") }
+}
+
+fn item_line(todo: Todo, i: Int) -> Str {
+    let cursor = if i == todo.selected { "> " } else { "  " }
+    let mark = if todo.done[i] { "[x] " } else { "[ ] " }
+    cursor + mark + todo.items[i]
+}
+
+fn frame(todo: Todo) -> List[Str] {
+    let status = if todo.typing { "new: " + todo.typed.join("") + "_" } else { "${todo.items.len()} items, a add, space toggle, d delete, q quit" }
+    let mut lines = ["todo (${todo.columns}x${todo.rows})", status]
+    let visible = min(todo.items.len(), max(0, todo.rows - HEADER_ROWS))
+    for i in range(0, visible) {
+        lines = lines.push(item_line(todo, i))
+    }
+    lines.map(fn(line) { fit(line, todo.columns) })
+}
+
+fn add_typed(todo: mut Todo) -> Unit {
+    if todo.typed.len() > 0 {
+        todo.items = todo.items.push(todo.typed.join(""))
+        todo.done = todo.done.push(false)
+        todo.selected = todo.items.len() - 1
+    }
+    todo.typed = []
+    todo.typing = false
+}
+
+fn remove_selected(todo: mut Todo) -> Unit {
+    if todo.items.len() == 0 {
+        return
+    }
+    let at = todo.selected
+    todo.items = todo.items.take(at) + todo.items.drop(at + 1)
+    todo.done = todo.done.take(at) + todo.done.drop(at + 1)
+    todo.selected = max(0, min(at, todo.items.len() - 1))
+}
+
+fn typing_key(todo: mut Todo, key: Key) -> Unit {
+    match key {
+        Char(c) => todo.typed = todo.typed.push(c),
+        Backspace => todo.typed = todo.typed.take(max(0, todo.typed.len() - 1)),
+        Enter => add_typed(mut todo),
+        Escape => {
+            todo.typed = []
+            todo.typing = false
+        },
+        _ => {},
+    }
+}
+
+fn list_key(todo: mut Todo, key: Key) -> Unit {
+    match key {
+        Char(c) => if c == "a" {
+            todo.typing = true
+        } else if c == " " && todo.items.len() > 0 {
+            todo.done[todo.selected] = !todo.done[todo.selected]
+        } else if c == "d" {
+            remove_selected(mut todo)
+        } else if c == "q" {
+            todo.quit = true
+        },
+        Up => todo.selected = max(0, todo.selected - 1),
+        Down => todo.selected = max(0, min(todo.items.len() - 1, todo.selected + 1)),
+        Home => todo.selected = 0,
+        End => todo.selected = max(0, todo.items.len() - 1),
+        _ => {},
+    }
+}
+
+fn handle(todo: mut Todo, key: Key) -> Unit uses io {
+    match key {
+        Ctrl(c) => if c == "c" { todo.quit = true },
+        EndOfInput => todo.quit = true,
+        Resized => screen_size(mut todo),
+        _ => if todo.typing { typing_key(mut todo, key) } else { list_key(mut todo, key) },
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io {
+    let interactive = raw_mode(true).is_ok()
+    let mut todo = Todo { items: [], done: [], selected: 0, typed: [], typing: false, columns: 0, rows: 0, frames: 0, quit: false }
+    screen_size(mut todo)
+    let mut last: List[Str] = []
+    while !todo.quit {
+        last = frame(todo)
+        todo.frames = todo.frames + 1
+        if interactive {
+            print(clear_screen() + last.join("\r\n"))
+        }
+        handle(mut todo, read_key())
+    }
+    if interactive {
+        raw_mode(false)?
+    }
+    for line in last {
+        print(line)
+    }
+    print("frames: ${todo.frames}")
+    Ok(())
+}

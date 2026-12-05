@@ -116,12 +116,13 @@ fn new_loader(extra_std: List[StdSource], std_dir: Option[Str]) -> Loader {
         listener: NO_ADT,
         task: NO_ADT,
         shared: NO_ADT,
+        child: NO_ADT,
+        udp: NO_ADT,
         web: [],
-        std_opaque: [],
     }
     program.prelude = prelude.ctx.scope
     for std in std_sources() + extra_std {
-        let declared = declare_builtin(program, std.source, false)
+        let declared = declare_std_builtin(program, std.source)
         program = declared.ctx.program
         let info = ModuleInfo { exports: declared.exports, error_summary: None }
         program.std_modules = program.std_modules.push(StdModule { path: std.path, info: info })
@@ -145,8 +146,32 @@ fn new_loader(extra_std: List[StdSource], std_dir: Option[Str]) -> Loader {
             Some(SymType(id)) if std.path == "std.task" => program.builtins.shared = id,
             _ => {}
         }
+        match declared.ctx.scope.get("Child") {
+            Some(SymType(id)) if std.path == "std.process" => program.builtins.child = id,
+            _ => {}
+        }
+        match declared.ctx.scope.get("UdpSocket") {
+            Some(SymType(id)) if std.path == "std.net" => program.builtins.udp = id,
+            _ => {}
+        }
     }
     Loader { program: program, loaded: empty_map(), stack: [], modules: [], checks_runtime: extra_std.len() > 0, std_dir: std_dir, links_tls: false, cert_file: None, root_dir: "." }
+}
+
+fn declare_std_builtin(program: Program, source: Str) -> Declared {
+    let parsed = parse(source)
+    let imports = parsed.tree.imports.map(fn(import_decl) { declared_std_info(program, import_decl.path.map(fn(part) { part.text }).join(".")) })
+    let ctx = Ctx { program: program, scope: empty_map(), tree: parsed.tree, ast: parsed.ast, source: source }
+    declare_module(ctx, imports, false, None)
+}
+
+fn declared_std_info(program: Program, dotted: Str) -> Option[ModuleInfo] {
+    for declared in program.std_modules {
+        if declared.path == dotted {
+            return Some(declared.info)
+        }
+    }
+    unreachable("a built-in std module imports `${dotted}`, which is declared after it")
 }
 
 fn declare_builtin(program: Program, source: Str, is_prelude: Bool) -> Declared {
@@ -427,7 +452,7 @@ fn is_embedded_std(path: Str, source: Str) -> Bool {
     std_bodies().any(fn(body) { std_body_path(body) == path && body.source == source })
 }
 
-const STD_MODULE_LIST: Str = "`std.io`, `std.fs`, `std.env`, `std.time`, `std.rand`, `std.net`, `std.task`, `std.process`, `std.json`, `std.crypto`, `std.unicode`, `std.text`, `std.flags`, `std.regex`, `std.csv`, `std.compress`, `std.archive`, `std.postgres` and `std.web`"
+const STD_MODULE_LIST: Str = "`std.io`, `std.fs`, `std.env`, `std.time`, `std.rand`, `std.net`, `std.task`, `std.process`, `std.json`, `std.crypto`, `std.unicode`, `std.text`, `std.flags`, `std.regex`, `std.csv`, `std.compress`, `std.archive` and `std.web`"
 
 fn crypto_guesses() -> List[Str] {
     ["std.hash", "std.hashlib", "std.hmac", "std.base64", "std.encoding", "std.hex", "std.secrets", "std.sha256", "std.md5", "std.aead", "std.cipher", "std.aes", "std.encryption", "std.crypt", "std.cryptography", "std.chacha20poly1305"]
@@ -488,13 +513,17 @@ fn postgres_guesses() -> List[Str] {
     ["std.sql", "std.pg", "std.db", "std.database", "std.postgresql", "std.psql", "std.pgx", "std.psycopg"]
 }
 
-const POSTGRES_HINT: Str = "; a PostgreSQL client is in `std.postgres` (`connect_postgres`, `query`, `run_script`, `transaction`, `close`)"
+const POSTGRES_LIBRARY: Str = "the library `zontan-lang/zontan-postgres` (https://github.com/zontan-lang/zontan-postgres): copy its `postgres/` directory next to `main.zt` and `import postgres.postgres (connect_postgres, query, run_script, transaction, close_postgres)`"
+
+const MOVED_POSTGRES_HINT: Str = "; the PostgreSQL client left std and is " + POSTGRES_LIBRARY
+
+const POSTGRES_HINT: Str = "; a PostgreSQL client is " + POSTGRES_LIBRARY
 
 fn other_database_guesses() -> List[Str] {
     ["std.sqlite", "std.sqlite3", "std.mysql"]
 }
 
-const OTHER_DATABASE_HINT: Str = "; std has a PostgreSQL client only, `std.postgres` (`connect_postgres`, `query`, `run_script`, `transaction`, `close`)"
+const OTHER_DATABASE_HINT: Str = "; std has no database client; a PostgreSQL client is " + POSTGRES_LIBRARY
 
 const CSV_HINT: Str = "; CSV text is in `std.csv` (`parse_csv`, `parse_csv_with`, `csv_text`, `csv_text_with`, `column_index`); another separator such as a tab is the `_with` form"
 
@@ -539,6 +568,8 @@ fn missing_std_module(program: Program, dotted: Str, import_decl: Import, at: Sp
         COMPRESS_HINT
     } else if archive_guesses().contains(dotted) {
         ARCHIVE_HINT
+    } else if dotted == "std.postgres" {
+        MOVED_POSTGRES_HINT
     } else if postgres_guesses().contains(dotted) {
         POSTGRES_HINT
     } else if other_database_guesses().contains(dotted) {
@@ -585,9 +616,6 @@ fn load_std_body(loader: mut Loader, body: StdSource) -> LoadedInfo uses fs {
     loader.loaded[body.path] = loaded
     for id in opaque_std_types(opaque_names_of(body.path), checked.info.exports) {
         loader.program.builtins.web = loader.program.builtins.web.push(id)
-    }
-    if body.path == "std.postgres" {
-        loader.program.builtins.std_opaque = opaque_std_types(["Postgres"], checked.info.exports)
     }
     loaded
 }

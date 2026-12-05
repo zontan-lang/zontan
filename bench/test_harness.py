@@ -278,6 +278,13 @@ def test_program_prompt_names_the_build_and_run_commands():
     assert "`python3 main.py <args>`" in harness.first_prompt(harness.LANGUAGES["python"], task)
 
 
+def test_a_vendored_zontan_library_is_staged_without_making_the_task_zontan_only(tmp_path):
+    task = harness.select_tasks(["036"])[0]
+    harness.stage_workdir(task, tmp_path)
+    assert (tmp_path / "postgres" / "postgres.zt").is_file()
+    assert not harness.is_zontan_only(task)
+
+
 def test_go_rejects_library_tasks():
     library = harness.select_tasks(["002"])[0]
     with pytest.raises(RuntimeError):

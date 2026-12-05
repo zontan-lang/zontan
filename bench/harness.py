@@ -21,6 +21,7 @@ import blackbox
 BENCH = Path(__file__).resolve().parent
 ROOT = BENCH.parent
 TASKS = BENCH / "tasks"
+VENDORED_ZONTAN_LIBRARY = "zontan-library"
 ZONTAN_BIN = ROOT / "bin" / "zontan"
 SPEC = ROOT / "SPEC.md"
 PYSUB_SPEC = BENCH / "ablations" / "pysub.md"
@@ -133,6 +134,7 @@ def grade_program(language, task: Path, files: dict) -> Grade:
     with tempfile.TemporaryDirectory() as tmp:
         workdir = Path(tmp)
         write_files(workdir, files)
+        stage_vendored(task, workdir)
         for name in ("go.mod", "go.sum"):
             if (task / name).is_file():
                 shutil.copy(task / name, workdir / name)
@@ -152,6 +154,12 @@ def stage_workdir(task: Path, workdir: Path) -> None:
         shutil.copytree(task / "fixtures", workdir / "fixtures")
     if (task / "library").is_dir():
         shutil.copytree(task / "library", workdir, dirs_exist_ok=True)
+    stage_vendored(task, workdir)
+
+
+def stage_vendored(task: Path, workdir: Path) -> None:
+    if (task / VENDORED_ZONTAN_LIBRARY).is_dir():
+        shutil.copytree(task / VENDORED_ZONTAN_LIBRARY, workdir, dirs_exist_ok=True)
 
 
 def is_zontan_only(task: Path) -> bool:

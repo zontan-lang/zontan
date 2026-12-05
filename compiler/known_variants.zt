@@ -7,6 +7,7 @@ import ir (Site, Op, Edge, Term, Inst, IrBlock, Func, IrProgram, term_edges, wit
 import unroll (predecessors)
 import dominance (Dominators, dominators_of, dominates, is_reachable)
 import elements (substitute_aliases)
+import merge (renamed_edge, drop_unreachable_blocks)
 
 const MAX_FORWARDING_DEPTH: Int = 8
 
@@ -113,15 +114,74 @@ fn unwrap_or_defaults_threaded(start: Func) -> Func {
     let mut func = start
     let mut changed = false
     for _ in range(0, start.blocks.len()) {
-        match unwrap_or_threaded_once(func) {
-            Some(next) => {
-                func = next
-                changed = true
-            }
-            None => break,
+        let next = match unwrap_or_threaded_once(func) {
+            Some(threaded) => threaded,
+            None => match forwarder_bypassed_once(func) {
+                Some(bypassed) => match unwrap_or_threaded_once(bypassed) {
+                    Some(threaded) => drop_unreachable_blocks(threaded),
+                    None => break,
+                },
+                None => break,
+            },
         }
+        func = next
+        changed = true
     }
     if changed { drop_unused_makes(func) } else { func }
+}
+
+fn forwarder_bypassed_once(func: Func) -> Option[Func] {
+    let preds = predecessors(func)
+    let made = made_values(func)
+    for b in range(1, func.blocks.len()) {
+        let block = func.blocks[b]
+        for inst in block.insts {
+            let option = match inst.op {
+                OBuiltin { name, args, .. } if name == "unwrap_or" && args.len() == 2 => args[0],
+                _ => continue,
+            }
+            let positions = range(0, block.params.len()).filter(fn(p) { block.params[p] == option })
+            if positions.len() == 0 {
+                continue
+            }
+            for source in unique(preds[b]) {
+                if forwards_made(func, preds, made, source, b, positions[0]) {
+                    return Some(bypassed(func, preds, source))
+                }
+            }
+        }
+    }
+    None
+}
+
+fn forwards_made(func: Func, preds: List[List[Int]], made: Map[Int, Made], source: Int, block: Int, position: Int) -> Bool {
+    let forwarder = func.blocks[source]
+    if source == 0 || source == block || forwarder.insts.len() > 0 || preds[source].contains(source) || preds[source].contains(block) {
+        return false
+    }
+    let jump = match forwarder.term {
+        TJump(edge) if edge.target == block => edge,
+        _ => return false,
+    }
+    let passed = range(0, forwarder.params.len()).filter(fn(at) { forwarder.params[at] == jump.args[position] })
+    passed.len() > 0 && term_edges_into(func, preds, source).any(fn(edge) { known_success(made, edge.args[passed[0]]) })
+}
+
+fn bypassed(start: Func, preds: List[List[Int]], forwarder: Int) -> Func {
+    let mut func = start
+    let skipped = func.blocks[forwarder]
+    let jump = match skipped.term {
+        TJump(edge) => edge,
+        _ => unreachable("a forwarder ends in a jump"),
+    }
+    for source in unique(preds[forwarder]) {
+        let term = func.blocks[source].term
+        func.blocks[source].term = with_edges(term, term_edges(term).map(fn(edge) {
+            if edge.target == forwarder { renamed_edge(jump, skipped.params, edge.args) } else { edge }
+        }))
+    }
+    func.blocks[forwarder] = IrBlock { params: [], insts: [], term: TUnreachable }
+    func
 }
 
 fn made_values(func: Func) -> Map[Int, Made] {
@@ -510,6 +570,19 @@ fn rebuilt_in(func: mut Func, defined: Map[Int, Definition], block: Int, source:
     result
 }
 
+fn unwrapped_in(func: mut Func, defined: Map[Int, Definition], block: Int, source: Int, edge: Edge, site: UnwrapOr) -> Int {
+    let fallback = rebuilt_in(mut func, defined, block, source, edge, site.fallback)
+    let option = edge.args[site.position]
+    let unwrap = func.blocks[block].insts[site.at]
+    let result = new_value(mut func, func.value_types[unwrap.results[0]])
+    let op = match unwrap.op {
+        OBuiltin { name, site, .. } => OBuiltin { name: name, args: [option, fallback], site: site },
+        _ => unreachable("an unwrap_or site holds an unwrap_or builtin"),
+    }
+    func.blocks[source].insts = func.blocks[source].insts.push(Inst { results: [result], op: op })
+    result
+}
+
 fn known_success(made: Map[Int, Made], value: Int) -> Bool {
     match made.get(value) {
         Some(found) => found.variant != 0 || found.fields.len() == 1,
@@ -533,13 +606,19 @@ fn unwrap_or_site(func: Func, preds: List[List[Int]], made: Map[Int, Made], defi
                 continue
             }
             let position = positions[0]
-            let fed = term_edges_into(func, preds, b).all(fn(edge) { known_success(made, edge.args[position]) })
+            let edges = term_edges_into(func, preds, b)
+            let fed = edges.any(fn(edge) { known_success(made, edge.args[position]) }) && unique(preds[b]).all(fn(source) { feeds_made_or_only_jumps(func, made, source, b, position) })
             if fed && available_in_preds(func, defined, b, args[1]) {
                 return Some(UnwrapOr { block: b, at: at, position: position, fallback: args[1] })
             }
         }
     }
     None
+}
+
+fn feeds_made_or_only_jumps(func: Func, made: Map[Int, Made], source: Int, block: Int, position: Int) -> Bool {
+    let edges = term_edges(func.blocks[source].term)
+    edges.all(fn(edge) { edge.target != block || known_success(made, edge.args[position]) }) || edges.all(fn(edge) { edge.target == block })
 }
 
 fn term_edges_into(func: Func, preds: List[List[Int]], block: Int) -> List[Edge] {
@@ -567,8 +646,10 @@ fn unwrap_or_threaded_once(start: Func) -> Option[Func] {
                 edges = edges.push(edge)
                 continue
             }
-            let option = made[edge.args[site.position]]
-            let chosen = if option.variant == 0 { option.fields[0] } else { rebuilt_in(mut func, defined, block, source, edge, site.fallback) }
+            let chosen = match made.get(edge.args[site.position]) {
+                Some(option) if known_success(made, edge.args[site.position]) => if option.variant == 0 { option.fields[0] } else { rebuilt_in(mut func, defined, block, source, edge, site.fallback) },
+                _ => unwrapped_in(mut func, defined, block, source, edge, site),
+            }
             edges = edges.push(Edge { target: edge.target, args: edge.args.push(chosen) })
         }
         func.blocks[source].term = with_edges(term, edges)
@@ -678,10 +759,35 @@ fn makes_in(func: Func) -> Int {
 
 test "a block that calls fail ends there, so its edge brings no value into the merge" {
     let func = checked_option_then_unwrap_or()
-    assert makes_in(unwrap_or_defaults_threaded(func)) == 1
     let ended = ended_at_fail(func)
     assert ended.blocks[1].term == TUnreachable
     assert ended.blocks[1].insts.len() == 2
     assert ended.blocks[2] == func.blocks[2]
     assert makes_in(unwrap_or_defaults_threaded(ended)) == 0
+}
+
+test "an unwrap_or fed by a make on one edge and a plain value on another moves into the plain edge's block" {
+    let func = checked_option_then_unwrap_or()
+    let threaded = unwrap_or_defaults_threaded(func)
+    assert makes_in(threaded) == 0
+    assert threaded.blocks[3].params.len() == 1
+    assert threaded.blocks[3].insts.all(fn(inst) { !is_unwrap_or(inst.op) })
+    assert threaded.blocks[1].insts.any(fn(inst) { is_unwrap_or(inst.op) })
+    assert threaded.blocks[2].term == TJump(Edge { target: 3, args: [0] })
+}
+
+test "an unwrap_or behind a block that only forwards the option still reaches the makes" {
+    let site = Site { module_index: 0, at: Span { start: 0, end: 0 }, inlined_at: [] }
+    let entry = IrBlock { params: [0, 1], insts: [], term: TBranch { cond: 1, then_edge: Edge { target: 1, args: [] }, else_edge: Edge { target: 2, args: [] } } }
+    let found = IrBlock { params: [], insts: [Inst { results: [2], op: OMake { adt: 0, variant: 0, fields: [0] } }], term: TJump(Edge { target: 3, args: [2] }) }
+    let missing = IrBlock { params: [], insts: [Inst { results: [3], op: OMake { adt: 0, variant: 1, fields: [] } }], term: TJump(Edge { target: 3, args: [3] }) }
+    let forwarder = IrBlock { params: [4], insts: [], term: TJump(Edge { target: 4, args: [4] }) }
+    let joined = IrBlock { params: [5], insts: [Inst { results: [6], op: OInt(-1) }, Inst { results: [7], op: OBuiltin { name: "unwrap_or", args: [5, 6], site: site } }], term: TReturn([7]) }
+    let option = TyAdt(0, [TyInt])
+    let func = Func { name: "forwarded", module_index: 0, results: [TyInt], value_types: [TyInt, TyBool, option, option, option, option, TyInt, TyInt], blocks: [entry, found, missing, forwarder, joined], transparent: false, borrowed_params: [], effects: 0 }
+    let threaded = unwrap_or_defaults_threaded(func)
+    assert makes_in(threaded) == 0
+    assert threaded.blocks.len() == 4
+    assert threaded.blocks[1].term == TJump(Edge { target: 3, args: [0] })
+    assert threaded.blocks[3].insts.all(fn(inst) { !is_unwrap_or(inst.op) })
 }

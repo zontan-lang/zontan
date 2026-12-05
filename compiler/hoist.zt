@@ -1,6 +1,13 @@
 module hoist
 
-import ir (Op, Inst, Func, IrProgram, term_edges)
+import ast (BinaryOp)
+import types (Ty)
+import ir (Site, Op, Edge, Term, Inst, IrBlock, Func, IrProgram, term_edges, op_operands)
+import unroll (predecessors)
+import version (SimpleLoop, simple_loops)
+import words (word_builtins)
+import legalize (no_site)
+import bytes (BYTES_SET, BYTE_DATA)
 
 pub fn hoist_loop_float_constants(program: mut IrProgram) -> Unit {
     program.funcs = program.funcs.map(hoist_in_func)
@@ -43,4 +50,427 @@ fn hoist_in_func(start: Func) -> Func {
     }
     func.blocks[0].insts = hoisted + func.blocks[0].insts
     func
+}
+
+pub struct TextFacts {
+    writers: List[Bool],
+    pure: List[Str],
+    reads: List[Str],
+    unwritten: List[Str],
+}
+
+pub fn hoist_loop_invariants(program: mut IrProgram) -> Unit {
+    let facts = text_facts(program.funcs)
+    program.funcs = program.funcs.map(fn(func) { hoist_invariants_in_func(func, facts) })
+}
+
+pub fn text_facts(funcs: List[Func]) -> TextFacts {
+    let names = facts_of_writers([])
+    TextFacts { writers: text_writers(funcs, names.unwritten), pure: names.pure, reads: names.reads, unwritten: names.unwritten }
+}
+
+fn facts_of_writers(writers: List[Bool]) -> TextFacts {
+    TextFacts { writers: writers, pure: bit_builtins(), reads: text_reads(), unwritten: leaves_text_unwritten() }
+}
+
+fn bit_builtins() -> List[Str] {
+    ["band", "bor", "bxor", "bnot", "shl", "shr", "ushr", "wrapping_add", "wrapping_sub", "wrapping_mul", "mul_high", "count_ones", "leading_zeros", "trailing_zeros"] + word_builtins()
+}
+
+fn text_reads() -> List[Str] {
+    ["byte_len", "str_word", BYTE_DATA]
+}
+
+fn leaves_text_unwritten() -> List[Str] {
+    [
+        "byte_len", "str_word", "raw_byte_at", "byte_at", "bytes_at", "checked_byte_at", "char_at", "scan_byte", "find_byte", "len",
+        "byte_slice", "raw_byte_slice", "to_str", "join", "join_wrapped", "push", "push_at", "reserve", "list_capacity",
+        "take", "drop", "fail", "print", "max", "min", "abs", "to_int_or", "unwrap_or", "is_some", "is_none", "is_ok",
+        "is_err", "ok_or", "monotonic_nanos", "args", "range", "new_list", "hash", BYTES_SET, BYTE_DATA,
+    ] + bit_builtins()
+}
+
+fn writes_text_itself(func: Func, safe: List[Str]) -> Bool {
+    func.blocks.any(fn(block) {
+        block.insts.any(fn(inst) {
+            match inst.op {
+                OBuiltin { name, .. } => !safe.contains(name),
+                OCallClosure { .. } => true,
+                OParallel { .. } => true,
+                _ => false,
+            }
+        })
+    })
+}
+
+fn called_funcs(func: Func) -> List[Int] {
+    let mut found: List[Int] = []
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OCall { func, .. } => found = found.push(func),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+fn text_writers(funcs: List[Func], safe: List[Str]) -> List[Bool] {
+    let mut writes = funcs.map(fn(func) { writes_text_itself(func, safe) })
+    let mut callers: List[List[Int]] = funcs.map(fn(_) { [] })
+    for f in range(0, funcs.len()) {
+        for g in called_funcs(funcs[f]) {
+            callers[g] = callers[g].push(f)
+        }
+    }
+    let mut pending = range(0, funcs.len()).filter(fn(f) { writes[f] })
+    while pending.len() > 0 {
+        let g = pending[pending.len() - 1]
+        pending = pending.take(pending.len() - 1)
+        for f in callers[g] {
+            if !writes[f] {
+                writes[f] = true
+                pending = pending.push(f)
+            }
+        }
+    }
+    writes
+}
+
+pub fn has_cycle_edge(func: Func) -> Bool {
+    range(0, func.blocks.len()).any(fn(source) { term_edges(func.blocks[source].term).any(fn(edge) { edge.target <= source }) })
+}
+
+fn hoist_invariants_in_func(start: Func, facts: TextFacts) -> Func {
+    if !has_cycle_edge(start) {
+        return start
+    }
+    let loops = simple_loops(start, predecessors(start))
+    let mut func = start
+    for lp in loops.sort_by(fn(a, b) { a.blocks.len() < b.blocks.len() }) {
+        func = hoist_from_loop(func, lp, facts)
+        func = hoist_byte_read_setup(func, lp, facts)
+    }
+    func
+}
+
+fn is_scalar(ty: Ty) -> Bool {
+    ty == TyInt || ty == TyBool || ty == TyFloat
+}
+
+fn is_constant(op: Op) -> Bool {
+    match op {
+        OInt(_) => true,
+        OBool(_) => true,
+        _ => false,
+    }
+}
+
+fn speculatable(func: Func, op: Op, reads_allowed: Bool, facts: TextFacts) -> Bool {
+    match op {
+        OInt(_) => true,
+        OBool(_) => true,
+        ONot(_) => true,
+        OCompare { lhs, .. } => is_scalar(func.value_types[lhs]),
+        OSelect { then_value, .. } => is_scalar(func.value_types[then_value]),
+        OBuiltin { name, .. } => facts.pure.contains(name) || reads_allowed && facts.reads.contains(name),
+        _ => false,
+    }
+}
+
+pub fn loop_writes_text(func: Func, lp: SimpleLoop, facts: TextFacts) -> Bool {
+    let inner = Func { name: func.name, module_index: func.module_index, results: [], value_types: [], blocks: lp.blocks.map(fn(block) { func.blocks[block] }), transparent: false, borrowed_params: [], effects: 0 }
+    writes_text_itself(inner, facts.unwritten) || called_funcs(inner).any(fn(g) { facts.writers[g] })
+}
+
+pub fn loop_invariant_values(func: Func, lp: SimpleLoop) -> List[Bool] {
+    let mut fixed = func.value_types.map(fn(_) { true })
+    for block in lp.blocks {
+        for param in func.blocks[block].params {
+            fixed[param] = false
+        }
+        for inst in func.blocks[block].insts {
+            for result in inst.results {
+                fixed[result] = is_constant(inst.op)
+            }
+        }
+    }
+    let incoming = incoming_edges(func)
+    while params_fixed_by_edges(func, incoming, mut fixed, lp.blocks) {}
+    fixed
+}
+
+fn incoming_edges(func: Func) -> List[List[Edge]] {
+    let mut incoming: List[List[Edge]] = func.blocks.map(fn(_) { [] })
+    for block in func.blocks {
+        for edge in term_edges(block.term) {
+            incoming[edge.target] = incoming[edge.target].push(edge)
+        }
+    }
+    incoming
+}
+
+fn params_fixed_by_edges(func: Func, incoming: List[List[Edge]], fixed: mut List[Bool], blocks: List[Int]) -> Bool {
+    let mut changed = false
+    for block in blocks {
+        let params = func.blocks[block].params
+        let edges = incoming[block]
+        if block > 0 && params.len() > 0 && edges.len() > 0 {
+            for i in range(0, params.len()) {
+                if !fixed[params[i]] && edges.all(fn(edge) { fixed[edge.args[i]] }) {
+                    fixed[params[i]] = true
+                    changed = true
+                }
+            }
+        }
+    }
+    changed
+}
+
+pub fn invariant_work(func: Func, fixed_params: List[Bool], reads_allowed: Bool, facts: TextFacts) -> Int {
+    let mut invariant = func.value_types.map(fn(_) { false })
+    let params = func.blocks[0].params
+    for i in range(0, params.len()) {
+        invariant[params[i]] = fixed_params[i]
+    }
+    let all_blocks = range(0, func.blocks.len())
+    let incoming = incoming_edges(func)
+    let mut work = 0
+    let mut changed = true
+    while changed {
+        changed = params_fixed_by_edges(func, incoming, mut invariant, all_blocks)
+        for block in func.blocks {
+            for inst in block.insts {
+                if inst.results.len() == 1 && !invariant[inst.results[0]] && speculatable(func, inst.op, reads_allowed, facts) && op_operands(inst.op).all(fn(v) { invariant[v] }) {
+                    invariant[inst.results[0]] = true
+                    changed = true
+                    if !is_constant(inst.op) {
+                        work += 1
+                    }
+                }
+            }
+        }
+    }
+    work
+}
+
+fn ends_in_jump(block: IrBlock) -> Bool {
+    match block.term {
+        TJump(_) => true,
+        _ => false,
+    }
+}
+
+fn hoist_from_loop(start: Func, lp: SimpleLoop, facts: TextFacts) -> Func {
+    let preheader = lp.entry.block
+    if !ends_in_jump(start.blocks[preheader]) {
+        return start
+    }
+    let mut inside = start.value_types.map(fn(_) { false })
+    for block in lp.blocks {
+        for param in start.blocks[block].params {
+            inside[param] = true
+        }
+        for inst in start.blocks[block].insts {
+            for result in inst.results {
+                inside[result] = true
+            }
+        }
+    }
+    let reads_allowed = !loop_writes_text(start, lp, facts)
+    let mut invariant = start.value_types.map(fn(_) { false })
+    let mut order: List[Inst] = []
+    let mut changed = true
+    while changed {
+        changed = false
+        for block in lp.blocks {
+            for inst in start.blocks[block].insts {
+                if inst.results.len() == 1 && !invariant[inst.results[0]] && speculatable(start, inst.op, reads_allowed, facts) && op_operands(inst.op).all(fn(v) { !inside[v] || invariant[v] }) {
+                    invariant[inst.results[0]] = true
+                    order = order.push(inst)
+                    changed = true
+                }
+            }
+        }
+    }
+    let mut needed = start.value_types.map(fn(_) { false })
+    for inst in order {
+        if !is_constant(inst.op) {
+            needed[inst.results[0]] = true
+            for operand in op_operands(inst.op) {
+                needed[operand] = true
+            }
+        }
+    }
+    let moved = order.filter(fn(inst) { needed[inst.results[0]] })
+    if moved.len() == 0 {
+        return start
+    }
+    let mut func = start
+    for block in lp.blocks {
+        func.blocks[block].insts = func.blocks[block].insts.filter(fn(inst) { inst.results.len() != 1 || !needed[inst.results[0]] })
+    }
+    func.blocks[preheader].insts = func.blocks[preheader].insts + moved
+    func
+}
+
+fn defined_in(func: Func, blocks: List[Int]) -> List[Bool] {
+    let mut inside = func.value_types.map(fn(_) { false })
+    for block in blocks {
+        for param in func.blocks[block].params {
+            inside[param] = true
+        }
+        for inst in func.blocks[block].insts {
+            for result in inst.results {
+                inside[result] = true
+            }
+        }
+    }
+    inside
+}
+
+fn invariant_byte_read_text(inst: Inst, inside: List[Bool]) -> Option[Int] {
+    match inst.op {
+        OBuiltin { name, args, .. } if name == "bytes_at" && args.len() == 2 && !inside[args[0]] => Some(args[0]),
+        _ => None,
+    }
+}
+
+struct ByteReadSetup {
+    text: Int,
+    length: Int,
+    data: Int,
+}
+
+fn hoist_byte_read_setup(start: Func, lp: SimpleLoop, facts: TextFacts) -> Func {
+    let preheader = lp.entry.block
+    if !ends_in_jump(start.blocks[preheader]) || loop_writes_text(start, lp, facts) {
+        return start
+    }
+    let inside = defined_in(start, lp.blocks)
+    let mut func = start
+    let mut setups: List[ByteReadSetup] = []
+    for block in lp.blocks {
+        let mut insts = func.blocks[block].insts
+        for at in range(0, insts.len()) {
+            match invariant_byte_read_text(insts[at], inside) {
+                Some(text) => {
+                    let setup = match setups.find(fn(found) { found.text == text }) {
+                        Some(found) => found,
+                        None => {
+                            let made = ByteReadSetup { text: text, length: func.value_types.len(), data: func.value_types.len() + 1 }
+                            func.value_types = func.value_types + [TyInt, TyInt]
+                            setups = setups.push(made)
+                            made
+                        }
+                    }
+                    insts[at].op = match insts[at].op {
+                        OBuiltin { name, args, site } => OBuiltin { name: name, args: args + [setup.length, setup.data], site: site },
+                        other => other,
+                    }
+                }
+                None => {}
+            }
+        }
+        func.blocks[block].insts = insts
+    }
+    for setup in setups {
+        func.blocks[preheader].insts = func.blocks[preheader].insts + [builtin(setup.length, "byte_len", [setup.text]), builtin(setup.data, BYTE_DATA, [setup.text])]
+    }
+    func
+}
+
+fn jump_to(target: Int, args: List[Int]) -> Term {
+    TJump(Edge { target: target, args: args })
+}
+
+fn inst(result: Int, op: Op) -> Inst {
+    Inst { results: [result], op: op }
+}
+
+fn builtin(result: Int, name: Str, args: List[Int]) -> Inst {
+    inst(result, OBuiltin { name: name, args: args, site: no_site() })
+}
+
+fn counting_loop(body: List[Inst], extra_types: List[Ty]) -> Func {
+    let entry = IrBlock { params: [0, 1], insts: [inst(2, OInt(0))], term: jump_to(1, [2]) }
+    let header = IrBlock { params: [3], insts: [inst(4, OCompare { op: OpLt, lhs: 3, rhs: 1 })], term: TBranch { cond: 4, then_edge: Edge { target: 2, args: [] }, else_edge: Edge { target: 3, args: [] } } }
+    let step = IrBlock { params: [], insts: body + [inst(5, OInt(1)), inst(6, OArith { op: OpAdd, lhs: 3, rhs: 5, site: no_site() })], term: jump_to(1, [6]) }
+    let done = IrBlock { params: [], insts: [], term: TReturn([3]) }
+    let types = [TyStr, TyInt, TyInt, TyInt, TyBool, TyInt, TyInt] + extra_types
+    Func { name: "counting", module_index: 0, results: [TyInt], value_types: types, blocks: [entry, header, step, done], transparent: false, borrowed_params: [], effects: 0 }
+}
+
+fn results_in(block: IrBlock) -> List[Int] {
+    block.insts.fold([], fn(found: List[Int], inst: Inst) -> List[Int] { found + inst.results })
+}
+
+test "set words built from a text that the loop does not change move to the preheader, with the constants they use" {
+    let body = [builtin(7, "str_word", [0, 2]), inst(8, OInt(56)), builtin(9, "ushr", [7, 8]), inst(10, OInt(72340172838076673)), builtin(11, "wrapping_mul", [9, 10]), builtin(12, "byte_len", [0]), inst(13, OCompare { op: OpGt, lhs: 12, rhs: 5 })]
+    let func = hoist_invariants_in_func(counting_loop(body, [TyInt, TyInt, TyInt, TyInt, TyInt, TyInt, TyBool]), facts_of_writers([]))
+    assert results_in(func.blocks[0]) == [2, 7, 8, 9, 10, 11, 12, 5, 13]
+    assert results_in(func.blocks[2]) == [6]
+}
+
+test "a step that can overflow, a read of the counter and a text read in a loop that writes text stay in the loop" {
+    let body = [inst(7, OArith { op: OpMul, lhs: 1, rhs: 1, site: no_site() }), builtin(8, "band", [3, 1]), builtin(9, "byte_len", [0]), builtin(10, "put_str", [0, 2, 0])]
+    let func = hoist_invariants_in_func(counting_loop(body, [TyInt, TyInt, TyInt, TyUnit]), facts_of_writers([]))
+    assert results_in(func.blocks[0]) == [2]
+    assert results_in(func.blocks[2]) == [7, 8, 9, 10, 5, 6]
+}
+
+test "a loop whose callee writes text keeps its text reads, a loop whose callee only reads moves them" {
+    let call = inst(8, OCall { func: 0, args: [0], site: no_site() })
+    let body = [builtin(7, "byte_len", [0]), call]
+    let kept = hoist_invariants_in_func(counting_loop(body, [TyInt, TyUnit]), facts_of_writers([true]))
+    assert results_in(kept.blocks[2]) == [7, 8, 5, 6]
+    let moved = hoist_invariants_in_func(counting_loop(body, [TyInt, TyUnit]), facts_of_writers([false]))
+    assert results_in(moved.blocks[0]) == [2, 7]
+}
+
+fn set_words_of(fixed_set: Bool) -> Int {
+    let entry = IrBlock { params: [0, 1], insts: [inst(2, OInt(0)), builtin(3, "str_word", [0, 2]), inst(4, OInt(56)), builtin(5, "ushr", [3, 4]), inst(6, OInt(72340172838076673)), builtin(7, "wrapping_mul", [5, 6]), builtin(8, "byte_len", [1])], term: TReturn([7]) }
+    let func = Func { name: "set_words", module_index: 0, results: [TyInt], value_types: [TyStr, TyStr, TyInt, TyInt, TyInt, TyInt, TyInt, TyInt, TyInt], blocks: [entry], transparent: false, borrowed_params: [], effects: 0 }
+    invariant_work(func, [fixed_set, false], true, facts_of_writers([]))
+}
+
+test "the work that depends only on fixed arguments is counted without its constants" {
+    assert set_words_of(true) == 3
+    assert set_words_of(false) == 0
+}
+
+test "a block parameter that every incoming edge fills with a fixed value is fixed" {
+    let body = [inst(7, OBool(true))]
+    let mut func = counting_loop(body, [TyBool, TyStr])
+    func.blocks[2].term = jump_to(4, [0])
+    func.blocks = func.blocks.push(IrBlock { params: [8], insts: [], term: jump_to(1, [6]) })
+    let lp = simple_loops(func, predecessors(func))[0]
+    let fixed = loop_invariant_values(func, lp)
+    assert fixed[8] && fixed[7] && fixed[0]
+    assert !fixed[3] && !fixed[6]
+}
+
+test "a byte read of the text in the loop does not keep its length in the loop" {
+    let body = [builtin(7, "bytes_at", [0, 3]), builtin(8, "byte_len", [0])]
+    let func = hoist_invariants_in_func(counting_loop(body, [TyInt, TyInt]), text_facts([]))
+    assert results_in(func.blocks[0]) == [2, 8, 9, 10]
+    assert results_in(func.blocks[2]) == [7, 5, 6]
+}
+
+test "a byte read of a text from outside the loop takes its length and data address from the preheader" {
+    let body = [builtin(7, "bytes_at", [0, 3]), builtin(8, "bytes_at", [0, 2])]
+    let func = hoist_invariants_in_func(counting_loop(body, [TyInt, TyInt]), text_facts([]))
+    assert results_in(func.blocks[0]) == [2, 9, 10]
+    assert func.blocks[0].insts[1].op == OBuiltin { name: "byte_len", args: [0], site: no_site() }
+    assert func.blocks[0].insts[2].op == OBuiltin { name: BYTE_DATA, args: [0], site: no_site() }
+    assert func.blocks[2].insts[0].op == OBuiltin { name: "bytes_at", args: [0, 3, 9, 10], site: no_site() }
+    assert func.blocks[2].insts[1].op == OBuiltin { name: "bytes_at", args: [0, 2, 9, 10], site: no_site() }
+}
+
+test "a byte read in a loop that writes text, or of a text the loop carries, keeps its two operands" {
+    let written = hoist_invariants_in_func(counting_loop([builtin(7, "bytes_at", [0, 3]), builtin(8, "put_str", [0, 2, 0])], [TyInt, TyUnit]), text_facts([]))
+    assert written.blocks[2].insts[0].op == OBuiltin { name: "bytes_at", args: [0, 3], site: no_site() }
+    let carried = hoist_invariants_in_func(counting_loop([builtin(7, "bytes_at", [3, 3])], [TyInt]), text_facts([]))
+    assert carried.blocks[2].insts[0].op == OBuiltin { name: "bytes_at", args: [3, 3], site: no_site() }
 }

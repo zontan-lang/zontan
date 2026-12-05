@@ -28,7 +28,8 @@ the copy commands.
 
 `bin/zontan` uses the seeds the same way: on first use after a change it builds `compiler/` in two stages (seed ->
 stage1 -> compiler) into `$ZONTAN_CACHE` (default `~/.cache/zontan/<checksum of compiler/*.zt>`), natively on a Mac
-(macOS seed) and on Linux arm64 and x86-64 (native Linux seeds), as wasm run by Node elsewhere, then runs it.
+(macOS seed) and on Linux arm64 and x86-64 (native Linux seeds), then runs it. On any other host it prints the
+same error as `bootstrap.sh`.
 
 ## The seed chain
 

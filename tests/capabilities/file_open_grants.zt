@@ -1,0 +1,66 @@
+module file_open_grants
+
+import std.io (print)
+import std.env (args)
+import std.fs (open, create, read_at, write_at, try_lock, try_lock_shared, sync_dir, close, make_dir, exists, write_file, FsError)
+
+fn shown(error: FsError) -> Str {
+    "${error}"
+}
+
+fn report(label: Str, outcome: Result[Unit, FsError]) -> Unit uses io {
+    match outcome {
+        Ok(_) => print("${label}: ok"),
+        Err(error) => print("${label}: ${error}"),
+    }
+}
+
+fn lock_answer(answer: Result[Bool, FsError]) -> Str {
+    match answer {
+        Ok(true) => "taken",
+        Ok(false) => "busy",
+        Err(error) => "${error}",
+    }
+}
+
+fn setup(work: Str) -> Result[Unit, Str] uses io, fs {
+    if !exists("${work}/data") {
+        make_dir("${work}/data").map_err(shown)?
+    }
+    let file = create("${work}/data/pages.db").map_err(shown)?
+    write_at(file, 0, b"page one").map_err(shown)?
+    print("created then read: ${read_at(file, 0, 4).map_err(shown)?}")
+    close(file).map_err(shown)?
+    write_file("${work}/outside.db", "outside").map_err(shown)
+}
+
+fn probe(work: Str) -> Result[Unit, Str] uses io, fs {
+    let file = match open("${work}/data/pages.db") {
+        Ok(found) => found,
+        Err(error) => {
+            print("open: ${error}")
+            return Ok(())
+        },
+    }
+    print("read_at: ${read_at(file, 5, 3).map_err(shown)?}")
+    report("write_at", write_at(file, 0, b"PAGE"))
+    print("try_lock: ${lock_answer(try_lock(file))}")
+    print("try_lock_shared: ${lock_answer(try_lock_shared(file))}")
+    report("sync_dir data", sync_dir("${work}/data"))
+    report("sync_dir work", sync_dir(work))
+    match open("${work}/outside.db") {
+        Ok(outside) => report("write_at outside", write_at(outside, 0, b"O")),
+        Err(error) => print("open outside: ${error}"),
+    }
+    close(file).map_err(shown)?
+    print("now: ${read_at(open("${work}/data/pages.db").map_err(shown)?, 0, 8).map_err(shown)?}")
+    Ok(())
+}
+
+fn main() -> Result[Unit, Str] uses io, fs, env {
+    let given = args()
+    if given[1] == "setup" {
+        return setup(given[0])
+    }
+    probe(given[0])
+}

@@ -1,0 +1,615 @@
+module facts
+
+import ast (BinaryOp)
+import diag (Span)
+import types (Ty)
+import ir (Site, Op, Term, Edge, Inst, IrBlock, Func, IrProgram, term_edges, with_edges, term_uses, op_operands)
+import layout (reverse_postorder)
+import unroll (predecessors)
+import dominance (Dominators, dominators_of, dominates, is_reachable)
+import merge (merge_func, drop_unreachable_blocks)
+
+const ZERO: Int = -1
+const NOWHERE: Int = -1
+const ENTERING: Int = -1
+const SEARCH_ROUNDS: Int = 6
+const OFFSET_LIMIT: Int = 4_294_967_296
+const MAX_JOIN_CANDIDATES: Int = 4
+
+struct Arc {
+    to: Int,
+    weight: Int,
+}
+
+struct Fact {
+    from: Int,
+    to: Int,
+    weight: Int,
+}
+
+struct Point {
+    node: Int,
+    offset: Int,
+}
+
+struct Comparison {
+    op: BinaryOp,
+    lhs: Int,
+    rhs: Int,
+}
+
+struct Known {
+    constants: Map[Int, Int],
+    bools: Map[Int, Bool],
+    comparisons: Map[Int, Comparison],
+    defined_in: List[Int],
+}
+
+struct Scope {
+    arcs: Map[Int, List[Arc]],
+    log: List[Int],
+}
+
+struct Feasible {
+    source: Int,
+    arg: Int,
+}
+
+struct Visit {
+    block: Int,
+    mark: Int,
+}
+
+struct Walk {
+    func: Func,
+    known: Known,
+    preds: List[List[Int]],
+    doms: Dominators,
+    entry: List[List[Fact]],
+    scope: Scope,
+    changed: Bool,
+}
+
+pub fn fold_known_facts(program: mut IrProgram) -> Unit {
+    program.funcs = program.funcs.map(folded_in_func)
+}
+
+fn folded_in_func(start: Func) -> Func {
+    let known = known_of(start)
+    if known.comparisons.len() == 0 {
+        return start
+    }
+    let preds = predecessors(start)
+    let doms = dominators_of(start, preds)
+    let mut walk = Walk { func: start, known: known, preds: preds, doms: doms, entry: entry_facts(start, known, preds, doms), scope: Scope { arcs: empty_map(), log: [] }, changed: false }
+    let children = dominator_children(start, doms)
+    let mut stack = [Visit { block: 0, mark: ENTERING }]
+    while stack.len() > 0 {
+        let visit = stack[stack.len() - 1]
+        stack = stack.take(stack.len() - 1)
+        if visit.mark != ENTERING {
+            restore(mut walk.scope, visit.mark)
+            continue
+        }
+        stack = stack.push(Visit { block: visit.block, mark: walk.scope.log.len() })
+        visit_block(mut walk, visit.block)
+        let kids = children[visit.block]
+        for at in range(0, kids.len()) {
+            stack = stack.push(Visit { block: kids[kids.len() - 1 - at], mark: ENTERING })
+        }
+    }
+    if walk.changed { cleaned(walk.func) } else { start }
+}
+
+fn known_of(func: Func) -> Known {
+    let mut constants: Map[Int, Int] = empty_map()
+    let mut bools: Map[Int, Bool] = empty_map()
+    let mut comparisons: Map[Int, Comparison] = empty_map()
+    let mut defined_in = func.value_types.map(fn(_) { NOWHERE })
+    for b in range(0, func.blocks.len()) {
+        let block = func.blocks[b]
+        for param in block.params {
+            defined_in[param] = b
+        }
+        for inst in block.insts {
+            for result in inst.results {
+                defined_in[result] = b
+            }
+            match inst.op {
+                OInt(n) if n < OFFSET_LIMIT && n > -OFFSET_LIMIT => constants = constants.insert(inst.results[0], n),
+                OBool(flag) => bools = bools.insert(inst.results[0], flag),
+                OCompare { op, lhs, rhs } if func.value_types[lhs] == TyInt && func.value_types[rhs] == TyInt => comparisons = comparisons.insert(inst.results[0], Comparison { op: op, lhs: lhs, rhs: rhs }),
+                _ => {}
+            }
+        }
+    }
+    Known { constants: constants, bools: bools, comparisons: comparisons, defined_in: defined_in }
+}
+
+fn dominator_children(func: Func, doms: Dominators) -> List[List[Int]] {
+    let mut children: List[List[Int]] = func.blocks.map(fn(_) { [] })
+    for block in reverse_postorder(func) {
+        if block != 0 && is_reachable(doms, block) {
+            children[doms.idom[block]] = children[doms.idom[block]].push(block)
+        }
+    }
+    children
+}
+
+fn point(known: Known, value: Int) -> Point {
+    match known.constants.get(value) {
+        Some(n) => Point { node: ZERO, offset: n },
+        None => Point { node: value, offset: 0 },
+    }
+}
+
+fn zero() -> Point {
+    Point { node: ZERO, offset: 0 }
+}
+
+fn at_most(lower: Point, upper: Point, slack: Int) -> List[Fact] {
+    if lower.node == upper.node {
+        return []
+    }
+    [Fact { from: upper.node, to: lower.node, weight: upper.offset + slack - lower.offset }]
+}
+
+fn equal_to(a: Point, b: Point, offset: Int) -> List[Fact] {
+    at_most(a, b, offset) + at_most(b, a, -offset)
+}
+
+fn negated(op: BinaryOp) -> BinaryOp {
+    match op {
+        OpLt => OpGtEq,
+        OpGtEq => OpLt,
+        OpGt => OpLtEq,
+        OpLtEq => OpGt,
+        OpEq => OpNotEq,
+        OpNotEq => OpEq,
+        _ => unreachable("a comparison operator"),
+    }
+}
+
+fn compared(known: Known, c: Comparison, holds: Bool) -> List[Fact] {
+    let lhs = point(known, c.lhs)
+    let rhs = point(known, c.rhs)
+    match if holds { c.op } else { negated(c.op) } {
+        OpLt => at_most(lhs, rhs, -1),
+        OpLtEq => at_most(lhs, rhs, 0),
+        OpGt => at_most(rhs, lhs, -1),
+        OpGtEq => at_most(rhs, lhs, 0),
+        OpEq => equal_to(lhs, rhs, 0),
+        _ => [],
+    }
+}
+
+fn assume(scope: mut Scope, facts: List[Fact]) -> Unit {
+    for fact in facts {
+        scope.arcs = scope.arcs.insert(fact.from, scope.arcs.get(fact.from).unwrap_or([]).push(Arc { to: fact.to, weight: fact.weight }))
+        scope.log = scope.log.push(fact.from)
+    }
+}
+
+fn restore(scope: mut Scope, mark: Int) -> Unit {
+    while scope.log.len() > mark {
+        let from = scope.log[scope.log.len() - 1]
+        let arcs = scope.arcs[from]
+        scope.arcs = scope.arcs.insert(from, arcs.take(arcs.len() - 1))
+        scope.log = scope.log.take(scope.log.len() - 1)
+    }
+}
+
+fn reaches_within(scope: Scope, source: Int, target: Int, limit: Int) -> Bool {
+    let mut best: Map[Int, Int] = empty_map()
+    best = best.insert(source, 0)
+    let mut frontier = [source]
+    for _ in range(0, SEARCH_ROUNDS) {
+        let mut next: List[Int] = []
+        for node in frontier {
+            let reached = best[node]
+            for arc in scope.arcs.get(node).unwrap_or([]) {
+                let total = reached + arc.weight
+                if arc.to == target && total <= limit {
+                    return true
+                }
+                let improves = match best.get(arc.to) {
+                    Some(old) => total < old,
+                    None => true,
+                }
+                if improves {
+                    best = best.insert(arc.to, total)
+                    next = next.push(arc.to)
+                }
+            }
+        }
+        if next.len() == 0 {
+            return false
+        }
+        frontier = next
+    }
+    false
+}
+
+fn proves_at_most(scope: Scope, lower: Point, upper: Point, slack: Int) -> Bool {
+    let limit = upper.offset + slack - lower.offset
+    if lower.node == upper.node {
+        return limit >= 0
+    }
+    reaches_within(scope, upper.node, lower.node, limit)
+}
+
+fn holds_under(known: Known, scope: Scope, op: BinaryOp, lhs: Int, rhs: Int) -> Bool {
+    let a = point(known, lhs)
+    let b = point(known, rhs)
+    match op {
+        OpLt => proves_at_most(scope, a, b, -1),
+        OpLtEq => proves_at_most(scope, a, b, 0),
+        OpGt => proves_at_most(scope, b, a, -1),
+        OpGtEq => proves_at_most(scope, b, a, 0),
+        OpEq => proves_at_most(scope, a, b, 0) && proves_at_most(scope, b, a, 0),
+        OpNotEq => proves_at_most(scope, a, b, -1) || proves_at_most(scope, b, a, -1),
+        _ => false,
+    }
+}
+
+fn outcome(known: Known, scope: Scope, c: Comparison) -> Option[Bool] {
+    if holds_under(known, scope, c.op, c.lhs, c.rhs) {
+        return Some(true)
+    }
+    if holds_under(known, scope, negated(c.op), c.lhs, c.rhs) {
+        return Some(false)
+    }
+    None
+}
+
+fn single_source(preds: List[List[Int]], block: Int) -> Option[Int] {
+    if block == 0 || preds[block].len() == 0 {
+        return None
+    }
+    let first = preds[block][0]
+    if preds[block].all(fn(source) { source == first }) { Some(first) } else { None }
+}
+
+fn unique(blocks: List[Int]) -> List[Int] {
+    let mut seen: List[Int] = []
+    for block in blocks {
+        if !seen.contains(block) {
+            seen = seen.push(block)
+        }
+    }
+    seen
+}
+
+fn branch_facts(func: Func, known: Known, preds: List[List[Int]], block: Int) -> List[Fact] {
+    let source = match single_source(preds, block) {
+        Some(found) => found,
+        None => return [],
+    }
+    match func.blocks[source].term {
+        TBranch { cond, then_edge, else_edge } if then_edge.target != else_edge.target => match known.comparisons.get(cond) {
+            Some(c) => compared(known, c, then_edge.target == block),
+            None => [],
+        },
+        _ => [],
+    }
+}
+
+fn entry_facts(func: Func, known: Known, preds: List[List[Int]], doms: Dominators) -> List[List[Fact]] {
+    let branches = range(0, func.blocks.len()).map(fn(block) { branch_facts(func, known, preds, block) })
+    range(0, func.blocks.len()).map(fn(block) { branches[block] + facts_through_tested_param(func, known, preds, doms, branches, block) })
+}
+
+fn in_scope_at(known: Known, doms: Dominators, node: Int, block: Int) -> Bool {
+    node == ZERO || (known.defined_in[node] != NOWHERE && dominates(doms, known.defined_in[node], block))
+}
+
+fn facts_through_tested_param(func: Func, known: Known, preds: List[List[Int]], doms: Dominators, branches: List[List[Fact]], block: Int) -> List[Fact] {
+    let tester = match single_source(preds, block) {
+        Some(found) => found,
+        None => return [],
+    }
+    let tested = func.blocks[tester]
+    let cond = match tested.term {
+        TBranch { cond, then_edge, else_edge } if then_edge.target != else_edge.target => cond,
+        _ => return [],
+    }
+    let holds = match tested.term {
+        TBranch { then_edge, .. } => then_edge.target == block,
+        _ => false,
+    }
+    let positions = range(0, tested.params.len()).filter(fn(at) { tested.params[at] == cond })
+    if positions.len() == 0 {
+        return []
+    }
+    let mut feasible: List[Feasible] = []
+    for source in unique(preds[tester]) {
+        for edge in term_edges(func.blocks[source].term) {
+            if edge.target == tester && known.bools.get(edge.args[positions[0]]) != Some(!holds) {
+                feasible = feasible.push(Feasible { source: source, arg: edge.args[positions[0]] })
+            }
+        }
+    }
+    if feasible.len() != 1 || !is_reachable(doms, feasible[0].source) || dominates(doms, tester, feasible[0].source) {
+        return []
+    }
+    let only = feasible[0]
+    let mut found = match known.comparisons.get(only.arg) {
+        Some(c) => compared(known, c, holds),
+        None => [],
+    }
+    let mut above = only.source
+    while !dominates(doms, above, block) {
+        found = found + branches[above]
+        above = doms.idom[above]
+    }
+    found.filter(fn(fact) { in_scope_at(known, doms, fact.from, block) && in_scope_at(known, doms, fact.to, block) })
+}
+
+fn visit_block(walk: mut Walk, block: Int) -> Unit {
+    assume(mut walk.scope, walk.entry[block] + equal_params(walk.func, walk.known, walk.preds, block))
+    let insts = walk.func.blocks[block].insts
+    let mut kept: List[Inst] = []
+    let mut folded = false
+    for inst in insts {
+        match inst.op {
+            OCompare { .. } => match walk.known.comparisons.get(inst.results[0]) {
+                Some(c) => match outcome(walk.known, walk.scope, c) {
+                    Some(flag) => {
+                        walk.known.bools = walk.known.bools.insert(inst.results[0], flag)
+                        kept = kept.push(Inst { results: inst.results, op: OBool(flag) })
+                        folded = true
+                        continue
+                    }
+                    None => {}
+                },
+                None => {}
+            },
+            _ => {}
+        }
+        assume(mut walk.scope, defined_facts(walk.func, walk.known, walk.scope, inst))
+        kept = kept.push(inst)
+    }
+    if folded {
+        walk.func.blocks[block].insts = kept
+        walk.changed = true
+    }
+    match decided_branch(walk.func.blocks[block].term, walk.known, walk.scope) {
+        Some(term) => {
+            walk.func.blocks[block].term = term
+            walk.changed = true
+        }
+        None => {}
+    }
+    match unified_term(mut walk, block) {
+        Some(term) => {
+            walk.func.blocks[block].term = term
+            walk.changed = true
+        }
+        None => {}
+    }
+}
+
+fn equal_params(func: Func, known: Known, preds: List[List[Int]], block: Int) -> List[Fact] {
+    if block == 0 {
+        return []
+    }
+    let params = func.blocks[block].params
+    let mut found: List[Fact] = []
+    for position in range(0, params.len()) {
+        let param = params[position]
+        if func.value_types[param] != TyInt {
+            continue
+        }
+        let args = incoming_args(func, preds, block, position).filter(fn(arg) { arg != param })
+        if args.len() == 0 {
+            continue
+        }
+        let first = point(known, args[0])
+        if args.all(fn(arg) { point(known, arg) == first }) {
+            found = found + equal_to(Point { node: param, offset: 0 }, first, 0)
+        }
+    }
+    found
+}
+
+fn incoming_args(func: Func, preds: List[List[Int]], block: Int, position: Int) -> List[Int] {
+    let mut args: List[Int] = []
+    for source in unique(preds[block]) {
+        for edge in term_edges(func.blocks[source].term) {
+            if edge.target == block && !args.contains(edge.args[position]) {
+                args = args.push(edge.args[position])
+            }
+        }
+    }
+    args
+}
+
+fn defined_facts(func: Func, known: Known, scope: Scope, inst: Inst) -> List[Fact] {
+    if inst.results.len() != 1 || func.value_types[inst.results[0]] != TyInt {
+        return []
+    }
+    let result = Point { node: inst.results[0], offset: 0 }
+    match inst.op {
+        OArith { op, lhs, rhs, .. } if op == OpAdd || op == OpSub => {
+            let left = point(known, lhs)
+            let right = point(known, rhs)
+            if right.node == ZERO {
+                equal_to(result, left, if op == OpAdd { right.offset } else { -right.offset })
+            } else if left.node == ZERO && op == OpAdd {
+                equal_to(result, right, left.offset)
+            } else {
+                []
+            }
+        }
+        OBuiltin { name, .. } if name == "byte_len" || name == "len" => at_most(zero(), result, 0),
+        OBuiltin { name, args, .. } if name == "scan_byte" && args.len() == 4 => at_most(zero(), result, 0) + scan_end_facts(known, scope, result, args[2], args[3]),
+        _ => [],
+    }
+}
+
+fn scan_end_facts(known: Known, scope: Scope, result: Point, from: Int, to: Int) -> List[Fact] {
+    let end = point(known, to)
+    if proves_at_most(scope, point(known, from), end, 0) && proves_at_most(scope, zero(), end, 0) {
+        return at_most(result, end, 0)
+    }
+    []
+}
+
+fn decided_branch(term: Term, known: Known, scope: Scope) -> Option[Term] {
+    match term {
+        TBranch { cond, then_edge, else_edge } if !known.bools.has_key(cond) => match known.comparisons.get(cond) {
+            Some(c) => match outcome(known, scope, c) {
+                Some(flag) => Some(TJump(if flag { then_edge } else { else_edge })),
+                None => None,
+            },
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+fn edge_facts(known: Known, term: Term, which: Int) -> List[Fact] {
+    match term {
+        TBranch { cond, .. } if !known.bools.has_key(cond) => match known.comparisons.get(cond) {
+            Some(c) => compared(known, c, which == 0),
+            None => [],
+        },
+        _ => [],
+    }
+}
+
+fn available_at(known: Known, doms: Dominators, value: Int, block: Int) -> Bool {
+    known.defined_in[value] != NOWHERE && dominates(doms, known.defined_in[value], block)
+}
+
+fn unified_term(walk: mut Walk, block: Int) -> Option[Term] {
+    let term = walk.func.blocks[block].term
+    let edges = term_edges(term)
+    let mut changed = false
+    let mut rewritten: List[Edge] = []
+    for which in range(0, edges.len()) {
+        let edge = edges[which]
+        let mut args = edge.args
+        let params = walk.func.blocks[edge.target].params
+        let mark = walk.scope.log.len()
+        let mut assumed = false
+        for position in range(0, args.len()) {
+            if edge.target == 0 || walk.func.value_types[params[position]] != TyInt {
+                continue
+            }
+            let arg = args[position]
+            let candidates = incoming_args(walk.func, walk.preds, edge.target, position).filter(fn(other) { other != arg && available_at(walk.known, walk.doms, other, block) })
+            if candidates.len() == 0 || candidates.len() > MAX_JOIN_CANDIDATES {
+                continue
+            }
+            if !assumed {
+                assume(mut walk.scope, edge_facts(walk.known, term, which))
+                assumed = true
+            }
+            for other in candidates {
+                let a = point(walk.known, arg)
+                let b = point(walk.known, other)
+                if proves_at_most(walk.scope, a, b, 0) && proves_at_most(walk.scope, b, a, 0) {
+                    args[position] = other
+                    changed = true
+                    break
+                }
+            }
+        }
+        restore(mut walk.scope, mark)
+        rewritten = rewritten.push(Edge { target: edge.target, args: args })
+    }
+    if changed { Some(with_edges(term, rewritten)) } else { None }
+}
+
+fn cleaned(func: Func) -> Func {
+    merge_func(drop_unreachable_blocks(without_dead_tests(joined_same_arms(without_dead_tests(func)))))
+}
+
+fn is_dead_test(op: Op) -> Bool {
+    match op {
+        OCompare { .. } => true,
+        OInt(_) => true,
+        OBool(_) => true,
+        _ => false,
+    }
+}
+
+fn without_dead_tests(start: Func) -> Func {
+    let mut func = start
+    let mut removing = true
+    while removing {
+        removing = false
+        let mut used = func.value_types.map(fn(_) { false })
+        for block in func.blocks {
+            for inst in block.insts {
+                for value in op_operands(inst.op) {
+                    used[value] = true
+                }
+            }
+            for value in term_uses(block.term) {
+                used[value] = true
+            }
+        }
+        for b in range(0, func.blocks.len()) {
+            let insts = func.blocks[b].insts
+            let kept = insts.filter(fn(inst) { !(is_dead_test(inst.op) && inst.results.len() == 1 && !used[inst.results[0]]) })
+            if kept.len() != insts.len() {
+                func.blocks[b].insts = kept
+                removing = true
+            }
+        }
+    }
+    func
+}
+
+fn passed_through(func: Func, edge: Edge) -> Edge {
+    let block = func.blocks[edge.target]
+    if edge.target == 0 || block.params.len() > 0 || block.insts.len() > 0 {
+        return edge
+    }
+    match block.term {
+        TJump(next) => next,
+        _ => edge,
+    }
+}
+
+fn joined_same_arms(start: Func) -> Func {
+    let mut func = start
+    for b in range(0, func.blocks.len()) {
+        match func.blocks[b].term {
+            TBranch { then_edge, else_edge, .. } if passed_through(func, then_edge) == passed_through(func, else_edge) => func.blocks[b].term = TJump(then_edge),
+            _ => {}
+        }
+    }
+    func
+}
+
+fn test_site() -> Site {
+    Site { module_index: 0, at: Span { start: 0, end: 0 }, inlined_at: [] }
+}
+
+test "a compare implied by a loop guard and a constant step folds" {
+    let entry = IrBlock { params: [0, 1], insts: [Inst { results: [2], op: OCompare { op: OpLt, lhs: 0, rhs: 1 } }], term: TBranch { cond: 2, then_edge: Edge { target: 1, args: [] }, else_edge: Edge { target: 2, args: [] } } }
+    let inside = IrBlock { params: [], insts: [Inst { results: [3], op: OInt(1) }, Inst { results: [4], op: OArith { op: OpAdd, lhs: 0, rhs: 3, site: test_site() } }, Inst { results: [5], op: OCompare { op: OpLt, lhs: 1, rhs: 4 } }, Inst { results: [6], op: OCompare { op: OpLt, lhs: 1, rhs: 0 } }], term: TReturn([5, 6]) }
+    let outside = IrBlock { params: [], insts: [Inst { results: [7], op: OCompare { op: OpLt, lhs: 1, rhs: 0 } }], term: TReturn([7, 7]) }
+    let func = Func { name: "f", module_index: 0, results: [TyBool, TyBool], value_types: [TyInt, TyInt, TyBool, TyInt, TyInt, TyBool, TyBool, TyBool], blocks: [entry, inside, outside], transparent: false, borrowed_params: [], effects: 0 }
+    let folded = folded_in_func(func)
+    assert folded.blocks[1].insts.map(fn(inst) { inst.op }).drop(2) == [OBool(false), OBool(false)]
+    assert folded.blocks[2].insts.map(fn(inst) { inst.op }) == [OCompare { op: OpLt, lhs: 1, rhs: 0 }]
+}
+
+test "a not-found edge that passes the scan end is unified with the scan result and the branch goes away" {
+    let entry = IrBlock { params: [0, 1, 2], insts: [Inst { results: [3], op: OInt(0) }, Inst { results: [4], op: OCompare { op: OpLt, lhs: 1, rhs: 3 } }], term: TBranch { cond: 4, then_edge: Edge { target: 5, args: [] }, else_edge: Edge { target: 1, args: [] } } }
+    let ordered = IrBlock { params: [], insts: [Inst { results: [5], op: OCompare { op: OpLt, lhs: 2, rhs: 1 } }], term: TBranch { cond: 5, then_edge: Edge { target: 5, args: [] }, else_edge: Edge { target: 2, args: [] } } }
+    let scan = IrBlock { params: [], insts: [Inst { results: [6], op: OInt(10) }, Inst { results: [7], op: OBuiltin { name: "scan_byte", args: [0, 6, 1, 2], site: test_site() } }, Inst { results: [8], op: OCompare { op: OpLt, lhs: 7, rhs: 2 } }], term: TBranch { cond: 8, then_edge: Edge { target: 3, args: [] }, else_edge: Edge { target: 4, args: [] } } }
+    let found = IrBlock { params: [], insts: [], term: TJump(Edge { target: 6, args: [7] }) }
+    let missing = IrBlock { params: [], insts: [], term: TJump(Edge { target: 6, args: [2] }) }
+    let failing = IrBlock { params: [], insts: [], term: TUnreachable }
+    let joined = IrBlock { params: [9], insts: [], term: TReturn([9]) }
+    let func = Func { name: "g", module_index: 0, results: [TyInt], value_types: [TyStr, TyInt, TyInt, TyInt, TyBool, TyBool, TyInt, TyInt, TyBool, TyInt], blocks: [entry, ordered, scan, found, missing, failing, joined], transparent: false, borrowed_params: [], effects: 0 }
+    let folded = folded_in_func(func)
+    assert folded.blocks.all(fn(block) { block.term != TBranch { cond: 8, then_edge: Edge { target: 3, args: [] }, else_edge: Edge { target: 4, args: [] } } })
+    assert folded.blocks.any(fn(block) { block.term == TReturn([7]) })
+    assert folded.blocks.all(fn(block) { block.insts.all(fn(inst) { inst.results != [8] }) })
+}

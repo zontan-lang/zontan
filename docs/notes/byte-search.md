@@ -413,6 +413,9 @@ straddles `to`, every offset modulo 8, non-ASCII text, each abort), and a proper
 (`byte_index_of` equals the first offset where a loop over `byte_at` matches) on generated texts, run plain,
 `--no-opt` and `--guard-heap`; the same on x86-64 and wasm through the golden suites.
 
+The rows missed here were met on 2026-12-05 by compiler work, every one within 1.10x
+([outside-speed](outside-speed.md) §6.2).
+
 ## 9. Stages
 
 One compiler branch at a time (direction §7 item 5). Each stage: tests first, then `tools/verify.sh` on the Ubuntu

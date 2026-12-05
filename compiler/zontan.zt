@@ -8,7 +8,7 @@ import ca_bundle (host_roots_store, roots_module_source, system_bundle_paths)
 import check (Checked, LoadedModule, check_source, check_program, check_program_with, check_linked_program, find_std_body)
 import ast (Ident, ItemKind)
 import ir (print_program, Op, IrProgram, Func, func_params, called_builtins, runtime_routines, fs_env_routines, policy_wrappers, tls_hooks)
-import lower (lower_program, lower_web_program, lower_tests, lower_roots)
+import lower (lower_program, lower_web_program, lower_tests, lower_roots, remove_trivial_params)
 import web_gate (reaches_web_start, web_gate)
 import stdlib (std_bodies, native_std, runtime_source, runtime_roots, wasm_engine_host, web_host_script, doc_topics, DocTopic)
 import web_page (page_html, page_module)
@@ -21,7 +21,7 @@ import tasks (expand_tasks, SHARED_MAKE)
 import maps (lower_maps, lower_runtime_maps)
 import map_takes (take_map_values)
 import known_variants (end_blocks_at_fail, thread_known_variants, thread_unwrap_or_defaults)
-import inline (inline_small_leaves, inline_small_wrappers)
+import inline (inline_small_leaves, inline_small_wrappers, inline_calls_for_hoisting)
 import fast_paths (inline_fast_paths)
 import callbacks (call_known_callbacks)
 import joined (build_joined_text)
@@ -34,6 +34,7 @@ import elements (forward_list_elements)
 import scalarize (scalarize_aggregates)
 import words (canonicalize_words)
 import cse (eliminate_common_subexpressions)
+import facts (fold_known_facts)
 import select (select_small_diamonds)
 import equality_sets (test_equality_sets)
 import bit_tests (use_bit_tests)
@@ -43,14 +44,15 @@ import rows (hoist_written_rows)
 import carried (carry_written_elements)
 import pushed (forward_pushed_elements)
 import safe_limit (split_at_safe_limits)
-import hoist (hoist_loop_float_constants)
+import hoist (hoist_loop_invariants, hoist_loop_float_constants)
+import compare_trees (split_int_match_chains)
 import rc (infer_borrowed_params, insert_rc)
 import parallel (PARALLEL_OFF, PARALLEL_GATED, PARALLEL_ALWAYS, SORT_SEQUENTIAL, SORT_GENERAL, SORT_TOTAL, settle_parallel_sites, has_parallel_sort, sort_comparators, sort_mode)
 import drop_keeping (keep_fields_on_drop)
 import exit_drops (skip_drops_before_exit)
 import slp (pair_float_operations)
 import layout (order_blocks)
-import codegen (build, build_engine, branch_report, HostFunc, EngineImage, LINUX_ARM64, LINUX_X86_64, MACOS_ARM64)
+import codegen (build, build_engine, branch_report, terminal_builtins, file_offset_builtins, HostFunc, EngineImage, LINUX_ARM64, LINUX_X86_64, MACOS_ARM64)
 import wasm_codegen (build_module, WASM_MANIFEST_SECTION)
 import elf (elf_section, ELF_MANIFEST_SECTION)
 import macho (macho_section, MACHO_MANIFEST_SECTION)
@@ -72,7 +74,7 @@ const GUARD_HEAP_FLAG: Str = "--guard-heap"
 const TRIM_ALWAYS_FLAG: Str = "--trim-always"
 const EXIT_FAILED: Int = 1
 const EXIT_USAGE: Int = 2
-const VERSION: Str = "zontan 0.1.0"
+const VERSION: Str = "zontan 0.2.0"
 const MAX_FIX_ROUNDS: Int = 20
 
 struct CheckOptions {
@@ -240,6 +242,7 @@ fn apply_pass(program: mut IrProgram, index: Int) -> Unit {
             inline_small_leaves(mut program)
             inline_small_wrappers(mut program)
             inline_fast_paths(mut program)
+            inline_calls_for_hoisting(mut program)
         }
         8 => {
             build_joined_text(mut program)
@@ -255,9 +258,13 @@ fn apply_pass(program: mut IrProgram, index: Int) -> Unit {
         13 => {
             scalarize_aggregates(mut program)
             canonicalize_words(mut program)
+            program.funcs = program.funcs.map(remove_trivial_params)
         }
         14 => thread_then_merge(mut program),
-        15 => eliminate_common_subexpressions(mut program),
+        15 => {
+            eliminate_common_subexpressions(mut program)
+            fold_known_facts(mut program)
+        }
         16 => {
             use_bit_tests(mut program)
             select_small_diamonds(mut program)
@@ -265,6 +272,7 @@ fn apply_pass(program: mut IrProgram, index: Int) -> Unit {
         17 => {
             thread_then_merge(mut program)
             test_equality_sets(mut program)
+            split_int_match_chains(mut program)
         }
         18 => view_ascii_chars(mut program),
         19 => fuse_parse_defaults(mut program),
@@ -274,7 +282,10 @@ fn apply_pass(program: mut IrProgram, index: Int) -> Unit {
             forward_pushed_elements(mut program)
             split_at_safe_limits(mut program)
         }
-        23 => hoist_loop_float_constants(mut program),
+        23 => {
+            hoist_loop_invariants(mut program)
+            hoist_loop_float_constants(mut program)
+        }
         24 => infer_borrowed_params(mut program),
         25 => {
             insert_rc(mut program)
@@ -378,6 +389,11 @@ fn optional_roots() -> List[OptionalRoot] {
         OptionalRoot { root: "wait_signal_result", builtin: "wait_signal" },
         OptionalRoot { root: "wait_signal_within_problem", builtin: "wait_signal_within" },
         OptionalRoot { root: "wait_signal_within_result", builtin: "wait_signal_within" },
+        OptionalRoot { root: "raw_mode_result", builtin: "raw_mode" },
+        OptionalRoot { root: "read_key_value", builtin: "read_key" },
+        OptionalRoot { root: "read_key_within_problem", builtin: "read_key_within" },
+        OptionalRoot { root: "read_key_within_value", builtin: "read_key_within" },
+        OptionalRoot { root: "terminal_size_value", builtin: "terminal_size" },
         OptionalRoot { root: "random_float_value", builtin: "random_float" },
         OptionalRoot { root: "connect_result", builtin: "connect" },
         OptionalRoot { root: "connect_tls_result", builtin: "connect_tls" },
@@ -391,6 +407,15 @@ fn optional_roots() -> List[OptionalRoot] {
         OptionalRoot { root: "set_timeout_result", builtin: "set_timeout" },
         OptionalRoot { root: "close_connection", builtin: "close" },
         OptionalRoot { root: "close_listener_socket", builtin: "close_listener" },
+        OptionalRoot { root: "udp_bind_result", builtin: "udp_bind" },
+        OptionalRoot { root: "udp_connect_result", builtin: "udp_connect" },
+        OptionalRoot { root: "udp_send_result", builtin: "send" },
+        OptionalRoot { root: "udp_send_to_result", builtin: "send_to" },
+        OptionalRoot { root: "receive_from_result", builtin: "receive_from" },
+        OptionalRoot { root: "udp_set_timeout_result", builtin: "udp_set_timeout" },
+        OptionalRoot { root: "udp_close_socket", builtin: "udp_close" },
+        OptionalRoot { root: "connect_unix_result", builtin: "connect_unix" },
+        OptionalRoot { root: "listen_unix_result", builtin: "listen_unix" },
         OptionalRoot { root: "http_get_result", builtin: "http_get" },
         OptionalRoot { root: "http_post_result", builtin: "http_post" },
         OptionalRoot { root: "http_request_result", builtin: "http_request" },
@@ -438,9 +463,43 @@ fn optional_roots() -> List[OptionalRoot] {
         OptionalRoot { root: "file_write_result", builtin: "file_write" },
         OptionalRoot { root: "file_write_result", builtin: "file_write_bytes" },
         OptionalRoot { root: "file_close_result", builtin: "file_close" },
+        OptionalRoot { root: "open_file_result", builtin: "open" },
+        OptionalRoot { root: "file_dropped", builtin: "open" },
+        OptionalRoot { root: "flush_open_files", builtin: "open" },
+        OptionalRoot { root: "sync_dir_result", builtin: "sync_dir" },
+        OptionalRoot { root: "file_read_at_result", builtin: "file_read_at" },
+        OptionalRoot { root: "read_at_problem", builtin: "file_read_at" },
+        OptionalRoot { root: "file_write_at_result", builtin: "file_write_at" },
+        OptionalRoot { root: "write_at_problem", builtin: "file_write_at" },
+        OptionalRoot { root: "file_size_result", builtin: "file_size" },
+        OptionalRoot { root: "file_truncate_result", builtin: "file_truncate" },
+        OptionalRoot { root: "truncate_problem", builtin: "file_truncate" },
+        OptionalRoot { root: "file_sync_result", builtin: "file_sync" },
+        OptionalRoot { root: "file_lock_result", builtin: "file_try_lock" },
+        OptionalRoot { root: "file_lock_result", builtin: "file_try_lock_shared" },
+        OptionalRoot { root: "file_unlock_result", builtin: "file_unlock" },
+        OptionalRoot { root: "lock_problem", builtin: "file_try_lock" },
+        OptionalRoot { root: "lock_problem", builtin: "file_try_lock_shared" },
+        OptionalRoot { root: "lock_problem", builtin: "file_unlock" },
         OptionalRoot { root: "run_program_result", builtin: "run" },
         OptionalRoot { root: "run_command_result", builtin: "run_command" },
         OptionalRoot { root: "command_value", builtin: "command" },
+        OptionalRoot { root: "start_child_result", builtin: "start" },
+        OptionalRoot { root: "start_child_input_result", builtin: "start_with_input" },
+        OptionalRoot { root: "next_child_event", builtin: "next_event" },
+        OptionalRoot { root: "next_child_event_within", builtin: "next_event_within" },
+        OptionalRoot { root: "child_write_result", builtin: "child_write" },
+        OptionalRoot { root: "close_child_input", builtin: "close_input" },
+        OptionalRoot { root: "child_wait_output", builtin: "child_wait" },
+        OptionalRoot { root: "child_stop_now", builtin: "child_stop" },
+        OptionalRoot { root: "child_send_signal", builtin: "send_signal" },
+        OptionalRoot { root: "child_task_problem", builtin: "next_event" },
+        OptionalRoot { root: "child_task_problem", builtin: "next_event_within" },
+        OptionalRoot { root: "child_task_problem", builtin: "child_write" },
+        OptionalRoot { root: "child_task_problem", builtin: "close_input" },
+        OptionalRoot { root: "child_task_problem", builtin: "child_wait" },
+        OptionalRoot { root: "child_task_problem", builtin: "child_stop" },
+        OptionalRoot { root: "child_task_problem", builtin: "send_signal" },
         OptionalRoot { root: "append_file_result", builtin: "append_file" },
         OptionalRoot { root: "run_tests", builtin: TEST_RUNNER },
         OptionalRoot { root: "render_test_failure", builtin: TEST_RUNNER },
@@ -474,7 +533,7 @@ fn wanted_root(name: Str, called: List[Str]) -> Str {
 const ABSENT_ROOT: Int = -1
 
 fn runtime_optimizing_passes() -> List[Int] {
-    [7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 23]
+    [7, 9, 10, 11, 12, 13, 14, 15, 16, 17]
 }
 
 fn runtime_text() -> Str uses fs, env {
@@ -503,6 +562,7 @@ fn prepare_runtime(called: List[Str]) -> PreparedRuntime uses fs, env {
     for index in runtime_optimizing_passes() {
         apply_pass(mut program, index)
     }
+    hoist_loop_float_constants(mut program)
     insert_rc(mut program)
     keep_fields_on_drop(mut program)
     let roots = lowered.roots.map(fn(root) { root.unwrap_or(ABSENT_ROOT) })
@@ -824,7 +884,12 @@ fn host_problem(host: Str) -> Str {
     ""
 }
 
+const UNIX_GRANT_PREFIX: Str = "unix:"
+
 fn net_item_problem(item: Str) -> Str {
+    if item.starts_with(UNIX_GRANT_PREFIX) {
+        return if byte_len(item) == byte_len(UNIX_GRANT_PREFIX) { "write unix:<path>, the path of the socket" } else { "" }
+    }
     if item.starts_with("[") {
         let close = find_byte_index(item, 93)
         if close < 0 {
@@ -931,6 +996,24 @@ fn policy_problem(policy: RunPolicy, chosen: Str, heap: HeapFlags) -> Str {
         for root in write.items {
             if lexically_inside(program, root) {
                 return "zontan: --allow-run=${program}: inside --allow-write=${root}, so the program could replace it"
+            }
+        }
+    }
+    unix_grant_problem(policy.grants[NET_GRANT], write)
+}
+
+fn unix_grant_problem(net: Grant, write: Grant) -> Str {
+    for item in net.items {
+        if !item.starts_with(UNIX_GRANT_PREFIX) {
+            continue
+        }
+        let path = byte_slice(item, byte_len(UNIX_GRANT_PREFIX), byte_len(item))
+        if write.all {
+            return "zontan: --allow-net=${item}: inside --allow-write, so the program could put another socket in its place"
+        }
+        for root in write.items {
+            if lexically_inside(path, root) {
+                return "zontan: --allow-net=${item}: inside --allow-write=${root}, so the program could put another socket in its place"
             }
         }
     }
@@ -1453,6 +1536,10 @@ fn link_mode_builtins() -> List[Str] {
     ["set_mode", "set_modified", "symlink", "read_link"]
 }
 
+fn file_offset_names() -> List[Str] {
+    ["open", "sync_dir", "file_size", "file_sync"] + file_offset_builtins()
+}
+
 fn file_builtins() -> List[Str] {
     ["create", "file_write", "file_write_bytes", "file_close", "append_file"]
 }
@@ -1478,12 +1565,18 @@ const WASM_PASS_COUNT: Int = 28
 
 fn wasm_binary(start: IrProgram, optimize: Bool, manifest: Str) -> Result[List[Int], Str] uses fs, env {
     let mut program = start
+    if called_builtins(start).any(fn(name) { datagram_unix_builtins().contains(name) }) {
+        return Err("wasm backend does not support std.net UDP and unix sockets (`udp_bind`, `udp_connect`, `connect_unix`, `listen_unix`)")
+    }
     if mentions_bytes(start) {
         return Err("wasm backend does not support `Bytes`, `Chunks` or the functions that use them yet")
     }
     apply_passes(mut program, WASM_PASS_COUNT, optimize)
     if called_builtins(program).any(fn(name) { stream_builtins().contains(name) }) {
         return Err("wasm backend does not support std.io streams (`read_lines`, `read_all()`) yet")
+    }
+    if called_builtins(program).any(fn(name) { file_offset_names().contains(name) }) {
+        return Err("wasm backend does not support std.fs `open`, `read_at`, `write_at`, `size`, `truncate`, `sync`, `sync_dir`, `try_lock`, `try_lock_shared` and `unlock`")
     }
     if called_builtins(program).any(fn(name) { file_builtins().contains(name) }) {
         return Err("wasm backend does not support std.fs file writers (`create`, `write`, `close`, `append_file`) yet")
@@ -1494,14 +1587,21 @@ fn wasm_binary(start: IrProgram, optimize: Bool, manifest: Str) -> Result[List[I
     if called_builtins(program).any(fn(name) { link_mode_builtins().contains(name) }) {
         return Err("wasm backend does not support std.fs `set_mode`, `set_modified`, `symlink` and `read_link` yet")
     }
-    if called_builtins(program).any(fn(name) { name == "run" || name == "run_command" }) {
-        return Err("wasm backend does not support std.process (`run`)")
+    if called_builtins(program).any(fn(name) { name == "run" || name == "run_command" || name == "start" || name == "start_with_input" }) {
+        return Err("wasm backend does not support std.process (`run`, `start`)")
     }
     if called_builtins(program).any(fn(name) { name == "wait_signal" || name == "wait_signal_within" }) {
         return Err("wasm backend does not support std.env `wait_signal` and `wait_signal_within`")
     }
+    if called_builtins(program).any(fn(name) { name == "terminal_size" || terminal_builtins().contains(name) }) {
+        return Err("wasm backend does not support std.io `raw_mode`, `read_key`, `read_key_within` and `terminal_size`")
+    }
     let runtime = runtime_for(program, false, false, false)
     build_module(program, runtime.program, runtime.roots, manifest).map_err(fn(thing) { "wasm backend does not support ${thing} yet" })
+}
+
+fn datagram_unix_builtins() -> List[Str] {
+    ["udp_bind", "udp_connect", "send", "send_to", "receive_from", "udp_set_timeout", "udp_close", "connect_unix", "listen_unix"]
 }
 
 fn test_image(path: Str, chosen: Str, optimize: Bool, parallel: Int, heap: HeapFlags, policy: RunPolicy) -> Result[List[Int], Int] uses io, fs, env {

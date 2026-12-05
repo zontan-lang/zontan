@@ -1,0 +1,161 @@
+module replay
+
+import std.env (args)
+import std.io (print)
+import std.fs (create, open, close, read_lines, read_bytes, read_at, write_at, write_bytes, size, truncate, sync, File, FsError)
+
+const USAGE: Str = "usage: replay <ops file> <data file> (prints one line per operation; exits 1 when the file and the model differ)"
+const HASH_MODULUS: Int = 2_147_483_647
+
+struct Model {
+    data: Bytes,
+    position: Int,
+}
+
+fn describe(error: FsError) -> Str {
+    match error {
+        NotFound(path) => "${path}: not found",
+        PermissionDenied(path) => "${path}: permission denied",
+        Other(reason) => reason,
+    }
+}
+
+fn pattern(count: Int, salt: Int) -> Bytes {
+    let mut out = b""
+    for index in range(0, count) {
+        out = out.push((salt + index * 7) % 256)
+    }
+    out
+}
+
+fn padded(data: Bytes, length: Int) -> Bytes {
+    let mut out = data
+    while out.len() < length {
+        out = out.push(0)
+    }
+    out
+}
+
+fn written(data: Bytes, at: Int, part: Bytes) -> Bytes {
+    if part.len() == 0 {
+        return data
+    }
+    let end = at + part.len()
+    let before = padded(data, at).slice(0, at)
+    let after = if end < data.len() { data.slice(end, data.len()) } else { b"" }
+    before + part + after
+}
+
+fn truncated(data: Bytes, length: Int) -> Bytes {
+    if length < data.len() { data.slice(0, length) } else { padded(data, length) }
+}
+
+fn expected_read(data: Bytes, at: Int, count: Int) -> Bytes {
+    if at >= data.len() { b"" } else { data.slice(at, min(data.len(), at + count)) }
+}
+
+fn hash(data: Bytes) -> Int {
+    let mut h = 0
+    for index in range(0, data.len()) {
+        h = (h * 31 + data[index]) % HASH_MODULUS
+    }
+    h
+}
+
+fn number(words: List[Str], index: Int) -> Result[Int, Str] {
+    if index >= words.len() {
+        return Err("missing field ${index}")
+    }
+    to_int(words[index]).ok_or("not a number: ${words[index]}")
+}
+
+fn step(file: File, model: Model, path: Str, words: List[Str]) -> Result[Model, Str] uses io, fs {
+    let kind = words[0]
+    if kind == "w" {
+        let at = number(words, 1)?
+        let part = pattern(number(words, 2)?, number(words, 3)?)
+        write_at(file, at, part).map_err(describe)?
+        print("w ${at} ${part.len()} ok")
+        return Ok(Model { data: written(model.data, at, part), position: model.position })
+    }
+    if kind == "a" {
+        let part = pattern(number(words, 1)?, number(words, 2)?)
+        write_bytes(file, part).map_err(describe)?
+        print("a ${part.len()} ok")
+        return Ok(Model { data: written(model.data, model.position, part), position: model.position + part.len() })
+    }
+    if kind == "r" {
+        let at = number(words, 1)?
+        let count = number(words, 2)?
+        let got = read_at(file, at, count).map_err(describe)?
+        let want = expected_read(model.data, at, count)
+        print("r ${at} ${count} ${got.len()} ${hash(got)}")
+        if got != want {
+            return Err("MODEL MISMATCH read ${at} ${count}: file gave ${got.len()} bytes, model ${want.len()}")
+        }
+        return Ok(model)
+    }
+    if kind == "t" {
+        let length = number(words, 1)?
+        truncate(file, length).map_err(describe)?
+        print("t ${length} ok")
+        return Ok(Model { data: truncated(model.data, length), position: model.position })
+    }
+    if kind == "s" {
+        let length = size(file).map_err(describe)?
+        print("s ${length}")
+        if length != model.data.len() {
+            return Err("MODEL MISMATCH size: file ${length}, model ${model.data.len()}")
+        }
+        return Ok(model)
+    }
+    if kind == "y" {
+        sync(file).map_err(describe)?
+        print("y ok")
+        return Ok(model)
+    }
+    Err("unknown operation ${kind}")
+}
+
+fn replay(ops: Str, path: Str) -> Result[Unit, Str] uses io, fs {
+    close(create(path).map_err(describe)?).map_err(describe)?
+    let mut file = open(path).map_err(describe)?
+    let mut model = Model { data: b"", position: 0 }
+    for line in read_lines(ops).map_err(describe)? {
+        let words = line.split(" ")
+        if words[0] == "o" {
+            close(file).map_err(describe)?
+            file = open(path).map_err(describe)?
+            model = Model { data: model.data, position: model.data.len() }
+            print("o ok")
+        } else {
+            model = step(file, model, path, words)?
+        }
+    }
+    close(file).map_err(describe)?
+    let on_disk = read_bytes(path).map_err(describe)?
+    print("final ${on_disk.len()} ${hash(on_disk)}")
+    if on_disk != model.data {
+        return Err("MODEL MISMATCH final file: ${on_disk.len()} bytes, model ${model.data.len()}")
+    }
+    Ok(())
+}
+
+fn main() -> Result[Unit, Str] uses io, fs, env {
+    match args() {
+        [ops, path] => replay(ops, path),
+        _ => Err(USAGE),
+    }
+}
+
+test "a write past the end leaves zero bytes before it" {
+    assert written(b"ab", 4, b"cd") == b"ab\x00\x00cd"
+    assert written(b"abcdef", 1, b"XY") == b"aXYdef"
+    assert written(b"ab", 1, b"") == b"ab"
+}
+
+test "a read stops at the end of the data" {
+    assert expected_read(b"abcdef", 4, 1_099_511_627_776) == b"ef"
+    assert expected_read(b"abc", 3, 4) == b""
+    assert truncated(b"abc", 5) == b"abc\x00\x00"
+}

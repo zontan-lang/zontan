@@ -1,0 +1,255 @@
+module child_pipes
+
+import std.io (print)
+import std.time (monotonic_nanos)
+import std.env (Signal)
+import std.task (spawn, wait)
+import std.process (run, command, start, start_with_input, next_event, next_event_within, write, close_input, wait, stop, send_signal, Child, ChildEvent, Output, Command)
+
+fn event_text(event: ChildEvent) -> Str {
+    match event {
+        Stdout(line) => "Stdout ${quoted(line)}",
+        Stderr(line) => "Stderr ${quoted(line)}",
+        Exited(status) => "Exited ${status}",
+    }
+}
+
+fn quoted(text: Str) -> Str {
+    if text.len() > 40 { "\"${text.slice(0, 20)}...\" (${byte_len(text)} bytes)" } else { "\"${text}\"" }
+}
+
+fn output_text(out: Output) -> Str {
+    "status ${out.status} stdout ${quoted(out.stdout)} stderr ${quoted(out.stderr)} timed_out ${out.timed_out}"
+}
+
+fn every_event(label: Str, child: Child) -> Unit uses io, process {
+    while true {
+        let event = next_event(child)
+        print("${label}: ${event_text(event)}")
+        match event {
+            Exited(_) => return,
+            _ => {}
+        }
+    }
+}
+
+fn sh(script: Str) -> Command {
+    command("sh", ["-c", script])
+}
+
+fn started(label: Str, cmd: Command) -> Option[Child] uses io, process {
+    match start(cmd) {
+        Ok(child) => Some(child),
+        Err(why) => {
+            print("${label}: Err ${why}")
+            None
+        },
+    }
+}
+
+fn show_events(label: Str, cmd: Command) -> Unit uses io, process {
+    match started(label, cmd) {
+        Some(child) => {
+            every_event(label, child)
+        },
+        None => {},
+    }
+}
+
+fn millis_since(start_nanos: Int) -> Int uses time {
+    (monotonic_nanos() - start_nanos) / 1_000_000
+}
+
+fn alive(pid: Int) -> Bool uses process {
+    match run("kill", ["-0", "${pid}"]) {
+        Ok(out) => out.status == 0,
+        Err(_) => false,
+    }
+}
+
+fn is_exit(event: ChildEvent) -> Bool {
+    match event {
+        Exited(_) => true,
+        _ => false,
+    }
+}
+
+fn is_stderr(event: ChildEvent) -> Bool {
+    match event {
+        Stderr(_) => true,
+        _ => false,
+    }
+}
+
+fn show_by_stream(label: Str, cmd: Command) -> Unit uses io, process {
+    match started(label, cmd) {
+        Some(child) => {
+            let mut seen = []
+            let mut last = next_event(child)
+            while !is_exit(last) {
+                seen = seen.push(last)
+                last = next_event(child)
+            }
+            for event in seen.filter(fn(e) { !is_stderr(e) }) + seen.filter(fn(e) { is_stderr(e) }) + [last] {
+                print("${label}: ${event_text(event)}")
+            }
+        },
+        None => {},
+    }
+}
+
+fn streams() -> Unit uses io, process {
+    show_by_stream("both", sh("echo one; echo two >&2; printf three"))
+    show_events("cr", sh("printf 'a\\r\\nb\\r\\n'"))
+    show_events("utf8", sh("printf '\\377x\\n'"))
+    show_events("mixed", sh("printf '\\377x\\nplain\\n\\nlast'"))
+    show_events("empty", sh("exit 3"))
+    show_events("long", sh("head -c 1048576 /dev/zero | tr '\\0' a; echo; echo after"))
+}
+
+fn exited_repeats() -> Unit uses io, process {
+    match started("repeat", sh("exit 7")) {
+        Some(child) => {
+            every_event("repeat", child)
+            print("repeat again: ${event_text(next_event(child))}")
+            print("repeat wait: ${output_text(wait(child))}")
+        },
+        None => {},
+    }
+}
+
+fn wait_takes_rest() -> Unit uses io, process {
+    match started("rest", sh("printf 'l1\\nl2\\nl3\\n'; echo e1 >&2")) {
+        Some(child) => {
+            print("rest first: ${event_text(next_event(child))}")
+            print("rest wait: ${output_text(wait(child))}")
+        },
+        None => {},
+    }
+    let script = "echo out; echo err >&2; exit 4"
+    match started("same", sh(script)) {
+        Some(child) => {
+            let waited = output_text(wait(child))
+            let ran = match run(sh(script)) {
+                Ok(out) => output_text(out),
+                Err(why) => "Err ${why}",
+            }
+            print("same as run: ${waited == ran} ${waited}")
+        },
+        None => {},
+    }
+}
+
+fn input() -> Unit uses io, process {
+    match start_with_input(command("sort", [])) {
+        Ok(child) => {
+            print("sort write: ${write(child, "pear\nfig\n")}")
+            print("sort write: ${write(child, "apple\n")}")
+            close_input(child)
+            close_input(child)
+            print("sort after close: ${write(child, "kiwi\n")}".replace("${child.pid}", "<pid>"))
+            every_event("sort", child)
+        },
+        Err(why) => print("sort: Err ${why}"),
+    }
+    let mut cmd = command("cat", [])
+    cmd.stdin = "first\n"
+    match start_with_input(cmd) {
+        Ok(child) => {
+            print("cat write: ${write(child, "second\n")}")
+            print("cat event: ${event_text(next_event(child))}")
+            print("cat event: ${event_text(next_event(child))}")
+            close_input(child)
+            every_event("cat", child)
+        },
+        Err(why) => print("cat: Err ${why}"),
+    }
+    match started("plain", command("cat", [])) {
+        Some(child) => {
+            print("plain write: ${write(child, "x\n")}".replace("${child.pid}", "<pid>"))
+            every_event("plain", child)
+        },
+        None => {},
+    }
+}
+
+fn refusals() -> Unit uses io, process {
+    let mut timed = sh("sleep 5")
+    timed.timeout_millis = 100
+    show_events("timeout", timed)
+    show_events("missing", command("no-such-program-zontan", []))
+    let mut shown = sh("echo shown")
+    shown.show_output = true
+    show_events("show", shown)
+}
+
+fn stopping() -> Unit uses io, process {
+    let began = monotonic_nanos()
+    match started("grandchild", sh("sleep 8 & echo hi")) {
+        Some(child) => {
+            every_event("grandchild", child)
+            print("grandchild prompt: ${millis_since(began) < 5_000}")
+        },
+        None => {},
+    }
+    match started("stop", command("sleep", ["100"])) {
+        Some(child) => {
+            stop(child)
+            stop(child)
+            print("stop: ${event_text(next_event(child))} alive ${alive(child.pid)}")
+        },
+        None => {},
+    }
+    match started("term", sh("echo ready; exec sleep 100")) {
+        Some(child) => {
+            print("term: ${event_text(next_event(child))}")
+            send_signal(child, Terminate)
+            every_event("term", child)
+            send_signal(child, Terminate)
+        },
+        None => {},
+    }
+    match started("within", sh("sleep 0.3; echo late")) {
+        Some(child) => {
+            print("within early: ${next_event_within(child, 20).map(event_text)}")
+            print("within late: ${next_event_within(child, 5_000).map(event_text)}")
+            print("within end: ${next_event_within(child, 5_000).map(event_text)}")
+        },
+        None => {},
+    }
+}
+
+fn task_lifetime() -> Unit uses io, process, task {
+    let finished = spawn(fn() {
+        match start(command("sleep", ["100"])) {
+            Ok(child) => child.pid,
+            Err(_) => 0,
+        }
+    })
+    match wait(finished) {
+        Ok(pid) => print("task end kills: ${pid > 0 && !alive(pid)}"),
+        Err(why) => print("task end: Err ${why}"),
+    }
+    match started("foreign", command("sleep", ["100"])) {
+        Some(child) => {
+            let foreign = spawn(fn() { stop(child) })
+            match wait(foreign) {
+                Ok(_) => print("foreign: no abort"),
+                Err(why) => print("foreign: aborts ${why}"),
+            }
+            stop(child)
+        },
+        None => {},
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io, process, task, time {
+    streams()
+    exited_repeats()
+    wait_takes_rest()
+    input()
+    refusals()
+    stopping()
+    task_lifetime()
+    Ok(())
+}

@@ -1,0 +1,175 @@
+module file_at
+
+import std.io (print)
+import std.fs (create, open, write, close, read_at, write_at, size, truncate, sync, sync_dir, try_lock, try_lock_shared, unlock, read_bytes, make_dir, exists, File, FsError)
+import std.task (spawn, wait)
+
+const ROOT: Str = "/tmp/zontan-fixture-file-at"
+const PENDING_BYTE: Int = 1_073_741_824
+
+fn shown(error: FsError) -> Str {
+    "${error}"
+}
+
+fn path_of(name: Str) -> Str {
+    "${ROOT}/${name}"
+}
+
+fn on_disk(name: Str) -> Result[Bytes, Str] uses fs {
+    read_bytes(path_of(name)).map_err(shown)
+}
+
+fn lock_answer(answer: Result[Bool, FsError]) -> Str {
+    match answer {
+        Ok(true) => "taken",
+        Ok(false) => "busy",
+        Err(error) => "error ${error}",
+    }
+}
+
+fn missing_file() -> Unit uses io, fs {
+    match open(path_of("missing.db")) {
+        Ok(_) => print("open missing: unexpected file"),
+        Err(error) => print("open missing: ${error}"),
+    }
+    match open(ROOT) {
+        Ok(_) => print("open dir: unexpected file"),
+        Err(error) => print("open dir: ${error}"),
+    }
+}
+
+fn offsets() -> Result[Unit, Str] uses io, fs {
+    let file = create(path_of("pages.db")).map_err(shown)?
+    write(file, "hello").map_err(shown)?
+    print("read after buffered write: ${read_at(file, 0, 5).map_err(shown)?}")
+    write_at(file, 8, b"page").map_err(shown)?
+    print("size after write past end: ${size(file).map_err(shown)?}")
+    print("hole: ${read_at(file, 0, 100).map_err(shown)?}")
+    print("short at end: ${read_at(file, 9, 10).map_err(shown)?}")
+    print("at end: ${read_at(file, 12, 4).map_err(shown)?}")
+    print("past end: ${read_at(file, 1000, 4).map_err(shown)?}")
+    print("zero count: ${read_at(file, 0, 0).map_err(shown)?}")
+    write_at(file, 1, b"EL").map_err(shown)?
+    write(file, "!").map_err(shown)?
+    close(file).map_err(shown)?
+    print("on disk: ${on_disk("pages.db")?}")
+    Ok(())
+}
+
+fn sizes() -> Result[Unit, Str] uses io, fs {
+    let file = open(path_of("pages.db")).map_err(shown)?
+    truncate(file, 3).map_err(shown)?
+    print("truncated: ${size(file).map_err(shown)?} ${read_at(file, 0, 10).map_err(shown)?}")
+    truncate(file, 6).map_err(shown)?
+    print("grown: ${read_at(file, 0, 10).map_err(shown)?}")
+    write(file, "tail").map_err(shown)?
+    sync(file).map_err(shown)?
+    close(file).map_err(shown)?
+    sync_dir(ROOT).map_err(shown)?
+    print("appended after open: ${on_disk("pages.db")?}")
+    match sync_dir(path_of("missing")) {
+        Ok(_) => print("sync_dir missing: unexpected"),
+        Err(error) => print("sync_dir missing: ${error}"),
+    }
+    Ok(())
+}
+
+fn large_reads() -> Result[Unit, Str] uses io, fs {
+    let file = create(path_of("large.db")).map_err(shown)?
+    let mut block = b""
+    for i in range(0, 4096) {
+        block = block.push(i % 251)
+    }
+    for i in range(0, 64) {
+        write_at(file, i * 4096, block).map_err(shown)?
+    }
+    let whole = read_at(file, 0, 1_000_000_000).map_err(shown)?
+    let tail = read_at(file, 200_000, 100_000).map_err(shown)?
+    let page = read_at(file, 4096 * 7 + 5, 4096).map_err(shown)?
+    print("large: ${size(file).map_err(shown)?} ${whole.len()} ${tail.len()} ${page.len()} ${page[0]} ${whole[262_143]}")
+    close(file).map_err(shown)?
+    Ok(())
+}
+
+fn locks() -> Result[Unit, Str] uses io, fs {
+    let first = create(path_of("locks.db")).map_err(shown)?
+    let second = open(path_of("locks.db")).map_err(shown)?
+    print("first exclusive: ${lock_answer(try_lock(first))}")
+    print("second exclusive: ${lock_answer(try_lock(second))}")
+    print("second shared: ${lock_answer(try_lock_shared(second))}")
+    unlock(first).map_err(shown)?
+    print("second shared after unlock: ${lock_answer(try_lock_shared(second))}")
+    print("first shared: ${lock_answer(try_lock_shared(first))}")
+    print("first exclusive over shared: ${lock_answer(try_lock(first))}")
+    unlock(second).map_err(shown)?
+    unlock(first).map_err(shown)?
+    print("pending: ${lock_answer(try_lock(first, PENDING_BYTE, 1))}")
+    print("reserved: ${lock_answer(try_lock(second, PENDING_BYTE + 1, 1))}")
+    print("pending again: ${lock_answer(try_lock_shared(second, PENDING_BYTE, 1))}")
+    print("shared range: ${lock_answer(try_lock_shared(second, PENDING_BYTE + 2, 510))}")
+    unlock(first, PENDING_BYTE, 1).map_err(shown)?
+    print("pending after range unlock: ${lock_answer(try_lock(second, PENDING_BYTE, 1))}")
+    print("whole while ranges held: ${lock_answer(try_lock_shared(first))}")
+    close(second).map_err(shown)?
+    print("whole after close: ${lock_answer(try_lock(first))}")
+    close(first).map_err(shown)?
+    Ok(())
+}
+
+fn locks_between_tasks() -> Result[Unit, Str] uses io, fs, task {
+    let held = open(path_of("locks.db")).map_err(shown)?
+    print("parent exclusive: ${lock_answer(try_lock(held))}")
+    let child = spawn(fn() {
+        match open(path_of("locks.db")) {
+            Ok(file) => {
+                let busy = lock_answer(try_lock_shared(file))
+                "child shared: ${busy}"
+            },
+            Err(error) => "child open: ${error}",
+        }
+    })
+    print(wait(child)?)
+    let reader = spawn(fn() {
+        let page = read_at(held, 0, 4)
+        match page {
+            Ok(bytes) => "captured read_at: ${bytes.len()}",
+            Err(error) => "captured read_at: ${error}",
+        }
+    })
+    print(wait(reader)?)
+    close(held).map_err(shown)?
+    Ok(())
+}
+
+fn closed_file() -> Result[Unit, Str] uses io, fs {
+    let file = create(path_of("closed.db")).map_err(shown)?
+    close(file).map_err(shown)?
+    match read_at(file, 0, 4) {
+        Ok(_) => print("read_at after close: unexpected"),
+        Err(error) => print("read_at after close: ${error}"),
+    }
+    match write_at(file, 0, b"x") {
+        Ok(_) => print("write_at after close: unexpected"),
+        Err(error) => print("write_at after close: ${error}"),
+    }
+    match size(file) {
+        Ok(_) => print("size after close: unexpected"),
+        Err(error) => print("size after close: ${error}"),
+    }
+    print("try_lock after close: ${lock_answer(try_lock(file))}")
+    Ok(())
+}
+
+fn main() -> Result[Unit, Str] uses io, fs, task {
+    if !exists(ROOT) {
+        make_dir(ROOT).map_err(shown)?
+    }
+    missing_file()
+    offsets()?
+    sizes()?
+    large_reads()?
+    locks()?
+    locks_between_tasks()?
+    closed_file()?
+    Ok(())
+}

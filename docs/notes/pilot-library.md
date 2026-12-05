@@ -166,6 +166,9 @@ against std's word scan.
 | G7 | A one-module library has a stuttering path: `import csv.csv (...)` | the layout | additive | none proposed: name the file after what it holds, or ship one file flat (`import csv (...)` loads `csv.zt`) |
 | G8 | `--guard-heap` on macOS stops at its cap on an allocation-heavy test, std's included | the library's round-trip test | additive (tooling) | done 2026-11-30: `zontan doc libraries` says the flag is meant for Linux |
 
+The speed left after G1-G3 was closed in the compiler by gate 3 of release 0.2: every row within 1.10x `std.csv`
+([outside-speed](outside-speed.md) §6.2).
+
 Not gaps: module identity (std.csv's module and the library's are both named `csv` and meet in one program without
 trouble), `zontan test csv/csv.zt` from any directory, the effects (the library is pure, nothing to declare), the
 oracle and bench switching by one import line.

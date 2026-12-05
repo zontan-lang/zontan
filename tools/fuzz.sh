@@ -182,6 +182,99 @@ mismatched=$(tally_total mismatched)
 guard_full=$(tally_total guard_full)
 wasm_unsupported=$(tally_total wasm_unsupported)
 wasm_compared=$(tally_total wasm_compared)
+
+keys_differs() {
+    mkdir -p "$kept"
+    cp "$keys"/keys_* "$kept/" 2> /dev/null
+    mismatched=$((mismatched + 1))
+    echo "MISMATCH keys seed $seed: $1, inputs and outputs kept in $kept"
+}
+
+keys_side() {
+    limited "$keys/$1" < "$2" > "$2.$1" 2>&1
+    echo "exit $?" >> "$2.$1"
+}
+
+keys_pass() {
+    keys=$work/keys
+    mkdir -p "$keys"
+    if ! $zontan run "$root/tools/keys/generate.zt" "$seed" "${ZONTAN_FUZZ_KEYS_CASES:-10}" "$keys" > "$keys/build.log" 2>&1 ||
+        ! $zontan build "$root/tools/keys/print_keys.zt" -o "$keys/opt" >> "$keys/build.log" 2>&1 ||
+        ! $zontan build "$root/tools/keys/print_keys.zt" --no-opt -o "$keys/plain" >> "$keys/build.log" 2>&1 ||
+        ! $zontan build "$root/tools/keys/print_keys.zt" --guard-heap -o "$keys/guard" >> "$keys/build.log" 2>&1; then
+        keys_differs "build failed: $(tail -n 1 "$keys/build.log")"
+        return
+    fi
+    keys_sides="plain guard"
+    if command -v cc > /dev/null && cc -O2 -o "$keys/oracle" "$root/tools/keys/decode.c" >> "$keys/build.log" 2>&1; then
+        keys_sides="$keys_sides oracle"
+    fi
+    keys_guard_full=0
+    for input in "$keys"/keys_*.in; do
+        keys_side opt "$input"
+        for side in $keys_sides; do
+            keys_side $side "$input"
+            if [ $side = guard ] && grep -q "guard heap full" "$input.guard"; then
+                keys_guard_full=$((keys_guard_full + 1))
+            elif ! cmp -s "$input.opt" "$input.$side"; then
+                keys_differs "$(basename "$input") opt and $side differ"
+                return
+            fi
+        done
+    done
+    echo "keys: $(ls "$keys"/keys_*.in | wc -l | tr -d ' ') inputs, opt == $keys_sides ($keys_guard_full guard heap full)"
+}
+
+keys_pass
+
+fileat_differs() {
+    mkdir -p "$kept"
+    cp "$fileat"/fileat_* "$kept/" 2> /dev/null
+    mismatched=$((mismatched + 1))
+    echo "MISMATCH fileat seed $seed: $1, operations and outputs kept in $kept"
+}
+
+fileat_side() {
+    limited "$fileat/$1" "$2" "$2.$1.data" > "$2.$1" 2>&1
+    echo "exit $?" >> "$2.$1"
+    rm -f "$2.$1.data"
+}
+
+fileat_pass() {
+    fileat=$work/fileat
+    mkdir -p "$fileat"
+    if ! $zontan run "$root/tools/fileat/generate.zt" "$seed" "${ZONTAN_FUZZ_FILEAT_CASES:-10}" "$fileat" > "$fileat/build.log" 2>&1 ||
+        ! $zontan build "$root/tools/fileat/replay.zt" -o "$fileat/opt" >> "$fileat/build.log" 2>&1 ||
+        ! $zontan build "$root/tools/fileat/replay.zt" --no-opt -o "$fileat/plain" >> "$fileat/build.log" 2>&1 ||
+        ! $zontan build "$root/tools/fileat/replay.zt" --guard-heap -o "$fileat/guard" >> "$fileat/build.log" 2>&1; then
+        fileat_differs "build failed: $(tail -n 1 "$fileat/build.log")"
+        return
+    fi
+    fileat_sides="plain guard"
+    if command -v cc > /dev/null && cc -O2 -o "$fileat/oracle" "$root/tools/fileat/replay.c" >> "$fileat/build.log" 2>&1; then
+        fileat_sides="$fileat_sides oracle"
+    fi
+    fileat_guard_full=0
+    for ops in "$fileat"/fileat_*.ops; do
+        fileat_side opt "$ops"
+        if [ "$(tail -n 1 "$ops.opt")" != "exit 0" ]; then
+            fileat_differs "$(basename "$ops") failed: $(tail -n 2 "$ops.opt" | head -n 1)"
+            return
+        fi
+        for side in $fileat_sides; do
+            fileat_side $side "$ops"
+            if [ $side = guard ] && grep -q "guard heap full" "$ops.guard"; then
+                fileat_guard_full=$((fileat_guard_full + 1))
+            elif ! cmp -s "$ops.opt" "$ops.$side"; then
+                fileat_differs "$(basename "$ops") opt and $side differ"
+                return
+            fi
+        done
+    done
+    echo "fileat: $(ls "$fileat"/fileat_*.ops | wc -l | tr -d ' ') operation files, opt == model == $fileat_sides ($fileat_guard_full guard heap full)"
+}
+
+fileat_pass
 tls_side() {
     side=$1
     shift

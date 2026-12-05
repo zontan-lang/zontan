@@ -1,0 +1,333 @@
+module terminal
+
+import arm64 (Asm, RestoreHandler, SP, ZR, FP, LR, GT, NE, EQ, bind, here, emit, new_label, b, bl, b_cond, cbz, cbnz, tbnz, adr_bss, adr_code, mov_imm, mov, mov_sp, sub_imm, add_imm, str, ldr, ldar, ldaxr, stlxr, stp, ldp, stp_pre, ldp_post, orr, and, cmp, cmp_imm, cmn_imm, lslv, udiv, msub, mul, ret)
+import rt (Rt, syscall, darwin_call, SYS_IOCTL, SYS_RT_SIGACTION, SYS_GETPID, SYS_KILL, SYS_PPOLL)
+
+pub const TERMINAL_GET: Int = 0
+pub const TERMINAL_SET: Int = 1
+pub const TERMINAL_WINDOW: Int = 2
+pub const LINUX_TCGETS: Int = 21_505
+pub const LINUX_TCSETS: Int = 21_506
+pub const LINUX_TIOCGWINSZ: Int = 21_523
+pub const DARWIN_TIOCGETA: Int = 1_078_490_131
+pub const DARWIN_TIOCSETA: Int = 2_152_231_956
+pub const DARWIN_TIOCGWINSZ: Int = 1_074_295_912
+pub const WINDOW_SIGNAL: Int = 28
+pub const KEY_READY: Int = 1
+pub const KEY_RESIZED: Int = 2
+
+const SYS_RT_SIGPROCMASK: Int = 135
+const SIG_BLOCK: Int = 0
+const SIGSET_BYTES: Int = 8
+const LINUX_SA_RESETHAND: Int = 2_147_483_648
+const DARWIN_SA_RESETHAND: Int = 4
+const LINUX_SIGACTION_BYTES: Int = 32
+const DARWIN_SIGACTION_BYTES: Int = 16
+const HOLD_FRAME: Int = 64
+const NEW_ACTION_AT: Int = 32
+const RESTORE_FRAME: Int = 48
+const WAIT_FRAME: Int = 96
+const POLL_IN_EVENTS: Int = 4_294_967_296
+const LINUX_MASK_AT: Int = 24
+const TIMESPEC_AT: Int = 64
+const MILLIS_AT: Int = 88
+const RESULT_AT: Int = 80
+const MILLIS_PER_SECOND: Int = 1_000
+const NANOS_PER_MILLI: Int = 1_000_000
+const EINTR_RESULT: Int = -4
+const KEVENT_BYTES: Int = 32
+const KEVENT_FILTER_AT: Int = 8
+const READ_FILTER_ADD: Int = 131_071
+const SIGNAL_FILTER_ADD: Int = 131_066
+const SIGNAL_FILTER: Int = 65_530
+const FILTER_BITS: Int = 65_535
+
+pub fn terminal_request(darwin: Bool, request: Int) -> Int {
+    if darwin {
+        if request == TERMINAL_GET { DARWIN_TIOCGETA } else if request == TERMINAL_SET { DARWIN_TIOCSETA } else { DARWIN_TIOCGWINSZ }
+    } else {
+        if request == TERMINAL_GET { LINUX_TCGETS } else if request == TERMINAL_SET { LINUX_TCSETS } else { LINUX_TIOCGWINSZ }
+    }
+}
+
+pub fn emit_terminal_routines(rt: Rt, asm: mut Asm) -> Unit {
+    emit_terminal_restore(rt, mut asm)
+    emit_terminal_handler(rt, mut asm)
+    emit_terminal_hold(rt, mut asm)
+    emit_key_wait(rt, mut asm)
+}
+
+fn emit_terminal_restore(rt: Rt, asm: mut Asm) -> Unit {
+    let done = new_label(mut asm)
+    bind(mut asm, rt.terminal_restore)
+    emit(mut asm, sub_imm(SP, SP, RESTORE_FRAME))
+    emit(mut asm, stp(0, 1, SP, 0))
+    emit(mut asm, stp(2, 3, SP, 16))
+    emit(mut asm, stp(8, LR, SP, 32))
+    adr_bss(mut asm, 9, rt.terminal_armed)
+    emit(mut asm, ldar(10, 9))
+    cbz(mut asm, 10, done)
+    emit(mut asm, str(ZR, 9, 0))
+    mov_imm(mut asm, 0, 0)
+    mov_imm(mut asm, 1, terminal_request(asm.darwin, TERMINAL_SET))
+    adr_bss(mut asm, 2, rt.terminal_saved)
+    syscall(mut asm, SYS_IOCTL)
+    bind(mut asm, done)
+    emit(mut asm, ldp(0, 1, SP, 0))
+    emit(mut asm, ldp(2, 3, SP, 16))
+    emit(mut asm, ldp(8, LR, SP, 32))
+    emit(mut asm, add_imm(SP, SP, RESTORE_FRAME))
+    emit(mut asm, ret())
+}
+
+fn emit_terminal_handler(rt: Rt, asm: mut Asm) -> Unit {
+    bind(mut asm, rt.terminal_handler)
+    asm.restore_handler = Some(RestoreHandler { label: rt.terminal_handler, saved: rt.terminal_saved, armed: rt.terminal_armed })
+    emit(mut asm, stp_pre(FP, LR, SP, -16))
+    emit(mut asm, sub_imm(SP, SP, 16))
+    emit(mut asm, str(0, SP, 0))
+    bl(mut asm, rt.terminal_restore)
+    syscall(mut asm, SYS_GETPID)
+    emit(mut asm, ldr(1, SP, 0))
+    syscall(mut asm, SYS_KILL)
+    emit(mut asm, add_imm(SP, SP, 16))
+    emit(mut asm, ldp_post(FP, LR, SP, 16))
+    emit(mut asm, ret())
+}
+
+fn signal_bit(asm: mut Asm, rd: Int, signal: Int) -> Unit {
+    mov_imm(mut asm, rd, 1)
+    emit(mut asm, lslv(rd, rd, signal))
+}
+
+fn read_action(asm: mut Asm, signal: Int) -> Unit {
+    emit(mut asm, mov(0, signal))
+    mov_imm(mut asm, 1, 0)
+    emit(mut asm, mov_sp(2, SP))
+    if asm.darwin {
+        darwin_call(mut asm, "_sigaction")
+    } else {
+        mov_imm(mut asm, 3, SIGSET_BYTES)
+        syscall(mut asm, SYS_RT_SIGACTION)
+    }
+}
+
+fn write_action(asm: mut Asm, signal: Int) -> Unit {
+    emit(mut asm, mov(0, signal))
+    emit(mut asm, mov_sp(1, SP))
+    emit(mut asm, add_imm(1, 1, NEW_ACTION_AT))
+    mov_imm(mut asm, 2, 0)
+    if asm.darwin {
+        darwin_call(mut asm, "_sigaction")
+    } else {
+        mov_imm(mut asm, 3, SIGSET_BYTES)
+        syscall(mut asm, SYS_RT_SIGACTION)
+    }
+}
+
+fn clear_new_action(asm: mut Asm) -> Unit {
+    for offset in [0, 8, 16, 24] {
+        emit(mut asm, str(ZR, SP, NEW_ACTION_AT + offset))
+    }
+}
+
+fn emit_terminal_hold(rt: Rt, asm: mut Asm) -> Unit {
+    let signal = 12
+    let hold = 13
+    let release = new_label(mut asm)
+    let none = new_label(mut asm)
+    let done = new_label(mut asm)
+    bind(mut asm, rt.terminal_hold)
+    emit(mut asm, stp_pre(FP, LR, SP, -16))
+    emit(mut asm, sub_imm(SP, SP, HOLD_FRAME))
+    emit(mut asm, mov(signal, 0))
+    emit(mut asm, mov(hold, 1))
+    read_action(mut asm, signal)
+    clear_new_action(mut asm)
+    cbz(mut asm, hold, release)
+    signal_bit(mut asm, 9, signal)
+    adr_bss(mut asm, 10, rt.signal_installed)
+    emit(mut asm, ldar(11, 10))
+    emit(mut asm, and(11, 11, 9))
+    cbnz(mut asm, 11, none)
+    emit(mut asm, ldr(10, SP, 0))
+    cbnz(mut asm, 10, none)
+    adr_code(mut asm, 10, rt.terminal_handler)
+    emit(mut asm, str(10, SP, NEW_ACTION_AT))
+    if asm.darwin {
+        mov_imm(mut asm, 10, shl(DARWIN_SA_RESETHAND, 32))
+    } else {
+        mov_imm(mut asm, 10, LINUX_SA_RESETHAND)
+    }
+    emit(mut asm, str(10, SP, NEW_ACTION_AT + 8))
+    write_action(mut asm, signal)
+    signal_bit(mut asm, 9, signal)
+    adr_bss(mut asm, 10, rt.signal_claimed)
+    let again = here(mut asm)
+    emit(mut asm, ldaxr(11, 10))
+    emit(mut asm, orr(15, 11, 9))
+    emit(mut asm, stlxr(14, 15, 10))
+    cbnz(mut asm, 14, again)
+    mov_imm(mut asm, 0, 1)
+    b(mut asm, done)
+    bind(mut asm, release)
+    emit(mut asm, ldr(10, SP, 0))
+    adr_code(mut asm, 11, rt.terminal_handler)
+    emit(mut asm, cmp(10, 11))
+    b_cond(mut asm, NE, none)
+    write_action(mut asm, signal)
+    mov_imm(mut asm, 0, 1)
+    b(mut asm, done)
+    bind(mut asm, none)
+    mov_imm(mut asm, 0, 0)
+    bind(mut asm, done)
+    emit(mut asm, add_imm(SP, SP, HOLD_FRAME))
+    emit(mut asm, ldp_post(FP, LR, SP, 16))
+    emit(mut asm, ret())
+}
+
+fn take_window_bit(rt: Rt, asm: mut Asm, resized: Int) -> Unit {
+    mov_imm(mut asm, 0, shl(1, WINDOW_SIGNAL))
+    bl(mut asm, rt.signal_take)
+    tbnz(mut asm, 0, WINDOW_SIGNAL, resized)
+}
+
+fn timespec_or_null(asm: mut Asm, into: Int, millis: Int, at: Int) -> Unit {
+    let forever = new_label(mut asm)
+    mov_imm(mut asm, into, 0)
+    tbnz(mut asm, millis, 63, forever)
+    mov_imm(mut asm, 9, MILLIS_PER_SECOND)
+    emit(mut asm, udiv(10, millis, 9))
+    emit(mut asm, msub(11, 10, 9, millis))
+    mov_imm(mut asm, 9, NANOS_PER_MILLI)
+    emit(mut asm, mul(11, 11, 9))
+    emit(mut asm, str(10, SP, at))
+    emit(mut asm, str(11, SP, at + 8))
+    emit(mut asm, mov_sp(into, SP))
+    emit(mut asm, add_imm(into, into, at))
+    bind(mut asm, forever)
+}
+
+fn emit_key_wait(rt: Rt, asm: mut Asm) -> Unit {
+    bind(mut asm, rt.key_wait)
+    emit(mut asm, stp_pre(FP, LR, SP, -16))
+    emit(mut asm, sub_imm(SP, SP, WAIT_FRAME))
+    if asm.darwin {
+        darwin_key_wait(rt, mut asm)
+    } else {
+        linux_key_wait(rt, mut asm)
+    }
+    emit(mut asm, add_imm(SP, SP, WAIT_FRAME))
+    emit(mut asm, ldp_post(FP, LR, SP, 16))
+    emit(mut asm, ret())
+}
+
+fn linux_key_wait(rt: Rt, asm: mut Asm) -> Unit {
+    let millis = 12
+    let ready = new_label(mut asm)
+    let resized = new_label(mut asm)
+    let out = new_label(mut asm)
+    emit(mut asm, mov(millis, 0))
+    mov_imm(mut asm, 9, POLL_IN_EVENTS)
+    emit(mut asm, str(9, SP, 0))
+    mov_imm(mut asm, 0, SIG_BLOCK)
+    mov_imm(mut asm, 1, 0)
+    emit(mut asm, mov_sp(2, SP))
+    emit(mut asm, add_imm(2, 2, LINUX_MASK_AT))
+    mov_imm(mut asm, 3, SIGSET_BYTES)
+    syscall(mut asm, SYS_RT_SIGPROCMASK)
+    emit(mut asm, ldr(9, SP, LINUX_MASK_AT))
+    mov_imm(mut asm, 10, -1 - shl(1, WINDOW_SIGNAL - 1))
+    emit(mut asm, and(9, 9, 10))
+    emit(mut asm, str(9, SP, LINUX_MASK_AT))
+    timespec_or_null(mut asm, 2, millis, 8)
+    emit(mut asm, mov_sp(0, SP))
+    mov_imm(mut asm, 1, 1)
+    emit(mut asm, mov_sp(3, SP))
+    emit(mut asm, add_imm(3, 3, LINUX_MASK_AT))
+    mov_imm(mut asm, 4, SIGSET_BYTES)
+    syscall(mut asm, SYS_PPOLL)
+    emit(mut asm, cmp_imm(0, 0))
+    b_cond(mut asm, GT, ready)
+    cbz(mut asm, 0, out)
+    emit(mut asm, cmn_imm(0, 4))
+    b_cond(mut asm, NE, out)
+    take_window_bit(rt, mut asm, resized)
+    mov_imm(mut asm, 0, EINTR_RESULT)
+    b(mut asm, out)
+    bind(mut asm, resized)
+    mov_imm(mut asm, 0, KEY_RESIZED)
+    b(mut asm, out)
+    bind(mut asm, ready)
+    mov_imm(mut asm, 0, KEY_READY)
+    bind(mut asm, out)
+}
+
+fn darwin_key_wait(rt: Rt, asm: mut Asm) -> Unit {
+    let queue = 12
+    let ready = new_label(mut asm)
+    let resized = new_label(mut asm)
+    let close = new_label(mut asm)
+    let out = new_label(mut asm)
+    emit(mut asm, str(0, SP, MILLIS_AT))
+    mov_imm(mut asm, 9, POLL_IN_EVENTS)
+    emit(mut asm, str(9, SP, 0))
+    emit(mut asm, mov_sp(0, SP))
+    mov_imm(mut asm, 1, 1)
+    mov_imm(mut asm, 2, 0)
+    darwin_call(mut asm, "_poll")
+    emit(mut asm, cmp_imm(0, 0))
+    b_cond(mut asm, GT, ready)
+    darwin_call(mut asm, "_kqueue")
+    tbnz(mut asm, 0, 63, out)
+    emit(mut asm, mov(queue, 0))
+    emit(mut asm, str(ZR, SP, 0))
+    mov_imm(mut asm, 9, READ_FILTER_ADD)
+    emit(mut asm, str(9, SP, KEVENT_FILTER_AT))
+    emit(mut asm, str(ZR, SP, 16))
+    emit(mut asm, str(ZR, SP, 24))
+    mov_imm(mut asm, 9, WINDOW_SIGNAL)
+    emit(mut asm, str(9, SP, KEVENT_BYTES))
+    mov_imm(mut asm, 9, SIGNAL_FILTER_ADD)
+    emit(mut asm, str(9, SP, KEVENT_BYTES + KEVENT_FILTER_AT))
+    emit(mut asm, str(ZR, SP, KEVENT_BYTES + 16))
+    emit(mut asm, str(ZR, SP, KEVENT_BYTES + 24))
+    emit(mut asm, mov(0, queue))
+    emit(mut asm, mov_sp(1, SP))
+    mov_imm(mut asm, 2, 2)
+    mov_imm(mut asm, 3, 0)
+    mov_imm(mut asm, 4, 0)
+    mov_imm(mut asm, 5, 0)
+    darwin_call(mut asm, "_kevent")
+    tbnz(mut asm, 0, 63, close)
+    take_window_bit(rt, mut asm, resized)
+    emit(mut asm, ldr(13, SP, MILLIS_AT))
+    timespec_or_null(mut asm, 5, 13, TIMESPEC_AT)
+    emit(mut asm, mov(0, queue))
+    mov_imm(mut asm, 1, 0)
+    mov_imm(mut asm, 2, 0)
+    emit(mut asm, mov_sp(3, SP))
+    mov_imm(mut asm, 4, 1)
+    darwin_call(mut asm, "_kevent")
+    emit(mut asm, cmp_imm(0, 1))
+    b_cond(mut asm, NE, close)
+    emit(mut asm, ldr(9, SP, KEVENT_FILTER_AT))
+    mov_imm(mut asm, 10, FILTER_BITS)
+    emit(mut asm, and(9, 9, 10))
+    mov_imm(mut asm, 10, SIGNAL_FILTER)
+    emit(mut asm, cmp(9, 10))
+    mov_imm(mut asm, 0, KEY_READY)
+    b_cond(mut asm, NE, close)
+    take_window_bit(rt, mut asm, resized)
+    bind(mut asm, resized)
+    mov_imm(mut asm, 0, KEY_RESIZED)
+    bind(mut asm, close)
+    emit(mut asm, str(0, SP, RESULT_AT))
+    emit(mut asm, mov(0, queue))
+    darwin_call(mut asm, "_close")
+    emit(mut asm, ldr(0, SP, RESULT_AT))
+    b(mut asm, out)
+    bind(mut asm, ready)
+    mov_imm(mut asm, 0, KEY_READY)
+    bind(mut asm, out)
+}

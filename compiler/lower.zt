@@ -241,7 +241,7 @@ fn finish_program(l: mut Lowerer) -> IrProgram {
         lower_instance(mut l, work.key, work.id)
     }
     let files = l.checked.modules.map(fn(loaded) { SourceFile { name: loaded.shown_path, source: loaded.source } })
-    IrProgram { funcs: l.funcs, adts: l.checked.adts, builtins: l.checked.builtins, files: files, main: None, tests: [], test_names: [], hooks: [], called_from_outside: [], threads: false, shares: false, waits: false, parallel: 0, web_entries: [], guard_heap: false, trim_always: false, level_b_units: [], all_shared: false, check_text: false, report_charged: false }
+    IrProgram { funcs: l.funcs, adts: l.checked.adts, builtins: l.checked.builtins, files: files, main: None, tests: [], test_names: [], hooks: [], called_from_outside: [], threads: false, crossing: false, shares: false, waits: false, parallel: 0, web_entries: [], guard_heap: false, trim_always: false, level_b_units: [], all_shared: false, check_text: false, report_charged: false }
 }
 
 fn root_tests(checked: Checked) -> List[TestDecl] {
@@ -655,11 +655,11 @@ fn resolve_val(replaced: Map[Int, Int], value: Int) -> Int {
     current
 }
 
-fn trivial_value(func: Func, replaced: Map[Int, Int], block: Int, position: Int) -> Option[Int] {
+fn trivial_value(func: Func, sources: List[Int], replaced: Map[Int, Int], block: Int, position: Int) -> Option[Int] {
     let param = func.blocks[block].params[position]
     let mut unique: Option[Int] = None
-    for pred in func.blocks {
-        for edge in term_edges(pred.term) {
+    for source in sources {
+        for edge in term_edges(func.blocks[source].term) {
             if edge.target != block {
                 continue
             }
@@ -691,8 +691,21 @@ fn remove_param_args(term: Term, block: Int, position: Int) -> Term {
     with_edges(term, edges)
 }
 
+fn edge_sources(func: Func) -> List[List[Int]] {
+    let mut sources: List[List[Int]] = func.blocks.map(fn(_) { [] })
+    for source in range(0, func.blocks.len()) {
+        for edge in term_edges(func.blocks[source].term) {
+            if !sources[edge.target].contains(source) {
+                sources[edge.target] = sources[edge.target].push(source)
+            }
+        }
+    }
+    sources
+}
+
 pub fn remove_trivial_params(start: Func) -> Func {
     let mut func = start
+    let sources = edge_sources(func)
     let mut replaced: Map[Int, Int] = empty_map()
     let mut changed = true
     while changed {
@@ -700,7 +713,7 @@ pub fn remove_trivial_params(start: Func) -> Func {
         for block in range(1, func.blocks.len()) {
             let mut position = 0
             while position < func.blocks[block].params.len() {
-                let value = match trivial_value(func, replaced, block, position) {
+                let value = match trivial_value(func, sources[block], replaced, block, position) {
                     Some(found) => found,
                     None => {
                         position += 1
@@ -710,7 +723,7 @@ pub fn remove_trivial_params(start: Func) -> Func {
                 let param = func.blocks[block].params[position]
                 func.blocks[block].params = without_index(func.blocks[block].params, position)
                 replaced[param] = value
-                for pred in range(0, func.blocks.len()) {
+                for pred in sources[block] {
                     func.blocks[pred].term = remove_param_args(func.blocks[pred].term, block, position)
                 }
                 changed = true
@@ -1279,7 +1292,7 @@ fn global_call(l: mut Lowerer, id: Int, args: List[Int], tail: Bool) -> Int {
             l.f.func.effects = bor(l.f.func.effects, l.builtin_effects.get(global.name).unwrap_or(0))
             let arg_values = lower_exprs(mut l, args)
             let first = if args.len() > 0 { Some(expr_ty(l, args[0])) } else { None }
-            emit(mut l.f, OBuiltin { name: builtin_version(global.name, first, l.checked.builtins.file), args: arg_values, site: site }, ty)
+            emit(mut l.f, OBuiltin { name: builtin_version(global.name, first, l.checked.builtins.file, l.checked.builtins.child, l.checked.builtins.udp), args: arg_values, site: site }, ty)
         }
         OriginVariant(adt, index) => {
             let fields = lower_exprs(mut l, args)
@@ -1293,14 +1306,20 @@ fn global_call(l: mut Lowerer, id: Int, args: List[Int], tail: Bool) -> Int {
     }
 }
 
-fn builtin_version(name: Str, first: Option[Ty], file: Int) -> Str {
+fn builtin_version(name: Str, first: Option[Ty], file: Int, child: Int, udp: Int) -> Str {
     match first {
         None => if name == "read_lines" || name == "read_all" || name == "read_chunks" { "${name}_input" } else { name },
         Some(TyStr) => name,
-        Some(TyAdt(adt, _)) if adt == file && (name == "write" || name == "write_bytes" || name == "close") => "file_${name}",
+        Some(TyAdt(adt, _)) if adt == file && file_function_names().contains(name) => "file_${name}",
         Some(TyAdt(_, _)) if name == "run" => "run_command",
+        Some(TyAdt(adt, _)) if adt == child && (name == "write" || name == "wait" || name == "stop") => "child_${name}",
+        Some(TyAdt(adt, _)) if adt == udp && (name == "set_timeout" || name == "close") => "udp_${name}",
         Some(_) => if name == "read_bytes" || name == "write_bytes" { "net_${name}" } else { name },
     }
+}
+
+fn file_function_names() -> List[Str] {
+    ["write", "write_bytes", "close", "read_at", "write_at", "size", "truncate", "sync", "try_lock", "try_lock_shared", "unlock"]
 }
 
 fn mut_place(l: Lowerer, arg: Int) -> Option[PlacePath] {

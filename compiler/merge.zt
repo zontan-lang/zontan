@@ -1,5 +1,6 @@
 module merge
 
+import types (Ty)
 import ir (Op, Edge, Term, Inst, IrBlock, Func, IrProgram, term_edges, with_edges, term_uses, map_term_uses, map_operands, op_operands)
 
 struct JumpPair {
@@ -219,7 +220,7 @@ fn params_escape(func: Func, test: Int) -> Bool {
     false
 }
 
-fn renamed_edge(edge: Edge, params: List[Int], args: List[Int]) -> Edge {
+pub fn renamed_edge(edge: Edge, params: List[Int], args: List[Int]) -> Edge {
     Edge { target: edge.target, args: edge.args.map(fn(value) {
         let mut found = value
         for at in range(0, params.len()) {
@@ -276,10 +277,37 @@ fn threaded_term(func: Func, term: Term, constants: Map[Int, Bool]) -> Option[Te
     }
 }
 
+fn is_bool_constant(op: Op) -> Bool {
+    match op {
+        OBool(_) => true,
+        _ => false,
+    }
+}
+
+fn without_unused_bool_constants(start: Func) -> Func {
+    let mut used = start.value_types.map(fn(_) { false })
+    for block in start.blocks {
+        for inst in block.insts {
+            for operand in op_operands(inst.op) {
+                used[operand] = true
+            }
+        }
+        for value in term_uses(block.term) {
+            used[value] = true
+        }
+    }
+    let mut func = start
+    for b in range(0, func.blocks.len()) {
+        func.blocks[b].insts = func.blocks[b].insts.filter(fn(inst) { !is_bool_constant(inst.op) || used[inst.results[0]] })
+    }
+    func
+}
+
 fn thread_bool_tests(start: Func) -> Func {
     let mut func = start
     let constants = bool_constants(func)
     for _ in range(0, func.blocks.len()) {
+        func = without_unused_bool_constants(func)
         let mut changed = false
         for source in range(0, func.blocks.len()) {
             match threaded_term(func, func.blocks[source].term, constants) {
@@ -295,4 +323,16 @@ fn thread_bool_tests(start: Func) -> Func {
         }
     }
     func
+}
+
+test "a joined && test whose block keeps only an unused constant becomes branches on each side" {
+    let entry = IrBlock { params: [0, 1], insts: [Inst { results: [2], op: OBool(false) }], term: TBranch { cond: 0, then_edge: Edge { target: 1, args: [] }, else_edge: Edge { target: 2, args: [2] } } }
+    let right = IrBlock { params: [], insts: [], term: TJump(Edge { target: 2, args: [1] }) }
+    let join = IrBlock { params: [3], insts: [Inst { results: [4], op: OBool(false) }], term: TBranch { cond: 3, then_edge: Edge { target: 3, args: [] }, else_edge: Edge { target: 4, args: [] } } }
+    let yes = IrBlock { params: [], insts: [], term: TReturn([0]) }
+    let no = IrBlock { params: [], insts: [], term: TReturn([1]) }
+    let func = Func { name: "f", module_index: 0, results: [TyBool], value_types: [TyBool, TyBool, TyBool, TyBool, TyBool], blocks: [entry, right, join, yes, no], transparent: false, borrowed_params: [], effects: 0 }
+    let threaded = thread_bool_tests(func)
+    assert threaded.blocks[0].term == TBranch { cond: 0, then_edge: Edge { target: 1, args: [] }, else_edge: Edge { target: 4, args: [] } }
+    assert threaded.blocks[1].term == TBranch { cond: 1, then_edge: Edge { target: 3, args: [] }, else_edge: Edge { target: 4, args: [] } }
 }

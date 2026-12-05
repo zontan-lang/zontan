@@ -1,0 +1,116 @@
+module main
+
+import std.io (print)
+import std.net (listen, accept, read_bytes, write_bytes, close, Conn, Listener)
+import std.task (spawn, wait)
+import std.json (Json, as_int, as_str)
+import postgres.postgres (connect_postgres, query, close_postgres, Postgres)
+
+const TEXT_OID: Int = 25
+const INT4_OID: Int = 23
+const NO_VALUE: Int = 4294967295
+
+struct Column {
+    name: Str,
+    type_oid: Int,
+}
+
+fn cstring(text: Str) -> Bytes {
+    to_bytes(text).push(0)
+}
+
+fn message(kind: Str, body: Bytes) -> Bytes {
+    to_bytes(kind) + be32(body.len() + 4) + body
+}
+
+fn logged_in() -> Bytes {
+    message("R", be32(0)) + message("S", cstring("client_encoding") + cstring("UTF8")) + message("S", cstring("server_version") + cstring("19.0")) + message("K", be32(7) + be32(9)) + message("Z", to_bytes("I"))
+}
+
+fn row_description(columns: List[Column]) -> Bytes {
+    let mut body = be16(columns.len())
+    for column in columns {
+        body = body + cstring(column.name) + be32(0) + be16(0) + be32(column.type_oid) + be16(0) + be32(0) + be16(0)
+    }
+    message("T", body)
+}
+
+fn data_row(values: List[Option[Str]]) -> Bytes {
+    let mut body = be16(values.len())
+    for value in values {
+        body = match value {
+            Some(text) => body + be32(byte_len(text)) + to_bytes(text),
+            None => body + be32(NO_VALUE),
+        }
+    }
+    message("D", body)
+}
+
+fn low_stock_rows() -> Bytes {
+    let columns = [Column { name: "sku", type_oid: TEXT_OID }, Column { name: "stock", type_oid: INT4_OID }, Column { name: "note", type_oid: TEXT_OID }]
+    let rows = [[Some("A-1"), Some("2"), Some("đặt lại")], [Some("B-7"), Some("0"), None]]
+    let mut reply = message("1", b"") + message("2", b"") + row_description(columns)
+    for row in rows {
+        reply = reply + data_row(row)
+    }
+    reply + message("C", cstring("SELECT 2")) + message("Z", to_bytes("I"))
+}
+
+fn startup_read(conn: Conn) -> Bytes uses net {
+    let mut got = b""
+    while got.len() < 4 || got.len() < be32(got, 0) {
+        match read_bytes(conn) {
+            Ok(data) if data.len() > 0 => got = got + data,
+            _ => return got,
+        }
+    }
+    got
+}
+
+fn serve_one(listener: Listener) -> Int uses net {
+    let conn = match accept(listener) {
+        Ok(found) => found,
+        Err(_) => return 0,
+    }
+    let startup = startup_read(conn)
+    let written = write_bytes(conn, logged_in() + low_stock_rows())
+    let mut later = b""
+    while true {
+        match read_bytes(conn) {
+            Ok(data) if data.len() > 0 => later = later + data,
+            _ => break,
+        }
+    }
+    close(conn)
+    startup.len() + later.len()
+}
+
+fn report(db: Postgres) -> Result[Unit, Str] uses io, net, task {
+    let found = query(db, "select sku, stock, note from products where stock < $1 order by sku", [JsonInt(5)])?
+    let mut missing = 0
+    for row in found.rows {
+        let stock = row["stock"].as_int().ok_or("stock is null")?
+        let note = row["note"].as_str().unwrap_or("-")
+        print("${row["sku"].as_str().unwrap_or("?")} stock ${stock} note ${note}")
+        missing += 5 - stock
+    }
+    print("${found.affected} rows, ${missing} units to order")
+    Ok(())
+}
+
+fn main() -> Result[Unit, Str] uses io, net, rand, task {
+    let listener = listen("127.0.0.1", 0).map_err(fn(e) { "listen: ${e}" })?
+    let server = spawn(fn() { serve_one(listener) })
+    let db = connect_postgres("postgres://app@127.0.0.1:${listener.port}/shop")?
+    report(db)?
+    close_postgres(db)
+    let seen = wait(server).unwrap_or(0)
+    print(if seen > 0 { "server saw the client" } else { "server saw nothing" })
+    match query(db, "select 1", []) {
+        Ok(_) => Err("a closed connection must refuse"),
+        Err(reason) => {
+            print("after close: ${reason}")
+            Ok(())
+        }
+    }
+}

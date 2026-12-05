@@ -1,5 +1,10 @@
 # std.postgres: a PostgreSQL client
 
+Since 2026-12-05 the client is the library [zontan-postgres](https://github.com/zontan-lang/zontan-postgres), not part of std ([std-boundary](notes/std-boundary.md) §4.3):
+`postgres/postgres.zt`, with its documentation, oracle and bench beside it. `close` is `close_postgres` and callers
+declare `net`, `task` (and `rand` where they connect). The rest of this note is the design as built into std; its
+paths `lib/std/postgres.zt`, `tests/postgres_oracle/` and `bench/perf/postgres` are those of that time.
+
 Status: design, approved by the user 2026-11-29; D1 and D2 built. Gap item `database` (row 9) of
 [goals](goals.md#general-purpose-coverage); shape S24 of [shapes](shapes.md). D1 code: `lib/std/postgres.zt` and
 `tests/postgres_oracle/` (0 mismatches on PostgreSQL 14 and 19, §14). This is also the

@@ -1,0 +1,50 @@
+module http_unix
+
+import std.io (print, read_line)
+import std.net (connect_unix, listen_unix, close, close_listener, serve, write_request, read_response, read_request, write_response, Conn, NetError)
+import std.task (spawn, wait, stop)
+
+const MODULUS: Int = 1000000007
+const CLIENTS: Int = 4
+const WORKERS: Int = 4
+
+fn answer(conn: Conn) -> Result[Bool, NetError] uses net {
+    let request = read_request(conn)?
+    let body = "{\"ok\": true, \"path\": \"${request.path}\", \"received\": ${byte_len(request.body)}}"
+    write_response(conn, 200, ["Content-Type: application/json"], body)?
+    Ok(request.keep_alive)
+}
+
+fn handle(conn: Conn) -> Unit uses net {
+    while answer(conn).unwrap_or(false) {}
+}
+
+fn client(path: Str, id: Int, count: Int) -> Result[Int, NetError] uses net {
+    let conn = connect_unix(path)?
+    let mut checksum = 0
+    for i in range(0, count) {
+        let body = "{\"id\": ${i}, \"client\": ${id}}"
+        write_request(conn, "POST", "http://localhost/items/${i % 100}", ["Content-Type: application/json"], body)?
+        let response = read_response(conn, "POST")?
+        let kind = response.headers.get("content-type").unwrap_or("").len()
+        checksum = (checksum * 31 + response.status + byte_len(response.body) + kind) % MODULUS
+    }
+    close(conn)
+    Ok(checksum)
+}
+
+fn main() -> Result[Unit, Str] uses io, net, task {
+    let n = read_line().unwrap_or("0").trim().to_int().unwrap_or(0)
+    let path = "http_unix.sock"
+    let listener = listen_unix(path).map_err(fn(error) { "${error}" })?
+    let server = spawn(fn() { serve(listener, WORKERS, fn(conn) { handle(conn) }) })
+    let clients = range(0, CLIENTS).map(fn(id) { spawn(fn() { client(path, id, n / CLIENTS) }) })
+    let mut total = 0
+    for task in clients {
+        total = (total + wait(task)?.map_err(fn(error) { "${error}" })?) % MODULUS
+    }
+    stop(server)
+    close_listener(listener)
+    print("${total}")
+    Ok(())
+}

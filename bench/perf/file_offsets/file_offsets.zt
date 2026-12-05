@@ -1,0 +1,90 @@
+module file_offsets
+
+import std.io (print)
+import std.env (args)
+import std.fs (open, read_at, write_at, sync, try_lock, unlock, File, FsError)
+
+const PAGE: Int = 4096
+const PAGES: Int = 262144
+const MULTIPLIER: Int = 48271
+const MODULUS: Int = 2147483647
+
+fn reason(error: FsError) -> Str {
+    "${error}"
+}
+
+fn next_state(state: Int) -> Int {
+    state * MULTIPLIER % MODULUS
+}
+
+fn page_of(state: Int) -> Int {
+    state % PAGES
+}
+
+fn page() -> Bytes {
+    let mut data = b""
+    for i in range(0, PAGE) {
+        data = data.push(i % 251)
+    }
+    data
+}
+
+fn reads(file: File, rounds: Int) -> Result[Int, FsError] uses fs {
+    let mut state = 1
+    let mut sum = 0
+    for _ in range(0, rounds) {
+        state = next_state(state)
+        let got = read_at(file, page_of(state) * PAGE, PAGE)?
+        sum += got[got.len() - 1]
+    }
+    Ok(sum)
+}
+
+fn writes(file: File, rounds: Int) -> Result[Int, FsError] uses fs {
+    let data = page()
+    let mut state = 1
+    for _ in range(0, rounds) {
+        state = next_state(state)
+        write_at(file, page_of(state) * PAGE, data)?
+    }
+    Ok(rounds)
+}
+
+fn locks(file: File, rounds: Int) -> Result[Int, FsError] uses fs {
+    let mut held = 0
+    for _ in range(0, rounds) {
+        if try_lock(file)? {
+            held += 1
+        }
+        unlock(file)?
+    }
+    Ok(held)
+}
+
+fn syncs(file: File, rounds: Int) -> Result[Int, FsError] uses fs {
+    let data = page()
+    for i in range(0, rounds) {
+        write_at(file, i % PAGES * PAGE, data)?
+        sync(file)?
+    }
+    Ok(rounds)
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs {
+    let given = args()
+    let mode = given.get(0).unwrap_or("")
+    let path = given.get(1).unwrap_or("")
+    let rounds = to_int(given.get(2).unwrap_or("0")).unwrap_or(0)
+    let file = open(path).map_err(reason)?
+    let result = if mode == "read" {
+        reads(file, rounds)
+    } else if mode == "write" {
+        writes(file, rounds)
+    } else if mode == "lock" {
+        locks(file, rounds)
+    } else {
+        syncs(file, rounds)
+    }
+    print("${result.map_err(reason)?}")
+    Ok(())
+}

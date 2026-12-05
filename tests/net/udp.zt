@@ -1,0 +1,139 @@
+module udp
+
+import std.io (print)
+import std.net (udp_bind, udp_connect, send, send_to, receive_from, set_timeout, close, UdpSocket, Datagram, NetError)
+import std.task (spawn, wait)
+
+fn describe(error: NetError) -> Str {
+    match error {
+        Refused(_) => "Refused",
+        Timeout(_) => "Timeout",
+        Closed(_) => "Closed",
+        AddressInUse(_) => "AddressInUse",
+        Unreachable(_) => "Unreachable",
+        BadAddress(reason) => "BadAddress(${reason})",
+        BadRequest(reason) => "BadRequest(${reason})",
+        BadResponse(reason) => "BadResponse(${reason})",
+        NetOther(reason) => "NetOther(${reason})",
+        BadCertificate(reason) => "BadCertificate(${reason})",
+    }
+}
+
+fn shown[T](result: Result[T, NetError], ok: fn(T) -> Str) -> Str {
+    match result {
+        Ok(value) => "ok ${ok(value)}",
+        Err(error) => "err ${describe(error)}",
+    }
+}
+
+fn filled(size: Int) -> Bytes {
+    let mut data = b""
+    for i in range(0, size) {
+        data = data.push(i * 7 % 256)
+    }
+    data
+}
+
+fn client(port: Int) -> Result[Str, NetError] uses net {
+    let socket = udp_bind("127.0.0.1", 0)?
+    set_timeout(socket, 5000)?
+    send_to(socket, "127.0.0.1", port, b"ping")?
+    let reply = receive_from(socket)?
+    close(socket)
+    Ok("${reply.data} from port ${reply.port == port}")
+}
+
+fn echo_in_two_tasks() -> Result[Unit, NetError] uses net, io, task {
+    let server = udp_bind("127.0.0.1", 0)?
+    set_timeout(server, 5000)?
+    print("port picked: ${server.port > 0}, no peer: ${server.peer == ""}")
+    let port = server.port
+    let task = spawn(fn() { client(port) })
+    let got = receive_from(server)?
+    print("server got ${got.data} from ${got.host}")
+    send_to(server, got.host, got.port, got.data + b"!")?
+    match wait(task) {
+        Ok(Ok(text)) => print("client got ${text}"),
+        Ok(Err(error)) => print("client failed: ${describe(error)}"),
+        Err(problem) => print("client task failed: ${problem}"),
+    }
+    close(server)
+    Ok(())
+}
+
+fn connected_peer() -> Result[Unit, NetError] uses net, io {
+    let server = udp_bind("127.0.0.1", 0)?
+    set_timeout(server, 5000)?
+    let peer = udp_connect("localhost", server.port)?
+    print("connected peer: ${peer.peer == "127.0.0.1:${server.port}"}, local port: ${peer.port > 0}")
+    send(peer, b"one")?
+    send(peer, b"")?
+    let first = receive_from(server)?
+    let second = receive_from(server)?
+    print("server got ${first.data} and ${second.data.len()} bytes, sender port: ${first.port == peer.port}")
+    send_to(server, "127.0.0.1", peer.port, b"back")?
+    set_timeout(peer, 5000)?
+    print("peer got ${receive_from(peer)?.data}")
+    print("send_to on a connected socket: ${shown(send_to(peer, "127.0.0.1", server.port, b"x"), fn(_) { "sent" })}")
+    print("send without a peer: ${shown(send(server, b"x"), fn(_) { "sent" })}")
+    close(peer)
+    close(server)
+    Ok(())
+}
+
+fn sizes() -> Result[Unit, NetError] uses net, io {
+    let server = udp_bind("127.0.0.1", 0)?
+    set_timeout(server, 5000)?
+    let peer = udp_connect("127.0.0.1", server.port)?
+    let largest = filled(65507)
+    print("too long: ${shown(send(peer, filled(65508)), fn(_) { "sent" })}")
+    print("too long to: ${shown(send_to(server, "127.0.0.1", peer.port, filled(65508)), fn(_) { "sent" })}")
+    send(peer, largest)?
+    let got = receive_from(server)?
+    print("largest: ${got.data.len()} bytes, same ${got.data == largest}")
+    close(peer)
+    close(server)
+    Ok(())
+}
+
+fn errors() -> Result[Unit, NetError] uses net, io {
+    let quiet = udp_bind("127.0.0.1", 0)?
+    set_timeout(quiet, 50)?
+    print("idle receive: ${shown(receive_from(quiet), fn(datagram) { "${datagram.data}" })}")
+    print("negative timeout: ${shown(set_timeout(quiet, -1), fn(_) { "set" })}".replace("${quiet.port}", "PORT"))
+    print("port in use: ${shown(udp_bind("127.0.0.1", quiet.port), fn(socket) { "${socket.port}" })}")
+    print("port range: ${shown(udp_bind("127.0.0.1", 70000), fn(socket) { "${socket.port}" })}")
+    print("send_to bad host: ${shown(send_to(quiet, "bad_name!.com", 9, b"x"), fn(_) { "sent" })}")
+    print("connect bad port: ${shown(udp_connect("127.0.0.1", -1), fn(socket) { socket.peer })}")
+    close(quiet)
+    Ok(())
+}
+
+fn literal_hosts() -> Result[Unit, NetError] uses net, io {
+    let server = udp_bind("127.0.0.1", 0)?
+    set_timeout(server, 5000)?
+    let sender = udp_bind("127.0.0.1", 0)?
+    for host in ["127.0.0.1", "[127.0.0.1]", "localhost"] {
+        send_to(sender, host, server.port, b"hi")?
+        let got = receive_from(server)?
+        print("${host}: from ${got.host}, sender port: ${got.port == sender.port}")
+    }
+    for host in ["01.2.3.4", "1.2.3.256", "1.2.3", "1.2.3.4.5", "127.0.0.1 "] {
+        print("${host}: ${shown(send_to(sender, host, 9, b"x"), fn(_) { "sent" })}")
+    }
+    for port in [-1, 65536] {
+        print("port ${port}: ${shown(send_to(sender, "127.0.0.1", port, b"x"), fn(_) { "sent" })}")
+    }
+    close(sender)
+    close(server)
+    Ok(())
+}
+
+fn main() -> Result[Unit, Str] uses net, io, task {
+    print("echo: ${shown(echo_in_two_tasks(), fn(_) { "done" })}")
+    print("connected: ${shown(connected_peer(), fn(_) { "done" })}")
+    print("sizes: ${shown(sizes(), fn(_) { "done" })}")
+    print("errors: ${shown(errors(), fn(_) { "done" })}")
+    print("literal hosts: ${shown(literal_hosts(), fn(_) { "done" })}")
+    Ok(())
+}

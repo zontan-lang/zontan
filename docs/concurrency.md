@@ -88,7 +88,7 @@ running tasks read and change by handing over a step, a pure function of the sta
 channels reach the program, so value semantics holds in every function.
 
 ```
-import std.task (Shared, Change, share, inspect, change, wait_until, wait_within)
+import std.task (Shared, Change, share, inspect, change, wait_until, wait_within, made_here)
 
 pub struct Shared[S] { id: Int }
 pub struct Change[S, R] { state: S, reply: R }
@@ -98,6 +98,7 @@ pub fn inspect[S, R](shared: Shared[S], read: fn(S) -> R) -> R uses task
 pub fn change[S, R](shared: Shared[S], step: fn(S) -> Change[S, R]) -> R uses task
 pub fn wait_until[S, R](shared: Shared[S], step: fn(S) -> Option[Change[S, R]]) -> R uses task
 pub fn wait_within[S, R](shared: Shared[S], millis: Int, step: fn(S) -> Option[Change[S, R]]) -> Option[R] uses task
+pub fn made_here[S](shared: Shared[S]) -> Bool uses task
 ```
 
 - Steps of one `Shared` run one at a time, each to its end. What a step captures goes in as a copy and the reply comes
@@ -117,6 +118,10 @@ pub fn wait_within[S, R](shared: Shared[S], millis: Int, step: fn(S) -> Option[C
   task is waiting". The report names the wait of the task that detected it, not every blocked wait, and output still
   in other tasks' buffers is lost (as after any abort that discards task heaps). A task in I/O, a sleep or
   `wait_within` is not counted, so the report is never wrong; like Go's, it does not see a partial deadlock.
+- `made_here` is true in the task that called `share` and false in the tasks it started: a library that keeps a
+  session in a `Shared` refuses the others with it ([shared-one-task](notes/shared-one-task.md), `zontan doc
+  std.task`). A program that calls `share` and neither `spawn` nor `serve` does not test reference counts for shared
+  objects outside parallel regions.
 - Effect `task`, as for `spawn`: always allowed under a run policy, listed in `main`'s `uses`. Native targets only.
 - Not covered: one task waiting for a socket and a state at once (a connection that both listens and is pushed to
   takes two tasks, `zontan doc chat-hub`), more than about a thousand waiters on one state, state shared between

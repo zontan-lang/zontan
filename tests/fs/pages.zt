@@ -1,0 +1,199 @@
+module pages
+
+import std.io (print)
+import std.env (args, exit)
+import std.fs (open, create, read_at, write_at, size, sync, sync_dir, close, exists, remove_file, read_bytes, make_dir, File, FsError)
+
+const PAGES: Int = 4
+const PAGE_BYTES: Int = 64
+const JOURNAL_BODY: Int = 256
+const CHECK_BYTES: Int = 8
+const KILLED: Int = 137
+const CHECK_MODULUS: Int = 1_000_000_007
+
+struct Run {
+    dir: Str,
+    stop_at: Int,
+    steps: Int,
+}
+
+fn shown(error: FsError) -> Str {
+    "${error}"
+}
+
+fn step(run: mut Run) -> Unit uses env {
+    run.steps += 1
+    if run.steps == run.stop_at {
+        let gone: Unit = exit(KILLED)
+    }
+}
+
+fn filled(byte: Int, count: Int) -> Bytes {
+    let mut out = b""
+    for i in range(0, count) {
+        out = out.push(byte)
+    }
+    out
+}
+
+fn joined(first: Bytes, second: Bytes) -> Bytes {
+    let mut out = first
+    for i in range(0, second.len()) {
+        out = out.push(second[i])
+    }
+    out
+}
+
+fn checksum(data: Bytes) -> Int {
+    let mut total = 0
+    for i in range(0, data.len()) {
+        total = (total * 31 + data[i] + 1) % CHECK_MODULUS
+    }
+    total
+}
+
+fn word(value: Int) -> Bytes {
+    let mut out = b""
+    for i in range(0, CHECK_BYTES) {
+        out = out.push(shr(value, 8 * i) % 256)
+    }
+    out
+}
+
+fn db_path(dir: Str) -> Str {
+    "${dir}/pages.db"
+}
+
+fn journal_path(dir: Str) -> Str {
+    "${dir}/pages.db-journal"
+}
+
+fn generation_of(db: File) -> Result[Int, Str] uses fs {
+    let all = read_at(db, 0, PAGES * PAGE_BYTES).map_err(shown)?
+    if all.len() != PAGES * PAGE_BYTES {
+        return Ok(-1)
+    }
+    for i in range(1, all.len()) {
+        if all[i] != all[0] {
+            return Ok(-1)
+        }
+    }
+    Ok(all[0])
+}
+
+fn whole_db(dir: Str) -> Result[Option[File], Str] uses fs {
+    if !exists(db_path(dir)) {
+        return Ok(None)
+    }
+    let db = open(db_path(dir)).map_err(shown)?
+    if size(db).map_err(shown)? < JOURNAL_BODY {
+        close(db).map_err(shown)?
+        return Ok(None)
+    }
+    Ok(Some(db))
+}
+
+fn recovered(dir: Str) -> Result[Unit, Str] uses fs {
+    let path = journal_path(dir)
+    if !exists(path) {
+        return Ok(())
+    }
+    let journal = read_bytes(path).map_err(shown)?
+    if journal.len() == JOURNAL_BODY + CHECK_BYTES && word(checksum(journal.slice(0, JOURNAL_BODY))) == journal.slice(JOURNAL_BODY, journal.len()) {
+        let db = open(db_path(dir)).map_err(shown)?
+        write_at(db, 0, journal.slice(0, JOURNAL_BODY)).map_err(shown)?
+        sync(db).map_err(shown)?
+        close(db).map_err(shown)?
+    }
+    remove_file(path).map_err(shown)?
+    sync_dir(dir).map_err(shown)
+}
+
+fn fresh_db(run: mut Run) -> Result[File, Str] uses fs, env {
+    let db = create(db_path(run.dir)).map_err(shown)?
+    step(mut run)
+    write_at(db, 0, filled(0, JOURNAL_BODY)).map_err(shown)?
+    sync(db).map_err(shown)?
+    step(mut run)
+    sync_dir(run.dir).map_err(shown)?
+    step(mut run)
+    Ok(db)
+}
+
+fn committed(run: mut Run, db: File, generation: Int) -> Result[Unit, Str] uses io, fs, env {
+    let old = read_at(db, 0, JOURNAL_BODY).map_err(shown)?
+    let half = JOURNAL_BODY / 2
+    let journal = create(journal_path(run.dir)).map_err(shown)?
+    step(mut run)
+    write_at(journal, 0, old.slice(0, half)).map_err(shown)?
+    step(mut run)
+    write_at(journal, half, joined(old.slice(half, JOURNAL_BODY), word(checksum(old)))).map_err(shown)?
+    step(mut run)
+    sync(journal).map_err(shown)?
+    close(journal).map_err(shown)?
+    step(mut run)
+    sync_dir(run.dir).map_err(shown)?
+    step(mut run)
+    for page in range(0, PAGES) {
+        write_at(db, page * PAGE_BYTES, filled(generation, PAGE_BYTES)).map_err(shown)?
+        step(mut run)
+    }
+    sync(db).map_err(shown)?
+    step(mut run)
+    remove_file(journal_path(run.dir)).map_err(shown)?
+    print("committed ${generation}")
+    step(mut run)
+    sync_dir(run.dir).map_err(shown)?
+    step(mut run)
+    Ok(())
+}
+
+fn ran(dir: Str, last: Int, stop_at: Int) -> Result[Unit, Str] uses io, fs, env {
+    let mut run = Run { dir: dir, stop_at: stop_at, steps: 0 }
+    if !exists(dir) {
+        make_dir(dir).map_err(shown)?
+    }
+    recovered(dir)?
+    let db = match whole_db(dir)? {
+        Some(found) => found,
+        None => fresh_db(mut run)?,
+    }
+    let start = generation_of(db)?
+    if start < 0 {
+        return Err("torn database before the run")
+    }
+    for generation in range(start + 1, last + 1) {
+        committed(mut run, db, generation)?
+    }
+    close(db).map_err(shown)?
+    print("done ${last} steps ${run.steps}")
+    Ok(())
+}
+
+fn checked(dir: Str) -> Result[Unit, Str] uses io, fs {
+    recovered(dir)?
+    let db = match whole_db(dir)? {
+        Some(found) => found,
+        None => {
+            print("generation none")
+            return Ok(())
+        },
+    }
+    let generation = generation_of(db)?
+    close(db).map_err(shown)?
+    print(if generation < 0 { "torn" } else { "generation ${generation}" })
+    Ok(())
+}
+
+fn main() -> Result[Unit, Str] uses io, fs, env {
+    let given = args()
+    if given.len() == 2 && given[1] == "check" {
+        return checked(given[0])
+    }
+    if given.len() != 4 || given[1] != "run" {
+        return Err("usage: pages <dir> run <generations> <stop at step, 0 for none> | pages <dir> check")
+    }
+    let last = to_int(given[2]).ok_or("generations must be a number")?
+    let stop_at = to_int(given[3]).ok_or("stop step must be a number")?
+    ran(given[0], last, stop_at)
+}

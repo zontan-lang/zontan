@@ -1,0 +1,191 @@
+module generate
+
+import std.env (args)
+import std.fs (write_bytes, FsError)
+import std.rand (random_int, seed_random)
+
+const USAGE: Str = "usage: zontan run tools/keys/generate.zt <seed> <count> <dir> (writes <dir>/keys_<i>.in)"
+const ESC: Int = 27
+const STDIN_BUFFER_BYTES: Int = 65_536
+const LARGE_FILE_PERCENT: Int = 20
+const BOUNDARY_SLACK: Int = 8
+
+fn table_sequences() -> List[Bytes] {
+    let mut sequences: List[Bytes] = []
+    for final in ["A", "B", "C", "D", "H", "F"] {
+        sequences = sequences.push(escaped("[${final}")).push(escaped("[1${final}")).push(escaped("O${final}"))
+    }
+    for number in ["1", "2", "3", "4", "5", "6", "7", "8", "11", "12", "13", "14", "15", "17", "18", "19", "20", "21", "23", "24"] {
+        sequences = sequences.push(escaped("[${number}~"))
+    }
+    for final in ["P", "Q", "R", "S"] {
+        sequences = sequences.push(escaped("O${final}"))
+    }
+    for other in ["[1;5A", "[16~", "[200~", "[<0;1;2M", "Oz", "[2;3H", "[99~", "[Z", "[?25h"] {
+        sequences = sequences.push(escaped(other))
+    }
+    sequences
+}
+
+fn escaped(rest: Str) -> Bytes {
+    b"\x1b" + to_bytes(rest)
+}
+
+fn pick(n: Int) -> Int uses rand {
+    random_int(0, n)
+}
+
+fn chance(percent: Int) -> Bool uses rand {
+    pick(100) < percent
+}
+
+fn encoded(code: Int) -> Bytes {
+    if code < 0x80 {
+        to_bytes([code])
+    } else if code < 0x800 {
+        to_bytes([0xc0 + code / 64, 0x80 + code % 64])
+    } else if code < 0x10000 {
+        to_bytes([0xe0 + code / 4096, 0x80 + code / 64 % 64, 0x80 + code % 64])
+    } else {
+        to_bytes([0xf0 + code / 262_144, 0x80 + code / 4096 % 64, 0x80 + code / 64 % 64, 0x80 + code % 64])
+    }
+}
+
+fn valid_char() -> Bytes uses rand {
+    let which = pick(4)
+    if which == 0 {
+        encoded(random_int(0x80, 0x800))
+    } else if which == 1 {
+        encoded(random_int(0x800, 0xd800))
+    } else if which == 2 {
+        encoded(random_int(0xe000, 0x10000))
+    } else {
+        encoded(random_int(0x10000, 0x110000))
+    }
+}
+
+fn invalid_utf8() -> Bytes uses rand {
+    let mut out = to_bytes([random_int(0x80, 0x100)])
+    for _ in range(0, pick(4)) {
+        out = out.push(if chance(70) { random_int(0x80, 0xc0) } else { pick(256) })
+    }
+    out
+}
+
+fn random_bytes() -> Bytes uses rand {
+    let mut out = b""
+    for _ in range(0, random_int(1, 9)) {
+        out = out.push(pick(256))
+    }
+    out
+}
+
+fn printable_run() -> Bytes uses rand {
+    let mut out = b""
+    for _ in range(0, random_int(1, 65)) {
+        out = out.push(random_int(32, 127))
+    }
+    out
+}
+
+fn long_csi() -> Bytes uses rand {
+    let mut out = b"\x1b["
+    for _ in range(0, random_int(20, 41)) {
+        out = out.push(random_int(0x20, 0x40))
+    }
+    if chance(70) { out.push(random_int(0x40, 0x7f)) } else { out }
+}
+
+fn alt_key() -> Bytes uses rand {
+    b"\x1b" + if chance(70) { to_bytes([random_int(32, 127)]) } else { valid_char() }
+}
+
+fn cut_short(sequences: List[Bytes]) -> Bytes uses rand {
+    let whole = sequences[pick(sequences.len())]
+    whole.slice(0, random_int(1, whole.len()))
+}
+
+fn chunk(sequences: List[Bytes]) -> Bytes uses rand {
+    let kind = pick(11)
+    if kind == 0 || kind == 1 {
+        sequences[pick(sequences.len())]
+    } else if kind == 2 {
+        cut_short(sequences)
+    } else if kind == 3 {
+        to_bytes([pick(128)])
+    } else if kind == 4 {
+        valid_char()
+    } else if kind == 5 {
+        invalid_utf8()
+    } else if kind == 6 {
+        random_bytes()
+    } else if kind == 7 {
+        printable_run()
+    } else if kind == 8 {
+        long_csi()
+    } else if kind == 9 {
+        alt_key()
+    } else {
+        b"\x1b\x1b"
+    }
+}
+
+fn small_file(sequences: List[Bytes]) -> Bytes uses rand {
+    let mut out = b""
+    for _ in range(0, random_int(0, 300)) {
+        out = out + chunk(sequences)
+    }
+    out
+}
+
+fn straddling_file(sequences: List[Bytes]) -> Bytes uses rand {
+    let mut out = b""
+    let first_boundary = STDIN_BUFFER_BYTES - pick(BOUNDARY_SLACK)
+    while out.len() < first_boundary {
+        out = out + if chance(90) { printable_run() } else { chunk(sequences) }
+    }
+    for _ in range(0, random_int(1, 2000)) {
+        out = out + chunk(sequences)
+    }
+    out
+}
+
+fn case_input(seed: Int, index: Int) -> Bytes uses rand {
+    seed_random(seed * 1_000_003 + index)
+    let sequences = table_sequences()
+    if chance(LARGE_FILE_PERCENT) { straddling_file(sequences) } else { small_file(sequences) }
+}
+
+fn describe(error: FsError) -> Str {
+    match error {
+        NotFound(path) => "${path}: not found",
+        PermissionDenied(path) => "${path}: permission denied",
+        Other(reason) => reason,
+    }
+}
+
+fn main() -> Result[Unit, Str] uses fs, env, rand {
+    match args() {
+        [seed_text, count_text, dir] => write_cases(to_int(seed_text).ok_or(USAGE)?, to_int(count_text).ok_or(USAGE)?, dir),
+        _ => Err(USAGE),
+    }
+}
+
+fn write_cases(seed: Int, count: Int, dir: Str) -> Result[Unit, Str] uses fs, rand {
+    for index in range(0, count) {
+        write_bytes("${dir}/keys_${index}.in", case_input(seed, index)).map_err(describe)?
+    }
+    Ok(())
+}
+
+test "the same seed and index give the same bytes" uses rand {
+    assert case_input(5, 2) == case_input(5, 2)
+    assert case_input(5, 2) != case_input(5, 3)
+}
+
+test "a valid char is one well-formed UTF-8 character" uses rand {
+    seed_random(9)
+    for _ in range(0, 2000) {
+        assert to_text(valid_char()).unwrap_or("").chars().len() == 1
+    }
+}

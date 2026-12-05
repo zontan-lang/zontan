@@ -17,6 +17,21 @@ create table orders (id bigint primary key, total numeric(12, 2) not null, place
 ```
 
 Go programs may use `github.com/jackc/pgx/v5` and Python programs `psycopg` (version 3); both are installed.
+Zontan programs use the PostgreSQL library in the directory `postgres/`, which is already next to your `main.zt`:
+`import postgres.postgres (connect_postgres, query, transaction, close_postgres, Postgres, QueryResult)`.
+
+```
+pub fn connect_postgres(url: Str) -> Result[Postgres, Str] uses net, rand, task
+pub fn query(db: Postgres, sql: Str, params: List[Json]) -> Result[QueryResult, Str] uses net, task
+pub fn run_script(db: Postgres, sql: Str) -> Result[Unit, Str] uses net, task
+pub fn transaction[T](db: Postgres, work: fn() -> Result[T, Str]) -> Result[T, Str] uses net, task
+pub fn close_postgres(db: Postgres) -> Unit uses net, task
+pub struct QueryResult { columns: List[Str], rows: List[Map[Str, Json]], affected: Int }
+```
+
+`$1`, `$2` in `sql` are `params[0]`, `params[1]`; a row value is the `Json` the server's `to_json` gives (`numeric` is
+a `JsonInt` or `JsonFloat`, `timestamptz` a `JsonStr`, SQL null `JsonNull`). `transaction` commits when `work` returns
+`Ok` and rolls back when it returns `Err`. Errors are `Str` with the SQLSTATE first.
 
 ## Input
 

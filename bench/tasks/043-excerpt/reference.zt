@@ -1,0 +1,122 @@
+module main
+
+import std.io (print, eprint)
+import std.env (args, exit)
+import std.fs (read_file)
+import std.text (byte_index_of)
+import std.unicode (code_point)
+import std.rand (random_int, seed_random)
+
+struct Options {
+    count: Option[Int],
+    seed: Option[Int],
+}
+
+fn digits(text: Str) -> Option[Int] {
+    if text == "" || !text.chars().all(fn(c) { c.is_digit() }) {
+        return None
+    }
+    to_int(text)
+}
+
+fn options_of(rest: List[Str]) -> Option[Options] {
+    let mut count: Option[Int] = None
+    let mut seed: Option[Int] = None
+    let mut at = 0
+    while at < rest.len() {
+        let value = digits(rest.get(at + 1)?)?
+        if rest[at] == "--count" && count.is_none() {
+            count = Some(value)
+        } else if rest[at] == "--seed" && seed.is_none() {
+            seed = Some(value)
+        } else {
+            return None
+        }
+        at += 2
+    }
+    Some(Options { count: count, seed: seed })
+}
+
+fn hex(code: Int) -> Str {
+    let digit = "0123456789ABCDEF".slice(code % 16, code % 16 + 1)
+    if code < 16 { digit } else { hex(code / 16) + digit }
+}
+
+fn escaped(text: Str) -> Str {
+    text.chars().map(fn(c) {
+        let code = code_point(c)
+        if code < 128 { c } else { "<U+${hex(code).pad_left(4, "0")}>" }
+    }).join("")
+}
+
+fn excerpts(line: Str, number: Int, word: Str) -> List[Str] {
+    let mut found: List[Str] = []
+    let mut from = 0
+    while true {
+        match byte_index_of(line, word, from) {
+            None => {
+                return found
+            }
+            Some(at) => {
+                let before = byte_slice(line, 0, at)
+                let after = byte_slice(line, at + byte_len(word), byte_len(line))
+                let left = before.slice(max(before.len() - 20, 0), before.len())
+                let right = after.slice(0, min(after.len(), 20))
+                found = found.push("${number}:${before.len() + 1}: ${escaped(left + word + right)}")
+                from = at + byte_len(word)
+            }
+        }
+    }
+    found
+}
+
+fn picked(lines: List[Str], count: Int) -> List[Str] uses rand {
+    let mut kept: List[Str] = []
+    let mut wanted = min(count, lines.len())
+    for entry in lines.enumerate() {
+        if random_int(0, lines.len() - entry.index) < wanted {
+            kept = kept.push(entry.item)
+            wanted -= 1
+        }
+    }
+    kept
+}
+
+fn fail(message: Str, code: Int) -> Unit uses io, env {
+    eprint("error: ${message}")
+    exit(code)
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs, rand {
+    let argv = args()
+    let parsed = if argv.len() >= 2 && argv[1] != "" { options_of(argv.drop(2)) } else { None }
+    if parsed.is_none() {
+        fail("usage: excerpt <file> <word> [--count K] [--seed N]", 2)
+    }
+    let options = parsed.unwrap_or(Options { count: None, seed: None })
+    let text = match read_file(argv[0]) {
+        Ok(found) => found,
+        Err(reason) => {
+            fail("cannot read ${argv[0]}: ${reason}", 1)
+            ""
+        },
+    }
+    let mut found: List[Str] = []
+    for entry in text.replace("\r\n", "\n").split("\n").enumerate() {
+        found = found.concat(excerpts(entry.item, entry.index + 1, argv[1]))
+    }
+    match options.seed {
+        Some(seed) => seed_random(seed),
+        None => {},
+    }
+    match options.count {
+        Some(count) => {
+            found = picked(found, count)
+        },
+        None => {},
+    }
+    for line in found {
+        print(line)
+    }
+    Ok(())
+}

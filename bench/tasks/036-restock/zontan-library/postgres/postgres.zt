@@ -1,0 +1,2341 @@
+module postgres
+
+import std.net (connect, start_tls, read_bytes, write_bytes, set_timeout, close, Conn, NetError, listen, accept, close_listener, Listener)
+import std.task (spawn, wait, Shared, Change, share, change, made_here)
+import std.crypto (pbkdf2_sha256, hmac_sha256, sha256, md5, hex, base64, from_base64, constant_time_equal, random_bytes)
+import std.json (Json, parse_json, json_text)
+
+pub struct Postgres {
+    conn: Conn,
+    state: Shared[Held],
+}
+
+struct Held {
+    open: Bool,
+    busy: Bool,
+    in_transaction: Bool,
+    peer: Str,
+    tls: Bool,
+    buffer: Bytes,
+    status: Int,
+    transaction_error: Str,
+}
+
+pub struct QueryResult {
+    columns: List[Str],
+    rows: List[Map[Str, Json]],
+    affected: Int,
+}
+
+struct Target {
+    user: Str,
+    password: Option[Str],
+    host: Str,
+    port: Int,
+    database: Str,
+    application_name: Str,
+    tls: Bool,
+}
+
+struct Session {
+    conn: Conn,
+    peer: Str,
+    tls: Bool,
+    buffer: Bytes,
+    at: Int,
+    broken: Bool,
+    status: Int,
+    transaction_error: Str,
+}
+
+struct Message {
+    kind: Int,
+    start: Int,
+    end: Int,
+}
+
+struct Fields {
+    data: Bytes,
+    at: Int,
+    end: Int,
+    bad: Bool,
+}
+
+struct Column {
+    name: Str,
+    type_oid: Int,
+}
+
+struct Reply {
+    columns: List[Column],
+    rows: List[Map[Str, Json]],
+    affected: Int,
+    tag: Str,
+    failure: Str,
+}
+
+struct ScramFinal {
+    message: Str,
+    server_signature: Bytes,
+}
+
+struct ServerError {
+    code: Str,
+    message: Str,
+    detail: Str,
+    hint: Str,
+    position: Int,
+    fatal: Bool,
+}
+
+struct ArrayReader {
+    text: Str,
+    at: Int,
+}
+
+const DEFAULT_PORT: Int = 5432
+const PROTOCOL_VERSION: Int = 196608
+const CONNECT_TIMEOUT_MILLIS: Int = 30000
+const SSL_REQUEST_CODE: Int = 80877103
+const SSL_ACCEPTED: Int = 83
+const SSL_REFUSED: Int = 78
+const MAX_MESSAGE_BYTES: Int = 1073741824
+const MAX_PARAMETERS: Int = 65535
+const MAX_SCRAM_ITERATIONS: Int = 1000000
+const NONCE_BYTES: Int = 18
+const SCRAM_KEY_BYTES: Int = 32
+const NULL_LENGTH: Int = -1
+const LARGEST_FLOAT: Float = 1.7976931348623157e308
+
+const NUL: Int = 0
+const NEWLINE: Int = 10
+const SPACE: Int = 32
+const QUOTE: Int = 34
+const PLUS: Int = 43
+const COMMA: Int = 44
+const MINUS: Int = 45
+const DOT: Int = 46
+const DIGIT_ZERO: Int = 48
+const DIGIT_NINE: Int = 57
+const COLON: Int = 58
+const OPEN_BRACKET: Int = 91
+const BACKSLASH: Int = 92
+const OPEN_BRACE: Int = 123
+const CLOSE_BRACE: Int = 125
+
+const AUTHENTICATION: Int = 82
+const BACKEND_KEY_DATA: Int = 75
+const BIND_COMPLETE: Int = 50
+const CLOSE_COMPLETE: Int = 51
+const COMMAND_COMPLETE: Int = 67
+const COPY_BOTH: Int = 87
+const COPY_DATA: Int = 100
+const COPY_DONE: Int = 99
+const COPY_IN: Int = 71
+const COPY_OUT: Int = 72
+const DATA_ROW: Int = 68
+const EMPTY_QUERY: Int = 73
+const ERROR_RESPONSE: Int = 69
+const NEGOTIATE_PROTOCOL: Int = 118
+const NO_DATA: Int = 110
+const NOTICE_RESPONSE: Int = 78
+const NOTIFICATION: Int = 65
+const PARAMETER_DESCRIPTION: Int = 116
+const PARAMETER_STATUS: Int = 83
+const PARSE_COMPLETE: Int = 49
+const PORTAL_SUSPENDED: Int = 115
+const READY_FOR_QUERY: Int = 90
+const ROW_DESCRIPTION: Int = 84
+
+const BIND: Int = 66
+const COPY_FAIL: Int = 102
+const DESCRIBE: Int = 68
+const EXECUTE: Int = 69
+const FLUSH: Int = 72
+const PARSE: Int = 80
+const PASSWORD: Int = 112
+const SIMPLE_QUERY: Int = 81
+const SYNC: Int = 83
+const TERMINATE: Int = 88
+const DESCRIBE_PORTAL: Int = 80
+const DESCRIBE_STATEMENT: Int = 83
+
+const AUTH_OK: Int = 0
+const AUTH_KERBEROS: Int = 2
+const AUTH_CLEARTEXT: Int = 3
+const AUTH_MD5: Int = 5
+const AUTH_GSS: Int = 7
+const AUTH_GSS_CONTINUE: Int = 8
+const AUTH_SSPI: Int = 9
+const AUTH_SASL: Int = 10
+const AUTH_SASL_CONTINUE: Int = 11
+const AUTH_SASL_FINAL: Int = 12
+
+const STATUS_IDLE: Int = 73
+const STATUS_FAILED: Int = 69
+
+const BOOL_OID: Int = 16
+const INT8_OID: Int = 20
+const INT2_OID: Int = 21
+const INT4_OID: Int = 23
+const TEXT_OID: Int = 25
+const OID_OID: Int = 26
+const JSON_OID: Int = 114
+const FLOAT4_OID: Int = 700
+const FLOAT8_OID: Int = 701
+const UNKNOWN_OID: Int = 705
+const BPCHAR_OID: Int = 1042
+const VARCHAR_OID: Int = 1043
+const TIMESTAMP_OID: Int = 1114
+const TIMESTAMPTZ_OID: Int = 1184
+const NUMERIC_OID: Int = 1700
+const JSONB_OID: Int = 3802
+const NO_ELEMENT: Int = 0
+
+const SCRAM_MECHANISM: Str = "SCRAM-SHA-256"
+const GS2_HEADER: Str = "n,,"
+const CLOSED_TEXT: Str = "08003: the Postgres connection is closed; connect again with connect_postgres"
+const BUSY_TEXT: Str = "08003: the Postgres connection is busy with another call; make this call after that one returns"
+const OTHER_TASK_TEXT: Str = "08003: the Postgres connection was opened by another task; connect in the task that uses it"
+const NESTED_TEXT: Str = "25001: a transaction is already open on this connection; zontan-postgres has no savepoints, so run the work in the open transaction"
+const COPY_TEXT: Str = "0A000: COPY is not supported by zontan-postgres"
+const URL_FORM: Str = "postgres://user:password@host:port/database"
+const CLEARTEXT_TEXT: Str = "the server asks for a cleartext password, which zontan-postgres sends only over TLS; use sslmode=require, or scram-sha-256 in pg_hba.conf"
+const URL_PARAMETERS: Str = "sslmode, application_name, channel_binding"
+
+pub fn connect_postgres(url: Str) -> Result[Postgres, Str] uses net, rand, task {
+    connected(url, base64(random_bytes(NONCE_BYTES)))
+}
+
+fn connected(url: Str, nonce: Str) -> Result[Postgres, Str] uses net, task {
+    let target = parsed_url(url)?
+    let endpoint = endpoint_of(target)
+    let plain = match connect(target.host, target.port) {
+        Ok(found) => found,
+        Err(e) => return Err("08001: ${net_reason(endpoint, e)}"),
+    }
+    let conn = match secured(plain, target, endpoint) {
+        Ok(found) => found,
+        Err(reason) => {
+            close(plain)
+            return Err(reason)
+        }
+    }
+    let mut session = Session { conn: conn, peer: endpoint, tls: target.tls, buffer: b"", at: 0, broken: false, status: STATUS_IDLE, transaction_error: "" }
+    match started(mut session, target, nonce) {
+        Ok(_) => {}
+        Err(reason) => {
+            close(conn)
+            return Err(reason)
+        }
+    }
+    Ok(Postgres { conn: conn, state: share(held_from(session, false)) })
+}
+
+pub fn query(db: Postgres, sql: Str, params: List[Json]) -> Result[QueryResult, Str] uses net, task {
+    let mut session = opened(db)?
+    let reply = extended_query(mut session, sql, params)
+    put_back(db, session)
+    let done = reply?
+    Ok(QueryResult { columns: done.columns.map(fn(column) { column.name }), rows: done.rows, affected: done.affected })
+}
+
+pub fn run_script(db: Postgres, sql: Str) -> Result[Unit, Str] uses net, task {
+    let mut session = opened(db)?
+    let reply = simple_query(mut session, sql)
+    put_back(db, session)
+    let done = reply?
+    Ok(())
+}
+
+pub fn transaction[T](db: Postgres, work: fn() -> Result[T, Str]) -> Result[T, Str] uses net, task {
+    if !made_here(db.state) {
+        return Err(OTHER_TASK_TEXT)
+    }
+    let mut session = session_of(db, change(db.state, checked_out_for_transaction))?
+    session.transaction_error = ""
+    let begun = simple_query(mut session, "begin")
+    put_back(db, session)
+    let opened_tag = begun?
+    mark_transaction(db, true)
+    let result = work()
+    mark_transaction(db, false)
+    match result {
+        Ok(value) => {
+            let mut ending = opened(db)?
+            let committed = simple_query(mut ending, "commit")
+            let earlier = ending.transaction_error
+            put_back(db, ending)
+            let tag = committed?
+            if tag == "ROLLBACK" {
+                let reason = if earlier == "" { "the server rolled the transaction back" } else { earlier }
+                return Err("25P02: transaction rolled back: an earlier statement failed: ${reason}")
+            }
+            Ok(value)
+        }
+        Err(reason) => {
+            match opened(db) {
+                Ok(found) => {
+                    let mut ending = found
+                    let rolled = simple_query(mut ending, "rollback")
+                    put_back(db, ending)
+                }
+                Err(_) => {}
+            }
+            Err(reason)
+        }
+    }
+}
+
+pub fn close_postgres(db: Postgres) -> Unit uses net, task {
+    if !made_here(db.state) || !change(db.state, closed_by_caller) {
+        return
+    }
+    let sent = write_bytes(db.conn, message(TERMINATE, b""))
+    close(db.conn)
+}
+
+fn held_from(session: Session, in_transaction: Bool) -> Held {
+    let rest = if session.at == 0 { session.buffer } else { session.buffer.slice(session.at, session.buffer.len()) }
+    Held { open: true, busy: false, in_transaction: in_transaction, peer: session.peer, tls: session.tls, buffer: rest, status: session.status, transaction_error: session.transaction_error }
+}
+
+fn session_of(db: Postgres, taken: Result[Held, Str]) -> Result[Session, Str] {
+    let held = taken?
+    Ok(Session { conn: db.conn, peer: held.peer, tls: held.tls, buffer: held.buffer, at: 0, broken: false, status: held.status, transaction_error: held.transaction_error })
+}
+
+fn refusal(held: Held, for_transaction: Bool) -> Option[Str] {
+    if !held.open {
+        return Some(CLOSED_TEXT)
+    }
+    if held.busy {
+        return Some(BUSY_TEXT)
+    }
+    if for_transaction && held.in_transaction {
+        return Some(NESTED_TEXT)
+    }
+    None
+}
+
+fn checked_out_with(held: Held, for_transaction: Bool) -> Change[Held, Result[Held, Str]] {
+    match refusal(held, for_transaction) {
+        Some(reason) => Change { state: held, reply: Err(reason) },
+        None => {
+            let reply = Ok(held)
+            let mut lent = held
+            lent.busy = true
+            lent.buffer = b""
+            Change { state: lent, reply: reply }
+        }
+    }
+}
+
+fn checked_out(held: Held) -> Change[Held, Result[Held, Str]] {
+    checked_out_with(held, false)
+}
+
+fn checked_out_for_transaction(held: Held) -> Change[Held, Result[Held, Str]] {
+    checked_out_with(held, true)
+}
+
+fn closed_by_caller(held: Held) -> Change[Held, Bool] {
+    if !held.open || held.busy {
+        return Change { state: held, reply: false }
+    }
+    Change { state: ended(held), reply: true }
+}
+
+fn ended(held: Held) -> Held {
+    Held { open: false, busy: false, in_transaction: false, peer: held.peer, tls: held.tls, buffer: b"", status: STATUS_IDLE, transaction_error: "" }
+}
+
+fn opened(db: Postgres) -> Result[Session, Str] uses task {
+    if !made_here(db.state) {
+        return Err(OTHER_TASK_TEXT)
+    }
+    session_of(db, change(db.state, checked_out))
+}
+
+fn mark_transaction(db: Postgres, open: Bool) -> Unit uses task {
+    change(db.state, fn(held) {
+        let mut marked = held
+        marked.in_transaction = open && held.open
+        Change { state: marked, reply: () }
+    })
+}
+
+fn put_back(db: Postgres, session: Session) -> Unit uses net, task {
+    if session.broken {
+        close(session.conn)
+        change(db.state, fn(held) { Change { state: ended(held), reply: () } })
+        return
+    }
+    let back = held_from(session, false)
+    change(db.state, fn(held) {
+        let mut returned = back
+        returned.in_transaction = held.in_transaction
+        Change { state: returned, reply: () }
+    })
+}
+
+fn endpoint_of(target: Target) -> Str {
+    if target.host.contains(":") { "[${target.host}]:${target.port}" } else { "${target.host}:${target.port}" }
+}
+
+fn net_reason(endpoint: Str, e: NetError) -> Str {
+    let text = match e {
+        Refused(p) => with_reason(p, "connection refused"),
+        Timeout(p) => with_reason(p, "timed out"),
+        Closed(p) => with_reason(p, "the connection was closed"),
+        AddressInUse(p) => with_reason(p, "address in use"),
+        Unreachable(p) => with_reason(p, "unreachable"),
+        BadAddress(p) => with_reason(p, "bad address"),
+        BadRequest(p) => with_reason(p, "bad request"),
+        BadResponse(p) => with_reason(p, "bad response"),
+        NetOther(p) => with_reason(p, "network error"),
+        BadCertificate(p) => with_reason(p, "bad certificate"),
+    }
+    if text.starts_with(endpoint) { text } else { "${endpoint}: ${text}" }
+}
+
+fn with_reason(payload: Str, reason: Str) -> Str {
+    if payload.contains(": ") { payload } else { "${payload}: ${reason}" }
+}
+
+fn url_error(reason: Str) -> Str {
+    "08001: postgres URL: ${reason}"
+}
+
+fn parsed_url(url: Str) -> Result[Target, Str] {
+    let rest = if url.starts_with("postgres://") {
+        url.byte_slice(11, byte_len(url))
+    } else if url.starts_with("postgresql://") {
+        url.byte_slice(13, byte_len(url))
+    } else {
+        return Err(url_error("it must start with postgres:// (${URL_FORM})"))
+    }
+    let query_at = rest.index_of("?")
+    let head = match query_at {
+        Some(at) => rest.slice(0, at),
+        None => rest,
+    }
+    let query_text = match query_at {
+        Some(at) => rest.slice(at + 1, rest.len()),
+        None => "",
+    }
+    let slash = head.index_of("/")
+    let authority = match slash {
+        Some(at) => head.slice(0, at),
+        None => head,
+    }
+    let path = match slash {
+        Some(at) => head.slice(at + 1, head.len()),
+        None => "",
+    }
+    let parts = authority.split("@")
+    if parts.len() < 2 {
+        return Err(url_error("the user is missing (${URL_FORM})"))
+    }
+    let user_info = parts.take(parts.len() - 1).join("@")
+    let host_port = parts[parts.len() - 1]
+    let colon = user_info.index_of(":")
+    let user = decoded(match colon {
+        Some(at) => user_info.slice(0, at),
+        None => user_info,
+    }, "the user")?
+    let password = match colon {
+        Some(at) => Some(decoded(user_info.slice(at + 1, user_info.len()), "the password")?),
+        None => None,
+    }
+    if user == "" {
+        return Err(url_error("the user is missing (${URL_FORM})"))
+    }
+    let host_and_port = split_host(host_port)?
+    let database = if path == "" { user } else { decoded(path, "the database")? }
+    let mut target = Target { user: user, password: password, host: host_and_port.host, port: host_and_port.port, database: database, application_name: "", tls: false }
+    let mut sslmode = ""
+    if query_text != "" {
+        for pair in query_text.split("&") {
+            let at = pair.index_of("=")
+            let name = match at {
+                Some(found) => pair.slice(0, found),
+                None => pair,
+            }
+            let value = decoded(match at {
+                Some(found) => pair.slice(found + 1, pair.len()),
+                None => "",
+            }, "the parameter ${name}")?
+            if name == "sslmode" {
+                sslmode = value
+            } else if name == "application_name" {
+                target.application_name = value
+            } else if name == "channel_binding" {
+                if value == "require" {
+                    return Err(url_error("channel_binding=require: zontan-postgres has no channel binding; use channel_binding=prefer or leave it out"))
+                }
+                if value != "disable" && value != "prefer" {
+                    return Err(url_error("channel_binding=${value}: use disable or prefer"))
+                }
+            } else {
+                return Err(url_error("unknown parameter `${name}`; zontan-postgres reads ${URL_PARAMETERS}"))
+            }
+        }
+    }
+    for text in [target.user, target.database, target.application_name] {
+        if has_nul(text) {
+            return Err(url_error("a NUL character cannot be sent in the user, the database or application_name"))
+        }
+    }
+    target.tls = wants_tls(target, sslmode)?
+    Ok(target)
+}
+
+struct HostPort {
+    host: Str,
+    port: Int,
+}
+
+fn split_host(text: Str) -> Result[HostPort, Str] {
+    if text.starts_with("[") {
+        let close_at = match text.index_of("]") {
+            Some(at) => at,
+            None => return Err(url_error("`${text}`: an IPv6 address needs its closing `]`")),
+        }
+        let host = text.slice(1, close_at)
+        let after = text.slice(close_at + 1, text.len())
+        if after == "" {
+            return Ok(HostPort { host: host, port: DEFAULT_PORT })
+        }
+        if !after.starts_with(":") {
+            return Err(url_error("`${text}`: expected `:port` after the address"))
+        }
+        return Ok(HostPort { host: host, port: port_number(after.slice(1, after.len()))? })
+    }
+    let pieces = text.split(":")
+    if pieces.len() > 2 {
+        return Err(url_error("`${text}`: write an IPv6 address in brackets, as [::1]:5432"))
+    }
+    let host = pieces[0]
+    if host == "" {
+        return Err(url_error("the host is missing; zontan-postgres has no Unix sockets, so write localhost (${URL_FORM})"))
+    }
+    let port = if pieces.len() == 2 { port_number(pieces[1])? } else { DEFAULT_PORT }
+    Ok(HostPort { host: host, port: port })
+}
+
+fn port_number(text: Str) -> Result[Int, Str] {
+    match text.to_int() {
+        Some(port) if port >= 1 && port <= 65535 && !text.starts_with("+") && !text.starts_with("-") => Ok(port),
+        _ => Err(url_error("the port `${text}` is not a number from 1 to 65535")),
+    }
+}
+
+fn hex_digit_value(b: Int) -> Int {
+    if b >= 48 && b <= 57 {
+        b - 48
+    } else if b >= 65 && b <= 70 {
+        b - 55
+    } else if b >= 97 && b <= 102 {
+        b - 87
+    } else {
+        -1
+    }
+}
+
+fn decoded(text: Str, what: Str) -> Result[Str, Str] {
+    if !text.contains("%") {
+        return Ok(text)
+    }
+    let mut out = b""
+    let mut at = 0
+    let n = byte_len(text)
+    while at < n {
+        let b = text.byte_at(at)
+        if b == 37 {
+            if at + 2 >= n {
+                return Err(url_error("${what} holds a `%` that is not followed by two hex digits"))
+            }
+            let high = hex_digit_value(text.byte_at(at + 1))
+            let low = hex_digit_value(text.byte_at(at + 2))
+            if high < 0 || low < 0 {
+                return Err(url_error("${what} holds a `%` that is not followed by two hex digits"))
+            }
+            out = out.push(high * 16 + low)
+            at += 3
+        } else {
+            out = out.push(b)
+            at += 1
+        }
+    }
+    match to_text(out) {
+        Some(found) => Ok(found),
+        None => Err(url_error("${what} is not UTF-8 after %-decoding")),
+    }
+}
+
+fn is_loopback(host: Str) -> Bool {
+    let lower = host.lower()
+    lower == "localhost" || lower.ends_with(".localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+fn wants_tls(target: Target, sslmode: Str) -> Result[Bool, Str] {
+    if sslmode == "disable" {
+        return Ok(false)
+    }
+    if sslmode == "" {
+        return Ok(!is_loopback(target.host))
+    }
+    if sslmode == "require" || sslmode == "verify-ca" || sslmode == "verify-full" {
+        return Ok(true)
+    }
+    if sslmode == "prefer" || sslmode == "allow" {
+        return Err(url_error("sslmode=${sslmode} may fall back to plaintext; choose sslmode=disable or sslmode=require"))
+    }
+    Err(url_error("sslmode=${sslmode}: use disable, require, verify-ca or verify-full"))
+}
+
+fn message(kind: Int, body: Bytes) -> Bytes {
+    b"".push(kind) + be32(body.len() + 4) + body
+}
+
+fn cstring(text: Str) -> Bytes {
+    to_bytes(text).push(NUL)
+}
+
+fn startup_message(target: Target) -> Bytes {
+    let mut body = be32(PROTOCOL_VERSION) + cstring("user") + cstring(target.user) + cstring("database") + cstring(target.database)
+    body = body + cstring("client_encoding") + cstring("UTF8") + cstring("DateStyle") + cstring("ISO")
+    if target.application_name != "" {
+        body = body + cstring("application_name") + cstring(target.application_name)
+    }
+    body = body.push(NUL)
+    be32(body.len() + 4) + body
+}
+
+fn parse_message(sql: Str) -> Bytes {
+    message(PARSE, cstring("") + cstring(sql) + be16(0))
+}
+
+fn bind_message(values: List[Option[Bytes]]) -> Bytes {
+    let mut body = cstring("") + cstring("") + be16(0) + be16(values.len())
+    for value in values {
+        body = match value {
+            Some(data) => body + be32(data.len()) + data,
+            None => body + be32(NULL_LENGTH),
+        }
+    }
+    message(BIND, body + be16(0))
+}
+
+fn describe_message(what: Int) -> Bytes {
+    message(DESCRIBE, b"".push(what) + cstring(""))
+}
+
+fn execute_message() -> Bytes {
+    message(EXECUTE, cstring("") + be32(0))
+}
+
+fn md5_password(user: Str, password: Str, salt: Bytes) -> Str {
+    "md5" + hex(md5(to_bytes(hex(md5(password + user))) + salt))
+}
+
+fn scram_first_bare(nonce: Str) -> Str {
+    "n=,r=${nonce}"
+}
+
+fn scram_attributes(text: Str) -> Map[Str, Str] {
+    let mut found: Map[Str, Str] = empty_map()
+    for part in text.split(",") {
+        if byte_len(part) >= 2 && part.byte_at(1) == 61 {
+            found[part.slice(0, 1)] = part.byte_slice(2, byte_len(part))
+        }
+    }
+    found
+}
+
+fn xor_bytes(a: Bytes, b: Bytes) -> Bytes {
+    let mut out = a
+    for i in range(0, a.len()) {
+        out[i] = bxor(a[i], b[i])
+    }
+    out
+}
+
+fn scram_final(password: Str, nonce: Str, first_bare: Str, server_first: Str) -> Result[ScramFinal, Str] {
+    let fields = scram_attributes(server_first)
+    if fields.has_key("m") {
+        return Err("the server's SCRAM message asks for an extension zontan-postgres does not have")
+    }
+    let server_nonce = fields.get("r").unwrap_or("")
+    if !server_nonce.starts_with(nonce) || byte_len(server_nonce) <= byte_len(nonce) {
+        return Err("the server's SCRAM nonce does not extend the client's")
+    }
+    let salt = match from_base64(fields.get("s").unwrap_or("")) {
+        Ok(found) if found.len() > 0 => found,
+        _ => return Err("the server's SCRAM salt is missing or not base64"),
+    }
+    let iterations = match fields.get("i").unwrap_or("").to_int() {
+        Some(count) if count >= 1 && count <= MAX_SCRAM_ITERATIONS => count,
+        _ => return Err("the server's SCRAM iteration count is not a number from 1 to ${MAX_SCRAM_ITERATIONS}"),
+    }
+    let salted = pbkdf2_sha256(password, salt, iterations, SCRAM_KEY_BYTES)
+    let client_key = hmac_sha256(salted, to_bytes("Client Key"))
+    let stored_key = sha256(client_key)
+    let without_proof = "c=${base64(GS2_HEADER)},r=${server_nonce}"
+    let auth_message = to_bytes("${first_bare},${server_first},${without_proof}")
+    let proof = xor_bytes(client_key, hmac_sha256(stored_key, auth_message))
+    let server_key = hmac_sha256(salted, to_bytes("Server Key"))
+    Ok(ScramFinal { message: "${without_proof},p=${base64(proof)}", server_signature: hmac_sha256(server_key, auth_message) })
+}
+
+fn scram_verified(server_final: Str, expected: Bytes) -> Result[Unit, Str] {
+    let fields = scram_attributes(server_final)
+    match fields.get("e") {
+        Some(reason) => return Err("the server ended SCRAM: ${reason}"),
+        None => {}
+    }
+    match from_base64(fields.get("v").unwrap_or("")) {
+        Ok(signature) if constant_time_equal(signature, expected) => Ok(()),
+        _ => Err("the server's SCRAM signature is wrong: it does not know the password"),
+    }
+}
+
+fn reader(s: Session, m: Message) -> Fields {
+    Fields { data: s.buffer, at: m.start, end: m.end, bad: false }
+}
+
+fn int16(f: mut Fields) -> Int {
+    if f.at + 2 > f.end {
+        f.bad = true
+        return 0
+    }
+    let value = be16(f.data, f.at)
+    f.at += 2
+    value
+}
+
+fn int32(f: mut Fields) -> Int {
+    if f.at + 4 > f.end {
+        f.bad = true
+        return 0
+    }
+    let raw = be32(f.data, f.at)
+    f.at += 4
+    if raw >= 2147483648 { raw - 4294967296 } else { raw }
+}
+
+fn uint32(f: mut Fields) -> Int {
+    let value = int32(mut f)
+    if value < 0 { value + 4294967296 } else { value }
+}
+
+fn text_range(f: mut Fields, start: Int, end: Int) -> Str {
+    match to_text(f.data.slice(start, end)) {
+        Some(found) => found,
+        None => {
+            f.bad = true
+            ""
+        }
+    }
+}
+
+fn cstring_at(f: mut Fields) -> Str {
+    let mut stop = f.at
+    while stop < f.end && f.data[stop] != NUL {
+        stop += 1
+    }
+    if stop >= f.end {
+        f.bad = true
+        return ""
+    }
+    let text = text_range(mut f, f.at, stop)
+    f.at = stop + 1
+    text
+}
+
+fn rest_bytes(f: mut Fields) -> Bytes {
+    let data = f.data.slice(f.at, f.end)
+    f.at = f.end
+    data
+}
+
+fn protocol_error(s: mut Session, what: Str) -> Str {
+    s.broken = true
+    "08P01: ${s.peer}: ${what}"
+}
+
+fn broken_error(s: mut Session, what: Str) -> Str {
+    s.broken = true
+    "08006: ${s.peer}: ${what}"
+}
+
+fn fill(s: mut Session, need: Int) -> Result[Unit, Str] uses net {
+    while s.buffer.len() - s.at < need {
+        if s.at > 0 {
+            s.buffer = s.buffer.slice(s.at, s.buffer.len())
+            s.at = 0
+        }
+        match read_bytes(s.conn) {
+            Ok(data) => {
+                if data.len() == 0 {
+                    return Err(broken_error(mut s, "the server closed the connection"))
+                }
+                s.buffer = s.buffer + data
+            }
+            Err(e) => return Err(broken_error(mut s, net_reason(s.peer, e).byte_slice(byte_len(s.peer) + 2, byte_len(net_reason(s.peer, e))))),
+        }
+    }
+    Ok(())
+}
+
+fn next_message(s: mut Session) -> Result[Message, Str] uses net {
+    fill(mut s, 5)?
+    let kind = s.buffer[s.at]
+    let length = be32(s.buffer, s.at + 1)
+    if length < 4 || length > MAX_MESSAGE_BYTES {
+        return Err(protocol_error(mut s, "a message of type ${kind} claims ${length} bytes"))
+    }
+    fill(mut s, 1 + length)?
+    let start = s.at + 5
+    s.at = s.at + 1 + length
+    Ok(Message { kind: kind, start: start, end: s.at })
+}
+
+fn send(s: mut Session, data: Bytes) -> Result[Unit, Str] uses net {
+    match write_bytes(s.conn, data) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let reason = net_reason(s.peer, e)
+            Err(broken_error(mut s, reason.byte_slice(byte_len(s.peer) + 2, byte_len(reason))))
+        }
+    }
+}
+
+fn server_error(s: Session, m: Message) -> ServerError {
+    let mut f = reader(s, m)
+    let mut found = ServerError { code: "XX000", message: "", detail: "", hint: "", position: 0, fatal: false }
+    while f.at < f.end && !f.bad {
+        let code = f.data[f.at]
+        f.at += 1
+        if code == NUL {
+            break
+        }
+        let value = cstring_at(mut f)
+        if code == 67 {
+            found.code = value
+        } else if code == 77 {
+            found.message = value
+        } else if code == 68 {
+            found.detail = value
+        } else if code == 72 {
+            found.hint = value
+        } else if code == 80 {
+            found.position = value.to_int().unwrap_or(0)
+        } else if code == 86 || (code == 83 && !found.fatal) {
+            found.fatal = value == "FATAL" || value == "PANIC"
+        }
+    }
+    found
+}
+
+fn error_text(e: ServerError, sql: Str) -> Str {
+    let mut text = "${e.code}: ${e.message}"
+    if e.detail != "" {
+        text = "${text}; ${e.detail}"
+    }
+    if e.hint != "" {
+        text = "${text}; hint: ${e.hint}"
+    }
+    if e.position >= 1 && e.position <= sql.len() + 1 {
+        text = "${text}; ${location(sql, e.position)}"
+    }
+    text
+}
+
+fn location(sql: Str, position: Int) -> Str {
+    let mut line = 1
+    let mut column = 1
+    let mut seen = 1
+    for c in sql.chars() {
+        if seen >= position {
+            break
+        }
+        if c == "\n" {
+            line += 1
+            column = 1
+        } else {
+            column += 1
+        }
+        seen += 1
+    }
+    "at line ${line}, column ${column} of the statement"
+}
+
+fn parameter_status(s: mut Session, m: Message) -> Result[Unit, Str] {
+    let mut f = reader(s, m)
+    let name = cstring_at(mut f)
+    let value = cstring_at(mut f)
+    if f.bad {
+        return Err(protocol_error(mut s, "a ParameterStatus message is malformed"))
+    }
+    if name == "client_encoding" && value != "UTF8" {
+        return Err(protocol_error(mut s, "the server switched client_encoding to ${value}; zontan-postgres reads UTF8 only"))
+    }
+    Ok(())
+}
+
+fn secured(plain: Conn, target: Target, endpoint: Str) -> Result[Conn, Str] uses net {
+    if !target.tls {
+        return Ok(plain)
+    }
+    let failed = fn(e: NetError) { "08001: ${net_reason(endpoint, e)}" }
+    set_timeout(plain, CONNECT_TIMEOUT_MILLIS).map_err(failed)?
+    write_bytes(plain, be32(8) + be32(SSL_REQUEST_CODE)).map_err(failed)?
+    let answer = read_bytes(plain).map_err(failed)?
+    if answer == b"".push(SSL_ACCEPTED) {
+        return start_tls(plain, target.host).map_err(failed)
+    }
+    Err("08001: ${endpoint}: ${ssl_refusal(answer)}")
+}
+
+fn ssl_refusal(answer: Bytes) -> Str {
+    if answer.len() == 0 {
+        return "the server closed the connection after the SSLRequest"
+    }
+    if answer[0] == SSL_ACCEPTED {
+        return "the server sent data after accepting TLS, which an attacker on the path may have injected (CVE-2021-23222)"
+    }
+    if answer.len() == 1 && answer[0] == SSL_REFUSED {
+        return "the server does not accept TLS (ssl = off in postgresql.conf); use sslmode=disable on a network you trust"
+    }
+    if answer[0] == ERROR_RESPONSE {
+        return "the server answered the SSLRequest with an error; it may be older than PostgreSQL 7.0 or not PostgreSQL"
+    }
+    "the server answered the SSLRequest with ${answer.len()} bytes starting with ${answer[0]}, not one S or N; it may not be PostgreSQL"
+}
+
+fn started(s: mut Session, target: Target, nonce: Str) -> Result[Unit, Str] uses net {
+    match set_timeout(s.conn, CONNECT_TIMEOUT_MILLIS) {
+        Ok(_) => {}
+        Err(e) => return Err("08001: ${net_reason(s.peer, e)}"),
+    }
+    send(mut s, startup_message(target)).map_err(connect_failure)?
+    authenticated(mut s, target, nonce).map_err(connect_failure)?
+    match set_timeout(s.conn, 0) {
+        Ok(_) => Ok(()),
+        Err(e) => Err("08001: ${net_reason(s.peer, e)}"),
+    }
+}
+
+fn connect_failure(reason: Str) -> Str {
+    if reason.starts_with("08006: ") || reason.starts_with("08P01: ") {
+        "08001: ${reason.byte_slice(7, byte_len(reason))}"
+    } else {
+        reason
+    }
+}
+
+fn refused(s: Session, what: Str) -> Str {
+    "08001: ${s.peer}: ${what}"
+}
+
+fn password_of(s: Session, target: Target) -> Result[Str, Str] {
+    match target.password {
+        Some(found) => Ok(found),
+        None => Err(refused(s, "the server asks for a password and the URL has none (${URL_FORM})")),
+    }
+}
+
+fn authenticated(s: mut Session, target: Target, nonce: Str) -> Result[Unit, Str] uses net {
+    let first_bare = scram_first_bare(nonce)
+    let mut expected_signature = b""
+    let mut in_scram = false
+    let mut verified = false
+    let mut authenticated = false
+    while true {
+        let m = next_message(mut s)?
+        if m.kind == AUTHENTICATION {
+            let mut f = reader(s, m)
+            let code = int32(mut f)
+            if f.bad {
+                return Err(protocol_error(mut s, "an Authentication message is malformed"))
+            }
+            if code == AUTH_OK {
+                if in_scram && !verified {
+                    return Err(protocol_error(mut s, "the server ended SCRAM without its signature"))
+                }
+                authenticated = true
+            } else if code == AUTH_MD5 {
+                let password = password_of(s, target)?
+                let salt = rest_bytes(mut f)
+                if salt.len() != 4 {
+                    return Err(protocol_error(mut s, "an MD5 request without a 4-byte salt"))
+                }
+                send(mut s, message(PASSWORD, cstring(md5_password(target.user, password, salt))))?
+            } else if code == AUTH_SASL {
+                let mut mechanisms: List[Str] = []
+                while true {
+                    let name = cstring_at(mut f)
+                    if f.bad || name == "" {
+                        break
+                    }
+                    mechanisms = mechanisms.push(name)
+                }
+                if !mechanisms.contains(SCRAM_MECHANISM) {
+                    return Err(refused(s, "the server offers SASL ${mechanisms.join(", ")}; zontan-postgres speaks SCRAM-SHA-256 without channel binding"))
+                }
+                let password = password_of(s, target)?
+                let first = to_bytes("${GS2_HEADER}${first_bare}")
+                send(mut s, message(PASSWORD, cstring(SCRAM_MECHANISM) + be32(first.len()) + first))?
+                in_scram = true
+            } else if code == AUTH_SASL_CONTINUE {
+                if !in_scram || expected_signature.len() > 0 {
+                    return Err(protocol_error(mut s, "a SCRAM message out of order"))
+                }
+                let server_first = match to_text(rest_bytes(mut f)) {
+                    Some(found) => found,
+                    None => return Err(protocol_error(mut s, "the server's SCRAM message is not UTF-8")),
+                }
+                let password = password_of(s, target)?
+                let step = match scram_final(password, nonce, first_bare, server_first) {
+                    Ok(found) => found,
+                    Err(reason) => return Err(protocol_error(mut s, reason)),
+                }
+                expected_signature = step.server_signature
+                send(mut s, message(PASSWORD, to_bytes(step.message)))?
+            } else if code == AUTH_SASL_FINAL {
+                if !in_scram || expected_signature.len() == 0 || verified {
+                    return Err(protocol_error(mut s, "a SCRAM message out of order"))
+                }
+                let server_final = to_text(rest_bytes(mut f)).unwrap_or("")
+                match scram_verified(server_final, expected_signature) {
+                    Ok(_) => verified = true,
+                    Err(reason) => return Err(protocol_error(mut s, reason)),
+                }
+            } else if code == AUTH_CLEARTEXT {
+                if !s.tls {
+                    return Err(refused(s, CLEARTEXT_TEXT))
+                }
+                let password = password_of(s, target)?
+                send(mut s, message(PASSWORD, cstring(password)))?
+            } else {
+                return Err(refused(s, "the server asks for ${method_name(code)} authentication; zontan-postgres speaks trust, SCRAM-SHA-256 and MD5"))
+            }
+        } else if m.kind == ERROR_RESPONSE {
+            let e = server_error(s, m)
+            s.broken = true
+            let reason = error_text(e, "")
+            if e.code == "28P01" && !is_ascii(target.password.unwrap_or("")) {
+                return Err("${reason}; the password is not ASCII: zontan-postgres sends it as UTF-8 without SASLprep, so a password that SASLprep changes does not match")
+            }
+            return Err(reason)
+        } else if m.kind == READY_FOR_QUERY {
+            if !authenticated {
+                return Err(protocol_error(mut s, "ReadyForQuery before authentication"))
+            }
+            return Ok(())
+        } else if m.kind == PARAMETER_STATUS {
+            parameter_status(mut s, m)?
+        } else if m.kind == NEGOTIATE_PROTOCOL {
+            return Err(refused(s, "the server does not speak protocol 3.0"))
+        } else if m.kind != BACKEND_KEY_DATA && m.kind != NOTICE_RESPONSE {
+            return Err(protocol_error(mut s, "unexpected message type ${m.kind} during startup"))
+        }
+    }
+    Ok(())
+}
+
+fn is_ascii(text: Str) -> Bool {
+    byte_len(text) == text.len()
+}
+
+fn method_name(code: Int) -> Str {
+    if code == AUTH_KERBEROS {
+        "Kerberos"
+    } else if code == AUTH_GSS || code == AUTH_GSS_CONTINUE {
+        "GSSAPI"
+    } else if code == AUTH_SSPI {
+        "SSPI"
+    } else {
+        "an unknown (${code})"
+    }
+}
+
+fn has_nul(text: Str) -> Bool {
+    to_bytes(text).contains(b"\x00")
+}
+
+fn nul_error() -> Str {
+    "22021: the SQL text holds a NUL character, which PostgreSQL cannot read"
+}
+
+fn is_list(value: Json) -> Bool {
+    match value {
+        JsonList(_) => true,
+        _ => false,
+    }
+}
+
+fn extended_query(s: mut Session, sql: Str, params: List[Json]) -> Result[Reply, Str] uses net {
+    if has_nul(sql) {
+        return Err(nul_error())
+    }
+    if params.len() > MAX_PARAMETERS {
+        return Err("54023: ${params.len()} parameters; PostgreSQL takes at most ${MAX_PARAMETERS}")
+    }
+    let mut types: List[Int] = []
+    if params.any(is_list) {
+        send(mut s, parse_message(sql) + describe_message(DESCRIBE_STATEMENT) + message(FLUSH, b""))?
+        match parameter_types(mut s, sql)? {
+            Ok(found) => types = found,
+            Err(reason) => return Err(reason),
+        }
+        send(mut s, bind_message(parameter_values(params, types)) + describe_message(DESCRIBE_PORTAL) + execute_message() + message(SYNC, b""))?
+    } else {
+        send(mut s, parse_message(sql) + bind_message(parameter_values(params, types)) + describe_message(DESCRIBE_PORTAL) + execute_message() + message(SYNC, b""))?
+    }
+    let reply = replies(mut s, sql)?
+    if reply.failure != "" {
+        return Err(reply.failure)
+    }
+    Ok(reply)
+}
+
+fn parameter_types(s: mut Session, sql: Str) -> Result[Result[List[Int], Str], Str] uses net {
+    let mut types: List[Int] = []
+    while true {
+        let m = next_message(mut s)?
+        if m.kind == PARSE_COMPLETE {
+            continue
+        } else if m.kind == PARAMETER_DESCRIPTION {
+            let mut f = reader(s, m)
+            let count = int16(mut f)
+            for _ in range(0, count) {
+                types = types.push(uint32(mut f))
+            }
+            if f.bad || f.at != f.end {
+                return Err(protocol_error(mut s, "a ParameterDescription message is malformed"))
+            }
+        } else if m.kind == ROW_DESCRIPTION || m.kind == NO_DATA {
+            return Ok(Ok(types))
+        } else if m.kind == ERROR_RESPONSE {
+            let failure = error_text(server_error(s, m), sql)
+            send(mut s, message(SYNC, b""))?
+            let rest = replies(mut s, sql)?
+            remember_failure(mut s, failure)
+            return Ok(Err(failure))
+        } else if m.kind == NOTICE_RESPONSE || m.kind == NOTIFICATION {
+            continue
+        } else if m.kind == PARAMETER_STATUS {
+            parameter_status(mut s, m)?
+        } else {
+            return Err(protocol_error(mut s, "unexpected message type ${m.kind} after Describe"))
+        }
+    }
+    Ok(Ok(types))
+}
+
+fn remember_failure(s: mut Session, failure: Str) -> Unit {
+    if s.status == STATUS_FAILED && s.transaction_error == "" {
+        s.transaction_error = failure
+    }
+}
+
+fn parameter_values(params: List[Json], types: List[Int]) -> List[Option[Bytes]] {
+    let mut out: List[Option[Bytes]] = []
+    for i in range(0, params.len()) {
+        let oid = if i < types.len() { types[i] } else { UNKNOWN_OID }
+        out = out.push(parameter_text(params[i], oid).map(fn(text) { to_bytes(text) }))
+    }
+    out
+}
+
+fn takes_json_text(oid: Int) -> Bool {
+    oid == JSON_OID || oid == JSONB_OID || oid == TEXT_OID || oid == VARCHAR_OID || oid == BPCHAR_OID || oid == UNKNOWN_OID
+}
+
+fn parameter_text(value: Json, oid: Int) -> Option[Str] {
+    match value {
+        JsonNull => None,
+        JsonBool(flag) => Some(if flag { "true" } else { "false" }),
+        JsonInt(n) => Some(to_str(n)),
+        JsonFloat(x) => Some(float_text(x)),
+        JsonStr(text) => Some(text),
+        JsonMap(_) => Some(json_text(value)),
+        JsonList(items) => Some(if takes_json_text(oid) { json_text(value) } else { array_literal(items) }),
+    }
+}
+
+fn float_text(x: Float) -> Str {
+    if x != x {
+        "NaN"
+    } else if x > LARGEST_FLOAT {
+        "Infinity"
+    } else if x < -LARGEST_FLOAT {
+        "-Infinity"
+    } else {
+        to_str(x)
+    }
+}
+
+fn array_literal(items: List[Json]) -> Str {
+    let parts = items.map(fn(item) {
+        match item {
+            JsonNull => "NULL",
+            JsonBool(flag) => if flag { "true" } else { "false" },
+            JsonInt(n) => to_str(n),
+            JsonFloat(x) => float_text(x),
+            JsonStr(text) => quoted_element(text),
+            JsonList(inner) => array_literal(inner),
+            JsonMap(_) => quoted_element(json_text(item)),
+        }
+    })
+    "{${parts.join(",")}}"
+}
+
+fn quoted_element(text: Str) -> Str {
+    "\"${text.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+}
+
+fn simple_query(s: mut Session, sql: Str) -> Result[Str, Str] uses net {
+    if has_nul(sql) {
+        return Err(nul_error())
+    }
+    send(mut s, message(SIMPLE_QUERY, cstring(sql)))?
+    let reply = replies(mut s, sql)?
+    if reply.failure != "" {
+        return Err(reply.failure)
+    }
+    Ok(reply.tag)
+}
+
+fn replies(s: mut Session, sql: Str) -> Result[Reply, Str] uses net {
+    let mut reply = Reply { columns: [], rows: [], affected: 0, tag: "", failure: "" }
+    let mut described = false
+    let mut elements: List[Int] = []
+    while true {
+        let m = next_message(mut s)?
+        if m.kind == DATA_ROW {
+            if !described {
+                return Err(protocol_error(mut s, "a DataRow before its RowDescription"))
+            }
+            if reply.failure == "" {
+                match data_row(mut s, m, reply.columns, elements, reply.rows.len()) {
+                    Ok(row) => reply.rows = reply.rows.push(row),
+                    Err(reason) => {
+                        if s.broken {
+                            return Err(reason)
+                        }
+                        reply.failure = reason
+                    }
+                }
+            }
+        } else if m.kind == ROW_DESCRIPTION {
+            reply.columns = row_description(mut s, m)?
+            elements = reply.columns.map(fn(column) { element_oid(column.type_oid) })
+            reply.rows = []
+            described = true
+            match duplicate_column(reply.columns) {
+                Some(name) => if reply.failure == "" {
+                    reply.failure = "42712: the column name \"${name}\" appears twice in the result; name one of them with `as`"
+                },
+                None => {}
+            }
+        } else if m.kind == COMMAND_COMPLETE {
+            let mut f = reader(s, m)
+            reply.tag = cstring_at(mut f)
+            if f.bad {
+                return Err(protocol_error(mut s, "a CommandComplete message is malformed"))
+            }
+            reply.affected = tag_count(reply.tag)
+        } else if m.kind == ERROR_RESPONSE {
+            let e = server_error(s, m)
+            if e.fatal {
+                reply.failure = broken_error(mut s, "the server ended the connection: ${error_text(e, sql)}")
+                return Ok(reply)
+            }
+            if reply.failure == "" {
+                reply.failure = error_text(e, sql)
+            }
+        } else if m.kind == READY_FOR_QUERY {
+            let mut f = reader(s, m)
+            let status = if f.end - f.at == 1 { f.data[f.at] } else { 0 }
+            if status != 73 && status != 84 && status != 69 {
+                return Err(protocol_error(mut s, "a ReadyForQuery message is malformed"))
+            }
+            s.status = status
+            if reply.failure != "" {
+                remember_failure(mut s, reply.failure)
+            }
+            return Ok(reply)
+        } else if m.kind == COPY_IN || m.kind == COPY_BOTH {
+            send(mut s, message(COPY_FAIL, cstring(COPY_TEXT)) + message(SYNC, b""))?
+            reply.failure = COPY_TEXT
+        } else if m.kind == COPY_OUT {
+            reply.failure = COPY_TEXT
+        } else if m.kind == PARAMETER_STATUS {
+            parameter_status(mut s, m)?
+        } else if m.kind == PARSE_COMPLETE || m.kind == BIND_COMPLETE || m.kind == NO_DATA || m.kind == EMPTY_QUERY || m.kind == PORTAL_SUSPENDED || m.kind == CLOSE_COMPLETE {
+            continue
+        } else if m.kind == NOTICE_RESPONSE || m.kind == NOTIFICATION || m.kind == BACKEND_KEY_DATA || m.kind == COPY_DATA || m.kind == COPY_DONE {
+            continue
+        } else {
+            return Err(protocol_error(mut s, "unexpected message type ${m.kind}"))
+        }
+    }
+    Ok(reply)
+}
+
+fn tag_count(tag: Str) -> Int {
+    let words = tag.split(" ")
+    words[words.len() - 1].to_int().unwrap_or(0)
+}
+
+fn duplicate_column(columns: List[Column]) -> Option[Str] {
+    let mut seen: Map[Str, Bool] = empty_map()
+    for column in columns {
+        if seen.has_key(column.name) {
+            return Some(column.name)
+        }
+        seen[column.name] = true
+    }
+    None
+}
+
+fn row_description(s: mut Session, m: Message) -> Result[List[Column], Str] {
+    let mut f = reader(s, m)
+    let count = int16(mut f)
+    let mut columns: List[Column] = []
+    for _ in range(0, count) {
+        let name = cstring_at(mut f)
+        let table = int32(mut f)
+        let attribute = int16(mut f)
+        let type_oid = uint32(mut f)
+        let size = int16(mut f)
+        let modifier = int32(mut f)
+        let format = int16(mut f)
+        if f.bad {
+            break
+        }
+        columns = columns.push(Column { name: name, type_oid: type_oid })
+    }
+    if f.bad || f.at != f.end {
+        return Err(protocol_error(mut s, "a RowDescription message is malformed"))
+    }
+    Ok(columns)
+}
+
+fn data_row(s: mut Session, m: Message, columns: List[Column], elements: List[Int], index: Int) -> Result[Map[Str, Json], Str] {
+    let mut f = reader(s, m)
+    let count = int16(mut f)
+    if count != columns.len() {
+        return Err(protocol_error(mut s, "a DataRow has ${count} values for ${columns.len()} columns"))
+    }
+    let mut row: Map[Str, Json] = empty_map()
+    let mut failure = ""
+    for at_column in range(0, columns.len()) {
+        let column = columns[at_column]
+        let length = int32(mut f)
+        if f.bad || length < NULL_LENGTH || f.at + length > f.end {
+            return Err(protocol_error(mut s, "a DataRow message is malformed"))
+        }
+        if length == NULL_LENGTH {
+            row[column.name] = JsonNull
+            continue
+        }
+        let text = text_range(mut f, f.at, f.at + length)
+        if f.bad {
+            return Err(protocol_error(mut s, "a value of column \"${column.name}\" is not UTF-8"))
+        }
+        f.at += length
+        match typed_value(column.type_oid, elements[at_column], text) {
+            Ok(value) => row[column.name] = value,
+            Err(reason) => if failure == "" {
+                failure = "22000: row ${index + 1}, column \"${column.name}\": ${reason}"
+            },
+        }
+    }
+    if f.at != f.end {
+        return Err(protocol_error(mut s, "a DataRow message is malformed"))
+    }
+    if failure != "" {
+        return Err(failure)
+    }
+    Ok(row)
+}
+
+fn column_value(oid: Int, text: Str) -> Result[Json, Str] {
+    typed_value(oid, element_oid(oid), text)
+}
+
+fn typed_value(oid: Int, element: Int, text: Str) -> Result[Json, Str] {
+    if element != NO_ELEMENT {
+        let mut r = ArrayReader { text: text, at: after_bounds(text) }
+        let value = array_value(mut r, element).map_err(fn(reason) { "the array `${text}` cannot be read: ${reason}" })?
+        if r.at != byte_len(text) {
+            return Err("the array `${text}` cannot be read: text after its closing `}`")
+        }
+        return Ok(value)
+    }
+    scalar_value(oid, text)
+}
+
+fn scalar_value(oid: Int, text: Str) -> Result[Json, Str] {
+    if oid == BOOL_OID {
+        if text == "t" {
+            return Ok(JsonBool(true))
+        }
+        if text == "f" {
+            return Ok(JsonBool(false))
+        }
+        return Err("`${text}` is not a boolean")
+    }
+    if oid == INT2_OID || oid == INT4_OID || oid == INT8_OID {
+        return match text.to_int() {
+            Some(n) => Ok(JsonInt(n)),
+            None => Err("`${text}` is not an integer"),
+        }
+    }
+    if oid == FLOAT4_OID || oid == FLOAT8_OID || oid == NUMERIC_OID {
+        return number_value(text)
+    }
+    if oid == JSON_OID || oid == JSONB_OID {
+        return parse_json(text).map_err(fn(reason) { "${reason}; select the column with ::text to read it as text" })
+    }
+    if oid == TIMESTAMPTZ_OID || oid == TIMESTAMP_OID {
+        return Ok(JsonStr(timestamp_text(text)))
+    }
+    Ok(JsonStr(text))
+}
+
+fn number_value(text: Str) -> Result[Json, Str] {
+    if text == "NaN" || text == "Infinity" || text == "-Infinity" {
+        return Ok(JsonStr(text))
+    }
+    match plain_number(text) {
+        Some(number) => return Ok(number),
+        None => {}
+    }
+    match parse_json(text) {
+        Ok(number) => Ok(number),
+        Err(_) => Err("`${text}` is not a number"),
+    }
+}
+
+fn digits_end(text: Str, from: Int) -> Int {
+    let n = byte_len(text)
+    let mut at = from
+    while at < n && text.byte_at(at) >= DIGIT_ZERO && text.byte_at(at) <= DIGIT_NINE {
+        at += 1
+    }
+    at
+}
+
+fn plain_number(text: Str) -> Option[Json] {
+    let n = byte_len(text)
+    let start = if n > 0 && text.byte_at(0) == MINUS { 1 } else { 0 }
+    let whole_end = digits_end(text, start)
+    if whole_end == start || (text.byte_at(start) == DIGIT_ZERO && whole_end > start + 1) {
+        return None
+    }
+    if whole_end == n {
+        return match text.to_int() {
+            Some(whole) => Some(JsonInt(whole)),
+            None => None,
+        }
+    }
+    if text.byte_at(whole_end) != DOT || digits_end(text, whole_end + 1) != n || whole_end + 1 == n {
+        return None
+    }
+    match text.to_float() {
+        Some(x) => Some(JsonFloat(x)),
+        None => None,
+    }
+}
+
+fn timestamp_text(text: Str) -> Str {
+    if text.ends_with(" BC") {
+        return "${timestamp_text(text.byte_slice(0, byte_len(text) - 3))} BC"
+    }
+    let n = byte_len(text)
+    let mut space = 0
+    while space < n && text.byte_at(space) != SPACE {
+        space += 1
+    }
+    if space == n {
+        return text
+    }
+    let stamped = "${text.byte_slice(0, space)}T${text.byte_slice(space + 1, n)}"
+    let time_start = space + 1
+    let mut sign_at = -1
+    let mut at = n - 1
+    while at > time_start {
+        let b = stamped.byte_at(at)
+        if b == PLUS || b == MINUS {
+            sign_at = at
+            break
+        }
+        at -= 1
+    }
+    if sign_at < 0 {
+        return stamped
+    }
+    let offset = stamped.byte_slice(sign_at + 1, n)
+    if byte_len(offset) == 2 {
+        return "${stamped}:00"
+    }
+    stamped
+}
+
+fn element_oid(oid: Int) -> Int {
+    if oid == 1000 {
+        BOOL_OID
+    } else if oid == 1005 {
+        INT2_OID
+    } else if oid == 1007 {
+        INT4_OID
+    } else if oid == 1016 {
+        INT8_OID
+    } else if oid == 1028 {
+        OID_OID
+    } else if oid == 1021 {
+        FLOAT4_OID
+    } else if oid == 1022 {
+        FLOAT8_OID
+    } else if oid == 1231 {
+        NUMERIC_OID
+    } else if oid == 199 {
+        JSON_OID
+    } else if oid == 3807 {
+        JSONB_OID
+    } else if oid == 1115 {
+        TIMESTAMP_OID
+    } else if oid == 1185 {
+        TIMESTAMPTZ_OID
+    } else if is_text_array(oid) {
+        TEXT_OID
+    } else {
+        NO_ELEMENT
+    }
+}
+
+fn after_bounds(text: Str) -> Int {
+    if !text.starts_with("[") {
+        return 0
+    }
+    match text.index_of("=") {
+        Some(at) => at + 1,
+        None => 0,
+    }
+}
+
+fn is_text_array(oid: Int) -> Bool {
+    [1001, 1002, 1003, 1009, 1014, 1015, 1182, 1183, 1187, 1270, 2951, 143, 651, 791, 1040, 1041, 1561, 1563].contains(oid)
+}
+
+fn array_value(r: mut ArrayReader, element: Int) -> Result[Json, Str] {
+    if r.at >= byte_len(r.text) || r.text.byte_at(r.at) != OPEN_BRACE {
+        return Err("expected `{` at byte ${r.at}")
+    }
+    r.at += 1
+    let mut items: List[Json] = []
+    if r.at < byte_len(r.text) && r.text.byte_at(r.at) == CLOSE_BRACE {
+        r.at += 1
+        return Ok(JsonList(items))
+    }
+    while true {
+        if r.at >= byte_len(r.text) {
+            return Err("the array ends early")
+        }
+        let b = r.text.byte_at(r.at)
+        if b == OPEN_BRACE {
+            items = items.push(array_value(mut r, element)?)
+        } else if b == QUOTE {
+            items = items.push(scalar_value(element, quoted_text(mut r)?)?)
+        } else {
+            let start = r.at
+            while r.at < byte_len(r.text) && r.text.byte_at(r.at) != COMMA && r.text.byte_at(r.at) != CLOSE_BRACE {
+                if r.text.byte_at(r.at) == QUOTE || r.text.byte_at(r.at) == BACKSLASH {
+                    return Err("a quote or a backslash in an unquoted element")
+                }
+                r.at += 1
+            }
+            let word = r.text.byte_slice(start, r.at)
+            items = items.push(if word.lower() == "null" { JsonNull } else { scalar_value(element, word)? })
+        }
+        if r.at >= byte_len(r.text) {
+            return Err("the array ends early")
+        }
+        let separator = r.text.byte_at(r.at)
+        r.at += 1
+        if separator == CLOSE_BRACE {
+            return Ok(JsonList(items))
+        }
+        if separator != COMMA {
+            return Err("expected `,` or `}` at byte ${r.at - 1}")
+        }
+    }
+    Ok(JsonList(items))
+}
+
+fn quoted_text(r: mut ArrayReader) -> Result[Str, Str] {
+    r.at += 1
+    let mut out = b""
+    let n = byte_len(r.text)
+    while r.at < n {
+        let b = r.text.byte_at(r.at)
+        if b == QUOTE {
+            r.at += 1
+            return match to_text(out) {
+                Some(found) => Ok(found),
+                None => Err("an element is not UTF-8"),
+            }
+        }
+        if b == BACKSLASH {
+            r.at += 1
+            if r.at >= n {
+                break
+            }
+        }
+        out = out.push(r.text.byte_at(r.at))
+        r.at += 1
+    }
+    Err("a quoted element is never closed")
+}
+
+fn url_target(user: Str, password: Option[Str], host: Str, port: Int, database: Str) -> Target {
+    Target { user: user, password: password, host: host, port: port, database: database, application_name: "", tls: false }
+}
+
+fn url_failure(url: Str) -> Str {
+    match parsed_url(url) {
+        Ok(_) => "accepted",
+        Err(reason) => reason,
+    }
+}
+
+test "URL: the parts of note section 2" {
+    assert parsed_url("postgres://app:secret@localhost/shop") == Ok(url_target("app", Some("secret"), "localhost", 5432, "shop"))
+    assert parsed_url("postgresql://app:secret@localhost:6543/shop") == Ok(url_target("app", Some("secret"), "localhost", 6543, "shop"))
+    assert parsed_url("postgres://app@127.0.0.1") == Ok(url_target("app", None, "127.0.0.1", 5432, "app"))
+    assert parsed_url("postgres://app:@127.0.0.1/") == Ok(url_target("app", Some(""), "127.0.0.1", 5432, "app"))
+    assert parsed_url("postgres://a%40b:p%40ss%3Aw%2Frd@localhost/my%2Fdb") == Ok(url_target("a@b", Some("p@ss:w/rd"), "localhost", 5432, "my/db"))
+    assert parsed_url("postgres://app:p@ss@localhost/db") == Ok(url_target("app", Some("p@ss"), "localhost", 5432, "db"))
+    assert parsed_url("postgres://app@[::1]:5433/db") == Ok(url_target("app", None, "::1", 5433, "db"))
+    assert parsed_url("postgres://app@[::1]/db") == Ok(url_target("app", None, "::1", 5432, "db"))
+    assert parsed_url("postgres://app@db.localhost/db") == Ok(url_target("app", None, "db.localhost", 5432, "db"))
+    assert parsed_url("postgres://app@LOCALHOST/db") == Ok(url_target("app", None, "LOCALHOST", 5432, "db"))
+    assert parsed_url("postgres://app@db:5432/shop?sslmode=disable") == Ok(url_target("app", None, "db", 5432, "shop"))
+    assert parsed_url("postgres://app@localhost/shop?channel_binding=prefer&channel_binding=disable") == Ok(url_target("app", None, "localhost", 5432, "shop"))
+    let named = Target { user: "app", password: None, host: "localhost", port: 5432, database: "shop", application_name: "billing job", tls: false }
+    assert parsed_url("postgres://app@localhost/shop?application_name=billing%20job") == Ok(named)
+    assert endpoint_of(url_target("app", None, "::1", 5433, "db")) == "[::1]:5433"
+    assert endpoint_of(url_target("app", None, "db", 5432, "db")) == "db:5432"
+}
+
+fn tls_chosen(url: Str) -> Result[Bool, Str] {
+    parsed_url(url).map(fn(target) { target.tls })
+}
+
+test "URL: sslmode and the host choose TLS (note section 2)" {
+    assert tls_chosen("postgres://app@localhost/shop") == Ok(false)
+    assert tls_chosen("postgres://app@db.localhost/shop") == Ok(false)
+    assert tls_chosen("postgres://app@127.0.0.1/shop") == Ok(false)
+    assert tls_chosen("postgres://app@[::1]/shop") == Ok(false)
+    assert tls_chosen("postgres://app@db.internal/shop") == Ok(true)
+    assert tls_chosen("postgres://app@10.0.0.5/shop") == Ok(true)
+    assert tls_chosen("postgres://app@db.internal/shop?sslmode=disable") == Ok(false)
+    for mode in ["require", "verify-ca", "verify-full"] {
+        assert tls_chosen("postgres://app@localhost/shop?sslmode=${mode}") == Ok(true)
+        assert tls_chosen("postgres://app@db.internal/shop?sslmode=${mode}") == Ok(true)
+    }
+}
+
+test "URL: every mistake is an 08001 error that names the fix" {
+    assert url_failure("mysql://app@localhost/db") == "08001: postgres URL: it must start with postgres:// (postgres://user:password@host:port/database)"
+    assert url_failure("postgres://localhost/db") == "08001: postgres URL: the user is missing (postgres://user:password@host:port/database)"
+    assert url_failure("postgres://:pw@localhost/db") == "08001: postgres URL: the user is missing (postgres://user:password@host:port/database)"
+    assert url_failure("postgres://app@/db") == "08001: postgres URL: the host is missing; zontan-postgres has no Unix sockets, so write localhost (postgres://user:password@host:port/database)"
+    assert url_failure("postgres://app@localhost:0/db") == "08001: postgres URL: the port `0` is not a number from 1 to 65535"
+    assert url_failure("postgres://app@localhost:65536/db") == "08001: postgres URL: the port `65536` is not a number from 1 to 65535"
+    assert url_failure("postgres://app@localhost:+80/db") == "08001: postgres URL: the port `+80` is not a number from 1 to 65535"
+    assert url_failure("postgres://app@localhost:x/db") == "08001: postgres URL: the port `x` is not a number from 1 to 65535"
+    assert url_failure("postgres://app@::1/db") == "08001: postgres URL: `::1`: write an IPv6 address in brackets, as [::1]:5432"
+    assert url_failure("postgres://app@[::1/db") == "08001: postgres URL: `[::1`: an IPv6 address needs its closing `]`"
+    assert url_failure("postgres://app@[::1]x/db") == "08001: postgres URL: `[::1]x`: expected `:port` after the address"
+    assert url_failure("postgres://a%4@localhost/db") == "08001: postgres URL: the user holds a `%` that is not followed by two hex digits"
+    assert url_failure("postgres://app@localhost/d%zzb") == "08001: postgres URL: the database holds a `%` that is not followed by two hex digits"
+    assert url_failure("postgres://app@localhost/d%ffb") == "08001: postgres URL: the database is not UTF-8 after %-decoding"
+    assert url_failure("postgres://app@localhost/d%00b") == "08001: postgres URL: a NUL character cannot be sent in the user, the database or application_name"
+    assert url_failure("postgres://app@localhost/shop?sslmode=prefer") == "08001: postgres URL: sslmode=prefer may fall back to plaintext; choose sslmode=disable or sslmode=require"
+    assert url_failure("postgres://app@localhost/shop?sslmode=allow") == "08001: postgres URL: sslmode=allow may fall back to plaintext; choose sslmode=disable or sslmode=require"
+    assert url_failure("postgres://app@localhost/shop?sslmode=on") == "08001: postgres URL: sslmode=on: use disable, require, verify-ca or verify-full"
+    assert url_failure("postgres://app@localhost/shop?channel_binding=require") == "08001: postgres URL: channel_binding=require: zontan-postgres has no channel binding; use channel_binding=prefer or leave it out"
+    assert url_failure("postgres://app@localhost/shop?connect_timeout=5") == "08001: postgres URL: unknown parameter `connect_timeout`; zontan-postgres reads sslmode, application_name, channel_binding"
+}
+
+test "URL: no error shows the password" {
+    let urls = ["mysql://app:hunter2@localhost/db", "postgres://app:hunter2@/db", "postgres://app:hunter2@localhost:0/db", "postgres://app:hunter2@localhost/db?sslmode=prefer", "postgres://app:hunter2@localhost/db?sslmode=on", "postgres://app:hunter2@localhost/db?x=1", "postgres://app:hunter2@[::1/db", "postgres://app:hunter2@localhost/d%zz"]
+    for url in urls {
+        let reason = url_failure(url)
+        assert reason.starts_with("08001: ")
+        assert !reason.contains("hunter2")
+    }
+}
+
+test "parameters: the text each Json value is sent as" {
+    let zero = 0.0
+    assert parameter_text(JsonNull, UNKNOWN_OID) == None
+    assert parameter_text(JsonBool(true), UNKNOWN_OID) == Some("true")
+    assert parameter_text(JsonBool(false), BOOL_OID) == Some("false")
+    assert parameter_text(JsonInt(-9223372036854775807 - 1), INT8_OID) == Some("-9223372036854775808")
+    assert parameter_text(JsonFloat(1.5), FLOAT8_OID) == Some("1.5")
+    assert parameter_text(JsonFloat(0.1), FLOAT8_OID) == Some("0.1")
+    assert parameter_text(JsonFloat(zero / zero), FLOAT8_OID) == Some("NaN")
+    assert parameter_text(JsonFloat(1.0 / zero), FLOAT8_OID) == Some("Infinity")
+    assert parameter_text(JsonFloat(-1.0 / zero), FLOAT8_OID) == Some("-Infinity")
+    assert parameter_text(JsonStr("2026-11-29"), UNKNOWN_OID) == Some("2026-11-29")
+    assert parameter_text(JsonStr(""), TEXT_OID) == Some("")
+    let document = parse_json("{\"a\":[1,2],\"b\":null}").unwrap_or(JsonNull)
+    assert parameter_text(document, JSONB_OID) == Some(json_text(document))
+    let list = parse_json("[1,null,\"a b\",\"q\\\"x\",\"b\\\\s\",[2,3],true,1.5,{\"k\":\"v\"}]").unwrap_or(JsonNull)
+    assert parameter_text(list, 1007) == Some("{1,NULL,\"a b\",\"q\\\"x\",\"b\\\\s\",{2,3},true,1.5,\"{\\\"k\\\":\\\"v\\\"}\"}")
+    assert parameter_text(list, JSONB_OID) == Some(json_text(list))
+    assert parameter_text(list, JSON_OID) == Some(json_text(list))
+    assert parameter_text(list, TEXT_OID) == Some(json_text(list))
+    assert parameter_text(list, UNKNOWN_OID) == Some(json_text(list))
+    assert parameter_text(JsonList([]), 1009) == Some("{}")
+    assert parameter_text(JsonList([JsonStr("NULL"), JsonStr("")]), 1009) == Some("{\"NULL\",\"\"}")
+}
+
+fn reads_as_json(text: Str) -> Bool {
+    match plain_number(text) {
+        Some(number) => match parse_json(text) {
+            Ok(json) => json_text(number) == json_text(json),
+            Err(_) => false,
+        },
+        None => true,
+    }
+}
+
+test "values: the plain number path reads what parse_json reads" {
+    let plain = ["0", "-0", "7", "-12", "0.5", "-0.25", "1.50", "123.000", "9223372036854775807", "-9223372036854775808", "3.14159265358979323846", "123456789012345678901234567890.5", "0.000000000000000000000001"]
+    for text in plain {
+        assert plain_number(text) != None
+        assert reads_as_json(text)
+    }
+    let other = ["", "-", "01", "-01", "00.5", "1.", "-.5", ".5", "1.2.3", "1.5e3", "+1", "1 ", "9223372036854775808", "-9223372036854775809", "1-2", "0x10"]
+    for text in other {
+        assert reads_as_json(text)
+    }
+    assert plain_number("01") == None
+    assert plain_number("1.") == None
+    assert plain_number("1.5e3") == None
+    assert plain_number("9223372036854775808") == None
+}
+
+fn probed(oid: Int, server_text: Str, to_json_text: Str) -> Bool {
+    column_value(oid, server_text) == parse_json(to_json_text)
+}
+
+test "values: what the server's to_json gives, from the PostgreSQL 14 and 19 probe" {
+    assert probed(TIMESTAMPTZ_OID, "2026-11-29 10:00:00.5+07", "\"2026-11-29T10:00:00.5+07:00\"")
+    assert probed(TIMESTAMPTZ_OID, "2026-11-29 15:30:00+05:30", "\"2026-11-29T15:30:00+05:30\"")
+    assert probed(TIMESTAMPTZ_OID, "1880-01-01 07:06:30+07:06:30", "\"1880-01-01T07:06:30+07:06:30\"")
+    assert probed(TIMESTAMPTZ_OID, "2026-11-29 10:00:00-03", "\"2026-11-29T10:00:00-03:00\"")
+    assert probed(TIMESTAMPTZ_OID, "infinity", "\"infinity\"")
+    assert probed(TIMESTAMPTZ_OID, "-infinity", "\"-infinity\"")
+    assert probed(TIMESTAMP_OID, "0044-03-15 12:00:00 BC", "\"0044-03-15T12:00:00 BC\"")
+    assert probed(TIMESTAMPTZ_OID, "0044-03-15 12:00:00+00 BC", "\"0044-03-15T12:00:00+00:00 BC\"")
+    assert probed(TIMESTAMP_OID, "2026-11-29 10:00:00", "\"2026-11-29T10:00:00\"")
+    assert probed(TIMESTAMP_OID, "2026-11-29 10:00:00.123456", "\"2026-11-29T10:00:00.123456\"")
+    assert probed(TIMESTAMP_OID, "12026-11-29 10:00:00", "\"12026-11-29T10:00:00\"")
+    assert probed(FLOAT8_OID, "NaN", "\"NaN\"")
+    assert probed(FLOAT8_OID, "Infinity", "\"Infinity\"")
+    assert probed(FLOAT8_OID, "-Infinity", "\"-Infinity\"")
+    assert probed(NUMERIC_OID, "NaN", "\"NaN\"")
+    assert probed(NUMERIC_OID, "Infinity", "\"Infinity\"")
+    assert probed(FLOAT8_OID, "1e+300", "1e+300")
+    assert probed(FLOAT8_OID, "1.5e-07", "1.5e-07")
+    assert probed(FLOAT8_OID, "-0", "-0")
+    assert probed(FLOAT4_OID, "0.1", "0.1")
+    assert probed(FLOAT8_OID, "2", "2")
+    assert probed(NUMERIC_OID, "1.50", "1.50")
+    assert probed(NUMERIC_OID, "100000000000000000000", "100000000000000000000")
+    assert probed(NUMERIC_OID, "123.000", "123.000")
+    assert probed(1082, "2026-11-29", "\"2026-11-29\"")
+    assert probed(17, "\\x0102", "\"\\\\x0102\"")
+    assert probed(1186, "1 day", "\"1 day\"")
+    assert probed(1007, "{1,NULL,3}", "[1,null,3]")
+    assert probed(1007, "{{1,2},{3,4}}", "[[1,2],[3,4]]")
+    assert probed(1007, "[0:1]={1,2}", "[1,2]")
+    assert probed(1009, "{\"a b\",\"q\\\"x\",\"b\\\\\\\\s\",NULL,\"\",\"NULL\"}", "[\"a b\",\"q\\\"x\",\"b\\\\\\\\s\",null,\"\",\"NULL\"]")
+    assert probed(1000, "{t,f}", "[true,false]")
+    assert probed(1007, "{}", "[]")
+    assert probed(1185, "{\"2026-11-29 10:00:00+00\"}", "[\"2026-11-29T10:00:00+00:00\"]")
+    assert probed(3807, "{\"{\\\"a\\\": 1}\"}", "[{\"a\": 1}]")
+    assert probed(199, "{\"{\\\"a\\\":1}\"}", "[{\"a\":1}]")
+    assert probed(BOOL_OID, "t", "true")
+    assert probed(INT8_OID, "-9223372036854775808", "-9223372036854775808")
+    assert probed(JSONB_OID, "{\"a\": [1, {\"b\": null}]}", "{\"a\": [1, {\"b\": null}]}")
+    assert probed(TEXT_OID, "", "\"\"")
+}
+
+test "values: text the server never sends is an error, never an abort" {
+    let broken_arrays = ["{1,2", "{\"a}", "{a\"b}", "{1}x", "1,2", "{1,,2}", "{", "", "[0:1]=", "{{1}", "{\"\\"]
+    for text in broken_arrays {
+        assert column_value(1007, text).is_err()
+    }
+    assert column_value(BOOL_OID, "yes").is_err()
+    assert column_value(INT4_OID, "1.5").is_err()
+    assert column_value(INT8_OID, "99999999999999999999").is_err()
+    assert column_value(FLOAT8_OID, "nan").is_err()
+    assert column_value(NUMERIC_OID, "1.").is_err()
+    assert column_value(JSON_OID, "{").is_err()
+    assert column_value(1009, "{x,NULL,null,\"null\"}") == Ok(JsonList([JsonStr("x"), JsonNull, JsonNull, JsonStr("null")]))
+}
+
+fn no_scram() -> ScramFinal {
+    ScramFinal { message: "", server_signature: b"" }
+}
+
+test "SCRAM: RFC 7677 section 3 example" {
+    let first_bare = "n=user,r=rOprNGfwEbeRWgbNEkqO"
+    let server_first = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+    let step = scram_final("pencil", "rOprNGfwEbeRWgbNEkqO", first_bare, server_first).unwrap_or(no_scram())
+    assert step.message == "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+    assert scram_verified("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=", step.server_signature) == Ok(())
+    assert scram_verified("v=7rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=", step.server_signature) == Err("the server's SCRAM signature is wrong: it does not know the password")
+    assert scram_verified("v=", step.server_signature).is_err()
+    assert scram_verified("", step.server_signature).is_err()
+    assert scram_verified("e=invalid-proof", step.server_signature) == Err("the server ended SCRAM: invalid-proof")
+    let wrong = scram_final("pencil2", "rOprNGfwEbeRWgbNEkqO", first_bare, server_first).unwrap_or(no_scram())
+    assert scram_verified("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=", wrong.server_signature).is_err()
+}
+
+test "SCRAM: a server-first message the client refuses" {
+    let bare = "n=,r=abc"
+    assert scram_final("pw", "abc", bare, "r=xyz123,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096") == Err("the server's SCRAM nonce does not extend the client's")
+    assert scram_final("pw", "abc", bare, "r=abc,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096") == Err("the server's SCRAM nonce does not extend the client's")
+    assert scram_final("pw", "abc", bare, "s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096") == Err("the server's SCRAM nonce does not extend the client's")
+    assert scram_final("pw", "abc", bare, "r=abcd,s=!!,i=4096") == Err("the server's SCRAM salt is missing or not base64")
+    assert scram_final("pw", "abc", bare, "r=abcd,i=4096") == Err("the server's SCRAM salt is missing or not base64")
+    assert scram_final("pw", "abc", bare, "r=abcd,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=0").is_err()
+    assert scram_final("pw", "abc", bare, "r=abcd,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=1000001").is_err()
+    assert scram_final("pw", "abc", bare, "r=abcd,s=W22ZaJ0SNY7soEsUEjb6gQ==").is_err()
+    assert scram_final("pw", "abc", bare, "m=x,r=abcd,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096") == Err("the server's SCRAM message asks for an extension zontan-postgres does not have")
+}
+
+test "MD5 password: md5 of the hex md5 of password and user, then the salt" {
+    assert md5_password("app", "secret", to_bytes([1, 2, 3, 4])) == "md5911f527656472583a006e7727877b33e"
+}
+
+test "errors: SQLSTATE, message, detail, hint and the place in the statement" {
+    let unique = ServerError { code: "23505", message: "duplicate key value violates unique constraint \"users_email_key\"", detail: "Key (email)=(a@b.c) already exists.", hint: "", position: 0, fatal: false }
+    assert error_text(unique, "insert into users values ($1)") == "23505: duplicate key value violates unique constraint \"users_email_key\"; Key (email)=(a@b.c) already exists."
+    let typo = ServerError { code: "42703", message: "column \"nmae\" does not exist", detail: "", hint: "Perhaps you meant to reference the column \"users.name\".", position: 8, fatal: false }
+    assert error_text(typo, "select nmae from users") == "42703: column \"nmae\" does not exist; hint: Perhaps you meant to reference the column \"users.name\".; at line 1, column 8 of the statement"
+    let later = ServerError { code: "42703", message: "m", detail: "", hint: "", position: 13, fatal: false }
+    assert error_text(later, "select 1,\n  nmae") == "42703: m; at line 2, column 3 of the statement"
+    let wide = ServerError { code: "42703", message: "m", detail: "", hint: "", position: 4, fatal: false }
+    assert error_text(wide, "ü ü x") == "42703: m; at line 1, column 4 of the statement"
+    let outside = ServerError { code: "42601", message: "m", detail: "", hint: "", position: 99, fatal: false }
+    assert error_text(outside, "select") == "42601: m"
+}
+
+test "command tags: the affected count is the tag's last number" {
+    assert tag_count("INSERT 0 5") == 5
+    assert tag_count("SELECT 3") == 3
+    assert tag_count("UPDATE 0") == 0
+    assert tag_count("DELETE 12") == 12
+    assert tag_count("CREATE TABLE") == 0
+    assert tag_count("") == 0
+}
+
+const TEST_NONCE: Str = "fixednonce"
+const CUT_DRAIN_MILLIS: Int = 5
+const TEST_SALT: Str = "W22ZaJ0SNY7soEsUEjb6gQ=="
+
+fn auth_request(code: Int, extra: Bytes) -> Bytes {
+    message(AUTHENTICATION, be32(code) + extra)
+}
+
+fn status_message(name: Str, value: Str) -> Bytes {
+    message(PARAMETER_STATUS, cstring(name) + cstring(value))
+}
+
+fn ready(status: Int) -> Bytes {
+    message(READY_FOR_QUERY, b"".push(status))
+}
+
+fn after_auth() -> Bytes {
+    auth_request(AUTH_OK, b"") + status_message("client_encoding", "UTF8") + status_message("server_version", "19.0") + message(BACKEND_KEY_DATA, be32(7) + be32(9)) + ready(STATUS_IDLE)
+}
+
+fn columns_message(columns: List[Column]) -> Bytes {
+    let mut body = be16(columns.len())
+    for column in columns {
+        body = body + cstring(column.name) + be32(0) + be16(0) + be32(column.type_oid) + be16(0) + be32(0) + be16(0)
+    }
+    message(ROW_DESCRIPTION, body)
+}
+
+fn row_message(values: List[Option[Str]]) -> Bytes {
+    let mut body = be16(values.len())
+    for value in values {
+        body = match value {
+            Some(text) => body + be32(byte_len(text)) + to_bytes(text),
+            None => body + be32(4294967295),
+        }
+    }
+    message(DATA_ROW, body)
+}
+
+fn complete(tag: Str) -> Bytes {
+    message(COMMAND_COMPLETE, cstring(tag))
+}
+
+fn failure_message(severity: Str, code: Str, text: Str) -> Bytes {
+    message(ERROR_RESPONSE, b"".push(83) + cstring(severity) + b"".push(86) + cstring(severity) + b"".push(67) + cstring(code) + b"".push(77) + cstring(text) + b"".push(NUL))
+}
+
+fn bound() -> Bytes {
+    message(PARSE_COMPLETE, b"") + message(BIND_COMPLETE, b"")
+}
+
+fn rows_reply(columns: List[Column], rows: List[List[Option[Str]]], tag: Str, status: Int) -> Bytes {
+    let mut out = bound() + columns_message(columns)
+    for row in rows {
+        out = out + row_message(row)
+    }
+    out + complete(tag) + ready(status)
+}
+
+fn one_reply() -> Bytes {
+    rows_reply([Column { name: "one", type_oid: INT4_OID }], [[Some("1")]], "SELECT 1", STATUS_IDLE)
+}
+
+fn simple_reply(tag: Str, status: Int) -> Bytes {
+    complete(tag) + ready(status)
+}
+
+fn scram_flight(password: Str, signature_ok: Bool) -> Bytes {
+    let server_first = "r=${TEST_NONCE}server,s=${TEST_SALT},i=4096"
+    let step = scram_final(password, TEST_NONCE, scram_first_bare(TEST_NONCE), server_first).unwrap_or(no_scram())
+    let signature = if signature_ok { step.server_signature } else { sha256(step.server_signature) }
+    auth_request(AUTH_SASL, cstring("SCRAM-SHA-256-PLUS") + cstring(SCRAM_MECHANISM) + b"".push(NUL)) + auth_request(AUTH_SASL_CONTINUE, to_bytes(server_first)) + auth_request(AUTH_SASL_FINAL, to_bytes("v=${base64(signature)}")) + after_auth()
+}
+
+fn test_listener() -> Listener uses net {
+    match listen("127.0.0.1", 0) {
+        Ok(found) => found,
+        Err(e) => unreachable("test listener: ${e}"),
+    }
+}
+
+fn startup_read(conn: Conn) -> Bytes uses net {
+    let mut got = b""
+    while got.len() < 4 || got.len() < be32(got, 0) {
+        match read_bytes(conn) {
+            Ok(data) if data.len() > 0 => got = got + data,
+            _ => return got,
+        }
+    }
+    got
+}
+
+fn scripted(listener: Listener, flight: Bytes, cut: Bool) -> Bytes uses net {
+    let conn = match accept(listener) {
+        Ok(found) => found,
+        Err(_) => return b"",
+    }
+    let mut got = startup_read(conn)
+    let written = write_bytes(conn, flight)
+    if cut {
+        let bounded = set_timeout(conn, CUT_DRAIN_MILLIS)
+    }
+    while true {
+        match read_bytes(conn) {
+            Ok(data) if data.len() > 0 => got = got + data,
+            _ => break,
+        }
+    }
+    close(conn)
+    got
+}
+
+fn test_url(listener: Listener, user_info: Str) -> Str {
+    "postgres://${user_info}@127.0.0.1:${listener.port}/shop"
+}
+
+fn must_connect(url: Str) -> Postgres uses net {
+    match connected(url, TEST_NONCE) {
+        Ok(db) => db,
+        Err(reason) => unreachable("connect: ${reason}"),
+    }
+}
+
+fn sent_kinds(sent: Bytes) -> Str {
+    if sent.len() < 4 {
+        return ""
+    }
+    let mut at = be32(sent, 0)
+    let mut kinds = b""
+    while at + 5 <= sent.len() {
+        kinds = kinds.push(sent[at])
+        at = at + 1 + be32(sent, at + 1)
+    }
+    to_text(kinds).unwrap_or("?")
+}
+
+fn holds(sent: Bytes, text: Str) -> Bool {
+    sent.contains(to_bytes(text))
+}
+
+fn ints(result: Result[QueryResult, Str], column: Str) -> List[Int] {
+    match result {
+        Ok(found) => found.rows.map(fn(row) {
+            match row[column] {
+                JsonInt(n) => n,
+                _ => -1,
+            }
+        }),
+        Err(_) => [],
+    }
+}
+
+fn failure_of(result: Result[QueryResult, Str]) -> Str {
+    match result {
+        Ok(_) => "ok",
+        Err(reason) => reason,
+    }
+}
+
+test "flow: trust, rows, and the messages the client sends" uses net, task {
+    let listener = test_listener()
+    let columns = [Column { name: "id", type_oid: INT8_OID }, Column { name: "name", type_oid: TEXT_OID }, Column { name: "total", type_oid: NUMERIC_OID }, Column { name: "at", type_oid: TIMESTAMPTZ_OID }]
+    let flight = after_auth() + rows_reply(columns, [[Some("1"), Some("ann"), Some("1.50"), Some("2026-11-29 10:00:00+07")], [Some("2"), None, Some("3"), None]], "SELECT 2", STATUS_IDLE)
+    let server = spawn(fn() { scripted(listener, flight, false) })
+    let db = must_connect("${test_url(listener, "app")}?application_name=job")
+    match query(db, "select * from orders where region = $1 and n > $2", [JsonStr("eu"), JsonNull]) {
+        Ok(found) => {
+            assert found.columns == ["id", "name", "total", "at"]
+            assert found.affected == 2
+            assert found.rows.len() == 2
+            assert found.rows[0]["id"] == JsonInt(1)
+            assert found.rows[0]["name"] == JsonStr("ann")
+            assert found.rows[0]["total"] == JsonFloat(1.5)
+            assert found.rows[0]["at"] == JsonStr("2026-11-29T10:00:00+07:00")
+            assert found.rows[1]["name"] == JsonNull
+            assert found.rows[1]["total"] == JsonInt(3)
+            assert found.rows[1]["at"] == JsonNull
+        }
+        Err(reason) => assert reason == "rows"
+    }
+    close_postgres(db)
+    let sent = wait(server).unwrap_or(b"")
+    assert sent_kinds(sent) == "PBDESX"
+    assert sent.contains(b"user\x00app\x00database\x00shop\x00client_encoding\x00UTF8\x00DateStyle\x00ISO\x00application_name\x00job\x00\x00")
+    assert sent.contains(b"select * from orders where region = $1 and n > $2\x00")
+    assert sent.contains(be32(2) + to_bytes("eu") + be32(4294967295))
+    assert failure_of(query(db, "select 1", [])) == CLOSED_TEXT
+    close_postgres(db)
+}
+
+test "flow: a server error leaves the session clean for the next query" uses net, task {
+    let listener = test_listener()
+    let flight = after_auth() + failure_message("ERROR", "42P01", "relation \"nope\" does not exist") + ready(STATUS_IDLE) + one_reply() + message(EMPTY_QUERY, b"") + ready(STATUS_IDLE)
+    let server = spawn(fn() { scripted(listener, flight, false) })
+    let db = must_connect(test_url(listener, "app"))
+    assert failure_of(query(db, "select * from nope", [])) == "42P01: relation \"nope\" does not exist"
+    assert ints(query(db, "select 1 as one", []), "one") == [1]
+    match query(db, "", []) {
+        Ok(found) => assert found.rows.len() == 0 && found.columns.len() == 0 && found.affected == 0
+        Err(reason) => assert reason == "empty"
+    }
+    close_postgres(db)
+    let sent = wait(server).unwrap_or(b"")
+    assert sent_kinds(sent) == "PBDESPBDESPBDESX"
+}
+
+test "flow: notices, parameter changes and duplicate names" uses net, task {
+    let listener = test_listener()
+    let notice = message(NOTICE_RESPONSE, b"".push(83) + cstring("NOTICE") + b"".push(77) + cstring("hello") + b"".push(NUL))
+    let twice = rows_reply([Column { name: "id", type_oid: INT4_OID }, Column { name: "id", type_oid: INT4_OID }], [[Some("1"), Some("2")]], "SELECT 1", STATUS_IDLE)
+    let flight = after_auth() + notice + status_message("TimeZone", "UTC") + message(NOTIFICATION, be32(1) + cstring("ch") + cstring("x")) + one_reply() + twice + one_reply() + status_message("client_encoding", "LATIN1") + one_reply()
+    let server = spawn(fn() { scripted(listener, flight, false) })
+    let db = must_connect(test_url(listener, "app"))
+    assert ints(query(db, "select 1 as one", []), "one") == [1]
+    assert failure_of(query(db, "select a.id, b.id from a, b", [])) == "42712: the column name \"id\" appears twice in the result; name one of them with `as`"
+    assert ints(query(db, "select 1 as one", []), "one") == [1]
+    assert failure_of(query(db, "select 1 as one", [])).starts_with("08P01: 127.0.0.1:${listener.port}: the server switched client_encoding to LATIN1")
+    assert failure_of(query(db, "select 1", [])) == CLOSED_TEXT
+    close_postgres(db)
+    let sent = wait(server).unwrap_or(b"")
+}
+
+test "flow: MD5 authentication" uses net, task {
+    let listener = test_listener()
+    let flight = auth_request(AUTH_MD5, to_bytes([1, 2, 3, 4])) + after_auth() + one_reply()
+    let server = spawn(fn() { scripted(listener, flight, false) })
+    let db = must_connect(test_url(listener, "app:secret"))
+    assert ints(query(db, "select 1 as one", []), "one") == [1]
+    close_postgres(db)
+    let sent = wait(server).unwrap_or(b"")
+    assert sent.contains(b"md5911f527656472583a006e7727877b33e\x00")
+    assert sent_kinds(sent) == "pPBDESX"
+}
+
+test "flow: SCRAM-SHA-256 with the server's signature checked" uses net, task {
+    let listener = test_listener()
+    let flight = scram_flight("pencil", true) + one_reply()
+    let server = spawn(fn() { scripted(listener, flight, false) })
+    let db = must_connect(test_url(listener, "app:pencil"))
+    assert ints(query(db, "select 1 as one", []), "one") == [1]
+    close_postgres(db)
+    let sent = wait(server).unwrap_or(b"")
+    assert sent.contains(b"SCRAM-SHA-256\x00")
+    assert holds(sent, "n,,n=,r=${TEST_NONCE}")
+    assert holds(sent, "c=biws,r=${TEST_NONCE}server,p=")
+    assert sent_kinds(sent) == "ppPBDESX"
+}
+
+fn ssl_answered(answer: Bytes) -> Str uses net, task {
+    let listener = test_listener()
+    let server = spawn(fn() { scripted(listener, answer, true) })
+    let reason = match connected(test_url(listener, "app:pencil") + "?sslmode=require", TEST_NONCE) {
+        Ok(db) => {
+            close_postgres(db)
+            "connected"
+        }
+        Err(found) => found.replace(":${listener.port}", ":PORT"),
+    }
+    let sent = wait(server).unwrap_or(b"")
+    assert sent.len() >= 8 && be32(sent, 0) == 8 && be32(sent, 4) == SSL_REQUEST_CODE
+    reason
+}
+
+test "SSLRequest: one byte, S or N, and nothing behind it (note section 9)" uses net, task {
+    let prefix = "08001: 127.0.0.1:PORT: "
+    assert ssl_answered(b"N") == prefix + "the server does not accept TLS (ssl = off in postgresql.conf); use sslmode=disable on a network you trust"
+    assert ssl_answered(b"SX") == prefix + "the server sent data after accepting TLS, which an attacker on the path may have injected (CVE-2021-23222)"
+    assert ssl_answered(b"NX") == prefix + "the server answered the SSLRequest with 2 bytes starting with 78, not one S or N; it may not be PostgreSQL"
+    assert ssl_answered(b"E\x00\x00\x00\x08FATAL\x00") == prefix + "the server answered the SSLRequest with an error; it may be older than PostgreSQL 7.0 or not PostgreSQL"
+    assert ssl_answered(b"") == prefix + "the server closed the connection after the SSLRequest"
+    assert ssl_answered(b"S").starts_with(prefix)
+}
+
+fn refused_with(flight: Bytes, user_info: Str) -> Str uses net, task {
+    let listener = test_listener()
+    let server = spawn(fn() { scripted(listener, flight, flight.len() == 0) })
+    let reason = match connected(test_url(listener, user_info), TEST_NONCE) {
+        Ok(db) => {
+            close_postgres(db)
+            "connected"
+        }
+        Err(found) => found.replace(":${listener.port}", ":PORT"),
+    }
+    let sent = wait(server)
+    close_listener(listener)
+    reason
+}
+
+test "flow: authentication the client refuses" uses net, task {
+    assert refused_with(scram_flight("pencil", false), "app:pencil") == "08001: 127.0.0.1:PORT: the server's SCRAM signature is wrong: it does not know the password"
+    let server_first = "r=${TEST_NONCE}server,s=${TEST_SALT},i=4096"
+    let skipped_final = auth_request(AUTH_SASL, cstring(SCRAM_MECHANISM) + b"".push(NUL)) + auth_request(AUTH_SASL_CONTINUE, to_bytes(server_first)) + after_auth()
+    assert refused_with(skipped_final, "app:pencil") == "08001: 127.0.0.1:PORT: the server ended SCRAM without its signature"
+    assert refused_with(auth_request(AUTH_SASL, cstring(SCRAM_MECHANISM) + b"".push(NUL)) + auth_request(AUTH_SASL_CONTINUE, to_bytes("r=other,s=${TEST_SALT},i=4096")), "app:pencil") == "08001: 127.0.0.1:PORT: the server's SCRAM nonce does not extend the client's"
+    assert refused_with(auth_request(AUTH_SASL, cstring(SCRAM_MECHANISM) + b"".push(NUL)) + auth_request(AUTH_SASL_CONTINUE, to_bytes("r=${TEST_NONCE}x,s=${TEST_SALT},i=2000000000")), "app:pencil") == "08001: 127.0.0.1:PORT: the server's SCRAM iteration count is not a number from 1 to 1000000"
+    assert refused_with(auth_request(AUTH_SASL, cstring("SCRAM-SHA-256-PLUS") + b"".push(NUL)), "app:pencil") == "08001: 127.0.0.1:PORT: the server offers SASL SCRAM-SHA-256-PLUS; zontan-postgres speaks SCRAM-SHA-256 without channel binding"
+    assert refused_with(auth_request(AUTH_CLEARTEXT, b""), "app:pencil") == "08001: 127.0.0.1:PORT: ${CLEARTEXT_TEXT}"
+    assert refused_with(auth_request(AUTH_GSS, b""), "app:pencil") == "08001: 127.0.0.1:PORT: the server asks for GSSAPI authentication; zontan-postgres speaks trust, SCRAM-SHA-256 and MD5"
+    assert refused_with(auth_request(AUTH_SSPI, b""), "app:pencil") == "08001: 127.0.0.1:PORT: the server asks for SSPI authentication; zontan-postgres speaks trust, SCRAM-SHA-256 and MD5"
+    assert refused_with(auth_request(AUTH_MD5, to_bytes([1, 2, 3, 4])), "app") == "08001: 127.0.0.1:PORT: the server asks for a password and the URL has none (postgres://user:password@host:port/database)"
+    assert refused_with(failure_message("FATAL", "28P01", "password authentication failed for user \"app\""), "app:wrong") == "28P01: password authentication failed for user \"app\""
+    assert refused_with(failure_message("FATAL", "28P01", "password authentication failed for user \"app\""), "app:p%C3%A4ss") == "28P01: password authentication failed for user \"app\"; the password is not ASCII: zontan-postgres sends it as UTF-8 without SASLprep, so a password that SASLprep changes does not match"
+    assert refused_with(ready(STATUS_IDLE), "app") == "08001: 127.0.0.1:PORT: ReadyForQuery before authentication"
+    assert refused_with(b"", "app") == "08001: 127.0.0.1:PORT: the server closed the connection"
+    assert refused_with(message(NEGOTIATE_PROTOCOL, be32(0) + be32(0)), "app") == "08001: 127.0.0.1:PORT: the server does not speak protocol 3.0"
+}
+
+test "flow: an array parameter asks the server for the parameter types first" uses net, task {
+    let listener = test_listener()
+    let described = message(PARSE_COMPLETE, b"") + message(PARAMETER_DESCRIPTION, be16(2) + be32(1007) + be32(JSONB_OID)) + message(NO_DATA, b"")
+    let reply = message(BIND_COMPLETE, b"") + columns_message([Column { name: "n", type_oid: INT4_OID }]) + row_message([Some("2")]) + complete("SELECT 1") + ready(STATUS_IDLE)
+    let failed = failure_message("ERROR", "42P01", "relation \"t\" does not exist") + ready(STATUS_IDLE)
+    let flight = after_auth() + described + reply + failed + one_reply()
+    let server = spawn(fn() { scripted(listener, flight, false) })
+    let db = must_connect(test_url(listener, "app"))
+    let list = JsonList([JsonInt(1), JsonInt(2)])
+    assert ints(query(db, "select count(*)::int as n from t where id = any($1) and doc = $2", [list, list]), "n") == [2]
+    assert failure_of(query(db, "select * from t where id = any($1)", [list])) == "42P01: relation \"t\" does not exist"
+    assert ints(query(db, "select 1 as one", []), "one") == [1]
+    close_postgres(db)
+    let sent = wait(server).unwrap_or(b"")
+    assert sent_kinds(sent) == "PDHBDESPDHSPBDESX"
+    assert sent.contains(be32(5) + to_bytes("{1,2}") + be32(5) + to_bytes("[1,2]"))
+}
+
+test "flow: COPY is ended by the client and the session stays usable" uses net, task {
+    let listener = test_listener()
+    let copy_in = bound() + message(NO_DATA, b"") + message(COPY_IN, b"".push(0) + be16(0)) + failure_message("ERROR", "57014", "COPY from stdin failed: COPY is not supported by zontan-postgres") + ready(STATUS_IDLE)
+    let copy_out = bound() + message(NO_DATA, b"") + message(COPY_OUT, b"".push(0) + be16(0)) + message(COPY_DATA, to_bytes("1\n")) + message(COPY_DONE, b"") + complete("COPY 1") + ready(STATUS_IDLE)
+    let flight = after_auth() + copy_in + one_reply() + copy_out + one_reply()
+    let server = spawn(fn() { scripted(listener, flight, false) })
+    let db = must_connect(test_url(listener, "app"))
+    assert failure_of(query(db, "copy t from stdin", [])) == COPY_TEXT
+    assert ints(query(db, "select 1 as one", []), "one") == [1]
+    assert failure_of(query(db, "copy t to stdout", [])) == COPY_TEXT
+    assert ints(query(db, "select 1 as one", []), "one") == [1]
+    close_postgres(db)
+    let sent = wait(server).unwrap_or(b"")
+    assert sent_kinds(sent) == "PBDESfSPBDESPBDESPBDESX"
+}
+
+test "flow: transactions commit, roll back, and report a commit the server rolled back" uses net, task {
+    let listener = test_listener()
+    let committed = simple_reply("BEGIN", 84) + rows_reply([Column { name: "one", type_oid: INT4_OID }], [[Some("1")]], "SELECT 1", 84) + simple_reply("COMMIT", STATUS_IDLE)
+    let rolled = simple_reply("BEGIN", 84) + simple_reply("ROLLBACK", STATUS_IDLE)
+    let aborted = simple_reply("BEGIN", 84) + failure_message("ERROR", "23505", "duplicate key") + ready(STATUS_FAILED) + simple_reply("ROLLBACK", STATUS_IDLE)
+    let flight = after_auth() + committed + rolled + aborted + one_reply()
+    let server = spawn(fn() { scripted(listener, flight, false) })
+    let db = must_connect(test_url(listener, "app"))
+    let first = transaction(db, fn() {
+        assert transaction(db, fn() { Ok(0) }) == Err(NESTED_TEXT)
+        let n = ints(query(db, "select 1 as one", []), "one")
+        Ok(n.len())
+    })
+    assert first == Ok(1)
+    let second: Result[Int, Str] = transaction(db, fn() { Err("not enough stock") })
+    assert second == Err("not enough stock")
+    let third = transaction(db, fn() {
+        let ignored = query(db, "insert into t values (1)", [])
+        Ok(3)
+    })
+    assert third == Err("25P02: transaction rolled back: an earlier statement failed: 23505: duplicate key")
+    assert ints(query(db, "select 1 as one", []), "one") == [1]
+    close_postgres(db)
+    let sent = wait(server).unwrap_or(b"")
+    assert sent_kinds(sent) == "QPBDESQQQQPBDESQPBDESX"
+}
+
+test "session state: closed, busy and nested are refused before any I/O" {
+    let idle = Held { open: true, busy: false, in_transaction: false, peer: "p", tls: false, buffer: b"x", status: STATUS_IDLE, transaction_error: "" }
+    let lent = checked_out(idle)
+    assert lent.state.busy && lent.state.buffer == b"" && lent.reply == Ok(idle)
+    assert checked_out(lent.state).reply == Err(BUSY_TEXT)
+    assert closed_by_caller(lent.state).reply == false
+    let in_work = Held { open: true, busy: false, in_transaction: true, peer: "p", tls: false, buffer: b"", status: STATUS_IDLE, transaction_error: "" }
+    assert checked_out_for_transaction(in_work).reply == Err(NESTED_TEXT)
+    assert checked_out(in_work).reply.is_ok()
+    let gone = closed_by_caller(idle)
+    assert gone.reply && checked_out(gone.state).reply == Err(CLOSED_TEXT)
+}
+
+test "flow: a broken connection, another task, and close" uses net, task {
+    let listener = test_listener()
+    let fatal = bound() + failure_message("FATAL", "57P01", "terminating connection due to administrator command")
+    let flight = after_auth() + one_reply() + fatal
+    let server = spawn(fn() { scripted(listener, flight, false) })
+    let db = must_connect(test_url(listener, "app"))
+    let other = spawn(fn() { failure_of(query(db, "select 1", [])) })
+    assert wait(other) == Ok(OTHER_TASK_TEXT)
+    let transacting = spawn(fn() { transaction(db, fn() { Ok(1) }) })
+    assert wait(transacting) == Ok(Err(OTHER_TASK_TEXT))
+    let closing = spawn(fn() { close_postgres(db) })
+    assert wait(closing) == Ok(())
+    assert ints(query(db, "select 1 as one", []), "one") == [1]
+    let ended = failure_of(query(db, "select 1", [])).replace(":${listener.port}", ":PORT")
+    assert ended == "08006: 127.0.0.1:PORT: the server ended the connection: 57P01: terminating connection due to administrator command"
+    assert failure_of(query(db, "select 1", [])) == CLOSED_TEXT
+    assert run_script(db, "select 1") == Err(CLOSED_TEXT)
+    close_postgres(db)
+    let sent = wait(server)
+    let cut_listener = test_listener()
+    let cut_server = spawn(fn() { scripted(cut_listener, after_auth() + bound(), true) })
+    let cut_db = must_connect(test_url(cut_listener, "app"))
+    let broken = failure_of(query(cut_db, "select 1", [])).replace(":${cut_listener.port}", ":PORT")
+    assert broken == "08006: 127.0.0.1:PORT: the server closed the connection" || broken.starts_with("08006: 127.0.0.1:PORT: ")
+    assert failure_of(query(cut_db, "select 1", [])) == CLOSED_TEXT
+    let cut_sent = wait(cut_server)
+}
+
+test "flow: lengths and counts from the server are checked" uses net, task {
+    let listener = test_listener()
+    let oversized = b"".push(DATA_ROW) + be32(MAX_MESSAGE_BYTES + 1)
+    let flight = after_auth() + bound() + oversized
+    let server = spawn(fn() { scripted(listener, flight, true) })
+    let db = must_connect(test_url(listener, "app"))
+    assert failure_of(query(db, "select 1", [])).starts_with("08P01: 127.0.0.1:${listener.port}: a message of type 68 claims 1073741825 bytes")
+    let sent = wait(server)
+}
+
+fn survived(result: Result[QueryResult, Str]) -> Result[Unit, Str] {
+    match result {
+        Err(reason) if reason.starts_with("08") => Err(reason),
+        _ => Ok(()),
+    }
+}
+
+fn hostile_steps(url: Str) -> Result[Unit, Str] uses net {
+    let db = connected(url, TEST_NONCE)?
+    survived(query(db, "select * from t", []))?
+    survived(query(db, "select * from nope", []))?
+    let list = JsonList([JsonInt(1), JsonStr("a\"b")])
+    survived(query(db, "select $1::int[], $2::jsonb", [list, list]))?
+    survived(query(db, "copy t from stdin", []))?
+    let done = transaction(db, fn() {
+        survived(query(db, "select 1 as one", []))?
+        Ok(1)
+    })
+    match done {
+        Err(reason) if reason.starts_with("08") => return Err(reason),
+        _ => {}
+    }
+    close_postgres(db)
+    Ok(())
+}
+
+fn hostile_flight() -> Bytes {
+    let columns = [Column { name: "ids", type_oid: 1007 }, Column { name: "doc", type_oid: JSONB_OID }, Column { name: "name", type_oid: TEXT_OID }, Column { name: "x", type_oid: FLOAT8_OID }, Column { name: "at", type_oid: TIMESTAMPTZ_OID }]
+    let rows = rows_reply(columns, [[Some("{{1,NULL},{3,4}}"), Some("{\"a\": [1]}"), Some("q\"x"), Some("NaN"), Some("2026-11-29 10:00:00+05:30")], [None, None, None, None, None]], "SELECT 2", STATUS_IDLE)
+    let failed = failure_message("ERROR", "42P01", "relation \"nope\" does not exist") + ready(STATUS_IDLE)
+    let described = message(PARSE_COMPLETE, b"") + message(PARAMETER_DESCRIPTION, be16(2) + be32(1007) + be32(JSONB_OID)) + columns_message([Column { name: "a", type_oid: 1007 }, Column { name: "b", type_oid: JSONB_OID }])
+    let bound_rows = message(BIND_COMPLETE, b"") + columns_message([Column { name: "a", type_oid: 1007 }, Column { name: "b", type_oid: JSONB_OID }]) + row_message([Some("{1}"), Some("[1]")]) + complete("SELECT 1") + ready(STATUS_IDLE)
+    let copy_in = bound() + message(NO_DATA, b"") + message(COPY_IN, b"".push(0) + be16(0)) + failure_message("ERROR", "57014", "COPY from stdin failed") + ready(STATUS_IDLE)
+    let committed = simple_reply("BEGIN", 84) + rows_reply([Column { name: "one", type_oid: INT4_OID }], [[Some("1")]], "SELECT 1", 84) + simple_reply("COMMIT", STATUS_IDLE)
+    scram_flight("pencil", true) + rows + failed + described + bound_rows + copy_in + committed
+}
+
+fn hostile_run(listener: Listener, flight: Bytes) -> Result[Unit, Str] uses net, task {
+    let server = spawn(fn() { scripted(listener, flight, true) })
+    let outcome = hostile_steps(test_url(listener, "app:pencil"))
+    let sent = wait(server)
+    outcome
+}
+
+test "hostile server: every cut of the recorded flight is an 08 error, every flipped byte returns" uses net, task {
+    let listener = test_listener()
+    let flight = hostile_flight()
+    let whole = spawn(fn() { scripted(listener, flight, false) })
+    assert hostile_steps(test_url(listener, "app:pencil")) == Ok(())
+    let whole_sent = wait(whole)
+    for cut in range(0, flight.len()) {
+        match hostile_run(listener, flight.slice(0, cut)) {
+            Ok(_) => assert cut == -1
+            Err(reason) => assert reason.starts_with("08")
+        }
+    }
+    for at in range(0, flight.len()) {
+        let mut flipped = flight
+        flipped[at] = bxor(flipped[at], 255)
+        let outcome = hostile_run(listener, flipped)
+    }
+    let md5 = auth_request(AUTH_MD5, to_bytes([1, 2, 3, 4])) + after_auth() + one_reply()
+    for cut in range(0, md5.len()) {
+        let outcome = hostile_run(listener, md5.slice(0, cut))
+        assert outcome.is_err()
+    }
+}

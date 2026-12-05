@@ -42,9 +42,9 @@ the tree:
 | Execute | run grants only, through `run` | read grants, run grants, system set | same |
 | File metadata (`stat`) | only beneath grants | everywhere (Landlock has no right for it) | everywhere (`file-read-metadata`, needed by dyld and `realpath`) |
 | TCP | granted hosts and ports | no `--allow-net`: none; with it: granted ports on any host (ABI 4, every grant names a port), else any | no `--allow-net`: none; with it: granted ports, `localhost` or any host |
-| UDP, UNIX sockets, other families | runtime resolver only | UDP only with `--allow-net` (Landlock has no UDP rights; seccomp allows `AF_INET`/`AF_INET6` only); UNIX sockets never | UDP port 53 with a granted name, any UDP with a bare `--allow-net`; the `mDNSResponder` socket when run is also granted; no other UNIX socket |
+| UDP, UNIX sockets, other families | UDP to granted hosts and ports; UNIX stream sockets on `unix:<path>` grants | UDP only with `--allow-net` (Landlock has no UDP rights; seccomp allows `AF_INET`/`AF_INET6`, and `AF_UNIX` streams only under a unix grant); `bind` of a UNIX socket only in the parent directory of a unix grant (`MAKE_SOCK`); `connect` to any UNIX socket the file modes allow once `AF_UNIX` is let through, so no `--allow-run` program starts under a unix grant | UDP port 53 with a granted name, any UDP with a bare `--allow-net`, the UDP twins of the TCP port rules; each unix grant's socket (connect, bind, and `file-write*` on its path); the `mDNSResponder` socket when run is also granted; no other UNIX socket |
 | Signals, `ptrace` | own tasks | `ptrace` within the domain (ABI 1); signals within the domain (ABI 6, Linux 6.12) | own sandbox (`signal (target same-sandbox)`) |
-| Terminal injection | none | `TIOCSTI`, `TIOCLINUX` refused (seccomp) | `file-ioctl` denied by default |
+| Terminal injection | none | `TIOCSTI`, `TIOCLINUX` refused (seccomp) | `file-ioctl` denied by default, except `TIOCSETA` on a pseudo-terminal (`/dev/ttys*`) for `raw_mode` |
 | SysV IPC, kernel keyrings, Mach services | none | refused (seccomp): both are shared with the user's other processes | denied by default; Mach services as §3.3 lists |
 | setuid programs | none | do not gain privileges (`no_new_privs`) | unchanged |
 
@@ -165,6 +165,7 @@ macOS all of `/private/var/folders`, `/Library` outside the developer tools, IOK
 (allow signal (target same-sandbox))
 (allow sysctl-read)
 (allow file-read-metadata)
+(allow file-ioctl (require-all (regex #"^/dev/ttys[0-9]+$") (ioctl-command TIOCSETA)))
 (allow file-read* <read grants> <run grants> <system set> <runtime needs>)
 (allow process-exec <read grants> <run grants> <system set>)
 (allow file-map-executable <read grants> <run grants> <system set>)
@@ -193,7 +194,8 @@ Linux:
   1. `arch` must be the target's audit architecture, else refuse;
   2. x86-64: `nr` with bit 30 set (x32 ABI) is refused;
   3. `socket`: allowed only when the policy has an `--allow-net` grant and the low 32 bits of `args[0]` are `AF_INET`
-     or `AF_INET6`; everything else, `AF_UNIX` included, is refused (`socketpair` stays allowed: it has no address);
+     or `AF_INET6`, or the policy has a `unix:` grant, `args[0]` is `AF_UNIX` and `args[1]` is `SOCK_STREAM`
+     or `SOCK_STREAM | SOCK_CLOEXEC`; everything else is refused (`socketpair` stays allowed: it has no address);
   4. `ioctl` whose low 32 bits of `args[1]` are `TIOCSTI` or `TIOCLINUX` is refused;
   5. `io_uring_setup` is refused (`IORING_OP_SOCKET` would create sockets past the filter);
   6. SysV IPC (`msgget`, `msgctl`, `msgrcv`, `msgsnd`, `semget`, `semctl`, `semop`, `semtimedop`, `shmget`, `shmctl`,
@@ -209,6 +211,11 @@ macOS:
   otherwise (SBPL accepts no other host). A grant without a port uses `*` as the port; a bare `--allow-net` is
   `(allow network-outbound (remote ip "*:*"))` and `(allow network-bind network-inbound (local ip "*:*"))`, not
   `(allow network*)`, which would also open every UNIX socket (`docker.sock`, for one).
+- Per net grant, the UDP twins of the TCP rules: `(remote udp "H:p")` and `(local udp "H:p")`.
+- Per unix grant `P` (and its canonical spelling when a symlink differs, `/tmp` -> `/private/tmp`):
+  `(allow network-outbound (remote unix-socket (path-literal "P")))`,
+  `(allow network-bind network-inbound (local unix-socket (path-literal "P")))` and `(allow file-write* (literal "P"))`:
+  `bind` creates the socket node, which Seatbelt checks as a file write (without it `bind` is `EPERM`).
 - With a granted name or a bare `--allow-net` (the resolver must ask DNS): `(allow network-outbound (remote udp "*:53"))`;
   with `--allow-run` as well: `(allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))`.
 
@@ -262,6 +269,11 @@ Why:
 
 Missing Landlock extras (TCP rules before ABI 4, scopes before ABI 6) do not count as unavailable: §1's table states
 what each kernel binds.
+
+A `unix:` grant on Linux takes the unavailable path for `--allow-run` only, with the reason `Landlock cannot limit
+connect on a unix-socket path, so a child could reach any socket`: once seccomp lets `AF_UNIX` through, a child bound
+by the kernel layer alone could connect to any socket. The program itself keeps its runtime check of each path. To
+lift when a verify host's Landlock reports a right for `connect` on a pathname socket ([os-primitives](notes/os-primitives.md) §3.5 item 3).
 
 ## 6. Interaction with the stage 2 walk
 

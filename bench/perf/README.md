@@ -4259,3 +4259,312 @@ The program is 4 clients and a server with 4 workers in one process doing 40,000
 | 3 | 0.074s | 0.054s (c) | 1.37x | 0.270s | 0.183s (c) | 1.47x |
 
 The ratio is over the 1.25x per-program bar; accepted by the user 2026-12-03 with the user-time cause above.
+
+## Goal 4 on x86-64 and three new shapes (2026-12-04, main fc1aa27b + gate5)
+
+Release gate 5 ([direction](../../docs/direction.md) §8): the goal-4 table on x86-64 as well as arm64, with three programs shaped like the 2026-12-03 head-to-head runs. These numbers were taken before gates 1 and 3 ended; the run after them is [Goal 4 for release 0.2](#goal-4-for-release-02-arm64-and-x86-64-2026-12-05-main-82b3d5bf).
+
+**Method.** `sh zt-x64-goal4/run.sh <repo> --runs 3 --cpus 4-9` rsyncs the repository to the x86-64 Ubuntu host and runs the harness (`resources.zt`, `ZONTAN_CPUS=1`, best of 3) inside an `--platform linux/amd64` container; the harness knows the machine (`inside.py` picks `MUSL_TARGET`, the Dockerfile takes `ARG RUST_MUSL`). Load average 3.5 before and 1.05 after, programs on cpuset 4-9. No Python ports exist for the three new programs, so `run.py` needs `--skip python` for them. `http_server` needs cores 0-3 (`PINNED_CPUS`), so its row comes from a second run on cpuset 0-3 (load 0.7 before, 1.3 after); the first run's `fail` row is replaced by it. The ceiling columns (`-mcpu=apple-m4`) do not exist on x86-64 and are left out. Raw logs: `~/.cache/zontan-native/gate5-x64.log`, `gate5-x64-httpserver.log`, `gate5-x64-results.json`.
+
+**Geomeans, Zontan / best of C/C++, Rust, Go over the 22 programs that ran** (the `http_server` row is not in the geomean rows): time 1.57x, CPU 1.58x, peak memory 0.83x. Over the 1.25x time bar: bytecode 6.05x, calls 3.23x, parser 2.18x, json 1.99x, spectral_norm 1.88x, fannkuch 1.77x, nbody 1.75x, group_by 1.69x, http_server 1.64x, http 1.62x, tokenize 1.48x, stats 1.48x, ledger 1.40x, report 1.40x, grid 1.39x, pipeline 1.35x, interp 1.31x, json_std 1.29x. Met: binary_trees 0.65x, sort_structs 0.92x, word_freq 0.75x. `spawn` is 6.81x against Go goroutines and is reported, not gated. The x86-64 table is much worse than arm64 (0.97x geomean on 2026-12-02); that agrees with the x86-64 backend gaps found in the 2026-12-03 head-to-head (global register map, loop-invariant `Bytes` work, slice copy), so it is not a new fact, and none of its causes is re-analysed here.
+
+**The three new programs** (`bench/perf/calls`, `bytecode`, `parser`; each with `.zt`, `.rs`, `.go`, `.c`; sizes in `run.py`: calls 42, bytecode 30,000,000, parser 2,000,000). Clean room: only the shapes of the 2026-12-03 runs (many small calls with a recursion, a byte-code loop over `Bytes`, a recursive-descent parser over generated text); no code of any other project. The parser regenerates its input with an LCG, so every language reads the same bytes without a file. Outputs equal in all four languages.
+
+| program | arm64 (Mac, Docker, main fc1aa27b) time, best of 3 | x86-64 time | peak MB arm64 / x86-64 |
+|---|---|---|---|
+| bytecode | 4.97x best (1.023 s against C static 0.205 s) | 6.05x | 0.4 / 0.3 (0.83x) |
+| calls | 2.05x (1.005 s against Rust 0.491 s) | 3.23x | 0.5 / 0.8 (3.00x) |
+| parser | 1.68x (1.144 s against Rust gnu 0.679 s) | 2.18x | 65.4 (1.27x) / 65.7 (1.28x) |
+
+Likely causes as first written (hypotheses): call overhead (calls), `Bytes` index checks in the dispatch loop (bytecode), field loads and stores in a `mut` struct (parser). Measured on 2026-12-05 in [gate5-causes](../../docs/notes/gate5-causes.md): the `mut` struct hypothesis is refuted for both bytecode and parser; checks are 16-31% of each gap; calls is mostly `fib`'s second recursive call, which rustc turns into a loop. The arm64 log is `~/.cache/zontan-native/gate5-arm64.log` (only the three new programs and `hello` were run).
+
+#### Time (best wall)
+
+| program | zontan | c | c static | rust | rust gnu | go | best | zt/best | zt/c | zt/rust | zt/go |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| binary_trees | 0.188s | 0.310s | 0.290s | 0.739s | 0.348s | 0.524s | 0.290s (c static) | 0.65x | 0.65x | 0.54x | 0.36x |
+| bytecode | 1.482s | 0.245s | 0.288s | 0.299s | 0.308s | 0.444s | 0.245s (c) | 6.05x | 6.05x | 4.95x | 3.34x |
+| calls | 1.991s | 0.675s | 0.686s | 0.618s | 0.617s | 1.095s | 0.617s (rust gnu) | 3.23x | 2.95x | 3.23x | 1.82x |
+| fannkuch | 0.268s | 0.152s | 0.173s | 0.220s | 0.163s | 0.161s | 0.152s (c) | 1.77x | 1.77x | 1.64x | 1.67x |
+| grid | 0.431s | 0.312s | 0.310s | 0.613s | 0.351s | 0.540s | 0.310s (c static) | 1.39x | 1.39x | 1.23x | 0.80x |
+| group_by | 0.452s | 0.280s | 0.267s | 0.957s | 0.307s | 0.593s | 0.267s (c static) | 1.69x | 1.69x | 1.47x | 0.76x |
+| hello | 0.001s | 0.002s | 0.001s | 0.001s | 0.001s | 0.001s | 0.001s (rust) | 0.96x | 0.74x | 0.96x | 0.51x |
+| http | 0.611s | 0.390s | 0.378s | 1.023s | 0.508s | 2.431s | 0.378s (c static) | 1.62x | 1.62x | 1.20x | 0.25x |
+| http_server | 0.129s | 0.080s | 0.079s | 0.165s | 0.110s | 0.316s | 0.079s (c static) | 1.64x | 1.64x | 1.17x | 0.41x |
+| interp | 0.663s | 0.540s | 0.506s | 0.924s | 0.514s | 0.520s | 0.506s (c static) | 1.31x | 1.31x | 1.29x | 1.28x |
+| json | 0.801s | 0.466s | 0.457s | 0.784s | 0.403s | 0.475s | 0.403s (rust gnu) | 1.99x | 1.75x | 1.99x | 1.68x |
+| json_std | 0.518s | 0.469s | 0.460s | 0.787s | 0.402s | 0.474s | 0.402s (rust gnu) | 1.29x | 1.13x | 1.29x | 1.09x |
+| ledger | 0.315s | 0.227s | 0.225s | 0.575s | 0.296s | 0.366s | 0.225s (c static) | 1.40x | 1.40x | 1.06x | 0.86x |
+| nbody | 0.510s | 0.364s | 0.357s | 0.291s | 0.292s | 0.570s | 0.291s (rust) | 1.75x | 1.43x | 1.75x | 0.89x |
+| parser | 1.866s | 1.014s | 0.982s | 1.659s | 0.856s | 1.138s | 0.856s (rust gnu) | 2.18x | 1.90x | 2.18x | 1.64x |
+| pipeline | 0.565s | 0.458s | 0.464s | 0.417s | 0.423s | 0.668s | 0.417s (rust) | 1.35x | 1.23x | 1.35x | 0.85x |
+| report | 0.372s | 0.270s | 0.265s | 0.768s | 0.298s | 0.459s | 0.265s (c static) | 1.40x | 1.40x | 1.25x | 0.81x |
+| sort_structs | 0.352s | 0.457s | 0.452s | 0.466s | 0.383s | 1.106s | 0.383s (rust gnu) | 0.92x | 0.78x | 0.92x | 0.32x |
+| spawn | 0.022s | 0.029s | 0.029s | 0.034s | 0.033s | 0.003s | 0.003s (go) | 6.81x | 0.75x | 0.66x | 6.81x |
+| spectral_norm | 0.570s | 0.311s | 0.304s | 0.303s | 0.311s | 0.310s | 0.303s (rust) | 1.88x | 1.88x | 1.88x | 1.84x |
+| stats | 0.749s | 0.505s | 0.506s | 0.954s | 0.944s | 0.970s | 0.505s (c) | 1.48x | 1.48x | 0.79x | 0.77x |
+| tokenize | 0.319s | 0.294s | 0.289s | 0.333s | 0.216s | 0.420s | 0.216s (rust gnu) | 1.48x | 1.10x | 1.48x | 0.76x |
+| word_freq | 0.353s | 0.481s | 0.469s | 0.819s | 0.578s | 0.622s | 0.469s (c static) | 0.75x | 0.75x | 0.61x | 0.57x |
+| **geomean** | | | | | | | | 1.57x | 1.47x | 1.40x | 0.93x |
+
+#### CPU time (cgroup, best)
+
+| program | zontan | c | c static | rust | rust gnu | go | best | zt/best | zt/c | zt/rust | zt/go |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| binary_trees | 0.188s | 0.305s | 0.282s | 0.733s | 0.339s | 1.228s | 0.282s (c static) | 0.67x | 0.67x | 0.55x | 0.15x |
+| bytecode | 1.474s | 0.236s | 0.285s | 0.293s | 0.299s | 0.438s | 0.236s (c) | 6.24x | 6.24x | 5.03x | 3.36x |
+| calls | 1.976s | 0.666s | 0.677s | 0.608s | 0.608s | 1.087s | 0.608s (rust) | 3.25x | 2.97x | 3.25x | 1.82x |
+| fannkuch | 0.259s | 0.146s | 0.169s | 0.218s | 0.156s | 0.158s | 0.146s (c) | 1.78x | 1.78x | 1.66x | 1.64x |
+| grid | 0.425s | 0.304s | 0.302s | 0.611s | 0.346s | 0.552s | 0.302s (c static) | 1.41x | 1.41x | 1.23x | 0.77x |
+| group_by | 0.446s | 0.277s | 0.264s | 0.951s | 0.303s | 0.714s | 0.264s (c static) | 1.69x | 1.69x | 1.47x | 0.62x |
+| hello | 0.000s | 0.001s | 0.001s | 0.000s | 0.001s | 0.001s | 0.000s (rust) | 0.92x | 0.74x | 0.92x | 0.51x |
+| http | 0.600s | 0.381s | 0.378s | 1.016s | 0.507s | 2.771s | 0.378s (c static) | 1.59x | 1.59x | 1.18x | 0.22x |
+| http_server | 0.511s | 0.312s | 0.310s | 0.632s | 0.424s | 1.000s | 0.310s (c static) | 1.65x | 1.65x | 1.21x | 0.51x |
+| interp | 0.660s | 0.533s | 0.502s | 0.919s | 0.508s | 0.526s | 0.502s (c static) | 1.32x | 1.32x | 1.30x | 1.26x |
+| json | 0.792s | 0.462s | 0.457s | 0.782s | 0.399s | 0.871s | 0.399s (rust gnu) | 1.99x | 1.73x | 1.99x | 0.91x |
+| json_std | 0.509s | 0.462s | 0.456s | 0.783s | 0.400s | 0.864s | 0.400s (rust gnu) | 1.27x | 1.12x | 1.27x | 0.59x |
+| ledger | 0.309s | 0.221s | 0.220s | 0.569s | 0.295s | 0.411s | 0.220s (c static) | 1.41x | 1.41x | 1.05x | 0.75x |
+| nbody | 0.507s | 0.354s | 0.354s | 0.290s | 0.291s | 0.569s | 0.290s (rust) | 1.75x | 1.43x | 1.75x | 0.89x |
+| parser | 1.864s | 1.009s | 0.977s | 1.652s | 0.852s | 1.191s | 0.852s (rust gnu) | 2.19x | 1.91x | 2.19x | 1.57x |
+| pipeline | 0.558s | 0.451s | 0.455s | 0.414s | 0.416s | 0.669s | 0.414s (rust) | 1.35x | 1.24x | 1.35x | 0.83x |
+| report | 0.369s | 0.266s | 0.257s | 0.761s | 0.293s | 0.516s | 0.257s (c static) | 1.44x | 1.44x | 1.26x | 0.71x |
+| sort_structs | 0.344s | 0.453s | 0.446s | 0.463s | 0.380s | 1.159s | 0.380s (rust gnu) | 0.90x | 0.77x | 0.90x | 0.30x |
+| spawn | 0.027s | 0.036s | 0.033s | 0.040s | 0.038s | 0.003s | 0.003s (go) | 8.02x | 0.81x | 0.69x | 8.02x |
+| spectral_norm | 0.568s | 0.302s | 0.302s | 0.302s | 0.302s | 0.303s | 0.302s (c static) | 1.88x | 1.88x | 1.88x | 1.87x |
+| stats | 0.746s | 0.497s | 0.498s | 0.947s | 0.938s | 1.092s | 0.497s (c) | 1.50x | 1.50x | 0.80x | 0.68x |
+| tokenize | 0.316s | 0.289s | 0.288s | 0.328s | 0.215s | 0.713s | 0.215s (rust gnu) | 1.47x | 1.10x | 1.47x | 0.44x |
+| word_freq | 0.350s | 0.481s | 0.465s | 0.818s | 0.574s | 0.759s | 0.465s (c static) | 0.75x | 0.75x | 0.61x | 0.46x |
+| **geomean** | | | | | | | | 1.58x | 1.48x | 1.40x | 0.77x |
+
+#### Peak memory (cgroup memory.peak, MB; geomean over benches > 5 MB)
+
+| program | zontan | c | c static | rust | rust gnu | go | best | zt/best | zt/c | zt/rust | zt/go |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| binary_trees | 8.4 | 16.3 | 16.8 | 17.8 | 16.5 | 20.5 | 16.3 (c) | 0.52x | 0.52x | 0.51x | 0.41x |
+| bytecode | 0.3 | 0.5 | 0.4 | 0.4 | 0.5 | 1.5 | 0.4 (c static) | 0.83x | 0.83x | 0.80x | 0.19x |
+| calls | 0.8 | 0.3 | 0.5 | 0.2 | 0.5 | 1.7 | 0.2 (rust) | 3.00x | 2.34x | 3.00x | 0.43x |
+| fannkuch | 0.5 | 0.5 | 0.4 | 0.5 | 0.4 | 1.6 | 0.4 (c static) | 1.42x | 1.42x | 1.13x | 0.32x |
+| grid | 438.8 | 413.0 | 412.8 | 439.5 | 413.1 | 890.5 | 412.8 (c static) | 1.06x | 1.06x | 1.06x | 0.49x |
+| group_by | 117.3 | 85.3 | 84.9 | 128.6 | 124.9 | 165.4 | 84.9 (c static) | 1.38x | 1.38x | 0.94x | 0.71x |
+| hello | 0.2 | 0.2 | 0.2 | 0.2 | 0.2 | 1.5 | 0.2 (c) | 1.00x | 1.00x | 1.00x | 0.17x |
+| http | 0.3 | 0.5 | 0.2 | 0.8 | 0.8 | 8.8 | 0.2 (c static) | 1.22x | 1.22x | 0.41x | 0.03x |
+| http_server | 1.7 | 1.7 | 1.5 | 1.9 | 1.7 | 8.7 | 1.5 (c static) | 1.14x | 1.14x | 1.01x | 0.19x |
+| interp | 0.3 | 0.8 | 0.4 | 0.5 | 0.5 | 7.8 | 0.4 (c static) | 0.72x | 0.72x | 0.64x | 0.04x |
+| json | 193.7 | 447.4 | 447.4 | 472.8 | 498.7 | 290.7 | 290.7 (go) | 0.67x | 0.43x | 0.41x | 0.67x |
+| json_std | 193.7 | 447.4 | 447.4 | 472.6 | 498.5 | 313.1 | 313.1 (go) | 0.62x | 0.43x | 0.41x | 0.62x |
+| ledger | 220.2 | 156.5 | 156.4 | 196.3 | 248.4 | 193.7 | 156.4 (c static) | 1.41x | 1.41x | 1.12x | 1.14x |
+| nbody | 0.3 | 0.4 | 0.5 | 0.5 | 0.3 | 1.8 | 0.3 (rust gnu) | 0.84x | 0.64x | 0.84x | 0.16x |
+| parser | 65.7 | 51.8 | 51.5 | 51.6 | 51.8 | 120.7 | 51.5 (c static) | 1.28x | 1.28x | 1.27x | 0.54x |
+| pipeline | 383.7 | 382.5 | 382.5 | 382.8 | 382.8 | 384.8 | 382.5 (c static) | 1.00x | 1.00x | 1.00x | 1.00x |
+| report | 146.0 | 164.1 | 164.1 | 158.2 | 160.5 | 184.9 | 158.2 (rust) | 0.92x | 0.89x | 0.92x | 0.79x |
+| sort_structs | 115.0 | 115.9 | 115.9 | 131.2 | 159.2 | 116.0 | 115.9 (c) | 0.99x | 0.99x | 0.88x | 0.99x |
+| spawn | 21.8 | 21.6 | 21.5 | 20.0 | 19.5 | 1.8 | 1.8 (go) | 12.48x | 1.02x | 1.12x | 12.48x |
+| spectral_norm | 0.4 | 0.8 | 0.5 | 0.5 | 0.8 | 2.4 | 0.5 (rust) | 0.90x | 0.84x | 0.90x | 0.18x |
+| stats | 32.1 | 31.1 | 31.1 | 46.2 | 46.5 | 83.9 | 31.1 (c) | 1.03x | 1.03x | 0.70x | 0.38x |
+| tokenize | 81.0 | 110.7 | 110.6 | 106.7 | 106.9 | 222.4 | 106.7 (rust) | 0.76x | 0.73x | 0.76x | 0.36x |
+| word_freq | 79.6 | 366.6 | 366.4 | 446.4 | 575.9 | 511.6 | 366.4 (c static) | 0.22x | 0.22x | 0.18x | 0.16x |
+| **geomean** | | | | | | | | 0.83x | 0.78x | 0.70x | 0.57x |
+
+
+## Goal 4 for release 0.2, arm64 and x86-64 (2026-12-05, main 82b3d5bf)
+
+Release gate 5 ([direction](../../docs/direction.md) §9) closed with this run: the goal-4 programs and the three gate-5 shapes (`calls`, `bytecode`, `parser`) measured again after gates 1 and 3 and the gate-5 fixes (parser time, bytecode, `Bytes` remap, calls frame, `write_macho`). If `compiler/` changes before the 0.2 tag, the run is repeated; the version bump alone does not change generated code.
+
+**Method.** arm64: `nice -n 10 bin/zontan run bench/perf/resources.zt --runs 3 --scenarios "" --skip-selfbuild`, linux-arm64 container on the M4 Pro (Colima, 6 CPUs), Docker lock held, no other container, load 2.5 at the start and 3.4 at the end. x86-64: `sh zt-x64-goal4/run.sh <repo> --runs 3 --cpus 4-9` on the Ubuntu host (load 0.0 at the start, 1.1 at the end), then `--cpus 0-3 http_server` for the server row (it needs cores 0-3, `PINNED_CPUS`). Zontan programs at `ZONTAN_CPUS=1`, best of 3, outputs checked equal in every language.
+
+**Geomeans, Zontan / best of C/C++, Rust, Go.** Same program sets as before, so the rows compare with the 2026-12-02 (arm64) and 2026-12-04 (x86-64) runs.
+
+| set | arm64 time | arm64 CPU | x86-64 time | x86-64 CPU |
+|---|---|---|---|---|
+| 17 programs (without `hello`, `spawn`, `http_server`) | 0.96x (was 0.97x) | 0.96x (was 0.97x) | 1.35x | 1.37x |
+| the 17 and the three gate-5 shapes | 1.07x | 1.07x | 1.52x | 1.53x |
+| every row the harness geomeans (x86-64 without `http_server`, as on 2026-12-04) | 1.09x | 1.09x | 1.52x (was 1.57x) | 1.53x (was 1.58x) |
+
+Peak memory over the programs above 5 MB: arm64 0.80x (0.82x with `parser`), x86-64 0.81x (0.82x with `parser`); was 0.78x on arm64 and 0.83x on x86-64.
+
+| gate-5 shape | arm64 time (2026-12-04) | arm64 time now | x86-64 time (2026-12-04) | x86-64 time now | peak MB arm64 / x86-64 now |
+|---|---|---|---|---|---|
+| bytecode | 4.97x | 2.72x (0.546 s against C static 0.201 s) | 6.05x | 4.61x (1.115 s against C 0.242 s) | 0.5 / 0.2 (sub-MB) |
+| calls | 2.05x | 2.05x (1.011 s against Rust 0.493 s) | 3.23x | 3.00x (1.851 s against Rust 0.617 s) | 0.3 / 0.3 (was 0.5 / 0.8) |
+| parser | 1.68x | 1.39x (0.937 s against Rust gnu 0.675 s) | 2.18x | 1.78x (1.518 s against Rust gnu 0.854 s) | 52.6 / 52.8 = 1.02x (was 65.4 / 65.7) |
+
+Over the 1.25x time bar. arm64: bytecode 2.72x, calls 2.05x, `http_server` 1.72x (the VM row of the 2026-12-02 section, it compares only within a run), parser 1.39x, http 1.34x, stats 1.27x; grid fell to 1.19x. x86-64: the same 18 programs as on 2026-12-04 (bytecode 4.61x, calls 3.00x, json 1.98x, spectral_norm 1.88x, group_by 1.80x, fannkuch 1.78x, parser 1.78x, nbody 1.64x, `http_server` 1.63x, http 1.60x, report 1.47x, stats 1.46x, tokenize 1.45x, ledger 1.41x, pipeline 1.36x, grid 1.35x, json_std 1.29x, interp 1.28x). Each is a decided row of [Missed bars](../../docs/goals.md#missed-bars); group_by moved 1.69x -> 1.80x on x86-64 while arm64 stayed at 1.11x, not analysed. Peak over 1.25x above 1 MB: ledger 1.41x and group_by 1.38x on both, the `Str` layout row; `spawn` against goroutines is reported, not gated.
+
+### arm64 (linux-arm64 container, M4 Pro)
+
+#### Time (best wall)
+
+| program | zontan | c | c static | rust | rust gnu | go | best | zt/best | zt/c | zt/rust | zt/go |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| binary_trees | 0.096s | 0.286s | 0.275s | 0.483s | 0.297s | 0.377s | 0.275s (c static) | 0.35x | 0.35x | 0.32x | 0.25x |
+| bytecode | 0.546s | 0.203s | 0.201s | 0.220s | 0.221s | 0.296s | 0.201s (c static) | 2.72x | 2.72x | 2.48x | 1.85x |
+| calls | 1.011s | 0.536s | 0.553s | 0.493s | 0.514s | 0.690s | 0.493s (rust) | 2.05x | 1.89x | 2.05x | 1.47x |
+| fannkuch | 0.144s | 0.120s | 0.120s | 0.137s | 0.136s | 0.131s | 0.120s (c static) | 1.20x | 1.20x | 1.06x | 1.09x |
+| grid | 0.171s | 0.154s | 0.144s | 0.352s | 0.205s | 0.362s | 0.144s (c static) | 1.19x | 1.19x | 0.84x | 0.47x |
+| group_by | 0.243s | 0.238s | 0.219s | 0.353s | 0.250s | 0.453s | 0.219s (c static) | 1.11x | 1.11x | 0.97x | 0.54x |
+| hello | 0.000s | 0.001s | 0.001s | 0.000s | 0.001s | 0.001s | 0.000s (rust) | 0.95x | 0.80x | 0.95x | 0.42x |
+| http | 0.370s | 0.281s | 0.276s | 0.671s | 0.354s | 1.658s | 0.276s (c static) | 1.34x | 1.34x | 1.05x | 0.22x |
+| http_server | 0.080s | 0.059s | 0.046s | 0.167s | 0.065s | 0.244s | 0.046s (c static) | 1.72x | 1.72x | 1.22x | 0.33x |
+| interp | 0.347s | 0.409s | 0.402s | 0.660s | 0.421s | 0.414s | 0.402s (c static) | 0.86x | 0.86x | 0.82x | 0.84x |
+| json | 0.321s | 0.316s | 0.309s | 0.359s | 0.267s | 0.332s | 0.267s (rust gnu) | 1.20x | 1.04x | 1.20x | 0.97x |
+| json_std | 0.266s | 0.322s | 0.308s | 0.360s | 0.269s | 0.331s | 0.269s (rust gnu) | 0.99x | 0.87x | 0.99x | 0.80x |
+| ledger | 0.159s | 0.161s | 0.156s | 0.221s | 0.221s | 0.283s | 0.156s (c static) | 1.02x | 1.02x | 0.72x | 0.56x |
+| nbody | 0.227s | 0.292s | 0.291s | 0.233s | 0.233s | 0.310s | 0.233s (rust) | 0.97x | 0.78x | 0.97x | 0.73x |
+| parser | 0.937s | 0.758s | 0.747s | 0.876s | 0.675s | 0.983s | 0.675s (rust gnu) | 1.39x | 1.25x | 1.39x | 0.95x |
+| pipeline | 0.222s | 0.259s | 0.258s | 0.215s | 0.235s | 0.438s | 0.215s (rust) | 1.03x | 0.86x | 1.03x | 0.51x |
+| report | 0.220s | 0.209s | 0.210s | 0.289s | 0.226s | 0.348s | 0.209s (c) | 1.05x | 1.05x | 0.97x | 0.63x |
+| sort_structs | 0.219s | 0.322s | 0.322s | 0.286s | 0.344s | 0.772s | 0.286s (rust) | 0.76x | 0.68x | 0.76x | 0.28x |
+| spawn | 0.069s | 0.078s | 0.071s | 0.089s | 0.086s | 0.001s | 0.001s (go) | 52.57x | 0.97x | 0.80x | 52.57x |
+| spectral_norm | 0.215s | 0.257s | 0.256s | 0.212s | 0.212s | 0.292s | 0.212s (rust gnu) | 1.02x | 0.84x | 1.02x | 0.74x |
+| stats | 0.384s | 0.303s | 0.303s | 0.585s | 0.543s | 0.578s | 0.303s (c static) | 1.27x | 1.27x | 0.71x | 0.66x |
+| tokenize | 0.197s | 0.262s | 0.267s | 0.206s | 0.166s | 0.363s | 0.166s (rust gnu) | 1.19x | 0.75x | 1.19x | 0.54x |
+| word_freq | 0.217s | 0.434s | 0.428s | 0.429s | 0.451s | 0.568s | 0.428s (c static) | 0.51x | 0.51x | 0.51x | 0.38x |
+| **geomean** | | | | | | | | 1.09x | 1.01x | 0.97x | 0.61x |
+
+#### CPU time (cgroup, best)
+
+| program | zontan | c | c static | rust | rust gnu | go | best | zt/best | zt/c | zt/rust | zt/go |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| binary_trees | 0.096s | 0.279s | 0.273s | 0.481s | 0.297s | 0.695s | 0.273s (c static) | 0.35x | 0.35x | 0.32x | 0.14x |
+| bytecode | 0.537s | 0.200s | 0.200s | 0.219s | 0.219s | 0.290s | 0.200s (c) | 2.68x | 2.68x | 2.46x | 1.85x |
+| calls | 0.999s | 0.521s | 0.543s | 0.484s | 0.501s | 0.676s | 0.484s (rust) | 2.07x | 1.92x | 2.07x | 1.48x |
+| fannkuch | 0.143s | 0.120s | 0.119s | 0.135s | 0.135s | 0.131s | 0.119s (c static) | 1.21x | 1.21x | 1.06x | 1.09x |
+| grid | 0.167s | 0.153s | 0.138s | 0.351s | 0.205s | 0.375s | 0.138s (c static) | 1.21x | 1.21x | 0.82x | 0.45x |
+| group_by | 0.242s | 0.238s | 0.215s | 0.352s | 0.245s | 0.523s | 0.215s (c static) | 1.13x | 1.13x | 0.99x | 0.46x |
+| hello | 0.000s | 0.000s | 0.000s | 0.000s | 0.000s | 0.001s | 0.000s (rust) | 0.69x | 0.48x | 0.69x | 0.20x |
+| http | 0.364s | 0.281s | 0.272s | 0.663s | 0.352s | 1.832s | 0.272s (c static) | 1.34x | 1.34x | 1.04x | 0.20x |
+| http_server | 0.268s | 0.185s | 0.175s | 0.567s | 0.206s | 0.683s | 0.175s (c static) | 1.54x | 1.54x | 1.31x | 0.39x |
+| interp | 0.347s | 0.406s | 0.400s | 0.652s | 0.418s | 0.433s | 0.400s (c static) | 0.87x | 0.87x | 0.83x | 0.80x |
+| json | 0.312s | 0.314s | 0.307s | 0.359s | 0.267s | 0.542s | 0.267s (rust gnu) | 1.17x | 1.02x | 1.17x | 0.58x |
+| json_std | 0.266s | 0.316s | 0.305s | 0.357s | 0.269s | 0.556s | 0.269s (rust gnu) | 0.99x | 0.87x | 0.99x | 0.48x |
+| ledger | 0.152s | 0.157s | 0.155s | 0.220s | 0.218s | 0.322s | 0.155s (c static) | 0.98x | 0.98x | 0.70x | 0.47x |
+| nbody | 0.227s | 0.291s | 0.290s | 0.229s | 0.233s | 0.310s | 0.229s (rust) | 0.99x | 0.78x | 0.99x | 0.73x |
+| parser | 0.923s | 0.751s | 0.747s | 0.868s | 0.670s | 1.006s | 0.670s (rust gnu) | 1.38x | 1.24x | 1.38x | 0.92x |
+| pipeline | 0.222s | 0.259s | 0.258s | 0.211s | 0.232s | 0.439s | 0.211s (rust) | 1.05x | 0.86x | 1.05x | 0.50x |
+| report | 0.216s | 0.209s | 0.205s | 0.289s | 0.221s | 0.374s | 0.205s (c static) | 1.06x | 1.06x | 0.98x | 0.58x |
+| sort_structs | 0.213s | 0.322s | 0.322s | 0.284s | 0.343s | 0.797s | 0.284s (rust) | 0.75x | 0.66x | 0.75x | 0.27x |
+| spawn | 0.062s | 0.070s | 0.067s | 0.080s | 0.079s | 0.001s | 0.001s (go) | 49.18x | 0.93x | 0.79x | 49.18x |
+| spectral_norm | 0.214s | 0.255s | 0.254s | 0.212s | 0.211s | 0.290s | 0.211s (rust gnu) | 1.01x | 0.84x | 1.01x | 0.74x |
+| stats | 0.384s | 0.301s | 0.302s | 0.577s | 0.536s | 0.671s | 0.301s (c) | 1.28x | 1.28x | 0.72x | 0.57x |
+| tokenize | 0.193s | 0.254s | 0.258s | 0.200s | 0.166s | 0.521s | 0.166s (rust gnu) | 1.16x | 0.76x | 1.16x | 0.37x |
+| word_freq | 0.213s | 0.428s | 0.420s | 0.427s | 0.448s | 0.660s | 0.420s (c static) | 0.51x | 0.51x | 0.50x | 0.32x |
+| **geomean** | | | | | | | | 1.09x | 1.01x | 0.97x | 0.53x |
+
+#### Peak memory (cgroup memory.peak, MB; geomean over benches > 5 MB)
+
+| program | zontan | c | c static | rust | rust gnu | go | best | zt/best | zt/c | zt/rust | zt/go |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| binary_trees | 8.3 | 16.3 | 16.5 | 17.7 | 16.3 | 19.8 | 16.3 (c) | 0.51x | 0.51x | 0.51x | 0.42x |
+| bytecode | 0.5 | 0.3 | 0.4 | 0.3 | 0.5 | 1.8 | 0.3 (c) | 1.83x | 1.83x | 1.83x | 0.28x |
+| calls | 0.3 | 0.3 | 0.3 | 0.3 | 0.3 | 2.0 | 0.3 (c) | 1.00x | 1.00x | 1.00x | 0.14x |
+| fannkuch | 0.4 | 0.3 | 0.3 | 0.3 | 0.3 | 1.5 | 0.3 (c) | 1.39x | 1.39x | 1.39x | 0.25x |
+| grid | 438.8 | 412.8 | 412.8 | 440.1 | 413.1 | 998.3 | 412.8 (c) | 1.06x | 1.06x | 1.06x | 0.44x |
+| group_by | 117.3 | 85.1 | 84.8 | 128.3 | 124.7 | 166.9 | 84.8 (c static) | 1.38x | 1.38x | 0.94x | 0.70x |
+| hello | 0.3 | 0.3 | 0.3 | 0.3 | 0.3 | 1.5 | 0.3 (c) | 1.00x | 1.00x | 1.00x | 0.18x |
+| http | 0.3 | 0.5 | 0.3 | 1.1 | 0.3 | 8.3 | 0.3 (rust gnu) | 1.00x | 0.93x | 1.00x | 0.03x |
+| http_server | 1.5 | 1.6 | 1.5 | 1.9 | 1.9 | 8.7 | 1.5 (c static) | 1.01x | 1.01x | 0.78x | 0.17x |
+| interp | 0.4 | 0.5 | 0.4 | 1.1 | 0.5 | 7.7 | 0.4 (c static) | 0.98x | 0.98x | 0.80x | 0.05x |
+| json | 177.7 | 447.3 | 447.3 | 472.7 | 498.6 | 291.1 | 291.1 (go) | 0.61x | 0.40x | 0.38x | 0.61x |
+| json_std | 193.6 | 447.3 | 447.3 | 472.8 | 498.5 | 281.8 | 281.8 (go) | 0.69x | 0.43x | 0.41x | 0.69x |
+| ledger | 220.0 | 156.3 | 156.1 | 196.1 | 248.3 | 194.9 | 156.1 (c static) | 1.41x | 1.41x | 1.12x | 1.13x |
+| nbody | 0.4 | 0.3 | 0.3 | 0.3 | 0.3 | 1.8 | 0.3 (c) | 1.37x | 1.37x | 1.37x | 0.21x |
+| parser | 52.6 | 51.6 | 51.7 | 51.5 | 51.7 | 180.5 | 51.5 (rust) | 1.02x | 1.02x | 1.02x | 0.29x |
+| pipeline | 383.6 | 382.5 | 382.5 | 382.6 | 382.6 | 384.9 | 382.5 (c) | 1.00x | 1.00x | 1.00x | 1.00x |
+| report | 146.0 | 164.1 | 163.8 | 158.0 | 160.3 | 180.1 | 158.0 (rust) | 0.92x | 0.89x | 0.92x | 0.81x |
+| sort_structs | 114.9 | 115.9 | 115.6 | 131.2 | 158.9 | 116.2 | 115.6 (c static) | 0.99x | 0.99x | 0.88x | 0.99x |
+| spawn | 4.5 | 5.2 | 4.8 | 3.8 | 4.5 | 2.0 | 2.0 (go) | 2.23x | 0.94x | 1.18x | 2.23x |
+| spectral_norm | 0.3 | 0.3 | 0.3 | 0.4 | 0.5 | 2.6 | 0.3 (c) | 1.00x | 1.00x | 0.64x | 0.10x |
+| stats | 31.9 | 30.9 | 30.9 | 46.2 | 46.3 | 81.3 | 30.9 (c) | 1.03x | 1.03x | 0.69x | 0.39x |
+| tokenize | 80.6 | 110.6 | 110.5 | 106.5 | 106.8 | 198.7 | 106.5 (rust) | 0.76x | 0.73x | 0.76x | 0.41x |
+| word_freq | 79.5 | 366.6 | 366.3 | 446.2 | 575.9 | 511.2 | 366.3 (c static) | 0.22x | 0.22x | 0.18x | 0.16x |
+| **geomean** | | | | | | | | 0.82x | 0.76x | 0.68x | 0.54x |
+
+
+### x86-64 (amd64 container, Ubuntu host; `http_server` row from the cpuset 0-3 run)
+
+#### Time (best wall)
+
+| program | zontan | c | c static | rust | rust gnu | go | best | zt/best | zt/c | zt/rust | zt/go |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| binary_trees | 0.196s | 0.312s | 0.287s | 0.742s | 0.342s | 0.524s | 0.287s (c static) | 0.68x | 0.68x | 0.57x | 0.37x |
+| bytecode | 1.115s | 0.242s | 0.287s | 0.295s | 0.304s | 0.443s | 0.242s (c) | 4.61x | 4.61x | 3.78x | 2.51x |
+| calls | 1.851s | 0.676s | 0.688s | 0.617s | 0.618s | 1.094s | 0.617s (rust) | 3.00x | 2.74x | 3.00x | 1.69x |
+| fannkuch | 0.268s | 0.151s | 0.177s | 0.220s | 0.161s | 0.161s | 0.151s (c) | 1.78x | 1.78x | 1.67x | 1.66x |
+| grid | 0.424s | 0.313s | 0.313s | 0.613s | 0.357s | 0.552s | 0.313s (c) | 1.35x | 1.35x | 1.19x | 0.77x |
+| group_by | 0.484s | 0.282s | 0.269s | 0.954s | 0.307s | 0.586s | 0.269s (c static) | 1.80x | 1.80x | 1.58x | 0.83x |
+| hello | 0.001s | 0.002s | 0.001s | 0.001s | 0.002s | 0.001s | 0.001s (rust) | 1.00x | 0.58x | 1.00x | 0.61x |
+| http | 0.607s | 0.387s | 0.380s | 1.018s | 0.511s | 2.384s | 0.380s (c static) | 1.60x | 1.60x | 1.19x | 0.25x |
+| http_server | 0.129s | 0.079s | 0.080s | 0.167s | 0.109s | 0.312s | 0.079s (c) | 1.63x | 1.63x | 1.18x | 0.41x |
+| interp | 0.648s | 0.540s | 0.508s | 0.928s | 0.513s | 0.516s | 0.508s (c static) | 1.28x | 1.28x | 1.26x | 1.26x |
+| json | 0.798s | 0.468s | 0.460s | 0.788s | 0.403s | 0.482s | 0.403s (rust gnu) | 1.98x | 1.73x | 1.98x | 1.66x |
+| json_std | 0.524s | 0.467s | 0.461s | 0.786s | 0.406s | 0.482s | 0.406s (rust gnu) | 1.29x | 1.14x | 1.29x | 1.09x |
+| ledger | 0.316s | 0.230s | 0.224s | 0.574s | 0.298s | 0.367s | 0.224s (c static) | 1.41x | 1.41x | 1.06x | 0.86x |
+| nbody | 0.482s | 0.363s | 0.358s | 0.296s | 0.294s | 0.572s | 0.294s (rust gnu) | 1.64x | 1.34x | 1.64x | 0.84x |
+| parser | 1.518s | 1.017s | 0.987s | 1.650s | 0.854s | 1.147s | 0.854s (rust gnu) | 1.78x | 1.54x | 1.78x | 1.32x |
+| pipeline | 0.564s | 0.464s | 0.463s | 0.416s | 0.421s | 0.666s | 0.416s (rust) | 1.36x | 1.22x | 1.36x | 0.85x |
+| report | 0.381s | 0.274s | 0.259s | 0.764s | 0.302s | 0.457s | 0.259s (c static) | 1.47x | 1.47x | 1.26x | 0.83x |
+| sort_structs | 0.346s | 0.457s | 0.450s | 0.465s | 0.384s | 1.107s | 0.384s (rust gnu) | 0.90x | 0.77x | 0.90x | 0.31x |
+| spawn | 0.022s | 0.030s | 0.027s | 0.045s | 0.042s | 0.003s | 0.003s (go) | 6.95x | 0.80x | 0.52x | 6.95x |
+| spectral_norm | 0.570s | 0.307s | 0.304s | 0.305s | 0.305s | 0.307s | 0.304s (c static) | 1.88x | 1.88x | 1.87x | 1.86x |
+| stats | 0.740s | 0.505s | 0.505s | 0.937s | 0.930s | 0.984s | 0.505s (c static) | 1.46x | 1.46x | 0.80x | 0.75x |
+| tokenize | 0.314s | 0.292s | 0.292s | 0.334s | 0.216s | 0.433s | 0.216s (rust gnu) | 1.45x | 1.08x | 1.45x | 0.73x |
+| word_freq | 0.328s | 0.485s | 0.481s | 0.831s | 0.585s | 0.643s | 0.481s (c static) | 0.68x | 0.68x | 0.56x | 0.51x |
+| **geomean** | | | | | | | | 1.52x | 1.43x | 1.36x | 0.89x |
+
+#### CPU time (cgroup, best)
+
+| program | zontan | c | c static | rust | rust gnu | go | best | zt/best | zt/c | zt/rust | zt/go |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| binary_trees | 0.196s | 0.304s | 0.282s | 0.735s | 0.341s | 1.230s | 0.282s (c static) | 0.69x | 0.69x | 0.57x | 0.16x |
+| bytecode | 1.113s | 0.237s | 0.285s | 0.294s | 0.299s | 0.437s | 0.237s (c) | 4.70x | 4.70x | 3.79x | 2.55x |
+| calls | 1.842s | 0.667s | 0.680s | 0.609s | 0.610s | 1.087s | 0.609s (rust) | 3.03x | 2.76x | 3.03x | 1.70x |
+| fannkuch | 0.264s | 0.146s | 0.169s | 0.218s | 0.156s | 0.159s | 0.146s (c) | 1.81x | 1.81x | 1.69x | 1.66x |
+| grid | 0.420s | 0.305s | 0.303s | 0.612s | 0.352s | 0.555s | 0.303s (c static) | 1.38x | 1.38x | 1.19x | 0.76x |
+| group_by | 0.482s | 0.275s | 0.263s | 0.952s | 0.305s | 0.709s | 0.263s (c static) | 1.83x | 1.83x | 1.58x | 0.68x |
+| hello | 0.000s | 0.002s | 0.000s | 0.000s | 0.002s | 0.001s | 0.000s (rust) | 0.79x | 0.75x | 0.79x | 0.42x |
+| http | 0.606s | 0.381s | 0.380s | 1.016s | 0.508s | 2.647s | 0.380s (c static) | 1.60x | 1.60x | 1.19x | 0.23x |
+| http_server | 0.508s | 0.312s | 0.314s | 0.631s | 0.424s | 0.999s | 0.312s (c) | 1.63x | 1.63x | 1.20x | 0.51x |
+| interp | 0.646s | 0.532s | 0.503s | 0.918s | 0.507s | 0.535s | 0.503s (c static) | 1.28x | 1.28x | 1.27x | 1.21x |
+| json | 0.792s | 0.463s | 0.459s | 0.784s | 0.399s | 0.881s | 0.399s (rust gnu) | 1.99x | 1.73x | 1.99x | 0.90x |
+| json_std | 0.522s | 0.461s | 0.455s | 0.785s | 0.401s | 0.923s | 0.401s (rust gnu) | 1.30x | 1.15x | 1.30x | 0.57x |
+| ledger | 0.308s | 0.222s | 0.220s | 0.569s | 0.296s | 0.451s | 0.220s (c static) | 1.40x | 1.40x | 1.04x | 0.68x |
+| nbody | 0.480s | 0.354s | 0.354s | 0.291s | 0.290s | 0.569s | 0.290s (rust gnu) | 1.65x | 1.36x | 1.65x | 0.84x |
+| parser | 1.516s | 1.010s | 0.979s | 1.647s | 0.852s | 1.197s | 0.852s (rust gnu) | 1.78x | 1.55x | 1.78x | 1.27x |
+| pipeline | 0.560s | 0.455s | 0.455s | 0.407s | 0.413s | 0.667s | 0.407s (rust) | 1.37x | 1.23x | 1.37x | 0.84x |
+| report | 0.379s | 0.266s | 0.258s | 0.761s | 0.292s | 0.528s | 0.258s (c static) | 1.47x | 1.47x | 1.30x | 0.72x |
+| sort_structs | 0.341s | 0.453s | 0.446s | 0.462s | 0.381s | 1.163s | 0.381s (rust gnu) | 0.90x | 0.76x | 0.90x | 0.29x |
+| spawn | 0.026s | 0.033s | 0.028s | 0.042s | 0.041s | 0.003s | 0.003s (go) | 8.46x | 0.92x | 0.63x | 8.46x |
+| spectral_norm | 0.568s | 0.302s | 0.302s | 0.302s | 0.302s | 0.304s | 0.302s (c static) | 1.88x | 1.88x | 1.88x | 1.87x |
+| stats | 0.738s | 0.498s | 0.496s | 0.935s | 0.923s | 1.111s | 0.496s (c static) | 1.49x | 1.49x | 0.80x | 0.66x |
+| tokenize | 0.314s | 0.289s | 0.285s | 0.329s | 0.212s | 0.730s | 0.212s (rust gnu) | 1.48x | 1.10x | 1.48x | 0.43x |
+| word_freq | 0.326s | 0.479s | 0.474s | 0.825s | 0.583s | 0.847s | 0.474s (c static) | 0.69x | 0.69x | 0.56x | 0.38x |
+| **geomean** | | | | | | | | 1.53x | 1.44x | 1.36x | 0.74x |
+
+#### Peak memory (cgroup memory.peak, MB; geomean over benches > 5 MB)
+
+| program | zontan | c | c static | rust | rust gnu | go | best | zt/best | zt/c | zt/rust | zt/go |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| binary_trees | 8.4 | 16.5 | 16.5 | 17.8 | 16.3 | 20.1 | 16.3 (rust gnu) | 0.52x | 0.51x | 0.52x | 0.42x |
+| bytecode | 0.2 | 0.5 | 0.4 | 0.3 | 0.5 | 1.8 | 0.3 (rust) | 0.91x | 0.70x | 0.91x | 0.14x |
+| calls | 0.3 | 0.5 | 0.5 | 0.3 | 0.5 | 1.7 | 0.3 (rust) | 1.16x | 0.70x | 1.16x | 0.21x |
+| fannkuch | 0.4 | 0.3 | 0.8 | 0.3 | 0.5 | 1.6 | 0.3 (rust) | 1.28x | 1.20x | 1.28x | 0.25x |
+| grid | 438.9 | 412.8 | 413.0 | 439.3 | 413.2 | 924.3 | 412.8 (c) | 1.06x | 1.06x | 1.06x | 0.47x |
+| group_by | 117.5 | 85.1 | 85.1 | 128.3 | 125.2 | 161.5 | 85.1 (c static) | 1.38x | 1.38x | 0.94x | 0.73x |
+| hello | 0.2 | 0.2 | 0.2 | 0.2 | 0.4 | 1.5 | 0.2 (c) | 1.00x | 1.00x | 1.00x | 0.17x |
+| http | 0.5 | 0.8 | 0.5 | 0.8 | 0.5 | 8.9 | 0.5 (c static) | 1.00x | 1.00x | 0.96x | 0.06x |
+| http_server | 1.7 | 1.7 | 1.5 | 2.0 | 1.8 | 8.5 | 1.5 (c static) | 1.12x | 1.12x | 0.90x | 0.19x |
+| interp | 0.4 | 0.5 | 0.7 | 0.8 | 0.5 | 8.3 | 0.5 (c) | 0.80x | 0.80x | 0.76x | 0.05x |
+| json | 177.7 | 447.6 | 447.4 | 472.7 | 498.6 | 274.1 | 274.1 (go) | 0.65x | 0.40x | 0.38x | 0.65x |
+| json_std | 193.9 | 447.6 | 447.6 | 472.8 | 498.7 | 270.5 | 270.5 (go) | 0.72x | 0.43x | 0.41x | 0.72x |
+| ledger | 220.1 | 156.5 | 156.4 | 196.3 | 248.4 | 194.3 | 156.4 (c static) | 1.41x | 1.41x | 1.12x | 1.13x |
+| nbody | 0.5 | 0.4 | 0.5 | 0.5 | 0.3 | 1.5 | 0.3 (rust gnu) | 1.83x | 1.15x | 1.83x | 0.33x |
+| parser | 52.8 | 51.8 | 51.6 | 51.9 | 51.8 | 120.5 | 51.6 (c static) | 1.02x | 1.02x | 1.02x | 0.44x |
+| pipeline | 383.5 | 382.8 | 382.8 | 382.8 | 382.5 | 384.8 | 382.5 (rust gnu) | 1.00x | 1.00x | 1.00x | 1.00x |
+| report | 146.0 | 164.1 | 164.0 | 157.9 | 160.4 | 179.8 | 157.9 (rust) | 0.92x | 0.89x | 0.92x | 0.81x |
+| sort_structs | 115.1 | 115.9 | 115.9 | 131.2 | 159.2 | 116.3 | 115.9 (c) | 0.99x | 0.99x | 0.88x | 0.99x |
+| spawn | 21.8 | 21.6 | 21.9 | 18.2 | 17.4 | 2.0 | 2.0 (go) | 10.90x | 1.01x | 1.25x | 10.90x |
+| spectral_norm | 0.2 | 0.5 | 0.5 | 0.7 | 0.5 | 2.5 | 0.5 (c) | 0.50x | 0.50x | 0.48x | 0.10x |
+| stats | 32.0 | 31.0 | 31.1 | 46.4 | 46.5 | 83.6 | 31.0 (c) | 1.03x | 1.03x | 0.69x | 0.38x |
+| tokenize | 81.0 | 110.7 | 110.6 | 106.7 | 106.9 | 221.9 | 106.7 (rust) | 0.76x | 0.73x | 0.76x | 0.37x |
+| word_freq | 79.4 | 366.6 | 366.6 | 446.2 | 576.1 | 511.5 | 366.6 (c) | 0.22x | 0.22x | 0.18x | 0.16x |
+| **geomean** | | | | | | | | 0.82x | 0.76x | 0.68x | 0.56x |

@@ -1,0 +1,114 @@
+module main
+
+import std.io (print)
+import std.fs (exists, remove_file)
+import std.task (spawn, wait, stop)
+import std.net (udp_bind, udp_connect, send, send_to, receive_from, set_timeout, close, listen_unix, connect_unix, close_listener, serve, read_request, write_response, write_request, read_response, NetError)
+
+fn metrics() -> List[Str] {
+    ["requests:1|c", "requests:2|c", "latency:12|ms", "requests:4|c", "latency:30|ms"]
+}
+
+const SOCKET_PATH: Str = "s34-probe.sock"
+
+fn reason(error: NetError) -> Str {
+    match error {
+        Refused(text) => "refused: " + text,
+        Timeout(text) => "timeout: " + text,
+        Closed(text) => "closed: " + text,
+        AddressInUse(text) => text,
+        Unreachable(text) => text,
+        BadAddress(text) => text,
+        BadRequest(text) => text,
+        BadResponse(text) => text,
+        NetOther(text) => "other: " + text,
+        BadCertificate(text) => text,
+    }
+}
+
+fn metric_value(line: Str) -> Int {
+    let after_name = line.split(":").get(1).unwrap_or("0")
+    to_int(after_name.split("|").get(0).unwrap_or("0")).unwrap_or(0)
+}
+
+fn metric_name(line: Str) -> Str {
+    line.split(":").get(0).unwrap_or("")
+}
+
+fn send_metrics(port: Int) -> Result[Str, NetError] uses net {
+    let socket = udp_connect("127.0.0.1", port)?
+    set_timeout(socket, 5000)?
+    for line in metrics() {
+        send(socket, line.to_bytes())?
+    }
+    send(socket, b"flush")?
+    let summary = receive_from(socket)?
+    close(socket)
+    Ok(summary.data.to_text().unwrap_or("not text"))
+}
+
+fn collect_metrics() -> Result[Unit, NetError] uses net, io, task {
+    let service = udp_bind("127.0.0.1", 0)?
+    set_timeout(service, 5000)?
+    let port = service.port
+    let client = spawn(fn() { send_metrics(port) })
+    let mut requests = 0
+    let mut latency_total = 0
+    let mut latency_count = 0
+    let mut done = false
+    while !done {
+        let datagram = receive_from(service)?
+        let line = datagram.data.to_text().unwrap_or("")
+        if line == "flush" {
+            let summary = "requests=${requests} latency_avg=${latency_total / max(latency_count, 1)}ms"
+            send_to(service, datagram.host, datagram.port, summary.to_bytes())?
+            done = true
+        } else if metric_name(line) == "requests" {
+            requests += metric_value(line)
+        } else if metric_name(line) == "latency" {
+            latency_total += metric_value(line)
+            latency_count += 1
+        }
+    }
+    match wait(client) {
+        Ok(Ok(summary)) => print("udp client got: ${summary}"),
+        Ok(Err(error)) => print("udp client failed: ${reason(error)}"),
+        Err(problem) => print("udp client task failed: ${problem}"),
+    }
+    close(service)
+    Ok(())
+}
+
+fn http_over_unix() -> Result[Unit, NetError] uses net, io, task, fs {
+    if exists(SOCKET_PATH) {
+        let removed = remove_file(SOCKET_PATH)
+    }
+    let listener = listen_unix(SOCKET_PATH)?
+    let server = spawn(fn() {
+        serve(listener, 1, fn(conn) {
+            match read_request(conn) {
+                Ok(request) => {
+                    let body = "{\"method\":\"${request.method}\",\"path\":\"${request.path}\"}"
+                    let written = write_response(conn, 200, ["Content-Type: application/json"], body)
+                }
+                Err(_) => {}
+            }
+        })
+    })
+    let conn = connect_unix(SOCKET_PATH)?
+    set_timeout(conn, 5000)?
+    write_request(conn, "GET", "http://localhost/v1/status", [], "")?
+    let response = read_response(conn, "GET")?
+    print("unix http: ${response.status} ${response.body}")
+    close(conn)
+    stop(server)
+    close_listener(listener)
+    print("socket removed: ${!exists(SOCKET_PATH)}")
+    Ok(())
+}
+
+fn main() -> Result[Unit, Str] uses net, io, task, fs {
+    collect_metrics().map_err(reason)?
+    http_over_unix().map_err(reason)?
+    Ok(())
+}

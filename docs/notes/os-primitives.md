@@ -2,7 +2,8 @@
 
 Status: APPROVED by the user 2026-11-30 (the ten points of §10 and the stage order of §9), on branch `core-ceiling`
 (from main 296aa4c). Stage 1 (signals) is built and merged (5edfe6f); stages 2 to 6 follow the pilot library of
-[direction](../direction.md) §8, gate 3 (order changed 2026-11-30). §11 is a separate proposal and is not approved.
+[direction](../direction.md) §8, gate 3 (order changed 2026-11-30). Stages 2 to 5 are merged; stage 6 (numbers,
+audit, documents) is §7.5 and §8.1, with the missed bars in [goals](../goals.md#missed-bars). §11 is a separate proposal and is not approved.
 
 Why: four shapes of the [catalog](../shapes.md) are tagged `none`: no program can write them, because the
 operating-system capability is not reachable from std and there is no FFI (S32 signals, S34 UDP and unix sockets,
@@ -34,7 +35,7 @@ Every design point was decided for agents; the reason follows the pick. §10 lis
 | Effects | no new effect: `env`, `process`, `net`, `io`, `fs` |
 | wasm, web | every new function is a build error, as `std.net` and `std.task` are |
 | Bars | time and resources against the best of C/C++, Rust and Go, not Go alone (§7) |
-| Memory safety | new intrinsics are total from the start (they check their own buffer bounds); a stage is done only under `--guard-heap`, `--rc-check`, a fuzz shape and a re-run of the `std.native` audit (§8) |
+| Memory safety | new intrinsics are total from the start (they check their own buffer bounds); a stage is done only under `--guard-heap`, a fuzz shape and a re-run of the `std.native` audit (§8) |
 | Order | signals, child pipes, UDP and unix sockets, raw terminal, file offsets, then numbers and documents (§9) |
 
 ## 1. Signals (S32)
@@ -286,12 +287,24 @@ fn supervise(name: Str, cmd: Command) -> Unit uses process, io, time {
 - **Exit without polling the clock.** `run` with a deadline sleeps 1 to 50 ms between `wait4(WNOHANG)` calls. A
   `Child` instead holds a descriptor that becomes readable at exit and sits in the same poll as the pipes: Linux
   `pidfd_open` (434 on both architectures; `ENOSYS` before 5.3 falls back to `run`'s backoff), macOS a `kqueue` with
-  `EVFILT_PROC` and `NOTE_EXIT`. Stage 2 first probes that macOS `poll` accepts a kqueue descriptor; if not, the
-  pipes join the kqueue. `run` with a deadline moves onto the same mechanism (its 50 ms worst case goes away).
-- **State**: per-task child table in the context block, as the open-file table; the `Child` value holds an index
-  and a generation, so a stale copy is detected, not misdirected. Descriptors are close-on-exec.
+  `EVFILT_PROC` and `NOTE_EXIT`. `run` with a deadline moves onto the same mechanism (its 50 ms worst case goes
+  away). Probe done in stage 2 (C program, macOS 26 arm64): `poll` on a kqueue descriptor that watches `NOTE_EXIT`
+  reports `POLLIN` at the child's exit, so the pipes stay in `poll` and the kqueue is one more entry; registering an
+  already-exited (zombie) pid fails with `ESRCH`, which falls back to `run`'s `wait4(WNOHANG)` backoff, as `ENOSYS`
+  does on Linux; a new kqueue descriptor is already close-on-exec.
+- **State**: one child table for the whole program in `.bss` (`CHILD_LIMIT` words), not one per task. An entry is
+  `context_base | pid`: contexts are aligned to `CONTEXT_SPAN` (2^30), so owner and pid share one word, and claim
+  (compare-and-swap of an empty word) and clear are single-word atomics. Reason: in threads mode `main`'s end only
+  calls `exit_group`, and "no child outlives the program" needs `main`'s end to reach the children of every task.
+  The `Child` value holds no index or generation: its `state` is one shared list (owner, the runtime's I/O record,
+  final status), so every copy sees the final status and a stale copy cannot be misdirected. Descriptors are
+  close-on-exec.
 - **Tasks**: the exit path of a task (return, abort, `exit`, `stop`) already closes the descriptors it owns; it now
-  also kills and reaps its children.
+  also kills and reaps its children (its own table entries). `main`'s end and an abort that ends the program kill and
+  reap every entry. Using a `Child` from a task that did not start it aborts at the user's call site (each child
+  function checks the owner first). The abort path was checked by hand only, in both modes: no golden test can run a
+  check after an abort (a `.cmd` file stops at a non-zero exit, and a program cannot learn its own path to restart
+  itself); `tests/capabilities/child_end.cmd` covers return, `exit` and a task still running at `main`'s end.
 - New system calls: Linux `pidfd_open`; macOS `_kqueue`, `_kevent`. `send_signal` is the existing `sys_kill`.
 - **`FROM scratch`**: unchanged cost. S40 is tagged `process` like S36 (a program that starts other programs needs
   them in its image); it raises "std and `std.process`" and "writable", not the std number.
@@ -310,7 +323,7 @@ fn supervise(name: Str, cmd: Command) -> Unit uses process, io, time {
 ```
 module net
 
-pub struct UdpSocket { fd: Int, port: Int }
+pub struct UdpSocket { fd: Int, port: Int, peer: Str }
 pub struct Datagram { data: Bytes, host: Str, port: Int }
 
 pub fn udp_bind(host: Str, port: Int) -> Result[UdpSocket, NetError] uses net {}
@@ -365,15 +378,66 @@ pub fn listen_unix(path: Str) -> Result[Listener, NetError] uses net {}
 - **macOS**: per unix grant `(allow network-outbound (remote unix-socket (path-literal "P")))` and
   `(allow network-bind network-inbound (local unix-socket (path-literal "P")))`; per net grant the UDP twins of the
   TCP rules (`remote udp "H:p"`, `local udp "H:p"`).
-- The verdict matrix (`tests/capabilities/matrix`) gains the UDP and unix operations.
+- The verdict matrix (`tests/capabilities/matrix`) gains the UDP and unix operations. As built (stage 3): that
+  file is the file-scope walk matrix, so the UDP and unix verdicts are capability fixtures instead:
+  `udp_unix_denied` (`send_to` and `udp_connect` to an ungranted host, `udp_bind` on `0.0.0.0`, `connect_unix` and
+  `listen_unix` without a unix grant, each with its `zontan: denied` line), `unix_granted` (a granted socket works, a
+  sibling is denied) and `kernel_linux_unix_run` (the `--allow-run` refusal under a unix grant); usage errors
+  `usage_unix_under_write` and `usage_unix_empty`. Decided for agents (stage 3), not a change of rule.
+- **Seatbelt, found in stage 3**: `bind` of a unix socket creates its node, which Seatbelt checks as a file write;
+  without `(allow file-write* (literal "P"))` per unix grant (and its canonical spelling, `/tmp` -> `/private/tmp`)
+  `listen_unix` fails with `EPERM` under the profile.
 
 ### 3.4 Runtime
 
-`sys_socket` takes the kind already; new intrinsics `sys_sendto(fd, data, at, count, address, length)` and
-`sys_recvfrom(fd, buffer, address_buffer)`: Linux arm64 206 and 207, x86-64 44 and 45, macOS `_sendto` and
-`_recvfrom`. Unix addresses are built in `lib/runtime.zt` (family 1, the path, a NUL); `connect`, `bind`, `listen`
+`sys_socket` takes the kind already; new intrinsics `sys_sendto(fd, data, address)` and
+`sys_recvfrom(fd, buffer, address)` (as built: smaller than the six-argument form first written, and total, since
+every length comes from the objects' own length words; `address` `""` is a null address, and `recvfrom` refuses an
+inline or shorter than 8-byte address buffer with `-EINVAL`): Linux arm64 206 and 207, x86-64 44 and 45, macOS
+`_sendto` and `_recvfrom`. Both retry on `EINTR` and `recvfrom` waits through the task scheduler's idle poll first,
+as `read` does. macOS UDP sockets get `SO_SNDBUF` 65,536: the default (`net.inet.udp.maxdgram` 9,216) made a
+65,507-byte `send` fail with `EMSGSIZE`. Unix addresses are built in `lib/runtime.zt` (family 1, the path, a NUL); `connect`, `bind`, `listen`
 and `accept` exist. The 16-bit family and the length byte of macOS's `sockaddr` go through the shim that already
 converts `sockaddr_in`. wasm: build error.
+
+### 3.5 Points left open, decided at stage start (2026-12-04)
+
+1. **`UdpSocket` carries `peer: Str`** (`""` after `udp_bind`, the peer as text after `udp_connect`), beside `fd` and
+   `port`, as `Conn` does. Reason: item 1 of §3.2 needs the runtime to know whether a socket has a peer, and the
+   kernels disagree (Linux sends a `sendto` with an address on a connected UDP socket to that address, macOS answers
+   `EISCONN`); a field costs nothing, a `getpeername` per send costs a system call. `UdpSocket` is opaque like
+   `Child`: only `udp_bind` and `udp_connect` make one, and a task's result cannot hold one (H4).
+2. **`close_listener` finds the path itself**: a unix `Listener` has `port` 0 (a TCP listener never does, its port is
+   read back after `bind`), and `getsockname` returns the path, so `Listener` gains no field.
+3. **Landlock, re-checked**: a right for `connect` on a pathname socket exists upstream
+   (`LANDLOCK_ACCESS_FS_RESOLVE_UNIX`, patch series of 2026, ABI 8 or 9: the revisions disagree, unverified). No
+   verify host runs a kernel that has it (ubuntu-cty 22.04, the Colima VM), so stage 3 keeps the "unavailable" rule
+   of §3.3 for a unix grant with `--allow-run`. Trigger to use it: a verify host whose `landlock_create_ruleset`
+   version reports it.
+4. **Landlock rights of a unix grant**: `LANDLOCK_ACCESS_FS_MAKE_SOCK` (512) on the grant's parent directory, so
+   `listen_unix` can `bind`; nothing else. `REMOVE_FILE` there would let the program delete any file beside the
+   socket, so under the Linux kernel layer the removal by `close_listener` can fail; it is best-effort, and the
+   `AddressInUse` text of `listen_unix` names a stale socket and says to remove it outside the program.
+5. **seccomp** gains `socket(AF_UNIX)` only when the policy holds a unix grant (`seccomp_program(x86, net, unix)`);
+   `AF_UNIX` with any other kind than a stream stays refused (no unix datagrams, §3.2 item 3).
+6. **The usage error** for a unix grant inside `--allow-write` sits beside the `--allow-run` one in `zontan.zt`.
+
+### 3.6 Proofs, stage 3 (2026-12-04)
+
+- Probe `bench/shapes/s34-datagram`: a StatsD-like UDP service and its client in two tasks (`udp_connect` + `send`,
+  `udp_bind` + `receive_from` + `send_to`), and an HTTP request over a unix socket to the program's own `serve`. S34
+  is `std` (meter: std 79.0%, std and `std.process` 82.9%, writable 92.4%).
+- `--guard-heap`: `tests/net/udp.zt`, `tests/net/unix.zt` and the probe print the same as without it.
+- Fuzz shape `datagram` in `tools/fuzz.zt` (one main in ten): two generated `Bytes` and one of 0, 1, 65,507, 65,508 or
+  2..2,000 bytes go through a connected pair on loopback and must come back equal, the 65,508-byte one as
+  `BadRequest`. Seed 31 x40 with the shape in every program: 0 mismatched; 25 rounds reached and checked by hand,
+  all intact (the other 7 sat in programs that aborted first).
+- [native-audit](native-audit.md): contract rows for `sys_sendto` and `sys_recvfrom`; probe
+  `probes/recvfrom_address.sh` catches the mutant that drops the address-length compare (8 instead of -22).
+- `EINTR`: `sendto` and `recvfrom` retry in the intrinsic; `connect_unix` goes through `connect_through_signals`;
+  `bind` and `listen` do not block; `accept` is the existing one.
+- Rename hints: `recvfrom`, `recv_from`, `sendto`, `listen_udp`, `bind_udp`, `dial_udp`, `connect_udp`,
+  `unix_connect`, `dial_unix`, `unix_listen`, `bind_unix`. SPEC §9 names: +147 bytes.
 
 ## 4. Raw terminal (S38)
 
@@ -433,6 +497,85 @@ The seccomp filter refuses only `TIOCSTI` and `TIOCLINUX`, so nothing changes th
 macOS's `sandbox_init` profile lets these `ioctl`s through on an inherited terminal and adds the rule if not. wasm
 and web: build error. Tests run the program under the host's `script` command (a pseudo-terminal from util-linux
 and from macOS, a dev-only dependency) and check the settings before, during and after, on each way out.
+
+### 4.4 Points left open, decided at stage start (2026-12-04)
+
+Probed on macOS 26 with a C program under `script` (2026-12-04): `poll` and `kqueue` both report a pseudo-terminal
+readable; `kqueue`'s `EVFILT_SIGNAL` records a `SIGWINCH` whatever thread takes it and whether or not a handler is
+installed; under the run policy's `(deny default)` profile `TIOCGETA` and `TIOCGWINSZ` pass and `TIOCSETA` is refused.
+
+1. **One input buffer.** `read_key` reads through the buffer of `stdin_lines()`, the one `read_line`, `read_lines`,
+   `read_all` and `read_chunks` use: bytes `read_line` buffered reach `read_key` first, and bytes `read_key` read but
+   did not use stay for the next `read_line`. A sequence cut by the end of the buffer is moved to its front and the
+   next read appends after it, so a key split over two reads (or over a pipe's writes) is assembled. A decode that
+   waited for more bytes always consumes at least the bytes it had, so what stays is a suffix of the last read.
+2. **Resize wake-up, Linux.** A program that calls `raw_mode`, `read_key` or `read_key_within` blocks `SIGWINCH` in
+   its first thread at start, before any other thread exists, so every thread inherits the block. `read_key` waits
+   in `ppoll` with a mask that unblocks `SIGWINCH` alone: the signal is delivered to the reading thread, whichever
+   task it runs, §1's handler sets its bit, `ppoll` returns `EINTR`, and `read_key` returns `Resized`. A resize while
+   no `read_key` waits stays pending in the kernel and arrives at the next wait, so none is lost and no wait races
+   the bit. The `sys_spawn` child and `exec` unblock `SIGWINCH` before `execve` (the mask survives `execve`), only in
+   such programs; others are byte-identical.
+3. **Resize wake-up, macOS.** No `ppoll`, and which thread takes a signal is the kernel's choice. `SIGWINCH` is
+   claimed with §1's handler (so a resize between two calls sets the bit and is kept); `read_key` opens a `kqueue`,
+   registers `EVFILT_READ` on descriptor 0 and `EVFILT_SIGNAL` on `SIGWINCH`, then takes the bit, then waits in
+   `kevent`. A resize after the registration wakes `kevent`; one before it is in the bit. The `kqueue` is closed
+   before `read_key` returns: no descriptor is kept between calls (three system calls more per key, for a person
+   typing).
+4. **Restore paths.** The saved settings (80 bytes) and an armed word are in `.bss`, emitted only in programs that
+   call a terminal function. One assembly routine, `terminal_restore`, sets the saved settings on descriptor 0 when
+   armed. It runs before every system call that ends the process (`main` returning, `exit`, an abort that ends the
+   program, the broken-pipe end, `exec`) and in the restore handler. A task's abort that does not end the program
+   restores nothing.
+5. **Death by signal.** At `raw_mode(true)` the runtime installs a restore handler for each of `Interrupt`,
+   `Terminate` and `Hangup` that the program has not claimed and whose action is the default (an inherited ignore,
+   as under `nohup`, stays: that signal cannot end the program). The handler restores the settings, sets the default
+   action and sends the signal to the process again, so the parent sees a death by that signal. A later
+   `wait_signal` on one of them replaces the restore handler (the claim installs §1's handler as usual, and that
+   program ends through `main` or `exit`, which restore). `raw_mode(false)` restores the settings, disarms, and puts
+   the default action back on the signals it held. x86-64 gets the restore handler as native code from the
+   translator, as §1's handler. A death by `SIGKILL` or a crash cannot be caught: `stty sane` is the user's way back.
+6. **Fuzz shape `keys`.** A generated program prints every key `read_key` returns until `EndOfInput`, with stdin a
+   generated byte file (sequences of the table, the same cut short, invalid UTF-8, random bytes). `run`, `run
+   --no-opt` and the C oracle decoder of §6 must print the same.
+7. **`script` forms.** util-linux: `script -qec "<command>" /dev/null`; macOS: `script -q /dev/null <command>`. The
+   test harness picks the form from `script --version` (only util-linux answers) and reads the settings with `stty -a`
+   on `/dev/tty` (`-F` on Linux, `-f` on macOS) from inside the session.
+8. **macOS sandbox.** The run policy's profile gains `(allow file-ioctl (require-all (regex #"^/dev/ttys[0-9]+$")
+   (ioctl-command TIOCSETA)))`: a pseudo-terminal's settings, nothing else (no `TIOCSTI`). Linux needs nothing: its
+   seccomp filter refuses only `TIOCSTI` and `TIOCLINUX`.
+9. **`sys_terminal(fd, request, buffer)`** takes request 0 (get settings), 1 (set settings) or 2 (window size), maps
+   it to the target's number, and checks that the buffer holds 80 bytes (get, set) or 8 (size) before the call; the
+   flag edits of §4.2 item 3 are Zontan code in `lib/runtime.zt`, by offset per target.
+
+### 4.5 Proofs, stage 4 (2026-12-04)
+
+As built, §4.3 and §4.4 hold; the intrinsics are `sys_terminal`, `terminal_keep` (copies the settings `raw_mode` read
+into `.bss` and arms the restore, first call only), `terminal_restore`, `terminal_hold` and `key_wait` (`ppoll` on
+Linux, `kqueue` on macOS, with the SIGWINCH wake-up), emitted only in programs that call `raw_mode`, `read_key` or
+`read_key_within`. The key decoder and the flag edits are Zontan code at the end of `lib/runtime.zt`.
+
+- `tests/terminal/run.sh` (golden job `terminal`): piped key table, a sequence cut by a pause, no terminal at all; under
+  `script`, `stty -a` before, during and after raw mode on each way out (return, also built with `--sandbox`, `exit`,
+  abort, `Interrupt`, `Terminate`, `Hangup`), typed keys, Ctrl-C and a resize. macOS arm64 and Linux x86-64 (Ubuntu 22.04) ok; on Linux arm64 the Docker image
+  has no `script` or `perl`, so only the piped cases run there. The resize case changes one dimension: GNU `stty`
+  sets columns and rows with one `ioctl` each, and the first of the two left the size at zero rows.
+- Probe `bench/shapes/s38-keys`: a todo list over `read_key` and `terminal_size`. The meter pipes its stdin instead of
+  running it under `script`. S38 is `std` (meter: std 80.0%, std and `std.process` 83.8%, writable 93.3%).
+- `--guard-heap`: every `tests/terminal` program (the whole `run.sh`, opt and `--no-opt`) and the probe print the
+  same as without it (macOS arm64).
+- Fuzz shape `keys` (`tools/keys/`, the `keys_pass` of `tools/fuzz.sh`): generated byte files (table sequences, the
+  same cut short, valid and invalid UTF-8, random bytes, CSI past the 32-byte limit, Alt, ESC ESC; one in five past
+  the 64 KiB stdin buffer, so sequences straddle a refill) through a printer built opt, `--no-opt` and
+  `--guard-heap`, and the C oracle `tools/keys/decode.c`. Seeds 1-10 x 40 = 400 inputs (6.5 MB): 0 mismatched; 83
+  guard-heap sides hit the 30,000 guarded objects cap (about 10,000 keys) and are counted as skipped. The mutant
+  `ESC [ 8 ~` not `End` in the oracle is caught in 14 of 30 inputs.
+- [native-audit](native-audit.md): contract rows for `sys_terminal`, `terminal_keep` and the address-free three;
+  probe `probes/terminal_bounds.sh` catches one mutant per bound (request, settings size, window size, inline
+  buffer, `terminal_keep` size).
+- wasm and web: build error (`tests` `terminal_refused`, web gate reads `read_key`).
+- Rename hints: `getch`, `getkey`, `get_key`, `read_char`, `read_keypress`, `enable_raw_mode`, `set_raw_mode`, `raw`,
+  `get_terminal_size`, `terminal_dimensions`, `window_size`, `get_size`. SPEC §9 names: +177 bytes.
 
 ## 5. Files at an offset, sync, locks
 
@@ -505,6 +648,82 @@ the file holds ([native-audit](native-audit.md) F1). Policy: `open` passes the r
 too when it opens for writing; the other functions act on a handle the program holds. `sync_dir` passes the read
 wrapper. wasm: build error.
 
+### 5.4 Points left open, decided at stage start (2026-12-04)
+
+1. **macOS open-file locks exist on the floor.** The macOS 11 kernel (xnu-7195.81.3, `bsd/kern/kern_descrip.c`)
+   handles `F_OFD_SETLK` (90): the lock is taken on the open file (`fp_glob`) with `F_OFD_LOCK`, dropped on its last
+   close, and refuses an exclusive lock on a descriptor not open for writing and a shared one on a descriptor not
+   open for reading with `EBADF`, as Linux does. The command is in the kernel's header since xnu-4570 (macOS 10.13),
+   marked private until the SDK published it. No fallback table is built.
+2. **`sys_file_lock(fd, kind, offset, length)`**: kind 0 shared, 1 exclusive, 2 unlock, mapped to the target's
+   `F_RDLCK`/`F_WRLCK`/`F_UNLCK` (Linux 0/1/2, macOS 1/3/2). The intrinsic builds `struct flock` in its own frame
+   (Linux 32 bytes: type, whence `SEEK_SET`, start, length, `l_pid` 0 as `F_OFD_SETLK` requires; macOS 24 bytes:
+   start, length, pid 0, type, whence), so it takes no buffer and has no bound to check beyond `kind <= 2`. The
+   one-argument forms are offset 0, length 0 (to the end and past it, so a later extension is covered).
+3. **What a lock call returns.** `EAGAIN` and `EACCES` (Linux may answer either for a conflict; macOS's 35 is
+   already translated to 11) are `Ok(false)`. `EBADF` from a lock that does not match the open mode (an exclusive
+   lock on a `File` `open` had to open read-only) is `PermissionDenied`, as `write_at` on such a file is. Others are
+   `Other`.
+4. **`open` and `create`.** `open` asks for `O_RDWR`, then `O_RDONLY` when that fails with `EACCES`, `EPERM` or
+   `EROFS`; it never creates. A directory fails with `EISDIR` (no fallback). After `open` the descriptor's position
+   is set to the end with `lseek`, which is what lets the sequential `write` append; `O_APPEND` is not used, because
+   Linux's `pwrite` ignores the offset on such a descriptor. `create` now asks for `O_RDWR` too (so its `File` takes
+   `read_at`), and `O_WRONLY` when the file exists but cannot be read; `write_file`, `write_bytes` and
+   `append_file` keep `O_WRONLY`. A program that calls `create` gains a few instructions; one that calls none of
+   `create` and §5.1 stays byte-identical.
+5. **Run policy.** Two operations are added to the policy walk: open read-write (no create) and create read-write.
+   `checked_open` passes the read grant first; when the write grant covers the path it opens read-write beneath
+   it, otherwise read-only beneath the read grant, so a program given `--allow-read=data` alone gets a read-only
+   `File` and `write_at` answers `PermissionDenied`. `sync_dir` passes the read grant; the functions on a `File` act
+   on a handle the program holds and are not checked again.
+6. **Size.** A new intrinsic `sys_fstat(fd, buffer)`: Linux `statx(fd, "", AT_EMPTY_PATH, STATX_BASIC_STATS)`
+   (x86-64 332, arm64 291), macOS `_fstat`; it checks the buffer holds the 256 bytes `info_of` reads. `sys_stat_at`
+   cannot serve: macOS's `AT_FDONLY` is newer than the floor, and `lseek` to the end would move the sequential
+   position.
+7. **`read_at` allocation.** A `count` up to 64 KiB is allocated as asked (no extra system call, the bar's 4 KiB
+   case); a larger one first takes the size with `sys_fstat` and allocates `min(count, size - offset)`. The read
+   loops over short reads until `count` or the end; the `Bytes` length is set to what was read. A file that grows
+   during a large `read_at` returns what fit at the size it had when the call began.
+8. **Wrong calls.** A negative `offset`, `count` or `length` aborts at the call site through a `*_problem` routine
+   (the `read_key_within` pattern), naming the function and the value. A closed `File` is `Other(path: file is
+   closed)`, as `write` is.
+9. **Flush first.** Every §5.1 function on a `File` the running task owns first writes what `write` buffered; on a
+   `File` captured from another task there is no buffer to flush (its writes go straight to the descriptor).
+10. **`sync` on macOS.** `F_FULLFSYNC`, and on any error `fsync` (Go's rule); the intrinsic does both, so the Zontan
+    side is one call.
+11. **wasm and web**: every §5.1 name is a build error, as §4's are.
+
+### 5.5 Proofs, stage 5 (2026-12-04)
+
+As built, §5.3 and §5.4 hold.
+
+- `tests/fs/run.sh` (golden job `fs`): `pages.zt`, a page file with a write-ahead journal killed at every step: 39 kill
+  points recovered, opt and `--no-opt`; the C oracle for `pread`, `pwrite` and the lock calls agrees; the `sqlite3`
+  program holding a transaction and Zontan trying SQLite's lock bytes exclude each other, and the reverse (macOS
+  arm64, 23 s; Linux arm64 and x86-64 in the verify runs).
+- Fuzz shape `fileat` (`tools/fileat/`, the `fileat_pass` of `tools/fuzz.sh`): generated operation files (`tools/fileat/generate.zt`)
+  replayed by a Zontan program (`replay.zt`) built opt, `--no-opt` and `--guard-heap`, and by the C oracle
+  `tools/fileat/replay.c`. Seeds 1-10 x 40 = 400 operation files: 0 mismatched, 0 guard heap full.
+- [native-audit](native-audit.md): contract rows for `sys_pread`, `sys_pwrite`, `sys_ftruncate`, `sys_fsync`,
+  `sys_fstat` and `sys_file_lock`. Linux arm64 mutants (Docker): none, 27 passed; the negative-count mutant is caught in 2
+  tests; the negative-length `truncate` mutant is not caught because the kernel refuses a negative length before it
+  looks at the descriptor (`do_sys_ftruncate`), so the check is defended twice.
+- x86-64 golden (Rosetta container, d558e88b): 1403 pass, 3 fail, the 3 being `tests_net.child_pipes.plain.*`; the
+  same 3 fail on main fc1aa27b. Rosetta turns `vfork` into `fork`, so `std.process` cannot be tested there; real
+  x86-64 is covered by the Ubuntu verify.
+- `--mac` verify of 489371b3: bootstrap 41 s, native golden 980/0, no-opt 971/0, wasm fixed point
+  seed-native == stage2, wasm golden 430/0.
+- Ubuntu x86-64 verify of caabcd45 (192.168.0.140): the first run failed `tests/net/signals_storm.zt` once (opt, exit
+  139); the second run passed everything (golden native 684/0, no-opt 684/0, wasm 431/0, fuzz seeds 1-5 0 mismatched), and
+  390 runs of the same binary alone and under 16 parallel copies did not fail. Recorded as a rare flake, cause unknown;
+  not ruled out as the branch (it changes `codegen.zt` and `x64_translate.zt`).
+- wasm and web: every §5.1 name is a build error (`tests/wasm_build/file_at_refused`; the web gate refuses the `fs`
+  effect as a whole).
+- Rename hints (17): `pread`, `read_at_offset`, `pwrite`, `write_at_offset`, `ftruncate`, `set_len`, `fsync`,
+  `sync_all`, `sync_data`, `fsync_dir`, `flock`, `lock_file`, `try_lock_exclusive`, `lock_shared`, `unlock_file`,
+  `open_file`, `fopen`; `tests/errors/e0200_pread_alias.zt`. SPEC §9 names: +313 bytes (37,398 to 37,711).
+- No probe shape and no `std` row: S43 stays `gap`, `beyond` until the library exists.
+
 ## 6. Proofs: probes, oracles, eval
 
 | Item | Probe under `bench/shapes/` | Oracle | Row after the stage |
@@ -544,6 +763,226 @@ The one bar expected to be hard is `read_at`: C reads into a buffer it reuses, a
 per call. The bar is kept at 1.0x on purpose; the lever is the allocator handing back the block the previous page
 just freed (the take-as-pop path), not a second API with a `mut` buffer.
 
+### 7.1 Numbers, child pipes (2026-12-04, branch child-pipes 05c29313)
+
+`bench/perf/child_lines` (Zontan, C, Rust, Go; `run.sh` inside the `zontan-resources` container, one core with `taskset -c 0`,
+best of 3, wall / user / sys / max RSS). The child is `seq`; the baselines read its stdout only and count lines in place.
+
+| Measure | C | Rust | Go | Zontan | Zontan / best |
+|---|---|---|---|---|---|
+| 10 million lines, wall | 0.07 s | 0.08 s | 0.13 s | 0.26 s | 3.7x (miss) |
+| 40 million lines, wall | 0.36 s | 0.41 s | 0.58 s | 1.15 s | 3.2x (miss) |
+| 10,000 x (`start` `echo`, first line, reap), wall | 1.48 s | 1.21 s | 1.46 s | 1.22 s | 1.01x (tie; wall resolution 10 ms) |
+| peak memory, 10M and 40M lines | 1.4 MB | 1.2 MB | 2.2 MB | 1.3 MB, equal at both sizes | flat, met |
+| threads with one child held | 1 | 1 | 3 | 1 | met |
+| descriptors with one child held (stdio included) | 4 | 4 | 8 | 6 (3 per child) | met, <= 4 |
+
+The line-rate miss: a profile of the 10 million lines run shows no single hot spot: `__wake_up_sync_key` (kernel, 9.6%),
+`memcpy`, `rt.alloc_class`, `rt.free`, `rt.str_from`, `rt.ascii_range`, `runtime.child_event`, each 2 to 6%. The cost is one `Str` per
+line. This is recorded in the Missed bars table of [goals](../goals.md#missed-bars); it was not accepted then (the
+decision of 2026-12-05 is in §7.6).
+
+**Line rate after the box removal (2026-12-04, branch child-lines).** A second profile (perf at 20 kHz, 10 million
+lines) put 85% of the samples in the program's own code, not in the kernel: about 1,200 `read` and 1,200 `poll` calls
+in all (64 KiB a read) and fewer context switches than C. Each line built three boxes besides its `Str`:
+`next_child_line` returned `Option[Str]`, `ready_event` wrapped the event in `Option[ChildEvent]`, `next_event`
+unwrapped it; and each line paid its own `ascii_range` call. Now `next_event` returns the `ChildEvent` itself
+(`next_event_within` maps an internal timed-out status to `None`), a line is cut by position, and each read chunk is
+ASCII-checked once (`ChildStream.wide_until`: a line that starts after the last chunk holding a non-ASCII byte skips
+the check). A line now costs its event box and, past 7 bytes, its `Str` (shorter ones are inline words). Mean of 9
+runs (`perf stat`, one container): 10 million lines 0.299 s before, 0.213 s after; C 0.095 s.
+
+`bench/perf/child_lines` gained an `owned` mode: each baseline hands the program one owned string per line, the work
+`next_event` does (C `malloc` + `memcpy` + `free`, Rust `BufRead::lines`, Go `ReadString`). Zontan runs the same
+`count_lines` in both modes. `run.sh`, best of 3, same day (the Mac was not idle, so every column is slower than
+the table above):
+
+| Measure | C | Rust | Go | Zontan | Zontan / best |
+|---|---|---|---|---|---|
+| 10 million lines, baselines count in place | 0.10 s | 0.12 s | 0.17 s | 0.20 s | 2.0x (reported, not the bar) |
+| 40 million lines, baselines count in place | 0.50 s | 0.56 s | 0.76 s | 0.99 s | 1.98x (reported, not the bar) |
+| 10 million lines, one owned string per line | 0.18 s | 0.28 s | 0.22 s | 0.21 s | 1.17x C (miss); 0.95x Go, 0.75x Rust |
+| 40 million lines, one owned string per line | 0.79 s | 1.28 s | 1.08 s | 1.01 s | 1.28x C (miss); 0.94x Go, 0.79x Rust |
+| peak memory | 1.4 MB | 1.3 MB | 2.2 MB in place, 7.4 MB owned | 1.3 MB | flat, met |
+
+The line-rate bar compares against the `owned` baselines (user, 2026-12-04): they do the work `next_event` does.
+The in-place rows stay as reported numbers. The bar is still missed.
+
+Most of the in-place gap is the surface: a string per line costs C itself 0.08 s of its 0.18 s. Against the owned
+baselines Zontan is ahead of Rust and Go and 1.17x C. The branch profile has no hot spot: `taken_line` 13%,
+`child_event` 11%, `rt.str_from` 10% (a byte loop for inline strings up to 7 bytes), `io_event` 10%, the event's
+`alloc_class` + `free` + `drop` 10%, `child_task_problem` 5%, `rt.scan_byte` 4%, `seq` about 15%. What is left is
+compiler work: the event box (enum payloads are boxed), the call chain (runtime functions are not inlined into the
+program, so `next_event` is five calls per line), and the short-string copy in `rt.str_from` (changing it changes
+every program's bytes, so it is its own item).
+
+**Size and byte identity (stage 6, 2026-12-04).** Size and the unchanged-program bar of the "all" row for child pipes are in §7.5.
+
+### 7.2 Numbers, udp and unix sockets (2026-12-04, branch udp-unix 795551b1)
+
+`bench/perf/datagrams` (Zontan, C, Rust, Go; `run.sh` inside the `zontan-resources` container, one core with `taskset -c 0`,
+best of 3, wall; `unix_rtt` at 1 million rounds is best of 5). Messages are 64 bytes on the loopback interface.
+
+| Measure | C | Rust | Go | Zontan | Zontan / best |
+|---|---|---|---|---|---|
+| udp, 200,000 round trips (`send`, `receive_from`, `send_to`, `receive_from`) | 0.28 s | 0.28 s | 0.40 s | 0.40 s | 1.43x (miss) |
+| udp, 1 million `send` on a connected socket | 0.52 s | 0.57 s | 0.72 s | 0.48 s | 0.92x, met |
+| udp, 1 million `send` + `receive_from` pairs | 0.72 s | 0.76 s | 0.96 s | 0.82 s | 1.14x (reported) |
+| udp, max RSS at 100,000 and 1 million `receive_from` | 1,280 KB | 1,152 KB | 2,432 KB | 1,152 KB at both | flat, met |
+| unix, 200,000 round trips | 0.17 s | 0.16 s | 0.22 s | 0.18 s | 1.13x (10 ms resolution) |
+| unix, 1 million round trips | 0.86 s | 0.83 s | 1.04 s | 0.89 s | 1.07x (miss) |
+
+Both misses are user time; kernel time equals C's. `udp_rtt` (user 0.16 s against C's 0.03 s): a profile gives 38% of the
+samples to the program, spread over `send_to` parsing the host text and building its error label on every call
+(`given_endpoint`, `decimal_part`, `concat`) and `receive_from` building the sender's host `Str` and the result for every
+datagram (`address_host`, `new_list`, `free`). C and Go pass the address back as bytes. This is std code behind the
+`host: Str` surface, not generated code. `unix_rtt` (user 0.18 s against 0.15-0.16 s) is the read and write path that TCP
+connections share. The size and unchanged-program bars of the "all" row are in §7.5.
+
+**UDP round-trip fix (branch udp-rtt, 2026-12-05, no API change).** `send_to` with a canonical IPv4 literal and a port in
+range parses the text straight into an 8-byte-word sockaddr and makes one `sendto`; the error label is built only on an
+error, and every other host takes the old resolver path. `receive_from` writes an IPv4 sender's host as two 8-byte words
+into one `Str`. Nothing is kept between calls and nothing is shared between tasks. Error texts and hosts are the same as
+before (tests/net/udp.zt, a probe of 16 hosts and ports, and IPv4 senders 127.x.y.z with one to three digits per part on
+Linux). Same container, one core, alternating rounds, best wall / user / sys:
+
+| Measure | C | Rust | Go | Zontan before | Zontan after | after / best |
+|---|---|---|---|---|---|---|
+| udp, 200,000 round trips (best of 9) | 0.28 s | 0.29 s | 0.40 s | 0.40 s | 0.30 s | 1.07x |
+| udp, 1 million round trips (best of 7) | 1.41 / 0.16 / 1.24 s | 1.44 / 0.18 / 1.25 s | | 2.04 / 0.77 / 1.26 s | 1.51 / 0.24 / 1.27 s | 1.07x |
+| udp, 1 million `send` + `receive_from` pairs (best of 9) | 0.73 s | 0.76 s | 0.95 s | 0.83 s | 0.78 s | 1.07x |
+| udp, 1 million `send` (best of 9) | 0.53 s | 0.57 s | 0.71 s | 0.48 s | 0.48 s | 0.91x |
+
+Kernel time equals C's; the rest is user time. A profile of the fixed round trip gives about 7% of the samples to user
+code outside the system calls: freeing and allocating the received datagram, its host `Str` and the result (about 2%),
+parsing the literal (1.6%), formatting the host (1.4%). C and Rust receive into a stack buffer and pass the address back
+as bytes; the `host: Str` and owned `data` of `Datagram` are what is left.
+
+**`http_server` over a unix socket (stage 6, 2026-12-04).** `bench/perf/http_unix` is the `http_server` scenario (4
+workers, 4 keep-alive client tasks, 40,000 requests) with a unix socket in place of the loopback port, in the
+resources container, one core, best of 5, wall / user / sys / max RSS; all four print the same checksum.
+
+| Measure | C++ | Rust | Go | Zontan | Zontan / best |
+|---|---|---|---|---|---|
+| unix, wall | 0.11 s | 0.17 s | 0.42 s | 0.18 s | 1.64x C++ (miss); 1.06x Rust |
+| unix, user / sys | 0.02 / 0.08 s | 0.07 / 0.09 s | 0.35 / 0.07 s | 0.07 / 0.10 s | |
+| TCP, same day and same loop, wall | 0.17 s | 0.23 s | 0.50 s | 0.25 s | 1.47x C++ |
+| max RSS (unix) | 3,456 KB | 1,152 KB | 10,880 KB | 1,152 KB | met |
+
+Over a unix socket every server gains about the same kernel time, so the ratio to C++ grows from 1.47x to 1.64x while
+the cause stays the one of the TCP scenario: user time in the HTTP functions of std (0.07 s against 0.02 s).
+
+### 7.3 Numbers, raw terminal (2026-12-04, branch raw-terminal)
+
+| Measure | Value | Bar |
+|---|---|---|
+| idle CPU in `read_key_within(60000)` under `script`, 11 s, ended by `Terminate` | macOS arm64: 0.00 s user, 0.00 s sys (`/usr/bin/time -l`); Linux x86-64 (Ubuntu 22.04): 0.00 s user, 0.00 s sys, 2 voluntary context switches (`/usr/bin/time -v`) | met |
+| programs that call none of it, built by main 54c3308b and by the branch | hello, the 18 goal-4 programs and 15 shape probes, each for macos-arm64, linux-arm64 and linux-x86-64: 102 of 102 byte-identical | met; so hello stays 128 KB, startup and the A/B geomean of the goal-4 programs are unchanged (1.000x, same bytes) |
+| stripped text + data gained by a program that prints every key (`raw_mode`, `terminal_size`, `read_key`) over hello | linux-arm64: Zontan +30,380 B, C +32,144 B: 0.95x; linux-x86-64: Zontan +60,030 B, C +22,336 B: 2.69x; macOS arm64 (page-rounded): Zontan +32 KiB, C +16 KiB | `<= 0.5x`: **missed** |
+
+The size baseline is C with musl, `gcc -static -Os`, stripped (`rust:alpine`): `tools/keys/decode.c` with a `main` that
+sets raw mode, restores at exit and on the three signals, catches SIGWINCH, waits in `poll` and asks `TIOCGWINSZ`,
+against a `printf` hello. Rust and Go were not built: their static binaries are larger, so C is the smallest
+baseline. Byte identity needed one fix: the new `import std.native` line in `lib/runtime.zt` moved every line below it,
+and abort sites carry `runtime.zt:<line>`, so 99 of 99 programs differed by about 130 bytes of site text; the names
+went onto the existing `sys_spawn` import line. The x86-64 gain is twice the arm64 one, as for hello (149,790 against
+74,462 B): the translator's expansion. The arm64 gain is not broken down by function yet.
+
+### 7.4 Numbers, file offsets (2026-12-04, branch file-offsets)
+
+`bench/perf/file_offsets` sources (Zontan, C with `clang -O3`, Rust musl, Go; `run.sh` inside the `zontan-resources` container, one
+core with `taskset -c 0`, a 1 GiB random file in the container's `/tmp`). Best of 6 (two runs of best of 3), wall.
+4 KiB pages at pseudo-random offsets; the lock row is `try_lock` and `unlock` on the whole file.
+
+| Measure | C | Rust | Go | Zontan | Zontan / best |
+|---|---|---|---|---|---|
+| `read_at`, 100,000 reads | 0.07 s | 0.07 s | 0.08 s | 0.08 s | 1.14x (one 10 ms tick) |
+| `read_at`, 1 million reads | 0.76 s | 0.79 s | 0.82 s | 0.76 s | 1.00x, met |
+| `write_at`, 1 million writes | 1.12 s | 1.15 s | 1.21 s | 1.16 s | 1.04x |
+| `try_lock` + `unlock`, 1 million pairs | 0.51 s | 0.50 s | 0.57 s | 0.52 s | 1.04x |
+| `sync` of one page, 2,000 | 0.14 s | 0.14 s | 0.14 s | 0.13 s | 0.93x, met |
+| max RSS at 100,000 and 1 million reads | 1,280 KB | 1,152 KB | 1,920 KB | 1,152 KB at both | flat, met |
+
+The two runs of the same binary differ by up to 0.17 s (C, `read_at` 1 million: 0.93 s and 0.76 s), more than any gap in the
+table, and kernel time is 90% of every row; the four ratios above 1.00x are inside that spread. User time, where Zontan
+differs: `read_at` 1 million 0.08-0.09 s against C's 0.03-0.05 s; lock pairs 0.14 s against 0.10-0.12 s. The page
+buffer is reused (flat memory), so the generated-code lever of §7's last paragraph was not needed.
+
+| Measure | Value | Bar |
+|---|---|---|
+| programs that call no `create` and none of §5.1, built by main fc1aa27b and by the branch | hello, the 18 goal-4 programs and 15 shape probes, macos-arm64, linux-arm64 and linux-x86-64: 105 of 108 byte-identical; the 3 that differ are `s42-archives`, which calls `create` (+80, +144 and +144 bytes, §5.4 item 4) | met; hello stays 128 KB, startup and the A/B geomean of the goal-4 programs are unchanged (same bytes) |
+| stripped text + data gained by a program using `open`, `read_at`, `write_at`, `size`, `truncate`, `try_lock`, `unlock`, `sync` over hello | linux-arm64: Zontan +26,388 B, C +7,060 B: 3.74x; linux-x86-64: Zontan +48,947 B, C +6,931 B: 7.06x | `<= 0.5x`: **missed** |
+
+The size baseline is C with musl, `gcc -static -Os`, stripped (`rust:alpine`), over a hello that calls `write`: `open`,
+`pread`, `pwrite`, `fstat`, `ftruncate`, `fcntl` lock and unlock, `fsync`. Dropping the error `Str` formatting from the
+Zontan program saves only 912 B, so the gain is the std code behind the `Result[Bytes, FsError]` surface (the `Bytes`
+allocation and length handling, the `FsError` mapping, the run-policy walk for `open`), not the intrinsics. It is not
+broken down by function yet.
+
+### 7.5 Numbers, signals, and the "all" row of stages 1 to 3 (stage 6, 2026-12-04, branch os-primitives-stage6)
+
+`bench/perf/signals` (`run.sh` inside the `zontan-resources` container). One C driver starts each waiter (C with
+`sigwaitinfo`, Rust with `sigwaitinfo`, Go with `signal.Notify`, Zontan with `wait_signal`), sends 100,000 `SIGUSR1`
+one at a time and times from `kill` to the first byte the woken waiter writes. Driver and waiter share one core. Then
+it watches the idle waiter for 10 s. Best of 3.
+
+| Measure | C | Rust | Go | Zontan | Zontan / best |
+|---|---|---|---|---|---|
+| `kill` to waiter, median | 1.83 us | 1.83 us | 4.83 us | 2.54 us | 1.39x (miss) |
+| `kill` to waiter, p99 | 2.67 us | 3.00 us | 12.83 us | 3.79 us | 1.42x (miss) |
+| threads / descriptors (stdio included) | 1 / 3 | 1 / 3 | 5-6 / 4 | 1 / 3 | met |
+| peak memory | 756 KB | 396 KB | 1,864 KB | 124 KB | met |
+| idle CPU and wake-ups over 10 s | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | met |
+
+The latency miss is the design of §1.3, not generated code: per arrival (`strace`) Zontan runs a handler, a futex wake
+inside it and `rt_sigreturn`, and the interrupted futex wait returns to a loop that takes the bit; `sigwaitinfo`
+returns the signal from one system call. `sigwaitinfo` needs the signal blocked in every thread and one waiting
+thread per set, which is not what §1.2 gives (any task waits, an unclaimed signal keeps its default). Seen while
+tracing: `eprint` writes a line with two system calls (the text, then the newline).
+
+**Size.** Stripped text + data gained over hello, against C with musl (`gcc -static -Os -s`) over a hello that calls
+`write` (signals: `sigwaitinfo`; child pipes: `fork`, `execlp`, `poll`; udp: bind, connect, `send`, `recvfrom`,
+`sendto`; unix: listen, connect, accept, one message each way). Bar `<= 0.5x`: **missed** in every cell.
+
+| Item | linux-arm64: Zontan / C | linux-x86-64: Zontan / C |
+|---|---|---|
+| signals | +3,344 / +620 B: 5.4x | +7,110 / +511 B: 13.9x |
+| child pipes | +50,980 / +6,608 B: 7.7x | +151,104 / +6,073 B: 24.9x |
+| udp | +72,532 / +2,116 B: 34x | +137,450 / +2,069 B: 66x |
+| unix | +41,328 / +1,116 B: 37x | +78,754 / +1,052 B: 75x |
+
+As for stages 4 and 5 (§7.3, §7.4), the gain is the std code behind the `Result` surfaces and, on x86-64, the
+translator's expansion; it is not broken down by function.
+
+**Programs that use none of it.** Builds by the commit before the work and the commit that merged it
+(`zt-byte-identity`: hello, the goal-4 programs and the shape probes, macos-arm64, linux-arm64, linux-x86-64).
+
+| | signals (`e94e1659` to `5edfe6fc`, 32 programs) | child pipes, udp, unix (`7426dc02` to `54c3308b`, 35 programs) |
+|---|---|---|
+| each Linux target | 10 identical, 18 differ only in `runtime.zt:<line>` text, 3 differ in code (`http`, `http_server`, `s44-download`) | 10 identical, 18 differ only in `runtime.zt:<line>` text, 5 differ in code (the same 3, `s32-service`, `s42-archives`) |
+| macos-arm64 | 10 identical, 21 differ (`fannkuch` read: line numbers in text and immediates) | all 33 differ: the macOS shim's errno translation table, which every program carries, grew (read on hello) |
+
+The byte-identity bar is **missed** for these stages (stages 4 and 5 met it, §7.3, §7.4): both inserted lines in the
+middle of `lib/runtime.zt`, whose line numbers abort sites embed. A/B of the two goal-4 programs whose code changed,
+old and new alternated 40 times each in both orders on one core: `http_server` 235 to 236 ms (signals) and 259 to
+262 ms (pipes, udp, unix), medians equal; `http` 0.99-1.01x (`zt-ab-batch`, best of 31). So the A/B geomean bar
+(`<= 1.005x`) is met. `zt-ab-batch` alone cannot judge `http_server`: the same binary against itself gave 1.23x.
+
+### 7.6 Decisions on the misses (the user, 2026-12-05)
+
+Each miss of §7.1 to §7.5 is a decided row of [Missed bars](../goals.md#missed-bars), as gate 1 of
+[direction](../direction.md) §9 asks.
+
+| Miss | Decision |
+|---|---|
+| UDP round trip (§7.2) | to fix in std, no API change, then re-measured. Done on branch udp-rtt 2026-12-05 without a cache (no state kept between calls or shared between tasks): an IPv4 literal goes straight into a sockaddr, the error label is built only on an error, the IPv4 host is written in one pass; 1.43x -> 1.07x C; the remainder accepted by the user 2026-12-05 (per-datagram `data`, host `Str` and result, §7.2) |
+| child pipes line rate (§7.1) | accepted for 0.2, an exception to the rule of §7 that a miss caused by generated code is compiler work: 0.95x Go and 0.75x Rust; the event box, the runtime call chain and `rt.str_from`'s short copy are compiler items after 0.2 |
+| unix round trip (§7.2) | accepted: about 60 ns of user time per round trip in the read and write path shared with TCP |
+| `http_server` over a unix socket (§7.2) | accepted with the cause of the TCP `http_server` rows; the server allocation fix is not a gate of 0.2 |
+| signals latency (§7.5) | accepted: the design of §1.3, 0.7 us per signal; `sigwaitinfo` would break §1.2 |
+| stripped size gained, every item (§7.3 to §7.5) | accepted: the `<= 0.5x` budget against C musl's system-call wrappers was a guess; the x86-64 part is the translator, decided for 0.2 |
+| byte identity of stages 1 to 3 (§7.5) | accepted: already shipped; stages 4 and 5 met it |
+
 ## 8. Memory safety
 
 Step 1 adds raw descriptors, signal delivery, file locks and offset I/O to `compiler/rt.zt`, `compiler/threads.zt`
@@ -554,7 +993,7 @@ and `std.native`: the only place unsafe code can enter a language without `unsaf
    [memory-safety](memory-safety.md) §5.1 asks of every primitive in its stage 3 ("syscall buffers"), applied now so
    that stage has nothing to redo here. It settles §9.4 of that note for the new entries only; the existing ones
    still wait for their stage.
-2. **Done means**: the item's suites pass under `--guard-heap` and under `build --rc-check`; `tools/fuzz.sh` has a
+2. **Done means**: the item's suites pass under `--guard-heap` (`build --rc-check` no longer exists); `tools/fuzz.sh` has a
    shape for it (events of generated children; datagrams; `read_at` and `write_at` against a model file; signals
    during generated task programs); [native-audit](native-audit.md)'s contract table has a row per new intrinsic
    with its call sites, and its mutation run catches a mutant of each bound.
@@ -567,6 +1006,19 @@ and `std.native`: the only place unsafe code can enter a language without `unsaf
    trusted: a line is bounded by `Lines`' rule, a datagram by its buffer, `read_at` by the file's size.
 5. **Libraries outside the repository** gain nothing unsafe: they call these functions, declare their effects, and
    the run policy binds them ([subdir-import](subdir-import.md) §6).
+
+### 8.1 "Done means", checked at stage 6 (2026-12-04)
+
+| Item | `--guard-heap` | Fuzz shape | native-audit row and mutant |
+|---|---|---|---|
+| signals | `tests/net/signals*.zt` and the probe `s32-service`: same output as without it (macOS arm64), except `signals_storm`, which passes the guarded-objects cap and stops with `guard heap full` | `signals_during_task` in `tools/fuzz.zt` (one main in ten), added at stage 6: one to four signals sent to itself while a task computes. Seed 41 x40 with it in every program: 0 mismatched, the 7 printed results all true | row; no bound to mutate |
+| child pipes | `tests/net/child_pipes.zt` and `s40-supervisor`: same output (macOS arm64), run at stage 6 | `child_round` | rows; `child_enter` bound caught |
+| udp, unix | §3.6 | `datagram_round` (§3.6) | rows; §3.6 |
+| raw terminal | §4.5 | `keys` (§4.5) | rows; §4.5 |
+| file offsets | §5.5 | `fileat` (§5.5) | rows; §5.5 |
+
+Verify of 218ce424 on Ubuntu x86-64 (2026-12-05): `verify: ok` (native golden 684/0, no-opt 684/0,
+wasm 431/0, fuzz seeds 1-5 x200 0 mismatched; third-party check skipped, not a git checkout).
 
 ## 9. Stages
 

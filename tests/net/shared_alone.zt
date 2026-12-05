@@ -1,0 +1,49 @@
+module shared_alone
+
+import std.io (print)
+import std.task (Shared, Change, share, inspect, change, wait_within, made_here)
+
+struct Log {
+    lines: List[Str],
+    seen: Map[Str, Int],
+}
+
+fn record(log: Log, line: Str) -> Change[Log, Int] {
+    let count = log.seen.get(line).unwrap_or(0) + 1
+    Change { state: Log { lines: log.lines.push(line), seen: log.seen.insert(line, count) }, reply: count }
+}
+
+fn note(log: Shared[Log], line: Str) -> Int uses task {
+    change(log, fn(current) { record(current, line) })
+}
+
+fn big_list(size: Int) -> List[Int] {
+    range(0, size).map(fn(n) { n * 3 })
+}
+
+fn main() -> Result[Unit, Str] uses io, task {
+    let log = share(Log { lines: [], seen: empty_map() })
+    let prefix = "line"
+    for n in range(0, 300) {
+        let _ = note(log, "${prefix} ${n % 7}")
+    }
+    let counts = inspect(log, fn(current) { current.seen.get("line 3").unwrap_or(0) })
+    print("line 3 seen ${counts} times")
+    print("lines kept: ${inspect(log, fn(current) { current.lines.len() })}")
+    let words = ["alpha", "beta", "gamma"]
+    let joined = change(log, fn(current) { Change { state: current, reply: words.map(fn(word) { "${prefix}:${word}" }).join(",") } })
+    print(joined)
+    let large = share(big_list(200000))
+    let sum = inspect(large, fn(items) { items.fold(0, fn(acc, item) { acc + item }) })
+    print("large sum ${sum}")
+    let grown = change(large, fn(items) { Change { state: items.push(1), reply: items.len() + 1 } })
+    print("large grown to ${grown}")
+    let ready = share(false)
+    let waited = wait_within(ready, 20, fn(flag) { if flag { Some(Change { state: flag, reply: "ready" }) } else { None } })
+    print("waited: ${waited.unwrap_or("timed out")}")
+    let _ = change(ready, fn(_) { Change { state: true, reply: 0 } })
+    let again = wait_within(ready, 20, fn(flag) { if flag { Some(Change { state: false, reply: "ready" }) } else { None } })
+    print("waited again: ${again.unwrap_or("timed out")}")
+    print("made here: ${made_here(log)} ${made_here(large)}")
+    Ok(())
+}

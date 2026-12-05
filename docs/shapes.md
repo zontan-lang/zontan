@@ -20,8 +20,11 @@ Each design point was decided for agents (the user delegated them); the reason f
    cited without copying does not exist; breadth across unrelated families is the proxy, and three levels are as fine
    as that reading is. The meter checks the rule (a row whose weight is not `min(3, letters)` fails), and prints the
    unweighted numbers beside the weighted ones so the effect of the weights is visible.
-3. **Tags: `std`, `process`, `gap`.** `std`: written from std alone. `process`: the shape's job is to run other
-   programs (`std.process`, which breaks `FROM scratch`), reported apart. `gap`: the program needs a piece that a Go
+3. **Tags: `std`, `process`, `lib`, `gap`.** `std`: written from std alone. `process`: the shape's job is to run other
+   programs (`std.process`, which breaks `FROM scratch`), reported apart. `lib`: written from a library published in a
+   repository of its own under `zontan-lang` and copied into the program by [subdir-import](notes/subdir-import.md);
+   reported apart and never in the `std` number (2026-12-04, gate 2 of direction §9). A library that std also covers
+   (csv) tags no row `lib`; its probe sits in the proofs of the std row. `gap`: the program needs a piece that a Go
    program would get from an import (Go std or a common module) and Zontan's std does not have, unless the program
    can replace it in about 20 lines with the same behavior. Why Go: every bar in [goals](goals.md) is against Go, and
    Zontan has no package ecosystem, so whatever a Go agent imports, std must carry or the agent must write.
@@ -33,14 +36,19 @@ Each design point was decided for agents (the user delegated them); the reason f
    (eval 007 does, 75 lines) and signals, which nobody can; the order of std work needs both.
 5. **A tag is proven, not argued.** A covered row names its proof: a probe under `bench/shapes/` (a program, its
    arguments, standard input and expected output, run by the meter), or an eval task, a `zontan doc` program or the
-   compiler, which golden or the eval harness already runs. A covered row without a proof counts as uncovered. A gap
-   row names its missing std items in order. Why: a probe turns a claim into a test that fails when std regresses;
+   compiler, which golden or the eval harness already runs. A covered row without a proof counts as uncovered. A `lib`
+   row names a probe in a directory starting with `lib-` that has a `libs` file, one line `<directory> <repository>
+   <revision>` per library: the meter clones the repository, checks out the revision, copies the directory next to
+   the probe's `main.zt` and runs it, so the probe fails when the library, its pinned revision or subdir-import
+   breaks. A gap row names its missing std items in order. Why: a probe turns a claim into a test that fails when std regresses;
    gap rows need no probe until their item lands, and the stage that adds an item writes the probes of the shapes it
    closes and re-tags them (part of that stage's definition of done).
 6. **The number.** Weighted coverage = covered weight / total weight, given three ways: `std` (the headline),
-   `std` + `process`, and writable at all (`std`, `process` and `own` gaps). Why three: the first is what agents get
-   from std, the second adds the one shape that must run other programs, the third separates std breadth (step 4 of
-   the focus order) from operating-system capabilities.
+   `std` + `process`, and writable at all (`std`, `process`, `lib` and `own` gaps). The meter also prints `lib` (the
+   rows tagged `lib`) and `std` + `process` + `lib`, apart, and the library probes it ran. Why: the first is what agents
+   get from std, the second adds the one shape that must run other programs, the third separates std breadth (step 4
+   of the focus order) from operating-system capabilities; a library is a separate repository an agent must be told
+   about, so it never raises the `std` headline.
 7. **Gap items are std stages**, each what one session builds (`stat and rename` is one item, not two), ordered by the
    weight of the shapes they close alone, then by the total weight of the shapes that need them, then by estimated
    cost, smallest first. Why: a stage that closes shapes by itself pays off at once; one that is only part of what a
@@ -77,9 +85,9 @@ The meter reads this table; keep one row per line and the column order. `Missing
 | S05 | Act on files by size or age: delete old files, rotate logs, copy only what changed | L T S | 3 | std | - | - | bench/shapes/s05-rotate-sync |
 | S06 | Move or rename many files by a pattern (sort a folder by extension, bulk rename) | L T S | 3 | std | - | - | bench/shapes/s06-sort-by-extension, eval 031 |
 | S07 | Read a `key = value` or INI config with defaults | L S | 2 | std | - | - | eval 005 |
-| S08 | Read a YAML or TOML file (config, manifests) | R S | 2 | gap | yaml toml | own ~150 | - |
+| S08 | Read a TOML file (config, manifests) | R S | 2 | lib | - | - | bench/shapes/lib-toml |
 | S09 | Render a text, Markdown or HTML report from records (tables, totals, escaping) | L R S | 3 | std | - | - | eval 019, eval 027, bench/shapes/s09-html-report |
-| S10 | Read CSV with quoted fields, group and total, write CSV back | L T S | 3 | std | - | - | eval 034, doc std.csv |
+| S10 | Read CSV with quoted fields, group and total, write CSV back | L T S | 3 | std | - | - | eval 034, doc std.csv, bench/shapes/lib-csv |
 | S11 | Read JSON, select, validate and reshape records, write JSON | L T R S | 3 | std | - | - | bench/shapes/s11-json |
 | S12 | Parse logs or numbers and print grouped statistics and percentiles | L T S | 3 | std | - | - | eval 020, doc stdin |
 | S13 | Parse timestamps, bucket by hour or day, compute durations, print RFC 3339 | L T S | 3 | std | - | - | bench/shapes/s13-timestamps |
@@ -93,7 +101,7 @@ The meter reads this table; keep one row per line and the column order. `Missing
 | S21 | Apply business rules to records (ledger, inventory, rejected commands with reasons) | A R S | 3 | std | - | - | eval 004, eval 009 |
 | S22 | Call an HTTP JSON API with headers, retries and pagination, over HTTPS | L R S | 3 | std | - | - | eval 021, eval 026 |
 | S23 | Fetch web pages and follow their links (relative URLs, redirects, HTML) | L S | 2 | gap | url; html | own ~100 | - |
-| S24 | Query a database server or a key-value store over the network (PostgreSQL, Redis) and act on the rows | L R S | 3 | std | - | - | eval 036, tests/postgres_oracle/oracle.zt |
+| S24 | Query a database server or a key-value store over the network (PostgreSQL, Redis) and act on the rows | L R S | 3 | lib | - | - | eval 036, bench/shapes/lib-postgres |
 | S25 | Send an email notification over SMTP | L S | 2 | std | - | - | tests/tls/starttls.zt |
 | S26 | Poll endpoints on an interval, time them, log lines with timestamps, alert on failure | T S | 2 | std | - | - | doc std.time |
 | S27 | Serve an HTTP JSON API with routing, query parameters and shared state | L T R S | 3 | std | - | - | eval 022, eval 030, doc http-server |
@@ -103,17 +111,18 @@ The meter reads this table; keep one row per line and the column order. `Missing
 | S31 | Run a job on a schedule (every N minutes, at a time of day) and log with timestamps | T S | 2 | gap | time zones | own ~40 | - |
 | S32 | A long-running service that stops cleanly on SIGTERM or Ctrl-C and reloads on SIGHUP | R T | 2 | std | - | - | bench/shapes/s32-service, eval 041, doc signals |
 | S33 | Serve HTTPS (TLS on the server side) | R T | 2 | gap | tls server | beyond | - |
-| S34 | A UDP or unix-socket client or service (DNS query, syslog, StatsD, local IPC) | T | 1 | gap | udp unix | none | - |
+| S34 | A UDP or unix-socket client or service (DNS query, syslog, StatsD, local IPC) | T | 1 | std | - | - | bench/shapes/s34-datagram |
 | S35 | A browser page (forms, lists, server requests) served by its own native server | R S | 2 | std | - | - | doc web-page |
 | S36 | Run other programs (git, compilers, test runners) and summarize their output | T R S | 3 | process | - | - | eval 024 |
 | S37 | A command-line tool with subcommands and flags (`--name=value`, `-v`, `--help`, usage errors) | L R S | 3 | std | - | - | eval 032, tests/flags_oracle |
-| S38 | A full-screen terminal program that reads single key presses | S | 1 | gap | raw terminal | none | - |
+| S38 | A full-screen terminal program that reads single key presses | S | 1 | std | - | - | bench/shapes/s38-keys, tests/terminal |
 | S39 | A program of several thousand lines over many modules (compiler, code generator) | R | 1 | std | - | - | compiler |
-| S40 | Start long-running programs, read their output while they run, restart them on exit | T | 1 | gap | child pipes | none | - |
+| S40 | Start long-running programs, read their output while they run, restart them on exit | T | 1 | process | - | - | bench/shapes/s40-supervisor |
 | S41 | Resize, convert or draw images (thumbnails, PNG charts) | L S | 2 | gap | deflate; image codecs | beyond | - |
-| S42 | List, extract or create `.zip` and `.tar` archives (`.tar.gz` included) | L T S | 3 | std | - | - | eval 041, bench/shapes/s42-archives, doc std.archive |
+| S42 | List, extract or create `.zip` and `.tar` archives (`.tar.gz` included) | L T S | 3 | std | - | - | eval 042, bench/shapes/s42-archives, doc std.archive |
 | S43 | Read or query a SQLite database file | L T S | 3 | gap | sqlite | beyond | - |
 | S44 | Download files over HTTP or HTTPS (images, archives, any binary body) and save or hash them | L T S | 3 | std | - | - | bench/shapes/s44-download |
+| S45 | Read a YAML file (config, manifests) | R S | 2 | gap | yaml | own ~150 | - |
 
 Notes on rows whose tag is not obvious:
 
@@ -121,6 +130,13 @@ Notes on rows whose tag is not obvious:
 - S06: without `rename` a move is copy and remove, which is not atomic, doubles the I/O and loses modes.
 - S09: eval 019 and 027 print text reports; the probe renders the same records as an HTML table and a Markdown table
   with their escaping.
+- S08, S45: until 2026-12-04 one row, "YAML or TOML", missing `yaml toml`. The toml library
+  ([pilot-library](notes/pilot-library.md) §8-14, passes toml-test 1.0 679/679 and a `tomllib` oracle) covers the TOML
+  half as a library, so the row split: S08 is `lib`, S45 keeps `yaml`. The split adds weight 2 to the total, so the
+  `std` headline moved from 80.0% (84/105) to 78.5% (84/107) with no std change.
+- S24: `lib` since 2026-12-05: `std.postgres` left std for [zontan-postgres](https://github.com/zontan-lang/zontan-postgres) ([std-boundary](notes/std-boundary.md) §4.3), so the
+  `std` headline moved from 78.5% to 75.7% (81/107). `lib-postgres` answers the library from a listener of its own.
+- S10: `lib-csv` proves the csv library of the pilot too; the row stays `std` because `std.csv` covers it.
 - S10: `std.csv` ([csv](csv.md)); before it the program carried the CSV parser of the eval 007 reference (about 75 lines).
 - S11: `Json` objects are `Map[Str, Json]` ordered by key; a fixed field order (a report, a manifest) is a list of keys given to `json_text_ordered`, `json_pretty_ordered` or `ordered_keys` ([json](json.md) "Field order", 2026-11-29). The probe writes its report in the order `paid`, `skipped`, `invalid`; bench/perf/resources.zt walks its tables with `ordered_keys`.
 - S17: `std.crypto` ([aead](notes/aead.md), done 2026-11-29) seals and opens with AES-GCM and ChaCha20-Poly1305; a password
@@ -131,7 +147,7 @@ Notes on rows whose tag is not obvious:
 - S15, S42: `std.compress` ([deflate](notes/deflate.md), done 2026-11-29) gives `.gz` alone. A `.zip` (local headers, central directory, CRC-32) or `.tar` (512-byte
   records, octal fields, checksum) container is more than 20 lines on top of it, so archives are their own row and
   item; until 2026-11-28 both were one row that `deflate` would have closed.
-- S24, S43: a wire-protocol client (PostgreSQL, Redis) is possible without FFI and is the item `database`. A SQLite
+- S24, S43: a wire-protocol client (PostgreSQL, Redis) is possible without FFI and is the item `database`, done by the library. A SQLite
   file needs the file format and a query engine in Zontan, since the C library cannot be called
   ([direction](direction.md) §6.1): the item `sqlite` has no stage planned, and S43 stays open until one is decided.
   Until 2026-11-28 both were one row that a wire client would have closed.

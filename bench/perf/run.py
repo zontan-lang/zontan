@@ -36,10 +36,13 @@ SIZES = {
     "pipeline": 2000000,
     "group_by": 2000000,
     "stats": 1000000,
+    "calls": 42,
+    "bytecode": 30000000,
+    "parser": 2000000,
     "http": 100000,
     "http_server": 40000,
 }
-WITHOUT_WASM = {"http", "http_server"}
+WITHOUT_WASM = {"http", "http_server", "bytecode", "parser"}
 LANGUAGES = ["rust", "native", "wasm", "python"]
 NUMBER = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
 

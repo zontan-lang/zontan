@@ -5,6 +5,8 @@ import std.net (http_get, http_post, http_request, HttpResponse, NetError)
 import std.net (connect_tls, start_tls, set_ca_certs, write_request, read_response, close, Conn, NetError)
 import std.net (listen, accept, read_request, write_response, set_timeout, close, serve, Conn, Listener, HttpRequest, NetError)
 import std.net (http_get_bytes, read_request_bytes, write_response_bytes, HttpResponseBytes, HttpRequestBytes, NetError)
+import std.net (udp_bind, udp_connect, send, send_to, receive_from, set_timeout, close, UdpSocket, Datagram, NetError)
+import std.net (connect_unix, listen_unix, accept, read, write, close, close_listener, Conn, Listener, NetError)
 ```
 
 | Item | Meaning |
@@ -36,6 +38,17 @@ import std.net (http_get_bytes, read_request_bytes, write_response_bytes, HttpRe
 | `read_request(conn: Conn) -> Result[HttpRequest, NetError] uses net` | Reads one request (server side) |
 | `write_response(conn: Conn, status: Int, headers: List[Str], body: Str) -> Result[Unit, NetError] uses net` | Writes one response |
 | `serve(listener: Listener, workers: Int, handle: fn(Conn) -> Unit) -> Unit uses net` | Runs one task per connection; never returns |
+| `struct UdpSocket { fd: Int, port: Int, peer: Str }` | A UDP socket; `port` is the local port, `peer` is `""` after `udp_bind` and `host:port` after `udp_connect`; only those two make one, and a task's result cannot hold one |
+| `struct Datagram { data: Bytes, host: Str, port: Int }` | One datagram received; `host` is the sender's address as text, never a name |
+| `udp_bind(host: Str, port: Int) -> Result[UdpSocket, NetError] uses net` | A socket bound to `host:port` (port `0` picks one); use `send_to` and `receive_from` |
+| `udp_connect(host: Str, port: Int) -> Result[UdpSocket, NetError] uses net` | A socket with a fixed peer, the name looked up once; use `send` and `receive_from` |
+| `send(socket: UdpSocket, data: Bytes) -> Result[Unit, NetError] uses net` | One datagram to the peer of a `udp_connect` socket |
+| `send_to(socket: UdpSocket, host: Str, port: Int, data: Bytes) -> Result[Unit, NetError] uses net` | One datagram from a `udp_bind` socket |
+| `receive_from(socket: UdpSocket) -> Result[Datagram, NetError] uses net` | Waits for the next datagram, never cut |
+| `set_timeout(socket: UdpSocket, millis: Int) -> Result[Unit, NetError] uses net` | Bounds each later `receive_from`; `0` removes the bound |
+| `close(socket: UdpSocket) -> Unit uses net` | Closes the socket |
+| `connect_unix(path: Str) -> Result[Conn, NetError] uses net` | Connects to a unix stream socket; the `Conn` works with every `Conn` function |
+| `listen_unix(path: Str) -> Result[Listener, NetError] uses net` | Makes the socket file at `path` and listens; `close_listener` removes it |
 
 ## TCP
 
@@ -49,6 +62,39 @@ import std.net (http_get_bytes, read_request_bytes, write_response_bytes, HttpRe
 - Payloads name the endpoint as given (`Refused("127.0.0.1:8080")`, `BadAddress("db.internal:5432: no such host")`).
   `Closed` covers reset and broken pipe, which never kill the program.
 - The wasm target has no sockets: building a program that uses `std.net` for wasm is an error.
+
+## UDP
+
+- `udp_bind("0.0.0.0", 0)` then `send_to` and `receive_from` is the general client; `udp_bind(host, port)` is a
+  service. `udp_connect(host, port)` resolves and checks the peer once, so each `send` is one system call (a
+  metrics client); its `receive_from` returns only the peer's datagrams. `send` on a `udp_bind` socket and
+  `send_to` on a `udp_connect` socket are `BadAddress`, whose text names the other function.
+- A datagram is at most 65,507 bytes; a longer one is `BadRequest` before anything is sent. `receive_from` never
+  cuts a datagram, and a 0-byte datagram is a `Datagram` with empty `data`. UDP may drop or reorder datagrams
+  between hosts: a protocol that needs every one retries on `Timeout`.
+- No broadcast, multicast or socket options. A `UdpSocket` stays in the task that made it.
+
+```
+let socket = udp_bind("0.0.0.0", 0)?
+set_timeout(socket, 2000)?
+send_to(socket, "127.0.0.1", 8125, b"requests:1|c")?
+let reply = receive_from(socket)?
+print("${reply.data.len()} bytes from ${reply.host}:${reply.port}")
+close(socket)
+```
+
+## Unix sockets
+
+- `connect_unix(path)` and `listen_unix(path)` give the `Conn` and `Listener` of TCP, so `read`, `write`,
+  `set_timeout`, `accept`, `serve`, `write_request` and `read_response` all work (an HTTP API on a unix socket:
+  `write_request(conn, "GET", "http://localhost/containers/json", [], "")`). A unix `Listener` has `port` 0, and
+  `Conn.peer` is the path on both sides.
+- `listen_unix` on a path that exists is `AddressInUse`: remove a stale socket with `remove_file` first.
+  `close_listener` removes the path it made. A path is at most 103 bytes; an empty path, a longer one and a Linux
+  abstract name (a NUL byte) are `BadAddress`. `connect_unix` to a missing path is `NetOther` naming it.
+- Run policy: `--allow-net=unix:<path>` grants one socket path; a bare `--allow-net` and no file grant reaches a unix
+  socket. On Linux, under a unix grant the programs of `--allow-run` will not start (the kernel cannot hold a
+  child to the granted socket alone); the program itself runs.
 
 ## HTTP client
 

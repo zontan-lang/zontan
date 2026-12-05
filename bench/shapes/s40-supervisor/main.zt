@@ -1,0 +1,90 @@
+module main
+
+import std.io (print)
+import std.env (Signal)
+import std.task (spawn, wait)
+import std.process (command, start, start_with_input, next_event, write, wait, stop, send_signal, Child, ChildEvent, Command)
+
+const RESTARTS: Int = 2
+
+fn prefixed(name: Str, event: ChildEvent) -> Str {
+    match event {
+        Stdout(line) => "[${name}] ${line}",
+        Stderr(line) => "[${name} err] ${line}",
+        Exited(status) => "[${name}] exited ${status}",
+    }
+}
+
+fn is_exit(event: ChildEvent) -> Bool {
+    match event {
+        Exited(_) => true,
+        _ => false,
+    }
+}
+
+fn worker_run(run: Int) -> Command {
+    let script = if run == 1 {
+        "echo 'run 1'; exit 1"
+    } else if run == 2 {
+        "echo 'run 2' >&2; exit 2"
+    } else {
+        "echo 'run 3, staying up'; exec sleep 30"
+    }
+    command("sh", ["-c", script])
+}
+
+fn until_exit(name: Str, child: Child) -> List[Str] uses process {
+    let mut lines = []
+    let mut done = false
+    while !done {
+        let event = next_event(child)
+        lines = lines.push(prefixed(name, event))
+        done = is_exit(event)
+    }
+    lines
+}
+
+fn supervise_worker() -> Result[List[Str], Str] uses process {
+    let mut lines = []
+    let mut run = 1
+    while run <= RESTARTS {
+        let child = start(worker_run(run))?
+        lines = lines.concat(until_exit("worker", child))
+        lines = lines.push("restart after run ${run}")
+        run += 1
+    }
+    let last = start(worker_run(run))?
+    lines = lines.push(prefixed("worker", next_event(last)))
+    stop(last)
+    lines = lines.push(prefixed("worker", next_event(last)))
+    Ok(lines)
+}
+
+fn ask(echo: Child, text: Str) -> Result[Str, Str] uses process {
+    write(echo, "${text}\n")?
+    Ok(prefixed("echo", next_event(echo)))
+}
+
+fn supervise_echo() -> Result[List[Str], Str] uses process {
+    let echo = start_with_input(command("cat", []))?
+    let mut lines = []
+    for text in ["ping 1", "ping 2"] {
+        lines = lines.push(ask(echo, text)?)
+    }
+    send_signal(echo, Terminate)
+    lines = lines.push(prefixed("echo", next_event(echo)))
+    Ok(lines)
+}
+
+fn main() -> Result[Unit, Str] uses io, process, task {
+    let worker = spawn(fn() { supervise_worker() })
+    let echo = spawn(fn() { supervise_echo() })
+    for line in wait(worker)?? {
+        print(line)
+    }
+    for line in wait(echo)?? {
+        print(line)
+    }
+    print("stopped")
+    Ok(())
+}

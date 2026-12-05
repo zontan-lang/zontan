@@ -197,7 +197,10 @@ are those whose witness the checker verified**.
 ### 5.1 Std: no primitive depends on an argument value
 
 Today the audit's contract table (native-audit §2) has about twenty rows with a precondition on a value. After
-this stage it has none. Each family goes one of three ways:
+this stage it has none. The syscall intrinsics added by [os-primitives](os-primitives.md) stages 1 to 5 (signals,
+child pipes, udp, raw terminal, offset I/O and locks) were built total from the start and are not part of this
+stage's work: they check their buffer bounds themselves or take no address (their rows and mutation runs are in
+[native-audit](native-audit.md)). Each family goes one of three ways:
 
 - **Becomes the checked operation.** `raw_byte_at` (147 call sites) becomes `byte_at`; `poke` (87) becomes
   `set_index`; `str_from_bytes`, `put_le64`, `put_le16`, `put_be64`, `put_range` check their ranges. Std then pays exactly what

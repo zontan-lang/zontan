@@ -1,7 +1,7 @@
 # Direction: Zontan against C, C++, Rust and Go
 
 Status: decided 2026-11-21; §6.3-§6.5 and §7 revised 2026-11-23 (what each give-up costs and how it is won back);
-§6.1 gained the reasons for Windows, native GUI and mobile on 2026-11-26; §8 (the closed list of release 0.1) was added 2026-11-30; gate 7 and the rule test of §6.4 were added 2026-12-01. It answers what Zontan is for and how it becomes faster than C/C++, Rust and Go (goal 4) without breaking goals 1-3
+§6.1 gained the reasons for Windows, native GUI and mobile on 2026-11-26; §8 (the closed list of release 0.1) was added 2026-11-30; gate 7 and the rule test of §6.4 were added 2026-12-01; §9 (the lists after 0.1) was added 2026-12-04. It answers what Zontan is for and how it becomes faster than C/C++, Rust and Go (goal 4) without breaking goals 1-3
 ([goals](goals.md), [performance goals](performance-goals.md)). Numbers come from this
 repo: the measurement of 2026-11-21 in §5 (`bench/perf/resources.zt`, main at f90e623, linux/arm64 container on the
 M4 Pro, best of 3, full tables in [bench/perf/README](../bench/perf/README.md#zontan-rust-and-go-2026-11-21-direction-analysis)),
@@ -20,7 +20,8 @@ against Rust and Go; the C/C++ measurement, the targets and the ordered gap list
 | Given up (§6.3) | The peak of intrinsic and assembly kernels in user code; unchecked arithmetic; float reassociation and fused multiply-add; calling C and packages; shared memory between tasks; training-data familiarity. Each stays given up for the program's writer; §6.5 measures its price and wins the speed back in the compiler, std or runtime. |
 | Language semantics | No change now. One change is decided for the vectorizer stage: an Int `sum` aborts only when its total does not fit (§6.5). Two runtime decisions are flagged with their cost: D1 the concurrency runtime (decided 2026-11-23: threads with one heap per task), D2 automatic data parallelism (§6.4). |
 | Roadmap (§7) | P1 part 2; the goal-4 baselines (done: 1.11x the best of C/C++, Rust and Go); in parallel the capability-safety design; TLS T2-T6; then the agent-shaped gaps in the goal-4 order (the HTTP client path, JSON, list-shaped loops, the Collatz codegen, integer ranges through struct fields, tokenize, grid, line copy, servers, memory, the math routines); D1's stages after the process-start fix (done); the vectorizer after the scalar list and integer items (its trigger is met, §6.5). |
-| Release 0.1 (§8) | Approved 2026-11-30: a closed list of six gates (no third-party code or notice, Zontan's own licence, one library outside the repository, CI green on real x86-64, every missed bar decided, the package); a seventh since 2026-12-01: the reason to exist measured against a container. Nothing outside the list gates the release; the row without third-party code sets the date. |
+| Release 0.1 (§8) | Approved 2026-11-30: a closed list of six gates (no third-party code or notice, Zontan's own licence, one library outside the repository, CI green on real x86-64, every missed bar decided, the package); a seventh since 2026-12-01: the reason to exist measured against a container. Nothing outside the list gates the release; the row without third-party code sets the date. Published 2026-12-04. |
+| After 0.1 (§9) | Approved 2026-12-04: the public history only grows (from the `v0.2.0` tag on, amended 2026-12-05) and 0.1.x carries fixes only; 0.2 is a closed list of five gates (the operating-system primitives, two published libraries, code outside std near std's speed, the std boundary, speed measured on x86-64 and on three more program shapes); 0.3 is memory-safety stages 3 to 8; 1.0 needs no `preview` module, that checker and x86-64 bars. |
 
 ## 1. What "faster" means
 
@@ -518,7 +519,10 @@ hand (`total += x`) and `fold` keep their exact order and checks.
    and the other primitives follow it, since they only add functions.
 10. **Rewrite scope** (approved 2026-12-01, after 0.1, order in §6.1): the process-protocol pilot on the commonmark
    port, wasm exports, the `build --lib` design, the vectorizer and the SIMD decision, then Windows last (needs a request and a verify host).
-11. Unchanged: the agent eval stays against Go (goal 1); contracts stay frozen; tuning outside the gap list stays
+11. **After 0.1** (approved 2026-12-04): the work of items 9 and 10 is cut into releases by §9. 0.2 takes
+   os-primitives stages 2 to 6, the two published libraries, the speed of code outside std, the std boundary and
+   the x86-64 measurement; 0.3 takes memory-safety stages 3 to 8; the rest of item 10 follows them.
+12. Unchanged: the agent eval stays against Go (goal 1); contracts stay frozen; tuning outside the gap list stays
    frozen. Wasm is unfrozen for the web target only (2026-11-25): its design and stages are in [web](notes/web.md);
    `--target wasm` itself stays the engine-tested portable image.
 
@@ -667,3 +671,101 @@ collects too, never measured against a container).
 - **The third-party check skips the root `LICENSE`**, Zontan's own licence; every other tracked file stays strict.
 - **The final repository is private first:** `zontan-lang/zontan` is created private, the publication root is pushed
   there and its CI run is the real rehearsal, then the repository is made public. Each of these steps is asked again.
+
+## 9. After 0.1: the closed lists of 0.2 and 0.3, and what 1.0 needs
+
+Approved by the user 2026-12-04, after an eleventh review of the core focus and of the path to a release, made on the
+day 0.1.0 was published (`zontan-lang/zontan`, tag `v0.1.0`). §8 ends at 0.1. After it stood only the
+order of §6.1 and the "Not gates" list of §8, with no cut and no done-when: the state §8 was written to end.
+
+What the review found, each number read the same day from its source:
+
+- **The library tier does not exist for a reader of the public repository.** Breadth continues in libraries (§7
+  item 9), and no library is published: the csv and toml pilots are local repositories, the catalog has no `lib`
+  tag, and no contributor licence agreement exists. The public repository had no star, fork, view or clone, so
+  nobody else writes the libraries yet: the core focus moves that work, it does not remove it.
+- **std does not follow its own rule yet.** Of the 41,997 lines of `lib/std`, the `tls*` modules are 24,241 and
+  `regex`, `compress`, `archive`, `postgres`, `web`, `csv` and `flags` are 13,589. §8 says `std.web`, `std.postgres`
+  and `std.archive` would be libraries by the rule of 2026-12-01; which modules leave is not decided.
+- **Code outside std pays for being outside.** The csv library written outside std takes 1.15x to 1.21x std's time
+  to parse and 1.30x to 1.59x to write ([goals](goals.md#missed-bars)).
+- **The core, by its own definition, is not finished.** [os-primitives](notes/os-primitives.md) has 1 of 6 stages
+  (signals); [memory-safety](notes/memory-safety.md) has stages 1, 2 and 9 of 14, and the trusted base is about
+  80,000 lines against about 20,000 after stage 8.
+- **The speed meter is narrower than the claim.** Goal 4 is measured on linux-arm64 only. A session of 2026-12-03 ran
+  eight programs outside the goal-4 set against `rustc -O`: 3.31x on the x86-64 host before the register homes of
+  dc2a8e87, and 2x to 4x on arm64 for call-heavy recursion, a `Bytes` interpreter and a parser over a `mut` struct,
+  three shapes the goal-4 set does not hold. Those runs are not recorded under `bench/`.
+- **The end of 0.1 moved after its lock.** The list of §8 was locked on 2026-12-03; after that the x86-64 register
+  homes, three float fixes, the macOS 15 fix and a new root went in: four seed refreshes and six public roots. That
+  was cheap only while nobody had fetched the repository.
+
+**Rules from 0.1 on.**
+
+- **The public history only grows, from the `v0.2.0` tag on.** No root replacement and no force push on
+  `zontan-lang/zontan` after that tag. Amended 2026-12-05 by the user's decision: the repository was recreated with a
+  new root, 0.1.0 with cleaned documents (no local paths, models named by tier), and 0.2.0 on top, because nobody
+  depended on it yet (0 stars, forks and watchers; 27 views from 1 visitor; 25 clones from 16, mostly CI checkouts;
+  the 0.1.0 assets downloaded twice). The cleanup changed the `skill` topic text inside `compiler/` after the 0.2.0
+  bump, which the freeze rule below allows only by that decision, and refreshed the 0.1.0 seeds.
+- **Development continues in the private repository.** A public release is the new commits replayed onto the public
+  history. Each outward step (push, tag, release, a new public repository) is asked again.
+- **0.1.x carries fixes only**: nothing that adds a name to a module or changes what a program means.
+- **A closed list is locked on the day it is approved.** A new finding joins it only when leaving it out would break
+  old programs (the rule of 2026-12-03). From the version bump to the tag nobody edits `compiler/` (§8, end order).
+- **No announcement before 0.2 is tagged**: a first reader most likely runs Linux x86-64, the backend with the
+  weakest numbers today. The user decides the announcement itself.
+
+**Release 0.2: a library outside the repository is first class.** It happens when every gate below is done, and
+nothing outside the list gates it.
+
+| Gate | State on 2026-12-04 | Done when |
+|---|---|---|
+| 1. The operating-system primitives | stage 1 of 6 (signals) merged; stages 2 to 6 merged by 2026-12-05 (22071ce6); of the nine missed bars the user accepted eight on 2026-12-05; the UDP round trip was fixed in std (1.43x -> 1.07x C) and its remainder accepted the same day ([os-primitives](notes/os-primitives.md) §7.6); gate 1 done | stages 2 to 6 of [os-primitives](notes/os-primitives.md) §9 are done under the rules of its §8; each bar of its §7 is met, or its miss is a row of [Missed bars](goals.md#missed-bars) decided by the user |
+| 2. Two published libraries | the csv and toml pilots pass their oracles ([pilot-library](notes/pilot-library.md)); both are local repositories | csv and toml each live in a repository of their own under `zontan-lang`, copied into a program by [subdir-import](notes/subdir-import.md); [shapes](shapes.md) has the `lib` tag and `bench/shapes/meter.zt` counts it, each proven by a probe; publishing asks the user |
+| 3. Code outside std near std's speed | csv outside std: parse 1.15x to 1.21x, write 1.30x to 1.59x `std.csv` | the outside csv library takes at most 1.10x `std.csv`'s time on every row of `bench/perf/csv` (this tightens the pilot's write bar of 1.25x), won in the compiler and not by tuning the library; or each miss is decided by the user with its measured cause |
+| 4. The std boundary | nine modules are `preview` in the README table; outcomes approved 2026-12-05 ([std-boundary](notes/std-boundary.md)): `std.postgres` to a library, `std.web` stays `preview` until web stage 8 ([web](notes/web.md) §7), the other seven `stable` after their agent runs; six are `stable` since 2026-12-05, `std.postgres` left for [zontan-postgres](https://github.com/zontan-lang/zontan-postgres) the same day, `std.flags` stays `preview` by the user's decision of 2026-12-05, waiting for an eval task whose agents import it (0 of 6 runs did); the gate is done | every `preview` module is `stable` (an agent eval has run against it), or has moved to a library repository with an import error that names where it went, or stays `preview` by a recorded decision of the user that names what it waits for |
+| 5. Speed measured where the users are | goal 4 on linux-arm64 only; the x86-64 table and the three shapes (`calls`, `bytecode`, `parser`) measured 2026-12-04, every row over its bar decided by the user 2026-12-05 ([gate5-causes](notes/gate5-causes.md)); parser time, bytecode and the parser and calls memory fixed, calls time and the x86-64 rows accepted; re-measured on main 82b3d5bf 2026-12-05 after gates 1 and 3 (arm64 1.07x, x86-64 1.52x over the 20 programs), table in [bench/perf/README](../bench/perf/README.md#goal-4-for-release-02-arm64-and-x86-64-2026-12-05-main-82b3d5bf) and the README's Status; the gate is done | the goal-4 programs are measured on the x86-64 host and the table is in [bench/perf/README](../bench/perf/README.md) and the README's Status; three programs join the goal-4 set with their C/C++, Rust and Go baselines (call-heavy recursion, a `Bytes` interpreter, a parser over a `mut` struct); every row over its bar is a decided row of Missed bars. "Every bar met" is not the gate |
+
+**Gate 3 done 2026-12-05**: every row of `bench/perf/csv` within 1.10x on macOS arm64, the Linux arm64 container and
+the x86-64 host, won in the compiler ([outside-speed](notes/outside-speed.md) §6.2, §6.3). Its self-build bar is
+missed and recorded in [Missed bars](goals.md#missed-bars).
+
+**Order.** The gates run as numbered. Gates 1 and 3 change the compiler, so they follow each other (§7 item 5: one
+compiler branch at a time). Gate 3 goes ahead of the memory-safety stages: it is the item the decision of 2026-12-01
+put first ("core speed work is ordered by what it gives code outside std"). Every other speed thread stays behind
+them, as the third review of 2026-12-01 decided.
+
+**End order of 0.2** (all five gates done 2026-12-05; approved by the user the same day). §8's end order under the rules above: no new root, the
+release is one commit replayed onto the public history. Amended 2026-12-05: 0.2.0 went out on the recreated
+repository instead, on top of the new 0.1.0 root (rules above).
+
+1. Verify main: the Ubuntu host first, the Docker and `--mac` runs started beside it.
+2. Version bump to `0.2.0` in `compiler/zontan.zt`. From the bump to the tag nobody edits `compiler/`; a change to
+   `compiler/` before the bump re-runs the goal-4 tables of gate 5.
+3. Seeds: `bootstrap/chain.sh` falls back to the public root's 0.1.0 seeds. They are refreshed only if they cannot
+   build the bumped `compiler/` (rule of 2026-11-27). The release binaries are `0.2.0` compilers either way.
+4. Release notes: what changed since 0.1.0 (operating-system primitives 2 to 6; the csv, toml and postgres libraries
+   and the `lib` tag; code outside std within 1.10x; the std boundary; the x86-64 table and three shapes), the
+   breaking change (`std.postgres` left core for `zontan-lang/zontan-postgres`, the import error names it) and the
+   rows of Missed bars.
+5. Replay: one commit on top of the public main with the tree of the bumped private main, the public author
+   identity, rehearsed on a local branch first. Append only, no force push.
+6. Check the Actions minutes left before the public CI run.
+7. Push to `zontan-lang/zontan` main; CI green on its three jobs; tag `v0.2.0`; release with `zontan-macos-arm64`,
+   `zontan-linux-arm64` and `zontan-linux-x86-64`.
+8. Private repository: tag `v0.2.0-private` and the local graft, as for 0.1.
+
+Steps 5 to 7 are each asked again.
+
+**Not gates of 0.2.** Memory-safety stages 3 to 8 (they are 0.3), the process-protocol pilot, wasm exports, the
+`build --lib` design, the vectorizer, Windows, the TLS server, the server allocation fix, and more libraries (xml,
+yaml, sqlite, image codecs).
+
+**Release 0.3: the trusted base.** Done when stage 8 of [memory-safety](notes/memory-safety.md) §7 is done (stages 3
+to 8). It follows 0.2 because the runner's claim is already measured (§8 gate 7), while nobody outside the project
+has tested "general-purpose".
+
+**What 1.0 needs.** Not a closed list yet; it closes when 0.3 is tagged. No std module is `preview`; memory-safety
+stage 8 is done; x86-64 has bars of its own in [goals](goals.md), measured on real hardware. Until an outside audit
+of TLS and the cryptography has happened, the README keeps saying there was none.

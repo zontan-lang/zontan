@@ -8,6 +8,7 @@ import rc (consumed_operands, is_heap)
 import unroll (predecessors)
 import dominance (Dominators, dominators_of, strict_dominators)
 import words (word_builtins)
+import legalize (no_site)
 
 const CONSTANT_OPERAND: Int = -1
 
@@ -22,7 +23,7 @@ pub fn eliminate_common_subexpressions(program: mut IrProgram) -> Unit {
 }
 
 fn pure_builtins() -> List[Str] {
-    ["len", "byte_len", "raw_byte_at", "to_float", "to_int", "sqrt", "floor", "ceil", "round", "abs", "max", "min", "band",
+    ["len", "byte_len", "bytes_at", "raw_byte_at", "to_float", "to_int", "sqrt", "floor", "ceil", "round", "abs", "max", "min", "band",
         "bor", "bxor", "shl", "shr", "float_bits", "is_some", "is_ok", "is_none", "is_err", "hash", "is_alpha", "is_digit",
         "is_space", "ushr", "bnot", "wrapping_add", "wrapping_sub", "wrapping_mul", "count_ones", "leading_zeros", "trailing_zeros", "mul_high", "crc32_word", "crc32_byte"] + word_builtins()
 }
@@ -105,9 +106,9 @@ fn is_scalar_computation(op: Op) -> Bool {
     }
 }
 
-fn is_string_length(op: Op) -> Bool {
+fn reads_text(op: Op) -> Bool {
     match op {
-        OBuiltin { name, .. } => name == "byte_len",
+        OBuiltin { name, .. } => name == "byte_len" || name == "bytes_at",
         _ => false,
     }
 }
@@ -216,7 +217,7 @@ fn known_outcome(doms: Dominators, facts: List[Map[Str, Bool]], block: Int, key:
 fn is_clobber(op: Op) -> Bool {
     match op {
         OParallel { .. } => true,
-        OBuiltin { name, .. } => ["poke", "put_str", "put_str_word", "set_byte_len", "hex_encode", "hex_decode", "base64_encode", "base64_decode", "sys_getrandom", "md5_blocks", "sha1_blocks", "sha256_blocks", "sha512_blocks", "md5_final", "sha1_final", "sha256_final", "sha512_final", "put_le64", "put_le16", "put_be64", "put_range", "gcm_kernel_seal", "gcm_kernel_open", "gcm_kernel_check"].contains(name),
+        OBuiltin { name, .. } => ["poke", "put_str", "put_str_word", "set_byte_len", "hex_encode", "hex_decode", "base64_encode", "base64_decode", "sys_getrandom", "sys_pread", "sys_fstat", "md5_blocks", "sha1_blocks", "sha256_blocks", "sha512_blocks", "md5_final", "sha1_final", "sha256_final", "sha512_final", "put_le64", "put_le16", "put_be64", "put_range", "gcm_kernel_seal", "gcm_kernel_open", "gcm_kernel_check"].contains(name),
         _ => false,
     }
 }
@@ -269,7 +270,7 @@ fn eliminate_in_func(start: Func) -> Func {
                         let result = inst.results[0]
                         let operands = op_operands(inst.op)
                         let key = key_text(name, operands)
-                        let outer_key = if is_scalar_computation(inst.op) || (!writes_in_place && is_string_length(inst.op)) { Some(by_constant_value(name, operands, constants)) } else { None }
+                        let outer_key = if is_scalar_computation(inst.op) || (!writes_in_place && reads_text(inst.op)) { Some(by_constant_value(name, operands, constants)) } else { None }
                         let earlier = match available.get(key) {
                             Some(found) => Some(found),
                             None => match outer_key {
@@ -314,4 +315,15 @@ test "a comparison settled by the branch that dominates it becomes a constant" {
     let folded = eliminate_in_func(func)
     assert folded.blocks[1].insts.map(fn(inst) { inst.op }) == [OBool(false), OBool(true)]
     assert folded.blocks[2].insts.map(fn(inst) { inst.op }) == [OBool(true)]
+}
+
+test "a byte read under a test that dominates it is reused, a read of the written copy is not" {
+    let at = fn(result: Int, base: Int) -> Inst { Inst { results: [result], op: OBuiltin { name: "bytes_at", args: [base, 1], site: no_site() } } }
+    let entry = IrBlock { params: [0, 1], insts: [at(2, 0), Inst { results: [3], op: OCompare { op: OpGt, lhs: 2, rhs: 1 } }], term: TBranch { cond: 3, then_edge: Edge { target: 1, args: [] }, else_edge: Edge { target: 2, args: [] } } }
+    let inside = IrBlock { params: [], insts: [at(4, 0), Inst { results: [5], op: OBuiltin { name: "bytes_set", args: [0, 1, 4], site: no_site() } }, at(6, 5), at(7, 0)], term: TReturn([4, 6, 7]) }
+    let outside = IrBlock { params: [], insts: [], term: TReturn([2, 2, 2]) }
+    let func = Func { name: "f", module_index: 0, results: [TyInt, TyInt, TyInt], value_types: [TyStr, TyInt, TyInt, TyBool, TyInt, TyStr, TyInt, TyInt], blocks: [entry, inside, outside], transparent: false, borrowed_params: [], effects: 0 }
+    let merged = eliminate_in_func(func)
+    assert merged.blocks[1].insts.map(fn(inst) { inst.results[0] }) == [5, 6]
+    assert merged.blocks[1].term == TReturn([2, 6, 2])
 }

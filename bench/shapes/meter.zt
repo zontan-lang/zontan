@@ -7,6 +7,8 @@ import std.process (run, command)
 
 const CATALOG: Str = "docs/shapes.md"
 const STD_TARGET_PERCENT: Int = 75
+const LIBRARY_PROBE_PREFIX: Str = "bench/shapes/lib-"
+const LIBS_FILE: Str = "libs"
 
 struct Row {
     id: Str,
@@ -57,7 +59,7 @@ pub fn parse_row(line: Str) -> Result[Row, Str] {
     let tag = cells[5]
     let missing = listed(cells[6], ";")
     let without = cells[7]
-    let covered = tag == "std" || tag == "process"
+    let covered = tag == "std" || tag == "process" || tag == "lib"
     if !covered && tag != "gap" {
         return Err("${id}: unknown tag `${tag}`")
     }
@@ -70,7 +72,15 @@ pub fn parse_row(line: Str) -> Result[Row, Str] {
     if !covered && without != "beyond" && without != "none" && !without.starts_with("own ~") {
         return Err("${id}: Without it is `own ~N`, `beyond` or `none`, not `${without}`")
     }
-    Ok(Row { id: id, weight: weight, tag: tag, missing: missing, without: without, proofs: listed(cells[8], ", ") })
+    let proofs = listed(cells[8], ", ")
+    if tag == "lib" && !proofs.any(is_library_probe) {
+        return Err("${id}: a lib row names a probe under ${LIBRARY_PROBE_PREFIX}")
+    }
+    Ok(Row { id: id, weight: weight, tag: tag, missing: missing, without: without, proofs: proofs })
+}
+
+fn is_library_probe(proof: Str) -> Bool {
+    proof.starts_with(LIBRARY_PROBE_PREFIX)
 }
 
 fn eval_task_exists(number: Str) -> Bool uses fs {
@@ -94,12 +104,36 @@ fn lines_of(path: Str) -> List[Str] uses fs {
     }
 }
 
+fn copy_library(line: Str, probe_dir: Str, work: Str) -> Result[Unit, Str] uses process {
+    let fields = line.split(" ")
+    if fields.len() != 3 {
+        return Err("libs line `${line}` is `<directory> <repository> <revision>`")
+    }
+    let checkout = "${work}/library-${fields[0]}"
+    let cloned = run("git", ["clone", "--quiet", fields[1], checkout])?
+    if cloned.status != 0 {
+        return Err("cannot clone ${fields[1]}: ${cloned.stderr.trim()}")
+    }
+    let pinned = run("git", ["-C", checkout, "checkout", "--quiet", fields[2]])?
+    if pinned.status != 0 {
+        return Err("cannot check out ${fields[2]} of ${fields[1]}: ${pinned.stderr.trim()}")
+    }
+    let copied = run("cp", ["-R", "${checkout}/${fields[0]}", probe_dir])?
+    if copied.status != 0 {
+        return Err("${fields[0]} is not a directory of ${fields[1]}: ${copied.stderr.trim()}")
+    }
+    Ok(())
+}
+
 fn run_probe(zontan: Str, dir: Str, work: Str) -> Result[Unit, Str] uses fs, process {
     let copied = run("cp", ["-R", dir, work])?
     if copied.status != 0 {
         return Err("cannot copy ${dir}: ${copied.stderr}")
     }
     let name = last(dir.split("/")).unwrap_or(dir)
+    for line in lines_of("${dir}/${LIBS_FILE}") {
+        copy_library(line, "${work}/${name}", work)?
+    }
     let mut cmd = command(zontan, concat(["run", "main.zt"], lines_of("${dir}/args")))
     cmd.dir = "${work}/${name}"
     cmd.stdin = read_file("${dir}/stdin").unwrap_or("")
@@ -152,15 +186,32 @@ fn is_proven(row: Row) -> Bool {
     row.tag != "gap" && row.proofs.len() > 0
 }
 
+fn library_probes(rows: List[Row]) -> List[Str] {
+    let mut found: List[Str] = []
+    for row in rows {
+        for proof in row.proofs.filter(is_library_probe) {
+            if !found.contains(proof) {
+                found = found.push(proof)
+            }
+        }
+    }
+    found.sort()
+}
+
 fn report(rows: List[Row]) -> Unit uses io {
     let total = sum_weights(rows, fn(r) { true })
     let in_std = fn(r: Row) { is_proven(r) && r.tag == "std" }
-    let in_process = fn(r: Row) { is_proven(r) }
+    let in_process = fn(r: Row) { is_proven(r) && r.tag != "lib" }
+    let in_lib = fn(r: Row) { is_proven(r) && r.tag == "lib" }
+    let in_all = fn(r: Row) { is_proven(r) }
     let writable = fn(r: Row) { is_proven(r) || r.without.starts_with("own ~") }
     let n = rows.len()
     print("shapes ${n}, total weight ${total}")
     print("std          ${percent(sum_weights(rows, in_std), total)} weighted, ${count_rows(rows, in_std)}/${n} shapes")
     print("std+process  ${percent(sum_weights(rows, in_process), total)} weighted, ${count_rows(rows, in_process)}/${n} shapes")
+    print("lib          ${percent(sum_weights(rows, in_lib), total)} weighted, ${count_rows(rows, in_lib)}/${n} shapes (published libraries, outside std)")
+    print("std+process+lib ${percent(sum_weights(rows, in_all), total)} weighted, ${count_rows(rows, in_all)}/${n} shapes")
+    print("library probes ${library_probes(rows).len()}: ${join(library_probes(rows), " ")}")
     print("writable     ${percent(sum_weights(rows, writable), total)} weighted, ${count_rows(rows, writable)}/${n} shapes")
     for row in rows.filter(fn(r) { r.tag != "gap" && r.proofs.len() == 0 }) {
         print("unproven ${row.id}")
@@ -233,6 +284,18 @@ test "the weight follows the families" {
     assert parse_row("| S02 | Grep | L T S A | 2 | gap | regex | beyond | - |").is_err()
     assert parse_row("| S02 | Grep | T | 1 | std | regex | - | x |").is_err()
     assert parse_row("| S02 | Grep | T | 1 | gap | regex | maybe | - |").is_err()
+}
+
+test "a lib row names a library probe" {
+    assert parse_row("| S08 | Read | R S | 2 | lib | - | - | bench/shapes/lib-toml |").is_ok()
+    assert parse_row("| S08 | Read | R S | 2 | lib | - | - | bench/shapes/s11-json |").is_err()
+    assert parse_row("| S08 | Read | R S | 2 | lib | - | - | - |").is_err()
+}
+
+test "library probes are the distinct lib- proofs" {
+    let a = Row { id: "S1", weight: 1, tag: "std", missing: [], without: "-", proofs: ["bench/shapes/lib-b", "eval 001"] }
+    let b = Row { id: "S2", weight: 1, tag: "lib", missing: [], without: "-", proofs: ["bench/shapes/lib-b", "bench/shapes/lib-a"] }
+    assert library_probes([a, b]) == ["bench/shapes/lib-a", "bench/shapes/lib-b"]
 }
 
 test "gap items rank by the weight they close alone, then by total" {

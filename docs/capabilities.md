@@ -161,7 +161,7 @@ Further findings, not holes:
 | H1 | A module may import `std.native` or `std.tls*` only when its path and its text are exactly one of the embedded std bodies (`check.zt` `is_embedded_std`); test in `compiler/check.zt` | 4d72247 |
 | H2 | `exec` needs `process` (`lib/std/env.zt`); `compiler/zontan.zt`'s `main` declares `process`; fixture `tests/errors/e0300_exec_process.zt`. The seeds predated the `process` effect and were refreshed first (a9abf15) | 4fb95cd |
 | H3 | `Conn`, `Listener` and `Task` are handles like `File`: a literal outside internal modules (those importing `std.native`: the std bodies and the runtime) is E0247 (`` `Conn` cannot be built; get one from `connect` or `accept` ``); a place that goes through a handle's field cannot be assigned or passed as `mut`, also as a receiver (E0234); reading every field stays allowed. `==` and `to_str` are unchanged (the TLS stages decide them for `Conn`). `Builtins` gains the handle ADT ids; `tests/net/net_echo.zt` stops building a `Conn` | 6ef89bb |
-| H4 | A task's result cannot hold a `File`, `Conn` or `Listener`: E0224 (`spawn` works on types without functions, files, connections, listeners or shared states in them). `Task` stays sendable ([concurrency](concurrency.md)): a child clears its task table and `wait`/`stop` abort on an unknown pid. Streams already get E0247 | 082717b |
+| H4 | A task's result cannot hold a `File`, `Conn` or `Listener`: E0224 (`spawn` works on types without functions, files, connections, listeners, children, UDP sockets or shared states in them). `Task` stays sendable ([concurrency](concurrency.md)): a child clears its task table and `wait`/`stop` abort on an unknown pid. Streams already get E0247 | 082717b |
 
 ## 3. Granularity: approaches considered
 
@@ -204,9 +204,12 @@ zontan build (the same flags) <file> [-o <out>] [--target ...] [--no-opt] [--tes
   relative paths are relative to the directory the program starts in; a granted path may not exist yet, and then
   the program may create it.
 - `--allow-net=<hosts>`: `connect`, `connect_tls`, `http_get`, `http_post`, `http_request` (and their twins
-  `http_get_bytes`, `http_post_bytes`, `http_request_bytes`) and `listen` to each
+  `http_get_bytes`, `http_post_bytes`, `http_request_bytes`), `listen`, `udp_connect`, `send_to` and `udp_bind` to each
   `host` or `host:port`. A host is a name (case-insensitive, a trailing `.` ignored), an IPv4 address or a bracketed
-  IPv6 address; without a port every port is allowed. There are no wildcards.
+  IPv6 address; without a port every port is allowed. There are no wildcards. A grant does not say TCP or UDP.
+  `unix:<path>` grants `connect_unix` and `listen_unix` on that one socket path, compared as text after dropping `.`
+  and empty components; neither a bare `--allow-net` nor any file grant reaches a unix socket, and a unix grant
+  beneath an `--allow-write` grant is a usage error (the program could put another socket in its place).
 - `--allow-env=<names>`: `getenv` of each name (exact, case-sensitive).
 - `--allow-run=<programs>`: `run` of each program: a name looked up in the start `PATH`, or a path.
 - A policy for a wasm program (`build --target wasm` or `--target web`, or `run` and `test` where the host has no
@@ -295,6 +298,10 @@ child of `run` gets only the variables the program may read, plus the `Command.e
 otherwise print every secret (`jq -n env`). Runners that want `git` to find its helpers grant `--allow-env=PATH,HOME`,
 or the program sets them in `Command.env`.
 
+`wait_signal` and `wait_signal_within` are always allowed too: receiving a signal reaches nothing outside the process
+([os-primitives](notes/os-primitives.md) §1.2). The `std.io` terminal functions (`raw_mode`, `read_key`,
+`read_key_within`, `terminal_size`) are `io` and need no grant; they act on the program's own standard streams.
+
 ### 4.5 Network
 
 - The host is checked as written, before any DNS query, so a denied name never reaches a resolver
@@ -305,6 +312,11 @@ or the program sets them in `Command.env`.
   matches only a grant without a port.
 - `listen(host, port)` is checked the same way, so binding `0.0.0.0` needs `--allow-net=0.0.0.0` (or bare
   `--allow-net`); `accept`, `read`, `write` and `serve` act on handles the program already holds.
+- UDP: `udp_connect` and every `send_to` are checked on the host as written, before any DNS query; `udp_bind` is
+  checked as `listen`; `send` and `receive_from` act on a socket the program holds.
+- Unix sockets (`unix:<path>` grants): a denial names the grant to add (`zontan: denied app.sock: needs
+  --allow-net=unix:app.sock`). On Linux, Landlock cannot limit `connect` on a pathname socket, so under a unix grant
+  the programs of `--allow-run` are not started ([sandbox](sandbox.md) §5, [os-primitives](notes/os-primitives.md) §3.5).
 - TLS ([tls](tls.md), stage T5): `connect_tls(host, port)` and `https://` URLs reach the network through the
   same check on `host` (`checked_connect_tls`, `checked_http_request`), and the handshake uses that same
   `host` as the server name and for certificate verification, so a granted name reaches only a server holding a
@@ -329,6 +341,9 @@ or the program sets them in `Command.env`.
 - The child's environment is §4.4's. It starts with descriptors 0, 1 and 2 only: under a policy the runtime also
   marks the descriptors it inherited from the runner close-on-exec at start.
 - `exec` (undocumented, `process` after H2) is refused under a policy.
+- `start` and `start_with_input` pass every rule above, as `run` does, and the child is bound the same way.
+  `next_event`, `write`, `close_input`, `wait`, `stop` and `send_signal` act on a `Child` the program holds;
+  `send_signal` reaches no other process.
 - Before stage 5 an allowed program was not bound by the policy. Now it and everything it starts are bound by the
   kernel layer to the read and write grants, the system set and the network ([sandbox](sandbox.md) §1). Host names,
   environment variables and the program list are still not scoped for them, so grant programs only when the runner
@@ -347,7 +362,11 @@ allowed under every run policy and the manifest does not change; its steps have 
 At the entry points the program's calls reach: `read_file`, `read_lines`, `read_chunks`, `read_bytes`, `list_dir`,
 `exists`, `is_dir`, `stat`, `lstat`, `read_link` (read); `write_file`, `write_bytes`, `create`, `append_file`, `make_dir`,
 `remove_file`, `remove_dir`, `rename`, `set_mode`, `set_modified`, `symlink`, `write_executable` (write), the undocumented `read_executable` (read); `connect`, `connect_tls`, `listen`, `http_*` (net); `getenv`; `run` (both
-forms, including `dir`), `exec`. Several of their runtime functions are also the runtime's own primitives
+forms, including `dir`), `exec`.
+Also checked: `open` (read; it opens for writing only where the write grant covers the path, otherwise the `File`
+is read-only and `write_at` answers `PermissionDenied`), `sync_dir` (read), `start` and `start_with_input` (as
+`run`), `udp_connect`, `udp_bind`, `send_to`, `connect_unix` and `listen_unix` (net, §4.5). `read_at`, `write_at`,
+`size`, `truncate`, `sync` and the lock functions act on a `File` the program holds. Several of their runtime functions are also the runtime's own primitives
 (`read_file_result` reads `/etc/hosts` for the resolver, `getenv_result` finds `PATH` for `run`, `path_exists` runs
 inside `make_dir`), so each checked builtin gets its own wrapper that codegen calls, and the runtime keeps calling
 the unchecked function. Without a policy a wrapper costs one load and branch.

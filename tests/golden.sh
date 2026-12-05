@@ -535,6 +535,24 @@ stdout_rows() {
     fi
 }
 
+fs_rows() {
+    if ZONTAN="$zontan" sh "$root/tests/fs/run.sh" > "$work/stdout" 2>&1; then
+        passed
+    else
+        failed
+        cat "$work/stdout"
+    fi
+}
+
+terminal_rows() {
+    if ZONTAN="$zontan" sh "$root/tests/terminal/run.sh" > "$work/stdout" 2>&1; then
+        passed
+    else
+        failed
+        cat "$work/stdout"
+    fi
+}
+
 run_job() {
     kind=$1
     shift
@@ -579,6 +597,8 @@ run_job() {
         compress) compress_golden "$1" ;;
         tls) tls_interop ;;
         stdout) stdout_rows ;;
+        terminal) terminal_rows ;;
+        fs) fs_rows ;;
         matrix) verdict_matrix ;;
     esac
 }
@@ -675,11 +695,14 @@ jobs() {
                 name=$(basename "$file" .cmd)
                 case $run_target:$name in
                     linux-*:kernel_mac_*) ;;
+                    macos-*:kernel_linux_*) ;;
                     *) echo "capabilities $name" ;;
                 esac
             done
             echo "stack_room"
             echo "stdout"
+            echo "terminal"
+            echo "fs"
             echo "compress host"
             if command -v go > /dev/null; then echo "compress sweep"; fi
             if [ -n "${ZONTAN_TLS_FIXTURE:-}" ]; then echo "tls"; fi ;;
@@ -705,7 +728,7 @@ jobs() {
     for file in $(grep -l '^test ' "$root"/compiler/*.zt); do echo "compiler $(basename "$file")"; done
     for name in $(grep -o 'std_entry("[a-z_0-9]*"' "$root/tools/embed.zt" | sed 's/std_entry("\(.*\)"/\1/'); do
         case $run_target:$name in
-            wasm:crypto | wasm:compress | wasm:archive | wasm:postgres | wasm:tls | wasm:tls_*) ;;
+            wasm:crypto | wasm:compress | wasm:archive | wasm:tls | wasm:tls_*) ;;
             *) echo "std $name" ;;
         esac
     done

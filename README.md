@@ -9,7 +9,7 @@ Zontan (`zontan`, files `.zt`) is a small, statically typed language written for
 compiles straight to native executables with its own backends and needs no other toolchain: no C compiler, linker,
 Node or Docker. The compiler is written in Zontan. Zontan was created by Hưng Quang Nguyễn.
 
-**Status: release 0.1.** The syntax is frozen and the prelude is closed; several measured bars are missed (see
+**Status: release 0.2.** The syntax is frozen and the prelude is closed; several measured bars are missed (see
 [Status](#status)). TLS and the cryptography have had no outside audit; report security problems through
 [private vulnerability reporting](https://github.com/zontan-lang/zontan/security/advisories/new).
 
@@ -99,10 +99,14 @@ run against it; every other module is `preview` and its interface may still chan
 
 | Module | Status |
 |---|---|
-| `std.io`, `std.fs`, `std.env`, `std.time`, `std.net`, `std.task`, `std.process`, `std.crypto`, `std.regex`, `std.json` | stable |
-| `std.rand`, `std.unicode`, `std.text`, `std.flags`, `std.csv`, `std.compress`, `std.archive`, `std.postgres`, `std.web` | preview |
+| `std.io`, `std.fs`, `std.env`, `std.time`, `std.net`, `std.task`, `std.process`, `std.crypto`, `std.regex`, `std.json`, `std.rand`, `std.unicode`, `std.text`, `std.csv`, `std.compress`, `std.archive` | stable |
+| `std.flags`, `std.web` | preview |
 
 `zontan doc std.<name>` prints each one.
+
+Libraries are copied into a program's directory: [zontan-csv](https://github.com/zontan-lang/zontan-csv),
+[zontan-toml](https://github.com/zontan-lang/zontan-toml) and
+[zontan-postgres](https://github.com/zontan-lang/zontan-postgres) (the PostgreSQL client that was `std.postgres` in 0.1).
 
 ## Documentation
 
@@ -116,16 +120,24 @@ run against it; every other module is `preview` and its interface may still chan
 
 ## Status
 
-Measured numbers, from [docs/goals.md](docs/goals.md) (main 991fc3f, 2026-12-02, Linux arm64 container, M4 Pro):
+Measured numbers, from [docs/goals.md](docs/goals.md). Speed and memory: main 82b3d5bf, 2026-12-05, best of 3, one
+core, Linux containers (arm64 on an M4 Pro, x86-64 on an Ubuntu host); full tables in
+[bench/perf/README](bench/perf/README.md#goal-4-for-release-02-arm64-and-x86-64-2026-12-05-main-82b3d5bf).
 
-- Time over 17 benchmark programs against the best of C/C++, Rust and Go: geomean 0.97x (lower is faster), with
-  `http` 1.31x, `grid` 1.29x and `stats` 1.27x over the 1.25x bar.
-- Peak memory, over the programs that use more than 5 MB: geomean 0.78x of the best. Hello starts in 0.085 ms.
-- Agent tasks (five program-shaped tasks, hidden tests, against Go): pass rate equal to Go on the Small, Mid and Large
-  model tiers ([bench](bench/README.md#agents)); output tokens per passed task 1.71x Go on Small, 1.10x on Mid, 0.77x on Large.
+| Zontan / best of C/C++, Rust and Go (lower is faster) | linux-arm64 | linux-x86-64 |
+|---|---|---|
+| Time, 17 benchmark programs, geomean | 0.96x | 1.35x |
+| Time, with the three shapes added in 0.2 (call-heavy recursion, a `Bytes` interpreter, a parser), geomean | 1.07x | 1.52x |
+| Programs over the 1.25x bar | bytecode 2.72x, calls 2.05x, `http_server` 1.72x, parser 1.39x, http 1.34x, stats 1.27x | 18 of 21, from interp 1.28x to bytecode 4.61x |
+| Peak memory, programs over 5 MB, geomean | 0.80x | 0.81x |
 
-Known misses are listed under "Missed bars" in docs/goals.md, among them HTTP server tail latency and requests
-per second, and the Mid output tokens. The Small token cost is reported there, not held to a bar.
+x86-64 is slower because its code comes from the arm64 code through a translator; that miss is accepted for 0.2 and
+the arm64 fixes carry over. Hello starts in 0.085 ms (2026-12-02). Agent tasks (five program-shaped tasks, hidden tests,
+against Go, 2026-12-02): pass rate equal to Go on the Small, Mid and Large model tiers ([bench](bench/README.md#agents)); output tokens per passed task 1.71x Go on
+Small, 1.10x on Mid, 0.77x on Large.
+
+Every missed bar is a row under "Missed bars" in docs/goals.md with its measured cause and a decision, among them
+HTTP server tail latency and requests per second, the x86-64 rows and the Mid output tokens. The Small token cost is reported there, not held to a bar.
 
 ## Licence
 

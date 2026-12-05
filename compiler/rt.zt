@@ -217,6 +217,21 @@ pub const SYS_WAIT4: Int = 260
 pub const SYS_KILL: Int = 129
 pub const SYS_PPOLL: Int = 73
 pub const SYS_FCNTL: Int = 25
+pub const SYS_PREAD64: Int = 67
+pub const SYS_PWRITE64: Int = 68
+pub const SYS_FTRUNCATE: Int = 46
+pub const SYS_FSYNC: Int = 82
+pub const SYS_IOCTL: Int = 29
+pub const SYS_RT_SIGPROCMASK: Int = 135
+pub const WINDOW_SIGNAL: Int = 28
+const SIG_BLOCK_HOW: Int = 0
+const SIG_UNBLOCK_HOW: Int = 1
+pub const TERMINAL_SETTINGS_BYTES: Int = 80
+pub const SYS_PIDFD_OPEN: Int = 434
+pub const CHILD_LIMIT: Int = 1024
+pub const CHILD_TABLE_BYTES: Int = 8 * CHILD_LIMIT
+const EVERY_CHILD: Int = 1
+const OWN_CHILDREN: Int = 0
 const SYS_GETRUSAGE: Int = 165
 const SYS_SETRLIMIT: Int = 164
 const RUSAGE_SELF: Int = 0
@@ -248,6 +263,7 @@ pub const SYS_LISTEN: Int = 201
 pub const SYS_CONNECT: Int = 203
 pub const SYS_GETSOCKNAME: Int = 204
 pub const SYS_SENDTO: Int = 206
+pub const SYS_RECVFROM: Int = 207
 pub const SYS_SETSOCKOPT: Int = 208
 pub const SYS_ACCEPT4: Int = 242
 pub const SYS_CLOCK_GETTIME: Int = 113
@@ -271,12 +287,16 @@ const OPEN_SYMBOL: Str = "_open"
 const READ_SYMBOL: Str = "_read"
 const WRITE_SYMBOL: Str = "_write"
 const SENDTO_SYMBOL: Str = "_sendto"
+const RECVFROM_SYMBOL: Str = "_recvfrom"
 const LSEEK_SYMBOL: Str = "_lseek"
+const PREAD_SYMBOL: Str = "_pread"
+const PWRITE_SYMBOL: Str = "_pwrite"
 const MMAP_SYMBOL: Str = "_mmap"
 const CLOCK_SYMBOL: Str = "_clock_gettime"
 const RANDOM_SYMBOL: Str = "_arc4random_buf"
 pub const SIGCHLD: Int = 17
 const FCNTL_SYMBOL: Str = "_fcntl"
+const IOCTL_SYMBOL: Str = "_ioctl"
 pub const OPENAT_SYMBOL: Str = "_openat"
 pub const SPAWN_SYMBOL: Str = "_posix_spawn_with_actions"
 pub const SIGNAL_WAKE_SYMBOL: Str = "___ulock_wake"
@@ -284,6 +304,12 @@ pub const SIGNAL_WAIT_SYMBOL: Str = "___ulock_wait"
 const UL_WAKE_EVERY_WAITER: Int = 257
 const SIGNAL_WAKE_LOCALS: Int = 32
 pub const THREAD_START_SYMBOL: Str = "_pthread_create_on_stack"
+pub const EXIT_DESCRIPTOR_SYMBOL: Str = "_kqueue_for_child_exit"
+const EXIT_DESCRIPTOR_LOCALS: Int = 48
+const EXIT_EVENT_PID_AT: Int = 32
+const EXIT_EVENT_QUEUE_AT: Int = 40
+const EVFILT_PROC_ADD_ONESHOT: Int = 1179643
+const NOTE_EXIT: Int = 2147483648
 pub const THREAD_SELF_SYMBOL: Str = "_pthread_self"
 const THREAD_LOCALS: Int = 80
 const THREAD_ATTR_BYTES: Int = 64
@@ -487,6 +513,16 @@ pub struct Rt {
     signal_claim: Int,
     signal_take: Int,
     signal_sleep: Int,
+    terminal_saved: Int,
+    terminal_armed: Int,
+    terminal_restore: Int,
+    terminal_handler: Int,
+    terminal_hold: Int,
+    key_wait: Int,
+    children: Int,
+    child_enter: Int,
+    child_leave: Int,
+    end_children: Int,
     charged: Int,
     charged_high: Int,
     over_memory_limit: Int,
@@ -645,6 +681,9 @@ pub fn leave(asm: mut Asm, pairs: List[RegPair]) -> Unit {
 }
 
 pub fn syscall(asm: mut Asm, number: Int) -> Unit {
+    if number == SYS_EXIT_GROUP && asm.terminal_restore >= 0 {
+        bl(mut asm, asm.terminal_restore)
+    }
     if asm.darwin {
         darwin_call(mut asm, darwin_symbol(number))
         return
@@ -682,12 +721,18 @@ fn darwin_symbol(number: Int) -> Str {
         LibcName { number: SYS_CONNECT, symbol: "_connect" },
         LibcName { number: SYS_GETSOCKNAME, symbol: "_getsockname" },
         LibcName { number: SYS_SENDTO, symbol: SENDTO_SYMBOL },
+        LibcName { number: SYS_RECVFROM, symbol: RECVFROM_SYMBOL },
         LibcName { number: SYS_SETSOCKOPT, symbol: "_setsockopt" },
         LibcName { number: SYS_ACCEPT4, symbol: "_accept" },
         LibcName { number: SYS_KILL, symbol: "_kill" },
         LibcName { number: SYS_PPOLL, symbol: "_poll" },
         LibcName { number: SYS_FCNTL, symbol: FCNTL_SYMBOL },
+        LibcName { number: SYS_IOCTL, symbol: IOCTL_SYMBOL },
         LibcName { number: SYS_LSEEK, symbol: LSEEK_SYMBOL },
+        LibcName { number: SYS_PREAD64, symbol: PREAD_SYMBOL },
+        LibcName { number: SYS_PWRITE64, symbol: PWRITE_SYMBOL },
+        LibcName { number: SYS_FTRUNCATE, symbol: "_ftruncate" },
+        LibcName { number: SYS_FSYNC, symbol: "_fsync" },
         LibcName { number: SYS_GETPID, symbol: "_getpid" },
         LibcName { number: SYS_CHDIR, symbol: "_chdir" },
         LibcName { number: SYS_EXECVE, symbol: "_execve" },
@@ -729,6 +774,8 @@ fn emit_shim(asm: mut Asm, shim: Shim) -> Unit {
         darwin_thread_start(mut asm)
     } else if shim.symbol == SIGNAL_WAKE_SYMBOL {
         darwin_signal_wake(mut asm)
+    } else if shim.symbol == EXIT_DESCRIPTOR_SYMBOL {
+        darwin_exit_descriptor(mut asm)
     } else {
         call_with_errno(mut asm, shim.symbol)
     }
@@ -809,6 +856,56 @@ fn darwin_signal_wake(asm: mut Asm) -> Unit {
     emit(mut asm, add_imm(SP, SP, SIGNAL_WAKE_LOCALS))
 }
 
+fn darwin_exit_descriptor(asm: mut Asm) -> Unit {
+    let failed = new_label(mut asm)
+    let done = new_label(mut asm)
+    emit(mut asm, sub_imm(SP, SP, EXIT_DESCRIPTOR_LOCALS))
+    emit(mut asm, str(0, SP, EXIT_EVENT_PID_AT))
+    call_import(mut asm, "_kqueue")
+    emit(mut asm, lsl_imm(0, 0, 32))
+    emit(mut asm, asr_imm(0, 0, 32))
+    emit(mut asm, cmn_imm(0, 1))
+    b_cond(mut asm, EQ, failed)
+    emit(mut asm, str(0, SP, EXIT_EVENT_QUEUE_AT))
+    emit(mut asm, ldr(9, SP, EXIT_EVENT_PID_AT))
+    emit(mut asm, str(9, SP, 0))
+    mov_imm(mut asm, 9, EVFILT_PROC_ADD_ONESHOT)
+    emit(mut asm, str_w(9, SP, 8))
+    mov_imm(mut asm, 9, NOTE_EXIT)
+    emit(mut asm, str_w(9, SP, 12))
+    emit(mut asm, stp(ZR, ZR, SP, 16))
+    emit(mut asm, mov_sp(1, SP))
+    mov_imm(mut asm, 2, 1)
+    mov_imm(mut asm, 3, 0)
+    mov_imm(mut asm, 4, 0)
+    mov_imm(mut asm, 5, 0)
+    call_import(mut asm, "_kevent")
+    emit(mut asm, lsl_imm(0, 0, 32))
+    emit(mut asm, asr_imm(0, 0, 32))
+    emit(mut asm, ldr(9, SP, EXIT_EVENT_QUEUE_AT))
+    emit(mut asm, cmn_imm(0, 1))
+    emit(mut asm, csel(0, 9, 0, NE))
+    b_cond(mut asm, NE, done)
+    darwin_errno_into(mut asm, 0)
+    emit(mut asm, str(0, SP, EXIT_EVENT_PID_AT))
+    emit(mut asm, ldr(0, SP, EXIT_EVENT_QUEUE_AT))
+    call_import(mut asm, "_close")
+    emit(mut asm, ldr(0, SP, EXIT_EVENT_PID_AT))
+    b(mut asm, done)
+    bind(mut asm, failed)
+    darwin_errno_into(mut asm, 0)
+    bind(mut asm, done)
+    emit(mut asm, add_imm(SP, SP, EXIT_DESCRIPTOR_LOCALS))
+}
+
+fn darwin_errno_into(asm: mut Asm, rd: Int) -> Unit {
+    call_import(mut asm, "___error")
+    emit(mut asm, ldr_w(rd, 0, 0))
+    unset_errno_as_invalid(mut asm, rd)
+    linux_errno(mut asm, rd)
+    emit(mut asm, sub(rd, ZR, rd))
+}
+
 fn darwin_thread_start(asm: mut Asm) -> Unit {
     let base_at = THREAD_ATTR_BYTES
     let outcome_at = THREAD_ATTR_BYTES + 8
@@ -848,7 +945,7 @@ fn call_with_errno(asm: mut Asm, symbol: Str) -> Unit {
         emit(mut asm, cmp_imm(0, CLOCK_MONOTONIC))
         mov_imm(mut asm, 9, DARWIN_CLOCK_MONOTONIC)
         emit(mut asm, csel(0, 9, 0, EQ))
-    } else if symbol == FCNTL_SYMBOL {
+    } else if symbol == FCNTL_SYMBOL || symbol == IOCTL_SYMBOL {
         emit(mut asm, sub_imm(SP, SP, 16))
         emit(mut asm, str(2, SP, 0))
     } else if symbol == OPENAT_SYMBOL {
@@ -859,10 +956,10 @@ fn call_with_errno(asm: mut Asm, symbol: Str) -> Unit {
     if symbol == RANDOM_SYMBOL {
         mov_imm(mut asm, 0, 0)
     }
-    if symbol == OPEN_SYMBOL || symbol == FCNTL_SYMBOL || symbol == OPENAT_SYMBOL {
+    if symbol == OPEN_SYMBOL || symbol == FCNTL_SYMBOL || symbol == IOCTL_SYMBOL || symbol == OPENAT_SYMBOL {
         emit(mut asm, add_imm(SP, SP, 16))
     }
-    if symbol != READ_SYMBOL && symbol != WRITE_SYMBOL && symbol != MMAP_SYMBOL && symbol != SENDTO_SYMBOL && symbol != LSEEK_SYMBOL && symbol != THREAD_SELF_SYMBOL {
+    if symbol != READ_SYMBOL && symbol != WRITE_SYMBOL && symbol != MMAP_SYMBOL && symbol != SENDTO_SYMBOL && symbol != RECVFROM_SYMBOL && symbol != LSEEK_SYMBOL && symbol != PREAD_SYMBOL && symbol != PWRITE_SYMBOL && symbol != THREAD_SELF_SYMBOL {
         emit(mut asm, lsl_imm(0, 0, 32))
         emit(mut asm, asr_imm(0, 0, 32))
     }
@@ -928,7 +1025,7 @@ fn unset_errno_as_invalid(asm: mut Asm, errno: Int) -> Unit {
 }
 
 fn linux_errno(asm: mut Asm, errno: Int) -> Unit {
-    let network = [[35, 11], [36, 115], [47, 97], [48, 98], [49, 99], [50, 100], [51, 101], [53, 103], [54, 104], [57, 107], [60, 110], [61, 111], [64, 112], [65, 113]]
+    let network = [[35, 11], [36, 115], [39, 89], [40, 90], [56, 106], [47, 97], [48, 98], [49, 99], [50, 100], [51, 101], [53, 103], [54, 104], [57, 107], [60, 110], [61, 111], [64, 112], [65, 113]]
     for renamed in network + [[63, 36], [78, 38], [62, 40], [66, 39]] {
         emit(mut asm, cmp_imm(errno, renamed[0]))
         mov_imm(mut asm, 9, renamed[1])
@@ -1079,11 +1176,22 @@ pub fn branch_if_shared(asm: mut Asm, object: Int, shared: Int) -> Unit {
 
 fn slow_if_shared(asm: mut Asm, header: Int, slow: CountSlow, back: Int) -> Unit {
     if !asm.shared_test {
+        if asm.guard_heap {
+            trap_if_shared(mut asm, header)
+        }
         return
     }
     let stub = new_label(mut asm)
     asm.count_stubs = asm.count_stubs.push(CountStub { label: stub, back: back, at: asm.code.len(), slow: slow })
     tbnz(mut asm, header, SHARED_BIT, stub)
+}
+
+fn trap_if_shared(asm: mut Asm, header: Int) -> Unit {
+    let unshared = new_label(mut asm)
+    tbz(mut asm, header, SHARED_BIT, unshared)
+    tbnz(mut asm, header, STATIC_BIT, unshared)
+    emit(mut asm, brk())
+    bind(mut asm, unshared)
 }
 
 pub fn flush_old_count_stubs(rt: Rt, asm: mut Asm) -> Unit {
@@ -1426,6 +1534,11 @@ pub fn new_rt(asm: mut Asm) -> Rt {
     let signal_pending = if asm.signals { reserve_bss(mut asm, 8) } else { 0 }
     let signal_claimed = if asm.signals { reserve_bss(mut asm, 8) } else { 0 }
     let signal_installed = if asm.signals { reserve_bss(mut asm, 8) } else { 0 }
+    let terminal_saved = if asm.terminal { reserve_bss(mut asm, TERMINAL_SETTINGS_BYTES) } else { 0 }
+    let terminal_armed = if asm.terminal { reserve_bss(mut asm, 8) } else { 0 }
+    let terminal_restore = if asm.terminal { named_label(mut asm, "rt.terminal_restore") } else { -1 }
+    asm.terminal_restore = terminal_restore
+    let children = if asm.children { reserve_bss(mut asm, CHILD_TABLE_BYTES) } else { 0 }
     let none = data_words(mut asm, [STATIC_RC, 1])
     let mut undef_words = [STATIC_RC]
     while undef_words.len() < UNDEF_WORDS {
@@ -1612,6 +1725,16 @@ pub fn new_rt(asm: mut Asm) -> Rt {
         signal_claim: if asm.signals { named_label(mut asm, "rt.signal_claim") } else { 0 },
         signal_take: if asm.signals { named_label(mut asm, "rt.signal_take") } else { 0 },
         signal_sleep: if asm.signals { named_label(mut asm, "rt.signal_sleep") } else { 0 },
+        terminal_saved: terminal_saved,
+        terminal_armed: terminal_armed,
+        terminal_restore: terminal_restore,
+        terminal_handler: if asm.terminal { named_label(mut asm, "rt.terminal_handler") } else { 0 },
+        terminal_hold: if asm.terminal { named_label(mut asm, "rt.terminal_hold") } else { 0 },
+        key_wait: if asm.terminal { named_label(mut asm, "rt.key_wait") } else { 0 },
+        children: children,
+        child_enter: if asm.children { named_label(mut asm, "rt.child_enter") } else { 0 },
+        child_leave: if asm.children { named_label(mut asm, "rt.child_leave") } else { 0 },
+        end_children: if asm.children { named_label(mut asm, "rt.end_children") } else { 0 },
         charged: charged,
         charged_high: charged_high,
         over_memory_limit: over_memory_limit,
@@ -4870,8 +4993,22 @@ pub fn unmap_cached_blocks(rt: Rt, asm: mut Asm, uncharge: Bool) -> Unit {
     bind(mut asm, done)
 }
 
+fn remaps_large(asm: Asm) -> Bool {
+    !asm.darwin && !asm.threads && !asm.guard_heap
+}
+
 fn remap_unique_large(rt: Rt, asm: mut Asm, object: Int, total_words: Int, copy: Int) -> Unit {
-    if asm.darwin || asm.threads || asm.guard_heap {
+    if !remaps_large(asm) {
+        b(mut asm, copy)
+        return
+    }
+    let total_bytes = 13
+    words_to_bytes(mut asm, total_bytes, total_words, 2)
+    remap_unique_large_bytes(rt, mut asm, object, total_bytes, copy)
+}
+
+fn remap_unique_large_bytes(rt: Rt, asm: mut Asm, object: Int, total_bytes: Int, copy: Int) -> Unit {
+    if !remaps_large(asm) {
         b(mut asm, copy)
         return
     }
@@ -4880,8 +5017,7 @@ fn remap_unique_large(rt: Rt, asm: mut Asm, object: Int, total_words: Int, copy:
     emit(mut asm, lsr_imm(11, 11, 56))
     emit(mut asm, cmp_imm(11, LARGE_CLASS))
     b_cond(mut asm, LO, copy)
-    words_to_bytes(mut asm, 9, total_words, 2)
-    size_class(mut asm, 12, 9)
+    size_class(mut asm, 12, total_bytes)
     emit(mut asm, sub_imm(0, object, LARGE_PREFIX))
     class_bytes(rt, mut asm, 1, 11)
     emit(mut asm, add_imm(1, 1, LARGE_PREFIX))
@@ -5178,6 +5314,22 @@ fn emit_concat(rt: Rt, asm: mut Asm) -> Unit {
     emit(mut asm, ldr(21, 19, 8))
     emit(mut asm, ldr(22, 20, 8))
     emit(mut asm, add(23, 21, 22))
+    let copy = new_label(mut asm)
+    if remaps_large(asm) {
+        emit(mut asm, cmp(19, 20))
+        b_cond(mut asm, EQ, copy)
+        emit(mut asm, add_imm(13, 23, 16))
+        remap_unique_large_bytes(rt, mut asm, 19, 13, copy)
+        emit(mut asm, str(23, 19, 8))
+        emit(mut asm, add_imm(0, 19, 16))
+        emit(mut asm, add(0, 0, 21))
+        emit(mut asm, add_imm(1, 20, 16))
+        emit(mut asm, mov(2, 22))
+        bl(mut asm, rt.copy_bytes)
+        emit(mut asm, mov(0, 19))
+        leave(mut asm, pairs)
+    }
+    bind(mut asm, copy)
     emit(mut asm, add_imm(0, 23, 16))
     bl(mut asm, rt.alloc)
     emit(mut asm, mov(24, 0))
@@ -6781,14 +6933,16 @@ pub fn branch_unless_task(rt: Rt, asm: mut Asm, task: Int, other: Int) -> Unit {
 
 fn emit_stop_thread_tasks(rt: Rt, asm: mut Asm) -> Unit {
     let pairs = saved_pairs(1)
+    let main = new_label(mut asm)
+    let tasks_stopped = new_label(mut asm)
     let done = new_label(mut asm)
     bind(mut asm, rt.stop_tasks)
     enter(mut asm, pairs)
-    branch_unless_task(rt, mut asm, 9, done)
+    branch_unless_task(rt, mut asm, 9, main)
     let next = here(mut asm)
     adr_context(mut asm, 19, rt.tasks)
     emit(mut asm, ldr(20, 19, 16))
-    cbz(mut asm, 20, done)
+    cbz(mut asm, 20, tasks_stopped)
     emit(mut asm, sub_imm(20, 20, 1))
     emit(mut asm, add_lsl(9, 19, 20, 4))
     emit(mut asm, ldr(0, 9, 40))
@@ -6796,6 +6950,11 @@ fn emit_stop_thread_tasks(rt: Rt, asm: mut Asm) -> Unit {
     emit(mut asm, mov(0, 20))
     bl(mut asm, rt.forget_record)
     b(mut asm, next)
+    bind(mut asm, tasks_stopped)
+    end_children_of(rt, mut asm, OWN_CHILDREN)
+    b(mut asm, done)
+    bind(mut asm, main)
+    end_children_of(rt, mut asm, EVERY_CHILD)
     bind(mut asm, done)
     leave(mut asm, pairs)
 }
@@ -6806,7 +6965,22 @@ fn emit_stop_tasks(rt: Rt, asm: mut Asm) -> Unit {
         return
     }
     bind(mut asm, rt.stop_tasks)
-    emit(mut asm, ret())
+    if !asm.children {
+        emit(mut asm, ret())
+        return
+    }
+    let pairs = saved_pairs(1)
+    enter(mut asm, pairs)
+    end_children_of(rt, mut asm, EVERY_CHILD)
+    leave(mut asm, pairs)
+}
+
+fn end_children_of(rt: Rt, asm: mut Asm, whose: Int) -> Unit {
+    if !asm.children {
+        return
+    }
+    mov_imm(mut asm, 0, whose)
+    bl(mut asm, rt.end_children)
 }
 
 pub fn flush_open_files(rt: Rt, asm: mut Asm, abort_on_error: Bool) -> Unit {
@@ -7837,6 +8011,9 @@ pub fn rt_emit_test_start(rt: Rt, asm: mut Asm, run_tests: Int, start_calls: Lis
 
 pub fn rt_emit_start(rt: Rt, asm: mut Asm, main: Int, start_calls: List[Int]) -> Unit {
     start_stack(rt, mut asm)
+    if asm.terminal && !asm.darwin {
+        window_signal_mask(mut asm, SIG_BLOCK_HOW)
+    }
     call_each(mut asm, start_calls)
     bl(mut asm, main)
     emit(mut asm, mov(19, 0))
@@ -7863,6 +8040,19 @@ pub fn rt_emit_start(rt: Rt, asm: mut Asm, main: Int, start_calls: List[Int]) ->
     syscall(mut asm, SYS_EXIT_GROUP)
 }
 
+pub fn window_signal_mask(asm: mut Asm, how: Int) -> Unit {
+    let word = data_words(mut asm, [shl(1, WINDOW_SIGNAL - 1)])
+    mov_imm(mut asm, 0, how)
+    adr_data(mut asm, 1, word)
+    mov_imm(mut asm, 2, 0)
+    mov_imm(mut asm, 3, 8)
+    syscall(mut asm, SYS_RT_SIGPROCMASK)
+}
+
+pub fn unblock_window_signal(asm: mut Asm) -> Unit {
+    window_signal_mask(mut asm, SIG_UNBLOCK_HOW)
+}
+
 pub fn rt_emit_exec(rt: Rt, asm: mut Asm, label: Int) -> Unit {
     let pairs = saved_pairs(3)
     let image = 19
@@ -7880,6 +8070,12 @@ pub fn rt_emit_exec(rt: Rt, asm: mut Asm, label: Int) -> Unit {
     emit(mut asm, mov(count, 2))
     flush_open_files(rt, mut asm, true)
     bl(mut asm, rt.flush)
+    if asm.terminal {
+        bl(mut asm, rt.terminal_restore)
+        if !asm.darwin {
+            unblock_window_signal(mut asm)
+        }
+    }
     box_inline(mut asm, image, rt.box_a, 9, 10)
     box_inline(mut asm, blob, rt.box_b, 9, 10)
     let discard = if asm.darwin { new_label(mut asm) } else { failed }
@@ -8176,7 +8372,9 @@ fn report_abort(rt: Rt, asm: mut Asm, sites: Int, return_sites: Int, render_abor
     mov_imm(mut asm, 0, fd)
     emit(mut asm, mov(1, 19))
     bl(mut asm, rt.write_str)
-    if !ends_program {
+    if ends_program {
+        end_children_of(rt, mut asm, EVERY_CHILD)
+    } else {
         bl(mut asm, rt.stop_tasks)
     }
     report_charged_if_asked(rt, mut asm)
@@ -8732,7 +8930,7 @@ test "routines keep their fingerprint" {
     let mut asm = new_asm()
     let rt = new_rt(mut asm)
     rt_emit_routines(rt, mut asm, None)
-    assert fingerprint(mut asm) == "code=4363 code_sum=27797078232962273 data=2344 data_sum=171724670 bss=64 context=970800 labels=509"
+    assert fingerprint(mut asm) == "code=4411 code_sum=28430086595199919 data=2344 data_sum=171724670 bss=64 context=970800 labels=511"
 }
 
 test "keyed sorts keep their fingerprint" {
@@ -8776,7 +8974,7 @@ test "abort keeps its fingerprint" {
     let return_sites = data_words(mut asm, [4, 5])
     let render = new_label(mut asm)
     rt_emit_abort(rt, mut asm, sites, return_sites, render, STDERR)
-    assert fingerprint(mut asm) == "code=4450 code_sum=28891745383990914 data=2384 data_sum=171760165 bss=64 context=970800 labels=521"
+    assert fingerprint(mut asm) == "code=4498 code_sum=29536677940444352 data=2384 data_sum=171760165 bss=64 context=970800 labels=523"
 }
 
 test "static and inline strings keep their layout" {

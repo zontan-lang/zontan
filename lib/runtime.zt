@@ -4,20 +4,20 @@ import std.native (raw_byte_at, str_word, raw_byte_slice, text_is_ascii, ascii_c
 import std.native (arg_count, arg_text, sys_open, sys_read, sys_write, sys_close, sys_fchmod, sys_exec)
 import std.native (sys_access, sys_mkdir, sys_unlink, sys_rmdir, sys_getdents)
 import std.native (test_manifest, spawn_test, wait_test, next_random)
-import std.native (sys_socket, sys_connect, sys_bind, sys_listen, sys_accept, sys_getsockname, sys_setsockopt, sys_send)
+import std.native (sys_socket, sys_connect, sys_bind, sys_listen, sys_accept, sys_getsockname, sys_setsockopt, sys_send, sys_sendto, sys_recvfrom)
 import std.native (sys_pipe, sys_wait4, sys_kill, sys_poll, sys_fcntl, task_slots)
-import std.native (sys_spawn, sys_sigpipe, sys_signal_claim, signal_take, signal_sleep)
+import std.native (sys_spawn, sys_sigpipe, sys_signal_claim, signal_take, signal_sleep, sys_exit_descriptor, child_enter, child_leave, sys_terminal, terminal_keep, terminal_restore, terminal_hold, key_wait, put_str_word, sys_pread, sys_pwrite, sys_ftruncate, sys_fsync, sys_file_lock, sys_fstat)
 import std.native (scan_byte, ascii_range, ascii_case, set_byte_len, sys_lseek, stdin_lines, file_table, object_address, object_at, float_from_bits)
 import std.native (policy_text, policy_table, keep_object, share_object, sys_close_range, take_object, tls_slots, task_identity, running_task, owned_here, connection_task, serve_reap, own_fd, disown_fd, tls_parse_roots_hook, tls_embedded_roots_hook, tls_handshake_hook, tls_read_hook, tls_failure_hook, tls_write_hook, tls_close_hook)
 import std.native (sys_openat, sys_openat2, sys_stat_at, sys_readlinkat, sys_mkdirat, sys_unlinkat, sys_renameat, sys_fchmodat, sys_utimensat, sys_symlinkat, sys_futimens)
 import std.native (sys_prctl, sys_landlock_abi, sys_landlock_create_ruleset, sys_landlock_add_rule, sys_landlock_restrict_self, sys_seccomp_filter)
 import std.native (sys_sandbox_init, sys_fcntl_path, mul_high)
-import std.sandbox (read_rights, write_rights, handles_net, ruleset_attr, path_rule, port_rule, port_rules_apply, distinct_ports, system_paths, read_devices, null_device_rights, seccomp_program, program_bytes)
+import std.sandbox (read_rights, write_rights, handles_net, ruleset_attr, path_rule, port_rule, port_rules_apply, distinct_ports, system_paths, read_devices, null_device_rights, seccomp_program, program_bytes, LANDLOCK_MAKE_SOCK)
 import std.sandbox (SeatbeltPath, SeatbeltPort, SeatbeltRules, seatbelt_profile, seatbelt_system_paths, seatbelt_devices, XCODE_SELECT_LINK)
 import std.io (eprint)
 import std.fs (FsError, File, FileInfo)
-import std.net (Conn, Listener, NetError, HttpResponse, HttpRequest)
-import std.process (Command, Output)
+import std.net (Conn, Listener, NetError, HttpResponse, HttpRequest, UdpSocket)
+import std.process (Command, Output, Child, ChildEvent)
 import std.env (target, Signal)
 import std.time (monotonic_nanos)
 
@@ -1764,20 +1764,41 @@ fn message_lines(message: Str, indent: Str) -> Str {
     out
 }
 
-fn called_from(sites: List[Str], trace: List[Int], depth: Int) -> Str {
-    "  called from " + sites[trace[depth]] + "\n"
+fn site_lines(sites: List[Str], ids: List[Int]) -> List[Str] {
+    let mut lines: List[Str] = []
+    let mut i = 0
+    while i < ids.len() {
+        let text = sites[ids[i]]
+        let mut start = 0
+        let mut at = 0
+        while at < byte_len(text) {
+            if raw_byte_at(text, at) == 10 {
+                lines = lines.push(raw_byte_slice(text, start, at))
+                start = at + 1
+            }
+            at += 1
+        }
+        lines = lines.push(raw_byte_slice(text, start, byte_len(text)))
+        i += 1
+    }
+    lines
+}
+
+fn abort_lines(sites: List[Str], site: Int, trace: List[Int]) -> List[Str] {
+    site_lines(sites, [site]) + site_lines(sites, trace)
 }
 
 pub fn render_abort(sites: List[Str], site: Int, message: Str, trace: List[Int]) -> Str {
-    let mut out = sites[site] + ": " + message_lines(message, "")
-    let count = trace.len()
+    let lines = abort_lines(sites, site, trace)
+    let mut out = lines[0] + ": " + message_lines(message, "")
+    let count = lines.len() - 1
     let mut i = 0
     while i < count {
         if count > 20 && i == 10 {
             out = out + "  called from ... " + int_text(count - 20) + " more calls\n"
             i = count - 10
         }
-        out = out + called_from(sites, trace, i)
+        out = out + "  called from " + lines[i + 1] + "\n"
         i += 1
     }
     out
@@ -3204,7 +3225,7 @@ pub fn append_file_result(path: Str, text: Str) -> Result[Unit, FsError] {
 }
 
 pub fn create_file_result(path: Str) -> Result[File, FsError] {
-    let fd = open_for_writing(path)?
+    let fd = created_read_write(path)?
     file_opened(path, fd)
 }
 
@@ -3447,7 +3468,8 @@ fn site_location(text: Str) -> Str {
 
 pub fn render_test_failure(sites: List[Str], site: Int, message: Str, trace: List[Int]) -> Str {
     let nul = ascii_char(0)
-    let text = sites[site]
+    let lines = abort_lines(sites, site, trace)
+    let text = lines[0]
     let end_col = colon_after(text, 0)
     let location = site_location(text)
     let col = colon_before(location, byte_len(location))
@@ -3455,14 +3477,14 @@ pub fn render_test_failure(sites: List[Str], site: Int, message: Str, trace: Lis
     let mut out = message + nul + raw_byte_slice(location, 0, line) + nul + raw_byte_slice(location, line + 1, col) + nul
     out = out + raw_byte_slice(location, col + 1, byte_len(location)) + nul + raw_byte_slice(text, 0, end_col) + nul
     out = out + raw_byte_slice(text, end_col + 1, byte_len(text) - byte_len(location) - 1)
-    let count = trace.len()
+    let count = lines.len() - 1
     let mut i = 0
     while i < count {
         if count > 20 && i == 10 {
             out = out + nul + "... " + int_text(count - 20) + " more calls"
             i = count - 10
         }
-        out = out + nul + site_location(sites[trace[i]])
+        out = out + nul + site_location(lines[i + 1])
         i += 1
     }
     out
@@ -3661,9 +3683,17 @@ const ENOTCONN: Int = 107
 const EADDRINUSE: Int = 98
 const ENETUNREACH: Int = 101
 const EHOSTUNREACH: Int = 113
+const EISCONN: Int = 106
+const EINPROGRESS: Int = 115
 const EADDRNOTAVAIL: Int = 99
 const PORT_LIMIT: Int = 65535
 const SOCK_DGRAM: Int = 2
+const AF_UNIX: Int = 1
+const UNIX_PATH_LIMIT: Int = 103
+const UNIX_SOCKADDR_SPACE: Int = 110
+const DATAGRAM_LIMIT: Int = 65507
+const DATAGRAM_BUFFER: Int = 65536
+const DARWIN_SEND_BUFFER_OPTION: Int = 4097
 const DNS_PORT: Int = 53
 const DNS_TIMEOUT_MILLIS: Int = 5000
 const DNS_ATTEMPTS: Int = 2
@@ -3929,11 +3959,18 @@ fn hex_text(value: Int) -> Str {
     hex_text(shr(value, 4)) + hex_digit(band(value, 15))
 }
 
+fn address_host(bytes: List[Int]) -> Str {
+    if bytes.len() == 4 {
+        return int_text(bytes[0]) + "." + int_text(bytes[1]) + "." + int_text(bytes[2]) + "." + int_text(bytes[3])
+    }
+    ipv6_text(bytes)
+}
+
 fn endpoint_text(bytes: List[Int], port: Int) -> Str {
     if bytes.len() == 4 {
-        return int_text(bytes[0]) + "." + int_text(bytes[1]) + "." + int_text(bytes[2]) + "." + int_text(bytes[3]) + ":" + int_text(port)
+        return address_host(bytes) + ":" + int_text(port)
     }
-    "[" + ipv6_text(bytes) + "]:" + int_text(port)
+    "[" + address_host(bytes) + "]:" + int_text(port)
 }
 
 fn given_endpoint(host: Str, port: Int) -> Str {
@@ -4422,6 +4459,10 @@ fn set_option(fd: Int, level: Int, name: Int, value: Str) -> Int {
 
 fn tune_connection(fd: Int) -> Unit {
     let no_delay = set_option(fd, IPPROTO_TCP, TCP_NODELAY, option_value(1))
+    without_sigpipe(fd)
+}
+
+fn without_sigpipe(fd: Int) -> Unit {
     if on_darwin() {
         let no_signal = set_option(fd, socket_level(), 4130, option_value(1))
     }
@@ -4429,23 +4470,19 @@ fn tune_connection(fd: Int) -> Unit {
 
 fn open_socket(address: SocketAddress) -> Result[Int, NetError] {
     let family = if address.inet6 { inet6_family() } else { AF_INET }
-    let fd = closing_on_exec(sys_socket(family, bor(SOCK_STREAM, close_on_exec_flag())))
+    opened_socket(family, SOCK_STREAM, address.label)
+}
+
+fn opened_socket(family: Int, kind: Int, label: Str) -> Result[Int, NetError] {
+    let fd = closing_on_exec(sys_socket(family, bor(kind, close_on_exec_flag())))
     if fd < 0 {
-        return Err(net_error(address.label, 0 - fd))
+        return Err(net_error(label, 0 - fd))
     }
     Ok(fd)
 }
 
-fn already_connected_errno() -> Int {
-    if on_darwin() { 56 } else { 106 }
-}
-
 fn connect_pending_errno() -> Int {
     if on_darwin() { 37 } else { 114 }
-}
-
-fn connect_started_errno() -> Int {
-    if on_darwin() { 36 } else { 115 }
 }
 
 fn connect_through_signals(fd: Int, sockaddr: Str) -> Int {
@@ -4460,10 +4497,10 @@ fn connect_through_signals(fd: Int, sockaddr: Str) -> Int {
             continue
         }
         let again = sys_connect(fd, sockaddr, byte_len(sockaddr))
-        if again == 0 || again == 0 - already_connected_errno() {
+        if again == 0 || again == 0 - EISCONN {
             return 0
         }
-        if again != 0 - connect_pending_errno() && again != 0 - connect_started_errno() && again != 0 - EINTR {
+        if again != 0 - connect_pending_errno() && again != 0 - EINPROGRESS && again != 0 - EINTR {
             return again
         }
     }
@@ -4531,7 +4568,7 @@ fn peer_family(buffer: Str) -> Int {
     if on_darwin() { raw_byte_at(buffer, SOCKADDR_SLOT + 1) } else { raw_byte_at(buffer, SOCKADDR_SLOT) }
 }
 
-fn peer_text(buffer: Str) -> Str {
+fn peer_bytes(buffer: Str) -> List[Int] {
     let start = if peer_family(buffer) == AF_INET { SOCKADDR_SLOT + 4 } else { SOCKADDR_SLOT + 8 }
     let count = if peer_family(buffer) == AF_INET { 4 } else { 16 }
     let mut bytes: List[Int] = []
@@ -4540,14 +4577,30 @@ fn peer_text(buffer: Str) -> Str {
         bytes = bytes.push(raw_byte_at(buffer, i))
         i += 1
     }
-    endpoint_text(bytes, sockaddr_port(buffer))
+    bytes
+}
+
+fn peer_text(buffer: Str) -> Str {
+    endpoint_text(peer_bytes(buffer), sockaddr_port(buffer))
+}
+
+fn is_unix_listener(listener: Listener) -> Bool {
+    listener.port == 0
+}
+
+fn listener_label(listener: Listener) -> Str {
+    if is_unix_listener(listener) { "listener on " + listener_path(listener.fd) } else { "listener on port " + int_text(listener.port) }
 }
 
 pub fn accept_result(listener: Listener) -> Result[Conn, NetError] {
     let buffer = new_str(SOCKADDR_SLOT + SOCKADDR_SPACE)
     let fd = closing_on_exec(sys_accept(listener.fd, buffer, close_on_exec_flag()))
     if fd < 0 {
-        return Err(net_error("listener on port " + int_text(listener.port), 0 - fd))
+        return Err(net_error(listener_label(listener), 0 - fd))
+    }
+    if is_unix_listener(listener) {
+        without_sigpipe(fd)
+        return Ok(Conn { fd: fd, peer: listener_path(listener.fd), tls: [] })
     }
     tune_connection(fd)
     Ok(Conn { fd: fd, peer: peer_text(buffer), tls: [] })
@@ -4642,13 +4695,17 @@ pub fn net_write_result(conn: Conn, text: Str) -> Result[Unit, NetError] {
 }
 
 pub fn set_timeout_result(conn: Conn, millis: Int) -> Result[Unit, NetError] {
+    fd_timeout(conn.fd, conn.peer, millis)
+}
+
+fn fd_timeout(fd: Int, label: Str, millis: Int) -> Result[Unit, NetError] {
     if millis < 0 {
-        return Err(NetOther(conn.peer + ": set_timeout(" + int_text(millis) + ") needs millis >= 0"))
+        return Err(NetOther(label + ": set_timeout(" + int_text(millis) + ") needs millis >= 0"))
     }
     for option in [receive_timeout_option(), send_timeout_option()] {
-        let set = set_option(conn.fd, socket_level(), option, timeval(millis))
+        let set = set_option(fd, socket_level(), option, timeval(millis))
         if set < 0 {
-            return Err(net_error(conn.peer, 0 - set))
+            return Err(net_error(label, 0 - set))
         }
     }
     Ok(())
@@ -4659,7 +4716,210 @@ pub fn close_connection(conn: Conn) -> Unit {
 }
 
 pub fn close_listener_socket(listener: Listener) -> Unit {
+    if is_unix_listener(listener) {
+        let path = listener_path(listener.fd)
+        if byte_len(path) > 0 {
+            let removed = sys_unlink(c_path(path))
+        }
+    }
     let closed = sys_close(listener.fd)
+}
+
+struct ReceivedDatagram {
+    data: Str,
+    host: Str,
+    port: Int,
+}
+
+fn local_port(fd: Int, label: Str) -> Result[Int, NetError] {
+    let buffer = new_str(SOCKADDR_SLOT + SOCKADDR_SPACE)
+    let named = sys_getsockname(fd, buffer)
+    if named < 0 {
+        return Err(net_error(label, 0 - named))
+    }
+    Ok(sockaddr_port(buffer))
+}
+
+fn datagram_socket(address: SocketAddress) -> Result[Int, NetError] {
+    let fd = opened_socket(if address.inet6 { inet6_family() } else { AF_INET }, SOCK_DGRAM, address.label)?
+    if on_darwin() {
+        let room = set_option(fd, socket_level(), DARWIN_SEND_BUFFER_OPTION, option_value(DATAGRAM_BUFFER))
+    }
+    Ok(fd)
+}
+
+fn closed_on_error[T](fd: Int, result: Result[T, NetError]) -> Result[T, NetError] {
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            let closed = sys_close(fd)
+            Err(error)
+        }
+    }
+}
+
+fn bound_port(fd: Int, address: SocketAddress) -> Result[Int, NetError] {
+    let bound = sys_bind(fd, address.sockaddr, byte_len(address.sockaddr))
+    if bound < 0 {
+        return Err(net_error(address.label, 0 - bound))
+    }
+    local_port(fd, address.label)
+}
+
+pub fn udp_bind_result(host: Str, port: Int) -> Result[UdpSocket, NetError] uses time {
+    let address = socket_addresses(host, port)?[0]
+    let fd = datagram_socket(address)?
+    let local = closed_on_error(fd, bound_port(fd, address))?
+    Ok(UdpSocket { fd: fd, port: local, peer: "" })
+}
+
+fn connected_port(fd: Int, address: SocketAddress) -> Result[Int, NetError] {
+    let done = sys_connect(fd, address.sockaddr, byte_len(address.sockaddr))
+    if done < 0 {
+        return Err(net_error(address.label, 0 - done))
+    }
+    local_port(fd, address.label)
+}
+
+fn connected_datagram(address: SocketAddress) -> Result[UdpSocket, NetError] {
+    let fd = datagram_socket(address)?
+    let local = closed_on_error(fd, connected_port(fd, address))?
+    Ok(UdpSocket { fd: fd, port: local, peer: address.text })
+}
+
+pub fn udp_connect_result(host: Str, port: Int) -> Result[UdpSocket, NetError] uses time {
+    let mut failure = NetOther(given_endpoint(host, port) + ": no address")
+    for address in socket_addresses(host, port)? {
+        match connected_datagram(address) {
+            Ok(socket) => return Ok(socket),
+            Err(error) => failure = error,
+        }
+    }
+    Err(failure)
+}
+
+fn udp_label(socket: UdpSocket) -> Str {
+    if byte_len(socket.peer) > 0 { socket.peer } else { "UDP socket on port " + int_text(socket.port) }
+}
+
+fn datagram_size_problem(data: Str) -> Result[Unit, NetError] {
+    let size = byte_len(data)
+    if size > DATAGRAM_LIMIT {
+        return Err(BadRequest("a datagram of " + int_text(size) + " bytes is longer than " + int_text(DATAGRAM_LIMIT)))
+    }
+    Ok(())
+}
+
+pub fn udp_send_result(socket: UdpSocket, data: Str) -> Result[Unit, NetError] {
+    if byte_len(socket.peer) == 0 {
+        return Err(BadAddress("send needs a socket from udp_connect; this one comes from udp_bind, so use send_to"))
+    }
+    datagram_size_problem(data)?
+    let sent = sys_sendto(socket.fd, data, "")
+    if sent < 0 {
+        return Err(net_error(socket.peer, 0 - sent))
+    }
+    Ok(())
+}
+
+pub fn udp_send_to_result(socket: UdpSocket, host: Str, port: Int, data: Str) -> Result[Unit, NetError] uses time {
+    if byte_len(socket.peer) > 0 {
+        return Err(BadAddress("send_to needs a socket from udp_bind; this one comes from udp_connect, so use send"))
+    }
+    datagram_size_problem(data)?
+    let literal = ipv4_word(host)
+    if literal < 0 || port < 0 || port > PORT_LIMIT {
+        return sent_to_resolved(socket, host, port, data)
+    }
+    let sent = sys_sendto(socket.fd, data, ipv4_sockaddr(literal, port))
+    if sent >= 0 {
+        return Ok(())
+    }
+    Err(net_error(given_endpoint(host, port), 0 - sent))
+}
+
+pub fn receive_from_result(socket: UdpSocket) -> Result[ReceivedDatagram, NetError] {
+    let buffer = new_str(DATAGRAM_BUFFER)
+    let address = new_str(SOCKADDR_SLOT + SOCKADDR_SPACE)
+    let n = sys_recvfrom(socket.fd, buffer, address)
+    if n < 0 {
+        return Err(net_error(udp_label(socket), 0 - n))
+    }
+    Ok(ReceivedDatagram { data: raw_byte_slice(buffer, 0, n), host: peer_host(address), port: sockaddr_port(address) })
+}
+
+pub fn udp_set_timeout_result(socket: UdpSocket, millis: Int) -> Result[Unit, NetError] {
+    fd_timeout(socket.fd, udp_label(socket), millis)
+}
+
+pub fn udp_close_socket(socket: UdpSocket) -> Unit {
+    let closed = sys_close(socket.fd)
+}
+
+fn unix_sockaddr(path: Str) -> Result[Str, NetError] {
+    let size = byte_len(path)
+    if size == 0 {
+        return Err(BadAddress("a unix socket path is empty"))
+    }
+    if size > UNIX_PATH_LIMIT {
+        return Err(BadAddress(path + ": a unix socket path has at most " + int_text(UNIX_PATH_LIMIT) + " bytes, this one has " + int_text(size)))
+    }
+    if has_nul(path) {
+        return Err(BadAddress("a unix socket path holds a NUL byte; Linux abstract names are not supported"))
+    }
+    let prefix = family_prefix(AF_UNIX, 2 + size + 1)
+    Ok(str_from_bytes(prefix, 0, 2) + c_path(path))
+}
+
+fn listener_path(fd: Int) -> Str {
+    let buffer = new_str(SOCKADDR_SLOT + UNIX_SOCKADDR_SPACE)
+    let named = sys_getsockname(fd, buffer)
+    if named < 0 {
+        return ""
+    }
+    let start = SOCKADDR_SLOT + 2
+    let end = SOCKADDR_SLOT + smaller(raw_byte_at(buffer, 0) + 256 * raw_byte_at(buffer, 1), UNIX_SOCKADDR_SPACE)
+    let mut at = start
+    while at < end && raw_byte_at(buffer, at) != 0 {
+        at += 1
+    }
+    raw_byte_slice(buffer, start, at)
+}
+
+pub fn connect_unix_result(path: Str) -> Result[Conn, NetError] {
+    let sockaddr = unix_sockaddr(path)?
+    let fd = opened_socket(AF_UNIX, SOCK_STREAM, path)?
+    let done = connect_through_signals(fd, sockaddr)
+    if done < 0 {
+        let closed = sys_close(fd)
+        return Err(net_error(path, 0 - done))
+    }
+    without_sigpipe(fd)
+    Ok(Conn { fd: fd, peer: path, tls: [] })
+}
+
+fn unix_listen_error(path: Str, errno: Int) -> NetError {
+    if errno == EADDRINUSE {
+        return AddressInUse(path + ": the path exists; if it is a stale socket, remove it before listening (with remove_file, or outside the program when its policy grants no write there)")
+    }
+    net_error(path, errno)
+}
+
+pub fn listen_unix_result(path: Str) -> Result[Listener, NetError] {
+    let sockaddr = unix_sockaddr(path)?
+    let fd = opened_socket(AF_UNIX, SOCK_STREAM, path)?
+    let bound = sys_bind(fd, sockaddr, byte_len(sockaddr))
+    if bound < 0 {
+        let closed = sys_close(fd)
+        return Err(unix_listen_error(path, 0 - bound))
+    }
+    let listening = sys_listen(fd, LISTEN_BACKLOG)
+    if listening < 0 {
+        let removed = sys_unlink(c_path(path))
+        let closed = sys_close(fd)
+        return Err(net_error(path, 0 - listening))
+    }
+    Ok(Listener { fd: fd, port: 0 })
 }
 
 const HTTP_DEFAULT_PORT: Int = 80
@@ -6093,6 +6353,30 @@ fn reaped_before(pid: Int, deadline: Int) -> Int uses time {
     if deadline == NO_DEADLINE {
         return reaped_status(pid)
     }
+    let exit_fd = sys_exit_descriptor(pid)
+    if exit_fd >= 0 {
+        let exited = exit_before(exit_fd, deadline)
+        let closed = sys_close(exit_fd)
+        return if exited { reaped_status(pid) } else { -1 }
+    }
+    reaped_by_naps(pid, deadline)
+}
+
+fn exit_before(exit_fd: Int, deadline: Int) -> Bool uses time {
+    let fds = str_from_bytes(poll_bytes(exit_fd, POLL_IN), 0, POLL_ENTRY_BYTES)
+    while true {
+        let millis = millis_left(deadline)
+        if sys_poll(fds, 1, millis) > 0 {
+            return true
+        }
+        if millis == 0 {
+            return false
+        }
+    }
+    false
+}
+
+fn reaped_by_naps(pid: Int, deadline: Int) -> Int uses time {
     let mut nap = 1
     while true {
         let status = new_str(8)
@@ -6151,7 +6435,14 @@ pub fn run_command_result(cmd: Command) -> Result[Output, Str] uses time {
     spawned_output(cmd, resolved.path, environment, if cmd.env.len() == 0 { -1 } else { environment.len() }, started)
 }
 
-fn spawned_output(cmd: Command, path: Str, environment: List[Str], envc: Int, started: Int) -> Result[Output, Str] uses time {
+struct Spawned {
+    pid: Int,
+    input: Int,
+    output: Int,
+    errors: Int,
+}
+
+fn spawned_child(cmd: Command, path: Str, environment: List[Str], envc: Int) -> Result[Spawned, Str] {
     let strings = [cmd.dir, path, cmd.program] + cmd.args + environment
     if !fits_exec(strings) {
         return Err(start_failure(cmd, STEP_START, E2BIG))
@@ -6178,8 +6469,14 @@ fn spawned_output(cmd: Command, path: Str, environment: List[Str], envc: Int, st
         let reaped = reaped_status(pid)
         return Err(start_failure(cmd, word / STEP_UNIT, word % STEP_UNIT))
     }
+    Ok(Spawned { pid: pid, input: ends[3], output: if cmd.show_output { NOT_OPEN } else { ends[4] }, errors: if cmd.show_output { NOT_OPEN } else { ends[6] } })
+}
+
+fn spawned_output(cmd: Command, path: Str, environment: List[Str], envc: Int, started: Int) -> Result[Output, Str] uses time {
+    let spawned = spawned_child(cmd, path, environment, envc)?
+    let pid = spawned.pid
     let feeding = byte_len(cmd.stdin) > 0
-    let mut feed = Feed { fd: ends[3], text: cmd.stdin, at: 0 }
+    let mut feed = Feed { fd: spawned.input, text: cmd.stdin, at: 0 }
     if feeding {
         set_blocking(feed.fd, false)
         let ignored = sys_sigpipe(true)
@@ -6187,8 +6484,8 @@ fn spawned_output(cmd: Command, path: Str, environment: List[Str], envc: Int, st
         close_all([feed.fd])
         feed.fd = NOT_OPEN
     }
-    let mut out = Sink { fd: if cmd.show_output { NOT_OPEN } else { ends[4] }, buffer: "", size: 0 }
-    let mut err = Sink { fd: if cmd.show_output { NOT_OPEN } else { ends[6] }, buffer: "", size: 0 }
+    let mut out = Sink { fd: spawned.output, buffer: "", size: 0 }
+    let mut err = Sink { fd: spawned.errors, buffer: "", size: 0 }
     let deadline = run_deadline(started, cmd.timeout_millis)
     let mut timed_out = pipe_through(mut feed, mut out, mut err, deadline)
     if feeding {
@@ -6202,6 +6499,466 @@ fn spawned_output(cmd: Command, path: Str, environment: List[Str], envc: Int, st
         status = reaped_status(pid)
     }
     Ok(Output { status: exit_status(status), stdout: sink_text(out), stderr: sink_text(err), timed_out: timed_out })
+}
+
+const CHILD_OWNER: Int = 0
+const CHILD_IO: Int = 1
+const CHILD_FINAL: Int = 2
+const CHILD_STATE_WORDS: Int = 3
+const CHILD_RUNNING: Int = -1
+const CHILD_LIMIT: Int = 1024
+const UNKNOWN_STATUS: Int = -1
+const KILLED_STATUS: Int = 137
+const AFTER_EXIT_READS: Int = 16
+const ESRCH: Int = 3
+const ECHILD: Int = 10
+const OTHER_TASK_CHILD: Str = "a Child cannot be used from another task; start it in the task that uses it"
+
+struct ChildStream {
+    fd: Int,
+    buffer: Str,
+    start: Int,
+    size: Int,
+    scanned: Int,
+    wide_until: Int,
+}
+
+struct ChildIo {
+    pid: Int,
+    slot: Int,
+    exit_fd: Int,
+    status: Int,
+    nap: Int,
+    input_fd: Int,
+    input: Str,
+    input_at: Int,
+    writable: Bool,
+    input_open: Bool,
+    out: ChildStream,
+    err: ChildStream,
+}
+
+fn start_problem(cmd: Command) -> Str {
+    let problem = command_problem(cmd)
+    if byte_len(problem) > 0 || cmd.timeout_millis == 0 {
+        return problem
+    }
+    cmd.program + ": timeout_millis works with run only; after start, use next_event_within and stop"
+}
+
+pub fn start_child_result(cmd: Command) -> Result[Child, Str] uses time {
+    start_child(cmd, false)
+}
+
+pub fn start_child_input_result(cmd: Command) -> Result[Child, Str] uses time {
+    start_child(cmd, true)
+}
+
+fn start_child(cmd: Command, input_open: Bool) -> Result[Child, Str] uses time {
+    let problem = start_problem(cmd)
+    if byte_len(problem) > 0 {
+        return Err(problem)
+    }
+    let environment = if cmd.env.len() == 0 { [] } else { merged_environment(cmd.env) }
+    let resolved = resolve_program(cmd, search_path(cmd, environment))
+    if byte_len(resolved.problem) > 0 {
+        return Err(resolved.problem)
+    }
+    started_child(cmd, resolved.path, environment, if cmd.env.len() == 0 { -1 } else { environment.len() }, input_open)
+}
+
+fn started_child(cmd: Command, path: Str, environment: List[Str], envc: Int, input_open: Bool) -> Result[Child, Str] uses time {
+    let spawned = spawned_child(cmd, path, environment, envc)?
+    let pid = spawned.pid
+    let slot = child_enter(pid)
+    if slot < 0 {
+        let killed = sys_kill(pid, SIGKILL)
+        close_all([spawned.input, spawned.output, spawned.errors])
+        let reaped = reaped_status(pid)
+        return Err(cmd.program + ": cannot start: " + int_text(CHILD_LIMIT) + " children are already running without wait or stop")
+    }
+    let feeding = byte_len(cmd.stdin) > 0 || input_open
+    if feeding {
+        set_blocking(spawned.input, false)
+    } else {
+        close_all([spawned.input])
+    }
+    let io = ChildIo {
+        pid: pid,
+        slot: slot,
+        exit_fd: sys_exit_descriptor(pid),
+        status: UNKNOWN_STATUS,
+        nap: 1,
+        input_fd: if feeding { spawned.input } else { NOT_OPEN },
+        input: cmd.stdin,
+        input_at: 0,
+        writable: input_open,
+        input_open: input_open,
+        out: new_child_stream(spawned.output),
+        err: new_child_stream(spawned.errors),
+    }
+    let state = new_list(CHILD_STATE_WORDS)
+    poke(state, CHILD_OWNER, task_identity())
+    poke(state, CHILD_IO, keep_object(io))
+    poke(state, CHILD_FINAL, CHILD_RUNNING)
+    Ok(Child { pid: pid, state: state })
+}
+
+fn new_child_stream(fd: Int) -> ChildStream {
+    ChildStream { fd: fd, buffer: "", start: 0, size: 0, scanned: 0, wide_until: 0 }
+}
+
+pub fn child_task_problem(child: Child) -> Str {
+    if child.state[CHILD_OWNER] != task_identity() { OTHER_TASK_CHILD } else { "" }
+}
+
+fn taken_io(child: Child) -> ChildIo {
+    take_object(child.state[CHILD_IO])
+}
+
+fn kept_io(child: Child, io: ChildIo) -> Unit {
+    poke(child.state, CHILD_IO, keep_object(io))
+}
+
+fn finished_child(child: Child, io: mut ChildIo) -> Int {
+    close_child_fds(mut io)
+    poke(child.state, CHILD_FINAL, io.status)
+    io.status
+}
+
+fn close_child_fds(io: mut ChildIo) -> Unit {
+    close_all([io.exit_fd, io.input_fd, io.out.fd, io.err.fd])
+    io.exit_fd = NOT_OPEN
+    io.input_fd = NOT_OPEN
+    io.out.fd = NOT_OPEN
+    io.err.fd = NOT_OPEN
+}
+
+pub fn next_child_event(child: Child) -> ChildEvent uses time {
+    child_event(child, NO_DEADLINE, false)
+}
+
+pub fn next_child_event_within(child: Child, millis: Int) -> Option[ChildEvent] uses time {
+    let deadline = monotonic_nanos() + min(max(millis, 0), LONGEST_TIMEOUT_MILLIS) * NANOS_PER_MILLI
+    let event = child_event(child, deadline, true)
+    if exit_status_of(event) == TIMED_OUT_STATUS { None } else { Some(event) }
+}
+
+fn child_event(child: Child, deadline: Int, timed: Bool) -> ChildEvent uses time {
+    let final = child.state[CHILD_FINAL]
+    if final != CHILD_RUNNING {
+        return Exited(final)
+    }
+    let mut io = taken_io(child)
+    let event = io_event(mut io, deadline, timed)
+    if exit_status_of(event) >= 0 {
+        let status = finished_child(child, mut io)
+    } else {
+        kept_io(child, io)
+    }
+    event
+}
+
+fn io_event(io: mut ChildIo, deadline: Int, timed: Bool) -> ChildEvent uses time {
+    let mut expired = false
+    while true {
+        let out_end = line_end(mut io.out)
+        if out_end != NO_LINE {
+            return Stdout(taken_line(mut io.out, out_end))
+        }
+        let err_end = line_end(mut io.err)
+        if err_end != NO_LINE {
+            return Stderr(taken_line(mut io.err, err_end))
+        }
+        if io.out.fd == NOT_OPEN && io.err.fd == NOT_OPEN && io.status != UNKNOWN_STATUS {
+            return Exited(io.status)
+        }
+        if expired {
+            return Exited(TIMED_OUT_STATUS)
+        }
+        let millis = if timed { millis_left(deadline) } else { -1 }
+        child_round(mut io, millis, false)
+        expired = millis == 0
+    }
+    Exited(TIMED_OUT_STATUS)
+}
+
+fn line_end(stream: mut ChildStream) -> Int {
+    let at = scan_byte(stream.buffer, NEWLINE, stream.scanned, stream.size)
+    if at < stream.size {
+        return at
+    }
+    stream.scanned = stream.size
+    if stream.fd == NOT_OPEN && stream.start < stream.size { stream.size } else { NO_LINE }
+}
+
+fn taken_line(stream: mut ChildStream, at: Int) -> Str {
+    let start = stream.start
+    let plain = start >= stream.wide_until && (at == start || raw_byte_at(stream.buffer, at - 1) != CARRIAGE_RETURN)
+    stream.start = min(at + 1, stream.size)
+    stream.scanned = stream.start
+    if plain {
+        return raw_byte_slice(stream.buffer, start, at)
+    }
+    line_known_ascii(stream.buffer, start, at, start >= stream.wide_until)
+}
+
+fn input_pending(io: ChildIo) -> Bool {
+    io.input_fd != NOT_OPEN && io.input_at < byte_len(io.input)
+}
+
+fn exit_unknown(io: ChildIo) -> Bool {
+    io.status == UNKNOWN_STATUS
+}
+
+fn child_round(io: mut ChildIo, millis: Int, drain_all: Bool) -> Unit uses time {
+    let watch_exit = exit_unknown(io) && io.exit_fd != NOT_OPEN
+    let feeding = input_pending(io)
+    let reading_out = io.out.fd != NOT_OPEN && (drain_all || io.out.start == io.out.size || io.out.scanned == io.out.size)
+    let reading_err = io.err.fd != NOT_OPEN && (drain_all || io.err.start == io.err.size || io.err.scanned == io.err.size)
+    let entries = poll_bytes(if watch_exit { io.exit_fd } else { NOT_OPEN }, POLL_IN) + poll_bytes(if feeding { io.input_fd } else { NOT_OPEN }, POLL_OUT) + poll_bytes(if reading_out { io.out.fd } else { NOT_OPEN }, POLL_IN) + poll_bytes(if reading_err { io.err.fd } else { NOT_OPEN }, POLL_IN)
+    let fds = str_from_bytes(entries, 0, 4 * POLL_ENTRY_BYTES)
+    let napping = exit_unknown(io) && !watch_exit
+    let timeout = if napping && (millis < 0 || millis > io.nap) { io.nap } else { millis }
+    let ready = sys_poll(fds, 4, timeout)
+    if napping {
+        io.nap = min(2 * io.nap, LONGEST_NAP_MILLIS)
+        exit_by_wait(mut io, WNOHANG)
+    }
+    if ready <= 0 {
+        return
+    }
+    if revents(fds, 1) != 0 {
+        feed_child(mut io)
+    }
+    if revents(fds, 2) != 0 {
+        read_child_stream(mut io.out)
+    }
+    if revents(fds, 3) != 0 {
+        read_child_stream(mut io.err)
+    }
+    if revents(fds, 0) != 0 {
+        exit_by_wait(mut io, 0)
+    }
+}
+
+fn exit_by_wait(io: mut ChildIo, options: Int) -> Unit {
+    if !exit_unknown(io) {
+        return
+    }
+    let status = new_str(8)
+    let mut waited = 0 - EINTR
+    while waited == 0 - EINTR {
+        waited = sys_wait4(io.pid, status, options)
+    }
+    if waited == 0 {
+        return
+    }
+    child_left(mut io)
+    io.status = if waited == io.pid { exit_status(int32_at(status, 0)) } else { KILLED_STATUS }
+    after_exit(mut io)
+}
+
+fn child_left(io: mut ChildIo) -> Unit {
+    if io.slot >= 0 {
+        child_leave(io.slot)
+        io.slot = -1
+    }
+}
+
+fn after_exit(io: mut ChildIo) -> Unit {
+    close_all([io.exit_fd, io.input_fd])
+    io.exit_fd = NOT_OPEN
+    io.input_fd = NOT_OPEN
+    drain_after_exit(mut io.out)
+    drain_after_exit(mut io.err)
+}
+
+fn drain_after_exit(stream: mut ChildStream) -> Unit {
+    if stream.fd == NOT_OPEN {
+        return
+    }
+    set_blocking(stream.fd, false)
+    let mut reads = 0
+    while stream.fd != NOT_OPEN && reads < AFTER_EXIT_READS {
+        let before = stream.size
+        read_child_stream(mut stream)
+        if stream.size == before {
+            break
+        }
+        reads += 1
+    }
+    close_all([stream.fd])
+    stream.fd = NOT_OPEN
+}
+
+fn read_child_stream(stream: mut ChildStream) -> Unit {
+    make_child_room(mut stream)
+    let n = sys_read(stream.fd, stream.buffer, stream.size, byte_len(stream.buffer) - stream.size)
+    if n > 0 {
+        if !ascii_range(stream.buffer, stream.size, stream.size + n) {
+            stream.wide_until = stream.size + n
+        }
+        stream.size += n
+        return
+    }
+    if n == 0 - EAGAIN || n == 0 - EINTR {
+        return
+    }
+    close_all([stream.fd])
+    stream.fd = NOT_OPEN
+}
+
+fn make_child_room(stream: mut ChildStream) -> Unit {
+    if stream.start == stream.size {
+        stream.start = 0
+        stream.size = 0
+        stream.scanned = 0
+        stream.wide_until = 0
+    }
+    if byte_len(stream.buffer) == 0 {
+        stream.buffer = new_str(PIPE_CHUNK)
+        return
+    }
+    if stream.start > 0 {
+        let kept = stream.size - stream.start
+        let moved = new_str(max(PIPE_CHUNK, 2 * kept))
+        let copied = put_str(moved, 0, raw_byte_slice(stream.buffer, stream.start, stream.size))
+        stream.buffer = moved
+        stream.scanned -= stream.start
+        stream.wide_until = max(0, stream.wide_until - stream.start)
+        stream.size = kept
+        stream.start = 0
+    }
+    if stream.size == byte_len(stream.buffer) {
+        stream.buffer = grown(stream.buffer)
+    }
+}
+
+fn feed_child(io: mut ChildIo) -> Unit {
+    let left = byte_len(io.input) - io.input_at
+    let ignored = sys_sigpipe(true)
+    let n = sys_write(io.input_fd, io.input, io.input_at, min(left, PIPE_CHUNK))
+    let restored = sys_sigpipe(false)
+    if n > 0 {
+        io.input_at += n
+        if io.input_at == byte_len(io.input) {
+            io.input = ""
+            io.input_at = 0
+            if !io.input_open {
+                close_all([io.input_fd])
+                io.input_fd = NOT_OPEN
+            }
+        }
+        return
+    }
+    if n == 0 - EAGAIN || n == 0 - EINTR {
+        return
+    }
+    close_all([io.input_fd])
+    io.input_fd = NOT_OPEN
+}
+
+pub fn child_write_result(child: Child, text: Str) -> Result[Unit, Str] uses time {
+    if child.state[CHILD_FINAL] != CHILD_RUNNING {
+        return Err(child_said(child, "has exited; its input is closed"))
+    }
+    let mut io = taken_io(child)
+    let problem = written_to_child(mut io, text)
+    kept_io(child, io)
+    if byte_len(problem) > 0 {
+        return Err(child_said(child, problem))
+    }
+    Ok(())
+}
+
+fn child_said(child: Child, what: Str) -> Str {
+    "child " + int_text(child.pid) + " " + what
+}
+
+fn written_to_child(io: mut ChildIo, text: Str) -> Str uses time {
+    if !io.writable {
+        return "was started with start, which closes its input after Command.stdin; use start_with_input to write to it"
+    }
+    if !io.input_open {
+        return "has no input after close_input"
+    }
+    if io.input_fd == NOT_OPEN {
+        return "closed its input"
+    }
+    io.input = raw_byte_slice(io.input, io.input_at, byte_len(io.input)) + text
+    io.input_at = 0
+    while input_pending(io) {
+        child_round(mut io, -1, true)
+    }
+    if io.input_fd == NOT_OPEN && byte_len(io.input) > 0 {
+        return "closed its input before reading all of it"
+    }
+    ""
+}
+
+pub fn close_child_input(child: Child) -> Unit {
+    if child.state[CHILD_FINAL] != CHILD_RUNNING {
+        return
+    }
+    let mut io = taken_io(child)
+    if io.input_open {
+        io.input_open = false
+        if !input_pending(io) {
+            close_all([io.input_fd])
+            io.input_fd = NOT_OPEN
+        }
+    }
+    kept_io(child, io)
+}
+
+pub fn child_wait_output(child: Child) -> Output uses time {
+    let final = child.state[CHILD_FINAL]
+    if final != CHILD_RUNNING {
+        return Output { status: final, stdout: "", stderr: "", timed_out: false }
+    }
+    let mut io = taken_io(child)
+    io.input_open = false
+    if !input_pending(io) {
+        close_all([io.input_fd])
+        io.input_fd = NOT_OPEN
+    }
+    while io.out.fd != NOT_OPEN || io.err.fd != NOT_OPEN || exit_unknown(io) {
+        child_round(mut io, -1, true)
+    }
+    let status = finished_child(child, mut io)
+    Output { status: status, stdout: rest_text(io.out), stderr: rest_text(io.err), timed_out: false }
+}
+
+fn rest_text(stream: ChildStream) -> Str {
+    if stream.start == stream.size {
+        return ""
+    }
+    if ascii_range(stream.buffer, stream.start, stream.size) { raw_byte_slice(stream.buffer, stream.start, stream.size) } else { lossy_text(stream.buffer, stream.start, stream.size) }
+}
+
+pub fn child_stop_now(child: Child) -> Unit {
+    if child.state[CHILD_FINAL] != CHILD_RUNNING {
+        return
+    }
+    let mut io = taken_io(child)
+    if exit_unknown(io) {
+        let killed = sys_kill(io.pid, SIGKILL)
+        close_child_fds(mut io)
+        exit_by_wait(mut io, 0)
+    }
+    let status = finished_child(child, mut io)
+}
+
+pub fn child_send_signal(child: Child, signal: Signal) -> Unit {
+    if child.state[CHILD_FINAL] != CHILD_RUNNING {
+        return
+    }
+    let io = taken_io(child)
+    if exit_unknown(io) {
+        let sent = sys_kill(io.pid, signal_number(signal))
+    }
+    kept_io(child, io)
 }
 
 const POLICY_SLOT: Int = 0
@@ -6239,7 +6996,7 @@ const OP_PLACE: Int = 9
 const OP_STATUS_PLACE: Int = 10
 const OP_LINK_STATUS_PLACE: Int = 11
 const OP_SET_PLACE: Int = 12
-const OP_COUNT: Int = 13
+const OP_COUNT: Int = 15
 const LINUX_STAT_SIZE_AT: Int = 40
 const LINUX_STAT_MODIFIED_AT: Int = 112
 const DARWIN_STAT_MODIFIED_AT: Int = 48
@@ -6289,6 +7046,8 @@ const LANDLOCK_RULE_PATH_BENEATH: Int = 1
 const LANDLOCK_RULE_NET_PORT: Int = 2
 const NULL_DEVICE: Str = "/dev/null"
 const KERNEL_LAYER_NOT_APPLIED: Str = "policy_start: not run"
+const UNIX_GRANT_PREFIX: Str = "unix:"
+const UNIX_GRANT_UNDER_RUN: Str = "Landlock cannot limit connect on a unix-socket path, so a child could reach any socket"
 
 struct Grant {
     given: Bool,
@@ -6371,6 +7130,7 @@ struct Policy {
     env: Grant,
     run: Grant,
     hosts: List[NetGrant],
+    unix: List[Str],
     programs: List[RunGrant],
     flags: FsFlags,
     cwd: Dir,
@@ -6449,7 +7209,7 @@ fn net_grant(item: Str) -> NetGrant {
 }
 
 fn parsed_policy(text: Str) -> Policy {
-    let mut policy = Policy { read: no_grant(), write: no_grant(), net: no_grant(), env: no_grant(), run: no_grant(), hosts: [], programs: [], flags: fs_flags(), cwd: no_dir(), slash: no_dir(), reads: no_scope(), writes: no_scope(), beneath_opens: [0], hows: [], os_reason: KERNEL_LAYER_NOT_APPLIED }
+    let mut policy = Policy { read: no_grant(), write: no_grant(), net: no_grant(), env: no_grant(), run: no_grant(), hosts: [], unix: [], programs: [], flags: fs_flags(), cwd: no_dir(), slash: no_dir(), reads: no_scope(), writes: no_scope(), beneath_opens: [0], hows: [], os_reason: KERNEL_LAYER_NOT_APPLIED }
     let search = start_search_path()
     for line in split_text(text, "\n") {
         if !starts_with_text(line, "allow-") {
@@ -6467,6 +7227,8 @@ fn parsed_policy(text: Str) -> Policy {
             policy.write = widened(policy.write, item)
         } else if kind == "env" {
             policy.env = widened(policy.env, item)
+        } else if kind == "net" && starts_with_text(item, UNIX_GRANT_PREFIX) {
+            policy.unix = policy.unix.push(normal_path(raw_byte_slice(item, byte_len(UNIX_GRANT_PREFIX), byte_len(item))))
         } else if kind == "net" {
             policy.net = widened(policy.net, item)
             if item != ALL_ITEMS {
@@ -6585,11 +7347,12 @@ fn kernel_layer(policy: Policy) -> Str {
     }
     let landlock = landlock_layer(policy)
     let seccomp = seccomp_layer(policy)
-    if byte_len(landlock) > 0 { landlock } else { seccomp }
+    let reason = if byte_len(landlock) > 0 { landlock } else { seccomp }
+    if byte_len(reason) == 0 && policy.unix.len() > 0 && policy.run.given { UNIX_GRANT_UNDER_RUN } else { reason }
 }
 
 fn seccomp_layer(policy: Policy) -> Str {
-    let program = seccomp_program(target() == "linux-x86-64", policy.net.given)
+    let program = seccomp_program(target() == "linux-x86-64", policy.net.given, policy.unix.len() > 0)
     let installed = sys_seccomp_filter(program_bytes(program), program.len())
     if installed < 0 { failed_call("seccomp", installed) } else { "" }
 }
@@ -6736,6 +7499,9 @@ fn layer_rules(policy: Policy, abi: Int) -> LayerRules {
     if policy.run.given {
         rules.owned = run_layer_rules(policy, abi, rules.owned)
     }
+    for grant in policy.unix {
+        rules.owned = with_path_rule(rules.owned, policy.flags, parent_text(grant), LANDLOCK_MAKE_SOCK, LANDLOCK_MAKE_SOCK)
+    }
     if policy.net.given {
         rules.owned = with_path_rule(rules.owned, policy.flags, HOSTS_PATH, read_rights(true, abi), read_rights(true, abi))
         rules.owned = with_cert_file_rule(with_path_rule(rules.owned, policy.flags, RESOLV_CONF_PATH, read_rights(true, abi), read_rights(true, abi)), policy.flags, abi)
@@ -6870,7 +7636,42 @@ fn seatbelt_rules(policy: Policy) -> SeatbeltRules {
     if policy.net.given {
         readable = readable + seatbelt_paths(flags, HOSTS_PATH, false) + seatbelt_paths(flags, RESOLV_CONF_PATH, false) + cert_file_seatbelt_paths(flags)
     }
-    SeatbeltRules { executable: executable, readable: readable, writable: grant_seatbelt_paths(policy.write, policy.writes), run: policy.run.given, net: policy.net.given, net_all: policy.net.all, ports: seatbelt_ports(policy), resolves: resolves_names(policy) }
+    SeatbeltRules { executable: executable, readable: readable, writable: grant_seatbelt_paths(policy.write, policy.writes), run: policy.run.given, net: policy.net.given, net_all: policy.net.all, ports: seatbelt_ports(policy), resolves: resolves_names(policy), unix: unix_seatbelt_paths(policy) }
+}
+
+fn unix_seatbelt_paths(policy: Policy) -> List[Str] {
+    let mut paths: List[Str] = []
+    for grant in policy.unix {
+        let absolute = if starts_with_text(grant, "/") {
+            grant
+        } else {
+            match canonical_path(policy.cwd.fd) {
+                Some(dir) => joined_path(dir, grant),
+                None => grant,
+            }
+        }
+        paths = paths.push(absolute)
+        match canonical_sibling(policy.flags, absolute) {
+            Some(real) => if real != absolute {
+                paths = paths.push(real)
+            },
+            None => {}
+        }
+    }
+    paths
+}
+
+fn canonical_sibling(flags: FsFlags, path: Str) -> Option[Str] {
+    let fd = sys_openat(flags.at_cwd, c_path(parent_text(path)), bor(flags.close_on_exec, DARWIN_O_NONBLOCK), 0)
+    if fd < 0 {
+        return None
+    }
+    let canonical = canonical_path(fd)
+    let closed = sys_close(fd)
+    match canonical {
+        Some(dir) => Some(joined_path(dir, last_component(path))),
+        None => None,
+    }
 }
 
 fn denied(payload: Str) -> Str uses io {
@@ -7224,16 +8025,16 @@ fn open_flags(flags: FsFlags, op: Int) -> Int {
     } else if op == OP_APPEND {
         bor(bor(base, WRITE_ONLY), bor(flags.create, flags.append))
     } else {
-        base
+        read_write_flags(flags, op, base)
     }
 }
 
 fn opens_file(op: Int) -> Bool {
-    op == OP_READ || op == OP_LIST || op == OP_WRITE || op == OP_APPEND || op == OP_RESOLVE
+    op == OP_READ || op == OP_LIST || op == OP_WRITE || op == OP_APPEND || op == OP_RESOLVE || op == OP_READ_WRITE || op == OP_CREATE_READ_WRITE
 }
 
 fn open_how(flags: FsFlags, op: Int) -> Str {
-    let mode = if op == OP_WRITE || op == OP_APPEND { NEW_FILE_MODE } else { 0 }
+    let mode = if op == OP_WRITE || op == OP_APPEND || op == OP_CREATE_READ_WRITE { NEW_FILE_MODE } else { 0 }
     int_bytes(open_flags(flags, op), 8, false) + int_bytes(mode, 8, false) + int_bytes(RESOLVE_BENEATH_NO_MAGIC_LINKS, 8, false)
 }
 
@@ -7887,7 +8688,7 @@ pub fn checked_create(path: Str) -> Result[File, FsError] uses io {
         allowed_fs(fs_refusal(policy.write, "write", "writing", path))?
         return create_file_result(path)
     }
-    file_opened(path, reached_beneath(policy, true, path, OP_WRITE)?)
+    file_opened(path, created_beneath(policy, path)?)
 }
 
 pub fn checked_append_file(path: Str, text: Str) -> Result[Unit, FsError] uses io {
@@ -8220,7 +9021,7 @@ fn extraction_policy(flags: FsFlags, root: Int) -> Policy {
     let beneath = Scope { roots: [Root { dir: here, entry: RootEntry { dev: 0, ino: 0, name: "" }, tail: [], exact: false }], climbs: 0, restricted: false }
     let slash = opened_dir(flags, flags.at_cwd, "/", true).unwrap_or(no_dir())
     let opens = new_list(1)
-    Policy { read: no_grant(), write: no_grant(), net: no_grant(), env: no_grant(), run: no_grant(), hosts: [], programs: [], flags: flags, cwd: here, slash: slash, reads: beneath, writes: beneath, beneath_opens: opens, hows: [], os_reason: "" }
+    Policy { read: no_grant(), write: no_grant(), net: no_grant(), env: no_grant(), run: no_grant(), hosts: [], unix: [], programs: [], flags: flags, cwd: here, slash: slash, reads: beneath, writes: beneath, beneath_opens: opens, hows: [], os_reason: "" }
 }
 
 fn entry_reason(errno: Int) -> Str {
@@ -8637,6 +9438,41 @@ pub fn checked_listen(host: Str, port: Int) -> Result[Listener, NetError] uses i
     listen_result(host, port)
 }
 
+pub fn checked_udp_bind(host: Str, port: Int) -> Result[UdpSocket, NetError] uses io, time {
+    allowed_net(host, port)?
+    udp_bind_result(host, port)
+}
+
+pub fn checked_udp_connect(host: Str, port: Int) -> Result[UdpSocket, NetError] uses io, time {
+    allowed_net(host, port)?
+    udp_connect_result(host, port)
+}
+
+pub fn checked_send_to(socket: UdpSocket, host: Str, port: Int, data: Str) -> Result[Unit, NetError] uses io, time {
+    allowed_net(host, port)?
+    udp_send_to_result(socket, host, port, data)
+}
+
+fn allowed_unix(path: Str) -> Result[Unit, NetError] uses io {
+    let wanted = normal_path(path)
+    for grant in active_policy().unix {
+        if grant == wanted {
+            return Ok(())
+        }
+    }
+    Err(NetOther(denied(path + ": needs --allow-net=" + UNIX_GRANT_PREFIX + path)))
+}
+
+pub fn checked_connect_unix(path: Str) -> Result[Conn, NetError] uses io {
+    allowed_unix(path)?
+    connect_unix_result(path)
+}
+
+pub fn checked_listen_unix(path: Str) -> Result[Listener, NetError] uses io {
+    allowed_unix(path)?
+    listen_unix_result(path)
+}
+
 fn checked_one_shot(method: Str, url: Str, headers: List[Str], body: Str, text: Bool) -> Result[HttpResponse, NetError] uses io, time {
     let target = http_target(url)?
     allowed_net(target.host, target.port)?
@@ -8766,11 +9602,21 @@ fn granted_environment(env: Grant) -> List[Str] {
     kept
 }
 
+struct Granted {
+    path: Str,
+    environment: List[Str],
+}
+
 pub fn checked_run_command(cmd: Command) -> Result[Output, Str] uses io, time {
     let problem = command_problem(cmd)
     if byte_len(problem) > 0 {
         return Err(problem)
     }
+    let granted = granted_launch(cmd)?
+    spawned_output(cmd, granted.path, granted.environment, granted.environment.len(), monotonic_nanos())
+}
+
+fn granted_launch(cmd: Command) -> Result[Granted, Str] uses io {
     let policy = active_policy()
     let resolved = granted_program_path(policy, cmd)
     if byte_len(resolved.problem) > 0 {
@@ -8787,8 +9633,24 @@ pub fn checked_run_command(cmd: Command) -> Result[Output, Str] uses io, time {
     if byte_len(policy.os_reason) > 0 {
         return Err(denied(cmd.program + ": not started: no OS sandbox here to bind --allow-run programs (" + policy.os_reason + ")"))
     }
-    let environment = merged_into(granted_environment(policy.env), cmd.env)
-    spawned_output(cmd, resolved.path, environment, environment.len(), monotonic_nanos())
+    Ok(Granted { path: resolved.path, environment: merged_into(granted_environment(policy.env), cmd.env) })
+}
+
+pub fn checked_start_child(cmd: Command) -> Result[Child, Str] uses io, time {
+    checked_start(cmd, false)
+}
+
+pub fn checked_start_child_input(cmd: Command) -> Result[Child, Str] uses io, time {
+    checked_start(cmd, true)
+}
+
+fn checked_start(cmd: Command, input_open: Bool) -> Result[Child, Str] uses io, time {
+    let problem = start_problem(cmd)
+    if byte_len(problem) > 0 {
+        return Err(problem)
+    }
+    let granted = granted_launch(cmd)?
+    started_child(cmd, granted.path, granted.environment, granted.environment.len(), input_open)
 }
 
 pub fn checked_run_program(program: Str, args: List[Str]) -> Result[Output, Str] uses io, time {
@@ -9204,4 +10066,869 @@ fn signal_before(signals: List[Signal], deadline: Int) -> Option[Signal] uses ti
         }
     }
     None
+}
+
+const TERMINAL_SETTINGS_BYTES: Int = 80
+const WINDOW_SIZE_BYTES: Int = 8
+const TERMINAL_GET: Int = 0
+const TERMINAL_SET: Int = 1
+const TERMINAL_WINDOW: Int = 2
+const NOT_A_TERMINAL: Int = 25
+const WINDOW_SIGNAL: Int = 28
+const LINUX_INPUT_RAW_CLEAR: Int = 1_515
+const LINUX_LOCAL_RAW_CLEAR: Int = 32_843
+const LINUX_SIZE_PARITY_CLEAR: Int = 304
+const LINUX_EIGHT_BITS: Int = 48
+const LINUX_CONTROL_WORD_AT: Int = 16
+const LINUX_TIME_SHIFT: Int = 48
+const LINUX_MIN_SHIFT: Int = 56
+const DARWIN_INPUT_RAW_CLEAR: Int = 1_003
+const DARWIN_LOCAL_RAW_CLEAR: Int = 1_432
+const DARWIN_SIZE_PARITY_CLEAR: Int = 4_864
+const DARWIN_EIGHT_BITS: Int = 768
+const DARWIN_INPUT_AT: Int = 0
+const DARWIN_CONTROL_AT: Int = 16
+const DARWIN_LOCAL_AT: Int = 24
+const DARWIN_CONTROL_WORD_AT: Int = 48
+const DARWIN_TIME_SHIFT: Int = 8
+const BYTE_MASK: Int = 255
+const SHORT_MASK: Int = 65_535
+const KEY_TIMEOUT: Int = 0
+const KEY_READY: Int = 1
+const KEY_RESIZED: Int = 2
+const KEY_INTERRUPTED: Int = -4
+const SEQUENCE_WAIT_MILLIS: Int = 50
+const SEQUENCE_LIMIT: Int = 32
+const ESCAPE_BYTE: Int = 27
+const TAB_BYTE: Int = 9
+const BACKSPACE_BYTE: Int = 8
+const DELETE_BYTE: Int = 127
+const FIRST_PRINTABLE: Int = 32
+const FIRST_CONTROL_SYMBOL: Int = 28
+const CONTROL_SYMBOL_OFFSET: Int = 64
+const CONTROL_LETTER_OFFSET: Int = 96
+const CSI_BYTE: Int = 91
+const SS3_BYTE: Int = 79
+const TILDE_BYTE: Int = 126
+const FIRST_FINAL: Int = 64
+const FIRST_PARAMETER: Int = 32
+const LAST_PARAMETER: Int = 63
+const FIRST_LEAD: Int = 194
+const LAST_TWO_BYTE_LEAD: Int = 223
+const THREE_BYTE_LEAD: Int = 224
+const SURROGATE_LEAD: Int = 237
+const LAST_THREE_BYTE_LEAD: Int = 239
+const FOUR_BYTE_LEAD: Int = 240
+const LAST_FOUR_BYTE_LEAD: Int = 244
+const FIRST_CONTINUATION: Int = 128
+const LAST_CONTINUATION: Int = 191
+
+enum KeyRead {
+    Char(Str),
+    Enter,
+    Tab,
+    Backspace,
+    Escape,
+    Delete,
+    Insert,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Function(Int),
+    Ctrl(Str),
+    Alt(Str),
+    Resized,
+    EndOfInput,
+    Unknown(Str),
+}
+
+struct TerminalSizeRead {
+    columns: Int,
+    rows: Int,
+}
+
+struct DecodedKey {
+    key: Option[KeyRead],
+    used: Int,
+}
+
+fn held_signals() -> List[Int] {
+    [signal_number(Interrupt), signal_number(Terminate), signal_number(Hangup)]
+}
+
+pub fn raw_mode_result(on: Bool) -> Result[Unit, Str] {
+    if !on {
+        let restored = terminal_restore()
+        for signal in held_signals() {
+            let released = terminal_hold(signal, 0)
+        }
+        return Ok(())
+    }
+    let settings = new_str(TERMINAL_SETTINGS_BYTES)
+    let got = sys_terminal(STREAM_FD, TERMINAL_GET, settings)
+    if got < 0 {
+        return Err(terminal_reason(got))
+    }
+    let kept = terminal_keep(settings)
+    if on_darwin() { make_darwin_raw(settings) } else { make_linux_raw(settings) }
+    let set = sys_terminal(STREAM_FD, TERMINAL_SET, settings)
+    if set < 0 {
+        let restored = terminal_restore()
+        return Err(terminal_reason(set))
+    }
+    for signal in held_signals() {
+        let held = terminal_hold(signal, 1)
+    }
+    Ok(())
+}
+
+fn terminal_reason(code: Int) -> Str {
+    if code == 0 - NOT_A_TERMINAL { "standard input is not a terminal" } else { "standard input: " + os_reason(0 - code) }
+}
+
+fn little_endian_word(s: Str, at: Int) -> Int {
+    let mut word = 0
+    for i in range(0, WORD_BYTES) {
+        word = bor(word, shl(raw_byte_at(s, at + i), 8 * i))
+    }
+    word
+}
+
+fn clear_bits(settings: Str, at: Int, bits: Int) -> Unit {
+    put_str_word(settings, at, band(little_endian_word(settings, at), bnot(bits)))
+}
+
+fn set_bits(settings: Str, at: Int, bits: Int) -> Unit {
+    put_str_word(settings, at, bor(little_endian_word(settings, at), bits))
+}
+
+fn put_settings_byte(settings: Str, at: Int, shift: Int, value: Int) -> Unit {
+    let word = band(little_endian_word(settings, at), bnot(shl(BYTE_MASK, shift)))
+    put_str_word(settings, at, bor(word, shl(value, shift)))
+}
+
+fn make_linux_raw(settings: Str) -> Unit {
+    clear_bits(settings, 0, LINUX_INPUT_RAW_CLEAR)
+    clear_bits(settings, 8, bor(LINUX_SIZE_PARITY_CLEAR, shl(LINUX_LOCAL_RAW_CLEAR, 32)))
+    set_bits(settings, 8, LINUX_EIGHT_BITS)
+    put_settings_byte(settings, LINUX_CONTROL_WORD_AT, LINUX_TIME_SHIFT, 0)
+    put_settings_byte(settings, LINUX_CONTROL_WORD_AT, LINUX_MIN_SHIFT, 1)
+}
+
+fn make_darwin_raw(settings: Str) -> Unit {
+    clear_bits(settings, DARWIN_INPUT_AT, DARWIN_INPUT_RAW_CLEAR)
+    clear_bits(settings, DARWIN_CONTROL_AT, DARWIN_SIZE_PARITY_CLEAR)
+    set_bits(settings, DARWIN_CONTROL_AT, DARWIN_EIGHT_BITS)
+    clear_bits(settings, DARWIN_LOCAL_AT, DARWIN_LOCAL_RAW_CLEAR)
+    put_settings_byte(settings, DARWIN_CONTROL_WORD_AT, 0, 1)
+    put_settings_byte(settings, DARWIN_CONTROL_WORD_AT, DARWIN_TIME_SHIFT, 0)
+}
+
+pub fn terminal_size_value() -> Option[TerminalSizeRead] {
+    let window = new_str(WINDOW_SIZE_BYTES)
+    if sys_terminal(1, TERMINAL_WINDOW, window) < 0 {
+        return None
+    }
+    let word = little_endian_word(window, 0)
+    let rows = band(word, SHORT_MASK)
+    let columns = band(shr(word, 16), SHORT_MASK)
+    if rows == 0 || columns == 0 { None } else { Some(TerminalSizeRead { columns: columns, rows: rows }) }
+}
+
+pub fn read_key_within_problem(millis: Int) -> Str {
+    if millis < 0 { "read_key_within(" + int_text(millis) + ") needs millis >= 0" } else { "" }
+}
+
+pub fn read_key_value() -> KeyRead uses time {
+    match next_key(NO_DEADLINE) {
+        Some(key) => key,
+        None => EndOfInput,
+    }
+}
+
+pub fn read_key_within_value(millis: Int) -> Option[KeyRead] uses time {
+    next_key(monotonic_nanos() + min(millis, LONGEST_TIMEOUT_MILLIS) * NANOS_PER_MILLI)
+}
+
+fn next_key(deadline: Int) -> Option[KeyRead] uses time {
+    let s = stdin_lines()
+    let state = s.state
+    while true {
+        if state[STREAM_START] < state[STREAM_END] {
+            return Some(buffered_key(state, s.buffer))
+        }
+        if state[STREAM_STATUS] != STREAM_OPEN {
+            return Some(EndOfInput)
+        }
+        let claimed = sys_signal_claim(WINDOW_SIGNAL)
+        let woke = key_wait(millis_left(deadline))
+        if woke == KEY_RESIZED {
+            return Some(Resized)
+        }
+        if woke == KEY_TIMEOUT {
+            return None
+        }
+        if woke != KEY_INTERRUPTED {
+            let filled = fill_keys(state, s.buffer, 0)
+        }
+    }
+    None
+}
+
+fn fill_keys(state: List[Int], buffer: Str, kept: Int) -> Bool {
+    let n = sys_read(state[STREAM_FD], buffer, kept, byte_len(buffer) - kept)
+    if n == KEY_INTERRUPTED {
+        return false
+    }
+    poke(state, STREAM_START, 0)
+    poke(state, STREAM_END, kept + max(n, 0))
+    poke(state, STREAM_ASCII, ascii_flag(buffer, kept + max(n, 0)))
+    if n <= 0 {
+        end_stream(state)
+        return false
+    }
+    true
+}
+
+fn buffered_key(state: List[Int], buffer: Str) -> KeyRead {
+    let start = state[STREAM_START]
+    let end = state[STREAM_END]
+    let decoded = decode_key(buffer, start, end, state[STREAM_STATUS] != STREAM_OPEN)
+    match decoded.key {
+        Some(key) => {
+            poke(state, STREAM_START, start + decoded.used)
+            return key
+        },
+        None => {},
+    }
+    let kept = end - start
+    let moved = put_str(buffer, 0, raw_byte_slice(buffer, start, end))
+    poke(state, STREAM_START, 0)
+    poke(state, STREAM_END, kept)
+    let woke = key_wait(SEQUENCE_WAIT_MILLIS)
+    if woke == KEY_RESIZED {
+        return Resized
+    }
+    if woke == KEY_READY && fill_keys(state, buffer, kept) {
+        return buffered_key(state, buffer)
+    }
+    let forced = decode_key(buffer, 0, kept, true)
+    poke(state, STREAM_START, forced.used)
+    forced.key.unwrap_or(Unknown(raw_byte_slice(buffer, 0, kept)))
+}
+
+pub fn decode_key(b: Str, start: Int, end: Int, forced: Bool) -> DecodedKey {
+    let first = raw_byte_at(b, start)
+    if first == ESCAPE_BYTE {
+        return escape_key(b, start, end, forced)
+    }
+    if first >= FIRST_CONTINUATION {
+        return char_key(b, start, end, forced)
+    }
+    known(ascii_key(first), 1)
+}
+
+fn known(key: KeyRead, used: Int) -> DecodedKey {
+    DecodedKey { key: Some(key), used: used }
+}
+
+fn unknown_key(b: Str, start: Int, end: Int) -> DecodedKey {
+    known(Unknown(raw_byte_slice(b, start, end)), end - start)
+}
+
+fn more_or_unknown(b: Str, start: Int, end: Int, forced: Bool) -> DecodedKey {
+    if forced { unknown_key(b, start, end) } else { DecodedKey { key: None, used: 0 } }
+}
+
+fn more_or(key: KeyRead, used: Int, forced: Bool) -> DecodedKey {
+    if forced { known(key, used) } else { DecodedKey { key: None, used: 0 } }
+}
+
+fn ascii_key(byte: Int) -> KeyRead {
+    if byte == CARRIAGE_RETURN || byte == NEWLINE {
+        Enter
+    } else if byte == TAB_BYTE {
+        Tab
+    } else if byte == DELETE_BYTE || byte == BACKSPACE_BYTE {
+        Backspace
+    } else if byte == 0 || (byte >= FIRST_CONTROL_SYMBOL && byte < FIRST_PRINTABLE) {
+        Ctrl(ascii_char(byte + CONTROL_SYMBOL_OFFSET))
+    } else if byte < FIRST_PRINTABLE {
+        Ctrl(ascii_char(byte + CONTROL_LETTER_OFFSET))
+    } else {
+        Char(ascii_char(byte))
+    }
+}
+
+fn utf8_size(lead: Int) -> Int {
+    if lead >= FIRST_LEAD && lead <= LAST_TWO_BYTE_LEAD {
+        2
+    } else if lead >= THREE_BYTE_LEAD && lead <= LAST_THREE_BYTE_LEAD {
+        3
+    } else if lead >= FOUR_BYTE_LEAD && lead <= LAST_FOUR_BYTE_LEAD {
+        4
+    } else {
+        0
+    }
+}
+
+fn second_byte_low(lead: Int) -> Int {
+    if lead == THREE_BYTE_LEAD { 160 } else if lead == FOUR_BYTE_LEAD { 144 } else { FIRST_CONTINUATION }
+}
+
+fn second_byte_high(lead: Int) -> Int {
+    if lead == SURROGATE_LEAD { 159 } else if lead == LAST_FOUR_BYTE_LEAD { 143 } else { LAST_CONTINUATION }
+}
+
+fn utf8_extent(b: Str, start: Int, end: Int) -> Int {
+    let lead = raw_byte_at(b, start)
+    let size = utf8_size(lead)
+    if size == 0 {
+        return -1
+    }
+    let mut at = start + 1
+    while at < start + size {
+        if at >= end {
+            return 0
+        }
+        let byte = raw_byte_at(b, at)
+        let low = if at == start + 1 { second_byte_low(lead) } else { FIRST_CONTINUATION }
+        let high = if at == start + 1 { second_byte_high(lead) } else { LAST_CONTINUATION }
+        if byte < low || byte > high {
+            return start - at
+        }
+        at += 1
+    }
+    size
+}
+
+fn char_key(b: Str, start: Int, end: Int, forced: Bool) -> DecodedKey {
+    let extent = utf8_extent(b, start, end)
+    if extent > 0 {
+        return known(Char(raw_byte_slice(b, start, start + extent)), extent)
+    }
+    if extent < 0 {
+        return unknown_key(b, start, start - extent)
+    }
+    more_or_unknown(b, start, end, forced)
+}
+
+fn escape_key(b: Str, start: Int, end: Int, forced: Bool) -> DecodedKey {
+    if start + 1 >= end {
+        return more_or(Escape, 1, forced)
+    }
+    let next = raw_byte_at(b, start + 1)
+    if next == CSI_BYTE {
+        return csi_key(b, start, end, forced)
+    }
+    if next == SS3_BYTE {
+        return ss3_key(b, start, end, forced)
+    }
+    if next >= FIRST_PRINTABLE && next < DELETE_BYTE {
+        return known(Alt(ascii_char(next)), 2)
+    }
+    if next >= FIRST_CONTINUATION {
+        let extent = utf8_extent(b, start + 1, end)
+        if extent > 0 {
+            return known(Alt(raw_byte_slice(b, start + 1, start + 1 + extent)), 1 + extent)
+        }
+        if extent == 0 {
+            return more_or_unknown(b, start, end, forced)
+        }
+    }
+    known(Escape, 1)
+}
+
+fn csi_key(b: Str, start: Int, end: Int, forced: Bool) -> DecodedKey {
+    let mut at = start + 2
+    while at < end && at - start < SEQUENCE_LIMIT {
+        let byte = raw_byte_at(b, at)
+        if byte >= FIRST_FINAL && byte < DELETE_BYTE {
+            return match csi_named(raw_byte_slice(b, start + 2, at), byte) {
+                Some(key) => known(key, at + 1 - start),
+                None => unknown_key(b, start, at + 1),
+            }
+        }
+        if byte < FIRST_PARAMETER || byte > LAST_PARAMETER {
+            if at == start + 2 {
+                return known(Alt("["), 2)
+            }
+            return unknown_key(b, start, at)
+        }
+        at += 1
+    }
+    if at - start >= SEQUENCE_LIMIT {
+        return unknown_key(b, start, at)
+    }
+    if at == start + 2 {
+        return more_or(Alt("["), 2, forced)
+    }
+    more_or_unknown(b, start, end, forced)
+}
+
+fn letter_key(final: Int) -> Option[KeyRead] {
+    if final == 65 {
+        Some(Up)
+    } else if final == 66 {
+        Some(Down)
+    } else if final == 67 {
+        Some(Right)
+    } else if final == 68 {
+        Some(Left)
+    } else if final == 72 {
+        Some(Home)
+    } else if final == 70 {
+        Some(End)
+    } else {
+        None
+    }
+}
+
+fn csi_named(params: Str, final: Int) -> Option[KeyRead] {
+    if params == "" || params == "1" {
+        match letter_key(final) {
+            Some(key) => return Some(key),
+            None => {},
+        }
+    }
+    if final == TILDE_BYTE { tilde_key(params) } else { None }
+}
+
+fn tilde_key(params: Str) -> Option[KeyRead] {
+    if params == "1" || params == "7" {
+        return Some(Home)
+    }
+    if params == "4" || params == "8" {
+        return Some(End)
+    }
+    if params == "2" {
+        return Some(Insert)
+    }
+    if params == "3" {
+        return Some(Delete)
+    }
+    if params == "5" {
+        return Some(PageUp)
+    }
+    if params == "6" {
+        return Some(PageDown)
+    }
+    let functions = ["11", "12", "13", "14", "15", "17", "18", "19", "20", "21", "23", "24"]
+    for i in range(0, functions.len()) {
+        if functions[i] == params {
+            return Some(Function(i + 1))
+        }
+    }
+    None
+}
+
+fn ss3_key(b: Str, start: Int, end: Int, forced: Bool) -> DecodedKey {
+    if start + 2 >= end {
+        return more_or(Alt("O"), 2, forced)
+    }
+    let final = raw_byte_at(b, start + 2)
+    if final < FIRST_FINAL || final >= DELETE_BYTE {
+        return known(Alt("O"), 2)
+    }
+    match letter_key(final) {
+        Some(key) => return known(key, 3),
+        None => {},
+    }
+    if final >= 80 && final <= 83 {
+        return known(Function(final - 79), 3)
+    }
+    unknown_key(b, start, start + 3)
+}
+
+const OP_READ_WRITE: Int = 13
+const OP_CREATE_READ_WRITE: Int = 14
+const READ_WRITE: Int = 2
+const OPEN_READ_WRITE: Int = 2
+const OPEN_CREATE_TRUNCATE_READ_WRITE: Int = 578
+const EBADF: Int = 9
+const EIO: Int = 5
+const EROFS: Int = 30
+const READ_AT_DIRECT_BYTES: Int = 65_536
+const LOCK_RELEASE: Int = 2
+
+fn read_write_flags(flags: FsFlags, op: Int, base: Int) -> Int {
+    if op == OP_READ_WRITE {
+        bor(base, READ_WRITE)
+    } else if op == OP_CREATE_READ_WRITE {
+        bor(bor(base, READ_WRITE), bor(flags.create, flags.truncate))
+    } else {
+        base
+    }
+}
+
+fn created_read_write(path: Str) -> Result[Int, FsError] {
+    if has_nul(path) {
+        return Err(nul_error(path))
+    }
+    let fd = open_path(path, OPEN_CREATE_TRUNCATE_READ_WRITE)
+    if fd == 0 - EACCES {
+        return open_for_writing(path)
+    }
+    if fd < 0 {
+        return Err(fs_error(path, 0 - fd))
+    }
+    Ok(fd)
+}
+
+fn created_beneath(policy: Policy, path: Str) -> Result[Int, FsError] uses io {
+    let code = walked(policy, true, path, OP_CREATE_READ_WRITE)?
+    if code == 0 - EACCES {
+        return reached_beneath(policy, true, path, OP_WRITE)
+    }
+    if code < 0 {
+        return Err(fs_error(path, 0 - code))
+    }
+    Ok(code)
+}
+
+fn read_only_fallback(code: Int) -> Bool {
+    code == 0 - EACCES || code == 0 - EPERM || code == 0 - EROFS
+}
+
+pub fn open_file_result(path: Str) -> Result[File, FsError] {
+    if has_nul(path) {
+        return Err(nul_error(path))
+    }
+    let both = open_path(path, OPEN_READ_WRITE)
+    let fd = if read_only_fallback(both) { open_path(path, OPEN_READ) } else { both }
+    if fd < 0 {
+        return Err(fs_error(path, 0 - fd))
+    }
+    opened_at_end(path, fd)
+}
+
+fn opened_at_end(path: Str, fd: Int) -> Result[File, FsError] {
+    let end = sys_lseek(fd, 0, SEEK_END)
+    if end < 0 {
+        let closed = sys_close(fd)
+        return Err(fs_error(path, 0 - end))
+    }
+    file_opened(path, fd)
+}
+
+pub fn checked_open(path: Str) -> Result[File, FsError] uses io {
+    let policy = active_policy()
+    if has_nul(path) {
+        return Err(nul_error(path))
+    }
+    if !scoped(policy.read) {
+        allowed_fs(fs_refusal(policy.read, "read", "reading", path))?
+    } else {
+        let seen = walked(policy, false, path, OP_STAT)?
+    }
+    match opened_for_writing(policy, path)? {
+        Some(fd) => opened_at_end(path, fd),
+        None => opened_at_end(path, opened_for_reading(policy, path)?),
+    }
+}
+
+fn opened_for_writing(policy: Policy, path: Str) -> Result[Option[Int], FsError] uses io {
+    if policy.write.all {
+        return writable_code(path, open_path(path, OPEN_READ_WRITE))
+    }
+    if !policy.write.given || byte_len(path) == 0 || byte_len(path) >= PATH_LIMIT {
+        return Ok(None)
+    }
+    let reached = walk(policy, policy.writes, path, OP_READ_WRITE)
+    if reached.escaped {
+        return Ok(None)
+    }
+    writable_code(path, reached.code)
+}
+
+fn writable_code(path: Str, code: Int) -> Result[Option[Int], FsError] {
+    if code >= 0 {
+        return Ok(Some(code))
+    }
+    if read_only_fallback(code) {
+        return Ok(None)
+    }
+    Err(fs_error(path, 0 - code))
+}
+
+fn opened_for_reading(policy: Policy, path: Str) -> Result[Int, FsError] uses io {
+    if scoped(policy.read) {
+        return reached_beneath(policy, false, path, OP_READ)
+    }
+    let fd = open_path(path, OPEN_READ)
+    if fd < 0 {
+        return Err(fs_error(path, 0 - fd))
+    }
+    Ok(fd)
+}
+
+pub fn sync_dir_result(path: Str) -> Result[Unit, FsError] {
+    if has_nul(path) {
+        return Err(nul_error(path))
+    }
+    let fd = open_path(path, OPEN_READ)
+    if fd < 0 {
+        return Err(fs_error(path, 0 - fd))
+    }
+    dir_synced(path, fd)
+}
+
+pub fn checked_sync_dir(path: Str) -> Result[Unit, FsError] uses io {
+    let policy = active_policy()
+    if !scoped(policy.read) {
+        allowed_fs(fs_refusal(policy.read, "read", "reading", path))?
+        return sync_dir_result(path)
+    }
+    dir_synced(path, reached_beneath(policy, false, path, OP_LIST)?)
+}
+
+fn dir_synced(path: Str, fd: Int) -> Result[Unit, FsError] {
+    let buffer = new_str(STAT_BUFFER_BYTES)
+    let status = sys_fstat(fd, buffer)
+    let synced = if status < 0 { status } else if info_of(buffer, on_darwin()).is_dir { sys_fsync(fd) } else { 0 - ENOTDIR }
+    let closed = sys_close(fd)
+    if synced < 0 {
+        return Err(fs_error(path, 0 - synced))
+    }
+    Ok(())
+}
+
+fn offset_error(path: Str, errno: Int) -> FsError {
+    if errno == EBADF {
+        return PermissionDenied(path)
+    }
+    fs_error(path, errno)
+}
+
+fn flushed_first(file: File) -> Result[Int, FsError] {
+    let state = file.state
+    let fd = state[FILE_FD]
+    if fd < 0 {
+        return Err(closed_file_error(file.path))
+    }
+    if !owned_here(state) {
+        return Ok(fd)
+    }
+    if state[FILE_ERROR] != 0 {
+        return Err(offset_error(file.path, taken_error(state)))
+    }
+    if state[FILE_USED] > 0 {
+        let flushed = flush_buffer(state, file.buffer)
+        if flushed < 0 {
+            return Err(offset_error(file.path, 0 - flushed))
+        }
+    }
+    Ok(fd)
+}
+
+fn descriptor_size(fd: Int) -> Int {
+    let buffer = new_str(STAT_BUFFER_BYTES)
+    let code = sys_fstat(fd, buffer)
+    if code < 0 {
+        return code
+    }
+    info_of(buffer, on_darwin()).size
+}
+
+fn read_at_room(fd: Int, offset: Int, count: Int) -> Int {
+    if count <= READ_AT_DIRECT_BYTES {
+        return count
+    }
+    let size = descriptor_size(fd)
+    if size < 0 {
+        return size
+    }
+    if size <= offset { 0 } else if size - offset < count { size - offset } else { count }
+}
+
+pub fn read_at_problem(offset: Int, count: Int) -> Str {
+    let call = "read_at(file, " + int_text(offset) + ", " + int_text(count) + ")"
+    if offset < 0 { call + " needs offset >= 0" } else if count < 0 { call + " needs count >= 0" } else { "" }
+}
+
+pub fn file_read_at_result(file: File, offset: Int, count: Int) -> Result[Str, FsError] {
+    let fd = flushed_first(file)?
+    let wanted = read_at_room(fd, offset, count)
+    if wanted < 0 {
+        return Err(offset_error(file.path, 0 - wanted))
+    }
+    let buffer = new_str(wanted)
+    let mut got = 0
+    while got < wanted {
+        let n = sys_pread(fd, buffer, got, wanted - got, offset + got)
+        if n < 0 {
+            return Err(offset_error(file.path, 0 - n))
+        }
+        if n == 0 {
+            break
+        }
+        got += n
+    }
+    set_byte_len(buffer, got)
+    Ok(buffer)
+}
+
+pub fn write_at_problem(offset: Int) -> Str {
+    if offset < 0 { "write_at(file, " + int_text(offset) + ", data) needs offset >= 0" } else { "" }
+}
+
+pub fn file_write_at_result(file: File, offset: Int, data: Str) -> Result[Unit, FsError] {
+    let fd = flushed_first(file)?
+    let n = byte_len(data)
+    let mut done = 0
+    while done < n {
+        let written = sys_pwrite(fd, data, done, n - done, offset + done)
+        if written <= 0 {
+            return Err(offset_error(file.path, if written == 0 { EIO } else { 0 - written }))
+        }
+        done += written
+    }
+    Ok(())
+}
+
+pub fn file_size_result(file: File) -> Result[Int, FsError] {
+    let fd = flushed_first(file)?
+    let size = descriptor_size(fd)
+    if size < 0 {
+        return Err(offset_error(file.path, 0 - size))
+    }
+    Ok(size)
+}
+
+pub fn truncate_problem(size: Int) -> Str {
+    if size < 0 { "truncate(file, " + int_text(size) + ") needs size >= 0" } else { "" }
+}
+
+pub fn file_truncate_result(file: File, size: Int) -> Result[Unit, FsError] {
+    let fd = flushed_first(file)?
+    unit_or_offset_error(file.path, sys_ftruncate(fd, size))
+}
+
+pub fn file_sync_result(file: File) -> Result[Unit, FsError] {
+    let fd = flushed_first(file)?
+    unit_or_offset_error(file.path, sys_fsync(fd))
+}
+
+fn unit_or_offset_error(path: Str, code: Int) -> Result[Unit, FsError] {
+    if code < 0 {
+        return Err(offset_error(path, 0 - code))
+    }
+    Ok(())
+}
+
+pub fn lock_problem(kind: Int, offset: Int, length: Int) -> Str {
+    let name = if kind == 0 { "try_lock_shared" } else if kind == LOCK_RELEASE { "unlock" } else { "try_lock" }
+    let call = name + "(file, " + int_text(offset) + ", " + int_text(length) + ")"
+    if offset < 0 { call + " needs offset >= 0" } else if length < 0 { call + " needs length >= 0" } else { "" }
+}
+
+pub fn file_lock_result(file: File, kind: Int, offset: Int, length: Int) -> Result[Bool, FsError] {
+    let fd = flushed_first(file)?
+    let code = sys_file_lock(fd, kind, offset, length)
+    if code >= 0 {
+        return Ok(true)
+    }
+    if code == 0 - EAGAIN || code == 0 - EACCES {
+        return Ok(false)
+    }
+    Err(offset_error(file.path, 0 - code))
+}
+
+pub fn file_unlock_result(file: File, offset: Int, length: Int) -> Result[Unit, FsError] {
+    let held = file_lock_result(file, LOCK_RELEASE, offset, length)?
+    Ok(())
+}
+
+const NO_LINE: Int = -1
+const TIMED_OUT_STATUS: Int = -2
+
+fn exit_status_of(event: ChildEvent) -> Int {
+    match event {
+        Exited(status) => status,
+        _ => CHILD_RUNNING,
+    }
+}
+
+fn sent_to_resolved(socket: UdpSocket, host: Str, port: Int, data: Str) -> Result[Unit, NetError] uses time {
+    let mut failure = NetOther(given_endpoint(host, port) + ": no address")
+    for address in socket_addresses(host, port)? {
+        let sent = sys_sendto(socket.fd, data, address.sockaddr)
+        if sent >= 0 {
+            return Ok(())
+        }
+        failure = net_error(address.label, 0 - sent)
+    }
+    Err(failure)
+}
+
+fn ipv4_word(text: Str) -> Int {
+    let n = byte_len(text)
+    let mut word = 0
+    let mut parts = 0
+    let mut start = 0
+    let mut i = 0
+    while i <= n {
+        if i == n || raw_byte_at(text, i) == 46 {
+            let part = decimal_part(text, start, i)
+            if part < 0 || parts == 4 {
+                return -1
+            }
+            word = bor(word, shl(part, 8 * parts))
+            parts += 1
+            start = i + 1
+        }
+        i += 1
+    }
+    if parts == 4 { word } else { -1 }
+}
+
+fn ipv4_sockaddr(address: Int, port: Int) -> Str {
+    let family = if on_darwin() { bor(16, shl(AF_INET, 8)) } else { AF_INET }
+    let port_in_network_order = bor(shl(shr(port, 8), 16), shl(band(port, 255), 24))
+    let sockaddr = new_str(16)
+    put_str_word(sockaddr, 0, bor(bor(family, port_in_network_order), shl(address, 32)))
+    put_str_word(sockaddr, 8, 0)
+    sockaddr
+}
+
+fn peer_host(buffer: Str) -> Str {
+    if peer_family(buffer) != AF_INET {
+        return address_host(peer_bytes(buffer))
+    }
+    let at = SOCKADDR_SLOT + 4
+    let a = raw_byte_at(buffer, at)
+    let b = raw_byte_at(buffer, at + 1)
+    let c = raw_byte_at(buffer, at + 2)
+    let d = raw_byte_at(buffer, at + 3)
+    let front_size = decimal_width(a) + 1 + decimal_width(b)
+    let back_size = 1 + decimal_width(c) + 1 + decimal_width(d)
+    let text = new_str(16)
+    put_str_word(text, 0, dotted_pair(a, b))
+    put_str_word(text, front_size, bor(46, shl(dotted_pair(c, d), 8)))
+    set_byte_len(text, front_size + back_size)
+    text
+}
+
+fn dotted_pair(first: Int, second: Int) -> Int {
+    let width = decimal_width(first)
+    bor(bor(decimal_word(first), shl(46, 8 * width)), shl(decimal_word(second), 8 * (width + 1)))
+}
+
+fn decimal_width(value: Int) -> Int {
+    if value >= 100 { 3 } else if value >= 10 { 2 } else { 1 }
+}
+
+fn decimal_word(value: Int) -> Int {
+    if value >= 100 {
+        return bor(bor(48 + value / 100, shl(48 + value / 10 % 10, 8)), shl(48 + value % 10, 16))
+    }
+    if value >= 10 {
+        return bor(48 + value / 10, shl(48 + value % 10, 8))
+    }
+    48 + value
 }

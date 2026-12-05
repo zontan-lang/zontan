@@ -9,6 +9,10 @@ const GRID_ROWS_CAP: Int = 24
 const INPUT_LINES: Int = 6
 const BURST_BYTES: Int = 8_000_000
 const BURSTY_PERCENT: Int = 20
+const CHILD_PERCENT: Int = 10
+const DATAGRAM_PERCENT: Int = 10
+const SIGNAL_PERCENT: Int = 10
+const SHARE_ONLY_PERCENT: Int = 25
 const MASK32: Int = 4294967295
 const MIX32_MULTIPLIER: Int = 73244475
 
@@ -139,6 +143,10 @@ pub struct Gen {
     in_function: Option[Ty],
     in_main: Bool,
     bursty: Bool,
+    with_child: Bool,
+    with_datagrams: Bool,
+    with_signals: Bool,
+    share_only: Bool,
     lines: List[Str],
     indent: Int,
     wasm: Bool,
@@ -158,6 +166,10 @@ fn new_gen(state: Int, wasm: Bool) -> Gen {
         in_function: None,
         in_main: false,
         bursty: false,
+        with_child: false,
+        with_datagrams: false,
+        with_signals: false,
+        share_only: false,
         lines: [],
         indent: 0,
         wasm: wasm,
@@ -1040,7 +1052,7 @@ fn statement(g: mut Gen) -> Unit {
     }
     g.budget -= 1
     let nested_ok = g.block_depth < 3
-    let k = g.below(29)
+    let k = g.below(32)
     if k <= 4 {
         g.let_statement()
     } else if k <= 8 {
@@ -1075,12 +1087,20 @@ fn statement(g: mut Gen) -> Unit {
         g.text_scan()
     } else if k == 25 && nested_ok {
         g.row_build()
+    } else if k == 26 && g.in_main && g.share_only {
+        g.shared_round_trip()
     } else if k == 26 && g.in_main && !g.wasm {
         g.task_round_trip()
     } else if k == 27 && g.in_main && !g.wasm {
         g.shared_round_trip()
     } else if k == 28 && g.in_main && g.bursty && g.loop_depth == 0 {
         g.burst_round()
+    } else if k == 29 && g.in_main && g.with_child && g.loop_depth == 0 {
+        g.child_round()
+    } else if k == 30 && g.in_main && g.with_datagrams && g.loop_depth == 0 {
+        g.datagram_round()
+    } else if k == 31 && g.in_main && g.with_signals && g.loop_depth == 0 {
+        g.signal_round()
     } else {
         g.let_statement()
     }
@@ -1613,6 +1633,41 @@ fn burst_round(g: mut Gen) -> Unit {
     g.declare(intact, TyBool, true)
 }
 
+fn child_round(g: mut Gen) -> Unit {
+    let texts = g.fresh("t")
+    let got = g.fresh("c")
+    let intact = g.fresh("v")
+    let to_stderr = g.chance(50)
+    g.emit_all([
+        "let ${texts}: List[Str] = ${g.expr(TyStrs, 2)}",
+        "let ${got} = child_lines(${texts}, ${to_stderr})",
+        "let mut ${intact}: Bool = child_intact(${texts}, ${got})",
+    ])
+    g.declare(texts, TyStrs, false)
+    g.declare(intact, TyBool, true)
+}
+
+fn datagram_round(g: mut Gen) -> Unit {
+    let sizes = [0, 1, 65507, 65508, g.int_in(2, 2000)]
+    let payloads = g.fresh("d")
+    let got = g.fresh("r")
+    let intact = g.fresh("v")
+    let size = sizes[g.below(sizes.len())]
+    g.emit_all([
+        "let ${payloads}: List[Bytes] = [${g.expr(TyBytes, 2)}, ${g.expr(TyBytes, 2)}, sized_bytes(${size})]",
+        "let ${got} = datagram_echo(${payloads})",
+        "let mut ${intact}: Bool = datagrams_intact(${payloads}, ${got})",
+    ])
+    g.declare(intact, TyBool, true)
+}
+
+fn signal_round(g: mut Gen) -> Unit {
+    let sent = g.int_in(1, 4)
+    let intact = g.fresh("v")
+    g.emit("let mut ${intact}: Bool = signals_during_task(${sent}, ${g.expr(TyInt, 2)}) == ${sent}")
+    g.declare(intact, TyBool, true)
+}
+
 fn while_loop(g: mut Gen) -> Unit {
     let w = g.fresh("w")
     let limit = g.int_in(0, 9)
@@ -1777,12 +1832,19 @@ fn main_function(g: mut Gen) -> Unit {
         "    lines",
         "}",
         "",
-        if g.wasm { "fn main() -> Result[Unit, Str] uses io {" } else { "fn main() -> Result[Unit, Str] uses io, task, time {" },
+        if g.wasm { "fn main() -> Result[Unit, Str] uses io {" } else { "fn main() -> Result[Unit, Str] uses io, task, time, process, net, env {" },
     ])
     g.indent += 1
     g.push_scope([])
     g.in_main = true
     g.bursty = !g.wasm && g.chance(BURSTY_PERCENT)
+    g.with_child = !g.wasm && g.chance(CHILD_PERCENT)
+    g.with_datagrams = !g.wasm && g.chance(DATAGRAM_PERCENT)
+    g.with_signals = !g.wasm && g.chance(SIGNAL_PERCENT)
+    g.share_only = !g.wasm && g.chance(SHARE_ONLY_PERCENT)
+    if g.share_only {
+        g.with_signals = false
+    }
     g.emit("let lines = read_lines()")
     g.declare("lines", TyStrs, false)
     g.emit("let ins = lines.map(fn(line) { to_int(line.trim()).unwrap_or(0) })")
@@ -1821,6 +1883,9 @@ fn program_imports(wasm: Bool) -> List[Str] {
         "import std.io (print, read_line)",
         "import std.task (spawn, wait, share, inspect, change, wait_until, wait_within, Change)",
         "import std.time (sleep_millis)",
+        "import std.process (command, run, start_with_input, next_event, write, close_input, ChildEvent)",
+        "import std.env (wait_signal_within, Signal)",
+        "import std.net (udp_bind, udp_connect, send, receive_from, set_timeout, close, UdpSocket, NetError)",
         "import std.crypto (hex, from_hex, base64, base64_url, from_base64, constant_time_equal, md5, sha1, sha256, sha384, sha512, hmac_sha1, hmac_sha256, hmac_sha384, hmac_sha512)",
         "import std.web (Html, Attr, el, text, attr, flag, key, on_click, step, app, open, click, html)",
     ]
@@ -1984,7 +2049,7 @@ fn program_prelude_for(wasm: Bool) -> List[Str] {
     if wasm {
         return program_prelude() + result_prelude()
     }
-    program_prelude() + bytes_prelude() + result_prelude() + web_prelude() + burst_prelude()
+    program_prelude() + bytes_prelude() + result_prelude() + web_prelude() + burst_prelude() + child_prelude() + datagram_prelude()
 }
 
 fn burst_prelude() -> List[Str] {
@@ -2013,6 +2078,129 @@ fn burst_prelude() -> List[Str] {
         "        twin[width - 1] = twin[width - 1] + 0",
         "        twin == burst_row(j * keep, width, salt) && kept[j] == burst_row(j * keep, width, salt)",
         "    })",
+        "}",
+        "",
+    ]
+}
+
+fn child_prelude() -> List[Str] {
+    [
+        "fn child_lines(texts: List[Str], to_stderr: Bool) -> List[Str] uses process {",
+        "    let script = if to_stderr { \"cat >&2\" } else { \"cat\" }",
+        "    let child = match start_with_input(command(\"sh\", [\"-c\", script])) {",
+        "        Ok(found) => found,",
+        "        Err(why) => return [\"start failed: \${why}\"],",
+        "    }",
+        "    for text in texts {",
+        "        match write(child, \"\${text}\\n\") {",
+        "            Ok(_) => {},",
+        "            Err(why) => return [\"write failed: \${why}\"],",
+        "        }",
+        "    }",
+        "    close_input(child)",
+        "    let mut got = []",
+        "    let mut done = false",
+        "    while !done {",
+        "        match next_event(child) {",
+        "            Stdout(line) => { got = got.push(if to_stderr { \"wrong stream\" } else { line }) },",
+        "            Stderr(line) => { got = got.push(if to_stderr { line } else { \"wrong stream\" }) },",
+        "            Exited(status) => {",
+        "                got = got.push(\"exit \${status}\")",
+        "                done = true",
+        "            },",
+        "        }",
+        "    }",
+        "    got",
+        "}",
+        "",
+        "fn line_of(piece: Str) -> Str {",
+        "    if piece.ends_with(\"\\r\") { piece.slice(0, piece.len() - 1) } else { piece }",
+        "}",
+        "",
+        "fn child_intact(texts: List[Str], got: List[Str]) -> Bool {",
+        "    let pieces = texts.map(fn(text) { \"\${text}\\n\" }).join(\"\").split(\"\\n\")",
+        "    let lines = range(0, pieces.len() - 1).map(fn(i) { line_of(pieces[i]) })",
+        "    got == lines.push(\"exit 0\")",
+        "}",
+        "",
+    ]
+}
+
+fn signal_prelude() -> List[Str] {
+    [
+        "fn busy_total(seed: Int) -> Int {",
+        "    let mut total = seed % 1000",
+        "    for i in range(0, 200000) {",
+        "        total = (total * 31 + i) % 100003",
+        "    }",
+        "    total",
+        "}",
+        "",
+        "fn signals_during_task(sent: Int, seed: Int) -> Int uses env, process, task {",
+        "    let _ = wait_signal_within([User1, User2], 0)",
+        "    let worker = spawn(fn() { busy_total(seed) })",
+        "    let mut seen = 0",
+        "    for i in range(0, sent) {",
+        "        let name = if i % 2 == 0 { \"USR1\" } else { \"USR2\" }",
+        "        let _ = run(\"sh\", [\"-c\", \"kill -\" + name + \" $PPID\"])",
+        "        let wanted = if i % 2 == 0 { User1 } else { User2 }",
+        "        if wait_signal_within([wanted], 10000).is_some() {",
+        "            seen += 1",
+        "        }",
+        "    }",
+        "    let finished = match wait(worker) {",
+        "        Ok(total) => total == busy_total(seed),",
+        "        Err(_) => false,",
+        "    }",
+        "    if finished && wait_signal_within([User1, User2], 0).is_none() { seen } else { -1 }",
+        "}",
+        "",
+    ]
+}
+
+fn datagram_prelude() -> List[Str] {
+    [
+        "fn sized_bytes(size: Int) -> Bytes {",
+        "    let mut data = b\"\"",
+        "    for i in range(0, size) {",
+        "        data = data.push(i * 31 % 256)",
+        "    }",
+        "    data",
+        "}",
+        "",
+        "fn datagram_trip(payload: Bytes, service: UdpSocket, peer: UdpSocket) -> Str uses net {",
+        "    match send(peer, payload) {",
+        "        Ok(_) => {},",
+        "        Err(BadRequest(_)) => return \"too long \${payload.len()}\",",
+        "        Err(_) => return \"send failed\",",
+        "    }",
+        "    match receive_from(service) {",
+        "        Ok(datagram) => if datagram.data == payload && datagram.port == peer.port { \"same \${payload.len()}\" } else { \"changed \${payload.len()}\" },",
+        "        Err(_) => \"receive failed\",",
+        "    }",
+        "}",
+        "",
+        "fn datagram_echo(payloads: List[Bytes]) -> List[Str] uses net {",
+        "    let service = match udp_bind(\"127.0.0.1\", 0) {",
+        "        Ok(found) => found,",
+        "        Err(_) => return [\"bind failed\"],",
+        "    }",
+        "    let peer = match udp_connect(\"127.0.0.1\", service.port) {",
+        "        Ok(found) => found,",
+        "        Err(_) => return [\"connect failed\"],",
+        "    }",
+        "    let timed = set_timeout(service, 5000)",
+        "    let mut got = []",
+        "    for payload in payloads {",
+        "        got = got.push(datagram_trip(payload, service, peer))",
+        "    }",
+        "    close(peer)",
+        "    close(service)",
+        "    got",
+        "}",
+        "",
+        "fn datagrams_intact(payloads: List[Bytes], got: List[Str]) -> Bool {",
+        "    got == payloads.map(fn(payload) { if payload.len() > 65507 { \"too long \${payload.len()}\" } else { \"same \${payload.len()}\" } })",
         "}",
         "",
     ]
@@ -2065,6 +2253,9 @@ fn program(g: mut Gen, module_name: Str) -> Str {
         g.mut_function()
     }
     g.main_function()
+    if !g.share_only && !g.wasm {
+        g.emit_all([""] + signal_prelude())
+    }
     g.lines.join("\n") + "\n"
 }
 

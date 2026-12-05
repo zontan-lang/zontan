@@ -1,0 +1,134 @@
+module generate
+
+import std.env (args)
+import std.fs (write_file, FsError)
+import std.rand (random_int, seed_random)
+
+const USAGE: Str = "usage: zontan run tools/fileat/generate.zt <seed> <count> <dir> (writes <dir>/fileat_<i>.ops)"
+const PAGE: Int = 4096
+const READ_AT_ALLOCATES_AS_ASKED: Int = 65_536
+const FAR_OFFSET: Int = 300_000
+const HUGE_COUNT: Int = 1_099_511_627_776
+
+struct Shape {
+    size: Int,
+    position: Int,
+}
+
+struct Step {
+    line: Str,
+    next: Shape,
+}
+
+fn pick(n: Int) -> Int uses rand {
+    random_int(0, n)
+}
+
+fn chance(percent: Int) -> Bool uses rand {
+    pick(100) < percent
+}
+
+fn offset(shape: Shape) -> Int uses rand {
+    let kind = pick(100)
+    if kind < 55 {
+        pick(shape.size + 17)
+    } else if kind < 80 {
+        max(0, PAGE * pick(shape.size / PAGE + 3) + random_int(-3, 4))
+    } else if kind < 90 {
+        pick(FAR_OFFSET)
+    } else {
+        0
+    }
+}
+
+fn length() -> Int uses rand {
+    let kind = pick(100)
+    if kind < 65 {
+        random_int(1, 65)
+    } else if kind < 85 {
+        PAGE + random_int(-2, 3)
+    } else if kind < 95 {
+        READ_AT_ALLOCATES_AS_ASKED + random_int(-40, 5000)
+    } else if kind < 98 {
+        0
+    } else {
+        random_int(1, 200_000)
+    }
+}
+
+fn count() -> Int uses rand {
+    if chance(4) { HUGE_COUNT } else { length() }
+}
+
+fn grown(shape: Shape, end: Int) -> Shape {
+    Shape { size: max(shape.size, end), position: shape.position }
+}
+
+fn op(shape: Shape) -> Step uses rand {
+    let kind = pick(100)
+    if kind < 35 {
+        let at = offset(shape)
+        let n = length()
+        Step { line: "w ${at} ${n} ${pick(256)}", next: grown(shape, if n == 0 { shape.size } else { at + n }) }
+    } else if kind < 70 {
+        Step { line: "r ${offset(shape)} ${count()}", next: shape }
+    } else if kind < 80 {
+        let n = length()
+        let end = shape.position + n
+        Step { line: "a ${n} ${pick(256)}", next: Shape { size: max(shape.size, end), position: end } }
+    } else if kind < 86 {
+        let to = if chance(50) { pick(shape.size + 1) } else { offset(shape) }
+        Step { line: "t ${to}", next: Shape { size: to, position: shape.position } }
+    } else if kind < 92 {
+        Step { line: "s", next: shape }
+    } else if kind < 95 {
+        Step { line: "y", next: shape }
+    } else {
+        Step { line: "o", next: Shape { size: shape.size, position: shape.size } }
+    }
+}
+
+fn case_ops(seed: Int, index: Int) -> Str uses rand {
+    seed_random(seed * 1_000_003 + index)
+    let mut shape = Shape { size: 0, position: 0 }
+    let mut lines: List[Str] = []
+    for _ in range(0, random_int(20, 200)) {
+        let step = op(shape)
+        lines = lines.push(step.line)
+        shape = step.next
+    }
+    lines.join("\n") + "\n"
+}
+
+fn describe(error: FsError) -> Str {
+    match error {
+        NotFound(path) => "${path}: not found",
+        PermissionDenied(path) => "${path}: permission denied",
+        Other(reason) => reason,
+    }
+}
+
+fn main() -> Result[Unit, Str] uses fs, env, rand {
+    match args() {
+        [seed_text, count_text, dir] => write_cases(to_int(seed_text).ok_or(USAGE)?, to_int(count_text).ok_or(USAGE)?, dir),
+        _ => Err(USAGE),
+    }
+}
+
+fn write_cases(seed: Int, cases: Int, dir: Str) -> Result[Unit, Str] uses fs, rand {
+    for index in range(0, cases) {
+        write_file("${dir}/fileat_${index}.ops", case_ops(seed, index)).map_err(describe)?
+    }
+    Ok(())
+}
+
+test "the same seed and index give the same operations" uses rand {
+    assert case_ops(5, 2) == case_ops(5, 2)
+    assert case_ops(5, 2) != case_ops(5, 3)
+}
+
+test "every operation names a known kind" uses rand {
+    for line in case_ops(7, 0).split("\n") {
+        assert line == "" || ["w", "r", "a", "t", "s", "y", "o"].contains(line.split(" ")[0])
+    }
+}

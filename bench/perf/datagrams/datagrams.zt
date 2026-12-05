@@ -1,0 +1,107 @@
+module datagrams
+
+import std.io (print)
+import std.env (args)
+import std.fs (exists, remove_file)
+import std.net (udp_bind, udp_connect, send, send_to, receive_from, close, connect_unix, listen_unix, accept, read_bytes, write_bytes, close_listener, UdpSocket, NetError)
+
+struct Pair {
+    service: UdpSocket,
+    peer: UdpSocket,
+}
+
+fn reason(error: NetError) -> Str {
+    "${error}"
+}
+
+fn pair() -> Result[Pair, NetError] uses net {
+    let service = udp_bind("127.0.0.1", 0)?
+    let peer = udp_connect("127.0.0.1", service.port)?
+    Ok(Pair { service: service, peer: peer })
+}
+
+fn payload() -> Bytes {
+    let mut data = b""
+    for _ in range(0, 64) {
+        data = data.push(0)
+    }
+    data
+}
+
+fn udp_rtt(rounds: Int) -> Result[Int, NetError] uses net {
+    let p = pair()?
+    let data = payload()
+    let mut ok = 0
+    for _ in range(0, rounds) {
+        send(p.peer, data)?
+        let got = receive_from(p.service)?
+        send_to(p.service, got.host, got.port, got.data)?
+        if receive_from(p.peer)?.data.len() == 64 {
+            ok += 1
+        }
+    }
+    Ok(ok)
+}
+
+fn udp_send(rounds: Int) -> Result[Int, NetError] uses net {
+    let p = pair()?
+    let data = payload()
+    let mut ok = 0
+    for _ in range(0, rounds) {
+        match send(p.peer, data) {
+            Ok(_) => ok += 1,
+            Err(_) => {},
+        }
+    }
+    Ok(ok)
+}
+
+fn udp_recv(rounds: Int) -> Result[Int, NetError] uses net {
+    let p = pair()?
+    let data = payload()
+    let mut bytes = 0
+    for _ in range(0, rounds) {
+        send(p.peer, data)?
+        bytes += receive_from(p.service)?.data.len()
+    }
+    Ok(bytes)
+}
+
+fn unix_rtt(rounds: Int) -> Result[Int, NetError] uses net, fs {
+    let path = "/tmp/datagrams-zt.sock"
+    if exists(path) {
+        let removed = remove_file(path)
+    }
+    let listener = listen_unix(path)?
+    let client = connect_unix(path)?
+    let server = accept(listener)?
+    let data = payload()
+    let mut ok = 0
+    for _ in range(0, rounds) {
+        write_bytes(client, data)?
+        let got = read_bytes(server)?
+        write_bytes(server, got)?
+        if read_bytes(client)?.len() == 64 {
+            ok += 1
+        }
+    }
+    close_listener(listener)
+    Ok(ok)
+}
+
+fn main() -> Result[Unit, Str] uses io, env, net, fs {
+    let given = args()
+    let mode = given.get(0).unwrap_or("")
+    let rounds = to_int(given.get(1).unwrap_or("0")).unwrap_or(0)
+    let result = if mode == "udp_rtt" {
+        udp_rtt(rounds)
+    } else if mode == "udp_send" {
+        udp_send(rounds)
+    } else if mode == "udp_recv" {
+        udp_recv(rounds)
+    } else {
+        unix_rtt(rounds)
+    }
+    print("${result.map_err(reason)?}")
+    Ok(())
+}

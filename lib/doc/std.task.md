@@ -1,7 +1,7 @@
 # std.task
 
 ```
-import std.task (spawn, wait, stop, Task, Shared, Change, share, inspect, change, wait_until, wait_within)
+import std.task (spawn, wait, stop, Task, Shared, Change, share, inspect, change, wait_until, wait_within, made_here)
 ```
 
 | Item | Meaning |
@@ -17,6 +17,7 @@ import std.task (spawn, wait, stop, Task, Shared, Change, share, inspect, change
 | `change(shared: Shared[S], step: fn(S) -> Change[S, R]) -> R uses task` | Calls `step(state)`, keeps `.state` as the new state, returns `.reply` |
 | `wait_until(shared: Shared[S], step: fn(S) -> Option[Change[S, R]]) -> R uses task` | As `change` once the step returns `Some`; on `None` it sleeps and the step is tried again after every change |
 | `wait_within(shared: Shared[S], millis: Int, step: fn(S) -> Option[Change[S, R]]) -> Option[R] uses task` | As `wait_until`, gives up with `None` after `millis`; `millis <= 0` is one try |
+| `made_here(shared: Shared[S]) -> Bool uses task` | True in the task that called `share`, false in the tasks it started and in theirs |
 
 - Tasks run in parallel and share nothing (each runs on its own thread with its own heap). The lambda sees a copy of everything it captured;
   nothing it changes is seen by the caller, so return the result and read it from `wait`.
@@ -68,6 +69,42 @@ let seen = counter.change(bump)
   one task drains it with `wait_until` and does the I/O.
 - Not covered: one task waiting for a socket and a state at once (use two tasks), more than about a thousand waiters on
   one state, state shared between processes.
+
+## A handle that keeps a session
+
+A client library (a database, a cache server, a mail server) keeps state that every copy of its handle must see, a
+lambda's copy included, and that one task at a time may use. Put the plain state in a `Shared` and the `Conn` beside
+it, since a `Shared` holds no `Conn`, and begin every public function with `made_here`:
+
+```
+import std.net (connect, write_bytes, Conn)
+import std.task (Shared, Change, share, change, made_here)
+
+pub struct Client {
+    conn: Conn,
+    sent: Shared[Int],
+}
+
+pub fn open_client(host: Str, port: Int) -> Result[Client, Str] uses net, task {
+    let conn = connect(host, port).map_err(fn(e) { "${e}" })?
+    Ok(Client { conn: conn, sent: share(0) })
+}
+
+fn counted(sent: Int) -> Change[Int, Int] {
+    Change { state: sent + 1, reply: sent + 1 }
+}
+
+pub fn send_line(client: Client, line: Str) -> Result[Int, Str] uses net, task {
+    if !made_here(client.sent) {
+        return Err("the client was opened by another task; open it in the task that uses it")
+    }
+    write_bytes(client.conn, "${line}\n".to_bytes()).map_err(fn(e) { "${e}" })?
+    Ok(change(client.sent, counted))
+}
+```
+
+A step does no I/O, so a call that talks to the server takes the session out with one `change`, marks it in use, and
+puts it back with a second one. Return the refusal as an `Err`, not an abort, so the caller can handle it.
 
 `zontan doc parallel` is a whole program that splits work over tasks, `zontan doc http-server` a server whose handlers
 share a poll, `zontan doc chat-hub` a hub whose connections wait for each other's lines.

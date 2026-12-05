@@ -1,13 +1,24 @@
 module inline
 
 import diag (Span)
-import types (Ty)
+import ast (BinaryOp)
+import types (Ty, AdtDef, AdtKind, payload_types)
 import program (Builtins)
 import ir (Site, InlineSite, Op, Edge, Term, Inst, IrBlock, Func, IrProgram, term_edges, with_edges, map_term_uses, map_operands)
 import tasks (SHARED_ENTER, SHARED_PASS, SHARED_SLEEP)
 import rc (SHARED_DISCARD)
+import unroll (literal_text_reads_folded, predecessors)
+import merge (merge_func)
+import version (simple_loops)
+import hoist (TextFacts, invariant_work, loop_invariant_values, loop_writes_text, text_facts, has_cycle_edge)
 
 pub const MAX_INLINED_INSTS: Int = 32
+const CALL_COST: Int = 4
+const MAX_FOLDED_TEXT_READS: Int = 16
+const MAX_COPIED_INSTS: Int = 256
+const HOISTING_BUDGET: Int = 128
+const MIN_HOISTED_INSTS: Int = 16
+const MAX_HOISTING_COPIES: Int = 4
 
 struct CallAt {
     block: Int,
@@ -22,27 +33,48 @@ struct Renumber {
 }
 
 pub fn inline_small_leaves(program: mut IrProgram) -> Unit {
+    let keeps_frame = frame_keepers(program)
+    let mut small = range(0, program.funcs.len()).map(fn(f) { !keeps_frame[f] && is_small(program.funcs[f]) })
+    let mut sites = call_site_counts(program.funcs)
     let mut inlined_any = true
-    while inlined_any {
+    let mut rounds = 0
+    while inlined_any && rounds < MAX_INLINED_INSTS {
         inlined_any = false
-        let inlinable = program.funcs.map(is_small_leaf)
+        rounds += 1
+        let known = small
+        let funcs = program.funcs
+        let counted = sites
+        let inlinable = range(0, funcs.len()).map(fn(f) { known[f] && callees_of(funcs[f]).all(fn(g) { !known[g] }) && (is_plain_leaf(funcs[f]) || copies_fit(funcs[f], counted[f])) })
+        let call_free = range(0, funcs.len()).map(fn(f) { inlinable[f] && !funcs[f].blocks.any(fn(block) { block.insts.any(fn(inst) { is_call(inst.op) }) }) })
         for caller in range(0, program.funcs.len()) {
+            let allowed = if program.funcs[caller].transparent { call_free } else { inlinable }
             let mut inlining = true
+            let mut changed = false
             while inlining {
-                match next_inlinable_call(program.funcs[caller], inlinable) {
+                match next_inlinable_call(program.funcs[caller], allowed) {
                     Some(found) => {
+                        let callee = callee_at(program.funcs[caller], found)
+                        sites[callee] = sites[callee] - 1
+                        for copied in callees_of(program.funcs[callee]) {
+                            sites[copied] = sites[copied] + 1
+                        }
                         inline_call(mut program, caller, found)
-                        inlined_any = true
+                        changed = true
                     }
                     None => inlining = false,
                 }
+            }
+            if changed {
+                small[caller] = !keeps_frame[caller] && is_small(program.funcs[caller])
+                inlined_any = true
             }
         }
     }
 }
 
 pub fn inline_small_wrappers(program: mut IrProgram) -> Unit {
-    let shaped = program.funcs.map(is_wrapper_shaped)
+    let keeps_frame = frame_keepers(program)
+    let shaped = range(0, program.funcs.len()).map(fn(f) { !keeps_frame[f] && is_wrapper_shaped(program.funcs[f]) })
     let wrappers = range(0, program.funcs.len()).map(fn(f) { shaped[f] && tail_callees(program.funcs[f]).all(fn(g) { !shaped[g] }) })
     for caller in range(0, program.funcs.len()) {
         let mut inlining = true
@@ -55,8 +87,212 @@ pub fn inline_small_wrappers(program: mut IrProgram) -> Unit {
     }
 }
 
-fn is_small_leaf(func: Func) -> Bool {
-    !func.transparent && inlined_size(func) <= MAX_INLINED_INSTS && !always_fails(func) && !func.blocks.any(fn(block) { block.insts.any(fn(inst) { enters_code(func, inst.op) }) }) && (!holds_inlined_code(func) || runs_straight(func))
+pub fn inline_calls_for_hoisting(program: mut IrProgram) -> Unit {
+    let keeps_frame = frame_keepers(program)
+    let facts = text_facts(program.funcs)
+    let funcs = program.funcs
+    let worth = range(0, funcs.len()).map(fn(f) { !keeps_frame[f] && worth_copying_into_loops(funcs[f], f, facts) })
+    for caller in range(0, program.funcs.len()) {
+        if !program.funcs[caller].transparent && has_cycle_edge(program.funcs[caller]) && callees_of(program.funcs[caller]).any(fn(g) { worth[g] }) {
+            let mut copies = 0
+            let mut searching = true
+            while searching && copies < MAX_HOISTING_COPIES {
+                match hoisting_call(program.funcs, caller, worth, facts) {
+                    Some(found) => {
+                        inline_call(mut program, caller, found)
+                        copies += 1
+                    }
+                    None => searching = false,
+                }
+            }
+        }
+    }
+}
+
+fn worth_copying_into_loops(func: Func, index: Int, facts: TextFacts) -> Bool {
+    let all_fixed = func.blocks[0].params.map(fn(_) { true })
+    !func.transparent && hot_size_within(func, HOISTING_BUDGET) && !callees_of(func).contains(index) && !func.blocks.any(fn(block) { block.insts.any(fn(inst) { enters_other_code(func, inst.op) }) }) && !always_fails(func) && inline_depth(func) < MAX_INLINED_INSTS && invariant_work(func, all_fixed, !facts.writers[index], facts) >= MIN_HOISTED_INSTS
+}
+
+fn inline_depth(func: Func) -> Int {
+    let mut deepest = 0
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OInlined(site) => deepest = max(deepest, site.inlined_at.len() + 1),
+                _ => {}
+            }
+        }
+    }
+    deepest
+}
+
+fn hoisting_call(funcs: List[Func], caller: Int, worth: List[Bool], facts: TextFacts) -> Option[CallAt] {
+    let func = funcs[caller]
+    for lp in simple_loops(func, predecessors(func)) {
+        let fixed = loop_invariant_values(func, lp)
+        let reads_allowed = !loop_writes_text(func, lp, facts)
+        for b in lp.blocks {
+            let insts = func.blocks[b].insts
+            for at in range(0, insts.len()) {
+                match insts[at].op {
+                    OCall { func: callee, args, .. } if worth[callee] => {
+                        if invariant_work(funcs[callee], args.map(fn(arg) { fixed[arg] }), reads_allowed && !facts.writers[callee], facts) >= MIN_HOISTED_INSTS {
+                            return Some(CallAt { block: b, at: at })
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    None
+}
+
+fn frame_keepers(program: IrProgram) -> List[Bool] {
+    let holding = adts_holding(program.adts, program.builtins.file)
+    program.funcs.map(fn(func) { func.value_types.any(fn(ty) { may_hold(holding, ty) }) })
+}
+
+fn adts_holding(adts: List[AdtDef], held: Int) -> List[Bool] {
+    let mut holding = range(0, adts.len()).map(fn(id) { id == held })
+    let mut grew = true
+    while grew {
+        grew = false
+        for id in range(0, adts.len()) {
+            if !holding[id] && part_types(adts[id]).any(fn(part) { may_hold(holding, part) }) {
+                holding[id] = true
+                grew = true
+            }
+        }
+    }
+    holding
+}
+
+fn part_types(def: AdtDef) -> List[Ty] {
+    match def.kind {
+        AdtStruct(fields) => fields.map(fn(field) { field.ty }),
+        AdtEnum(variants) => variants.fold([], fn(found, variant) { found + payload_types(variant.payload) }),
+    }
+}
+
+fn may_hold(holding: List[Bool], ty: Ty) -> Bool {
+    match ty {
+        TyAdt(id, args) => holding[id] || args.any(fn(arg) { may_hold(holding, arg) }),
+        TyList(element) => may_hold(holding, element),
+        TyMap(key, value) => may_hold(holding, key) || may_hold(holding, value),
+        TyTuple(items) => items.any(fn(item) { may_hold(holding, item) }),
+        TyFn(_, _) => true,
+        _ => false,
+    }
+}
+
+fn call_site_counts(funcs: List[Func]) -> List[Int] {
+    let mut sites = funcs.map(fn(_) { 0 })
+    for func in funcs {
+        for block in func.blocks {
+            for inst in block.insts {
+                match inst.op {
+                    OCall { func, .. } => sites[func] = sites[func] + 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+    sites
+}
+
+fn is_plain_leaf(func: Func) -> Bool {
+    inlined_size(func) <= MAX_INLINED_INSTS && !func.blocks.any(fn(block) { block.insts.any(fn(inst) { is_call(inst.op) }) })
+}
+
+fn is_call(op: Op) -> Bool {
+    match op {
+        OCall { .. } => true,
+        _ => false,
+    }
+}
+
+fn copies_fit(func: Func, sites: Int) -> Bool {
+    sites <= 1 || (returns_without_calls(func) && (hot_size(func) - CALL_COST) * (sites - 1) <= MAX_COPIED_INSTS)
+}
+
+fn returns_without_calls(func: Func) -> Bool {
+    let mut seen = func.blocks.map(fn(_) { false })
+    let mut ready = [0]
+    while ready.len() > 0 {
+        let b = ready[ready.len() - 1]
+        ready = ready.take(ready.len() - 1)
+        let block = func.blocks[b]
+        if !seen[b] && !block.insts.any(fn(inst) { is_call(inst.op) }) {
+            seen[b] = true
+            if returns(block.term) {
+                return true
+            }
+            ready = ready + term_edges(block.term).map(fn(edge) { edge.target })
+        }
+    }
+    false
+}
+
+fn is_small(func: Func) -> Bool {
+    !func.transparent && !func.blocks.any(fn(block) { block.insts.any(fn(inst) { enters_other_code(func, inst.op) }) }) && (!holds_inlined_code(func) || runs_straight(func)) && fits_inline_budget(func) && !always_fails(func)
+}
+
+fn fits_inline_budget(func: Func) -> Bool {
+    let size = hot_size(func)
+    size <= MAX_INLINED_INSTS || (size <= MAX_INLINED_INSTS + MAX_FOLDED_TEXT_READS && holds_literal_text(func) && hot_size(literal_text_reads_folded(merge_func(func))) <= MAX_INLINED_INSTS)
+}
+
+fn holds_literal_text(func: Func) -> Bool {
+    func.blocks.any(fn(block) { block.insts.any(fn(inst) { is_literal_text(inst.op) }) })
+}
+
+fn is_literal_text(op: Op) -> Bool {
+    match op {
+        OStr(_) => true,
+        OBytes(_) => true,
+        _ => false,
+    }
+}
+
+fn hot_size(func: Func) -> Int {
+    func.blocks.map(fn(block) {
+        if ends_in_abort(block) { block.insts.filter(fn(inst) { is_inlined_marker(inst.op) }).len() } else { block.insts.map(fn(inst) { hot_cost(inst.op) }).sum() }
+    }).sum()
+}
+
+fn hot_size_within(func: Func, budget: Int) -> Bool {
+    let mut size = 0
+    for block in func.blocks {
+        if ends_in_abort(block) {
+            size += block.insts.filter(fn(inst) { is_inlined_marker(inst.op) }).len()
+        } else {
+            for inst in block.insts {
+                size += hot_cost(inst.op)
+            }
+        }
+        if size > budget {
+            return false
+        }
+    }
+    true
+}
+
+fn hot_cost(op: Op) -> Int {
+    match op {
+        OUnit => 0,
+        OCall { .. } => CALL_COST,
+        _ => 1,
+    }
+}
+
+fn ends_in_abort(block: IrBlock) -> Bool {
+    match block.term {
+        TAbort { .. } => true,
+        TUnreachable => true,
+        _ => block.insts.any(fn(inst) { is_fail(inst.op) }),
+    }
 }
 
 fn inlined_size(func: Func) -> Int {
@@ -160,6 +396,13 @@ fn enters_code(func: Func, op: Op) -> Bool {
     }
 }
 
+fn enters_other_code(func: Func, op: Op) -> Bool {
+    match op {
+        OCall { .. } => false,
+        _ => enters_code(func, op),
+    }
+}
+
 fn is_closure(ty: Ty) -> Bool {
     match ty {
         TyFn(_, _) => true,
@@ -184,6 +427,13 @@ fn next_inlinable_call(func: Func, inlinable: List[Bool]) -> Option[CallAt] {
         }
     }
     None
+}
+
+fn callee_at(func: Func, found: CallAt) -> Int {
+    match func.blocks[found.block].insts[found.at].op {
+        OCall { func, .. } => func,
+        _ => unreachable("an inlinable call"),
+    }
 }
 
 fn inline_call(program: mut IrProgram, caller: Int, found: CallAt) -> Unit {
@@ -285,9 +535,9 @@ fn wrapper_test_program() -> IrProgram {
         IrBlock { params: [], insts: [], term: TReturn([0]) },
     ])
     let forwarder = int_func("forwarder", 2, [IrBlock { params: [0], insts: [call_of(1, 0, 1)], term: TReturn([1]) }])
-    let builtins = Builtins { option: 0, result: 0, entry: 0, lines: 0, chunks: 0, file: 0, conn: 0, listener: 0, task: 0, shared: 0, web: [], std_opaque: [] }
+    let builtins = Builtins { option: 0, result: 0, entry: 0, lines: 0, chunks: 0, file: 0, conn: 0, listener: 0, task: 0, shared: 0, child: 0, udp: 0, web: [] }
     let funcs = [caller, looping, quick_return_or_tail_call("wrapper", 1), forwarder, quick_return_or_tail_call("chained", 2)]
-    IrProgram { funcs: funcs, adts: [], builtins: builtins, files: [], main: None, tests: [], test_names: [], hooks: [], called_from_outside: [], threads: false, shares: false, waits: false, parallel: 0, web_entries: [], guard_heap: false, trim_always: false, level_b_units: [], all_shared: false, check_text: false, report_charged: false }
+    IrProgram { funcs: funcs, adts: [], builtins: builtins, files: [], main: None, tests: [], test_names: [], hooks: [], called_from_outside: [], threads: false, crossing: false, shares: false, waits: false, parallel: 0, web_entries: [], guard_heap: false, trim_always: false, level_b_units: [], all_shared: false, check_text: false, report_charged: false }
 }
 
 fn callees_of(func: Func) -> List[Int] {
@@ -310,4 +560,146 @@ test "a small wrapper is inlined, a pure forwarder and a wrapper of a wrapper st
     assert program.funcs[1] == before[1]
     assert program.funcs[2] == before[2]
     assert program.funcs[3] == before[3]
+}
+
+fn ints(first: Int, count: Int) -> List[Inst] {
+    range(first, first + count).map(fn(v) { Inst { results: [v], op: OInt(v) } })
+}
+
+fn large_func(name: Str) -> Func {
+    int_func(name, 42, [IrBlock { params: [0], insts: ints(2, 40), term: TReturn([0]) }])
+}
+
+fn calling_func(name: Str, callee: Int) -> Func {
+    int_func(name, 2, [IrBlock { params: [0], insts: [call_of(callee, 0, 1)], term: TReturn([1]) }])
+}
+
+fn calls_in_order(callees: List[Int]) -> Func {
+    let insts = range(0, callees.len()).map(fn(i) { call_of(callees[i], if i == 0 { 0 } else { i + 1 }, i + 2) })
+    int_func("caller", callees.len() + 2, [IrBlock { params: [0], insts: insts, term: TReturn([callees.len() + 1]) }])
+}
+
+fn failing_or_returning(name: Str, failing_arm_is_long: Bool) -> Func {
+    let long = ints(2, 40)
+    let failing = IrBlock { params: [], insts: (if failing_arm_is_long { long } else { [] }).push(Inst { results: [], op: OBuiltin { name: "fail", args: [0], site: test_site() } }), term: TJump(Edge { target: 2, args: [] }) }
+    let returning = IrBlock { params: [], insts: if failing_arm_is_long { [] } else { long }, term: TReturn([0]) }
+    let entry = IrBlock { params: [0], insts: [Inst { results: [1], op: OBool(true) }], term: TBranch { cond: 1, then_edge: Edge { target: 1, args: [] }, else_edge: Edge { target: 2, args: [] } } }
+    int_func(name, 42, [entry, failing, returning])
+}
+
+fn one_byte_needle_or_long_arm() -> Func {
+    let entry = IrBlock { params: [0], insts: [
+        Inst { results: [1], op: OStr(",") },
+        Inst { results: [2], op: OBuiltin { name: "byte_len", args: [1], site: test_site() } },
+        Inst { results: [3], op: OInt(1) },
+        Inst { results: [4], op: OCompare { op: OpEq, lhs: 2, rhs: 3 } },
+    ], term: TBranch { cond: 4, then_edge: Edge { target: 1, args: [] }, else_edge: Edge { target: 2, args: [] } } }
+    let short = IrBlock { params: [], insts: [], term: TReturn([0]) }
+    let long = IrBlock { params: [], insts: ints(5, 36), term: TReturn([0]) }
+    let types = range(0, 41).map(fn(v) { if v == 1 { TyStr } else if v == 4 { TyBool } else { TyInt } })
+    Func { name: "needle", module_index: 0, results: [TyInt], value_types: types, blocks: [entry, short, long], transparent: false, borrowed_params: [], effects: 0 }
+}
+
+fn program_of(funcs: List[Func]) -> IrProgram {
+    let mut program = wrapper_test_program()
+    program.funcs = funcs
+    program
+}
+
+fn leaves_inlined(funcs: List[Func]) -> List[Func] {
+    let mut program = program_of(funcs)
+    inline_small_leaves(mut program)
+    program.funcs
+}
+
+test "a small function with a call is copied to every caller when a path returns without calling" {
+    let funcs = leaves_inlined([calls_in_order([2, 2]), large_func("large"), quick_return_or_tail_call("quick", 1)])
+    assert callees_of(funcs[0]) == [1, 1]
+}
+
+test "a function that calls on every path is inlined only where it has one caller" {
+    let funcs = leaves_inlined([calls_in_order([2, 2, 3]), large_func("large"), calling_func("shared", 1), calling_func("single", 1)])
+    assert callees_of(funcs[0]) == [2, 2, 1]
+}
+
+test "instructions that lead to a fail are free, the same instructions on a returning path are not" {
+    let funcs = leaves_inlined([calls_in_order([1, 1, 2, 2]), failing_or_returning("checks", true), failing_or_returning("works", false)])
+    assert callees_of(funcs[0]) == [2, 2]
+}
+
+test "a literal needle that folds away the long arm makes the function small" {
+    let funcs = leaves_inlined([calls_in_order([1, 1]), one_byte_needle_or_long_arm()])
+    assert callees_of(funcs[0]) == []
+}
+
+test "functions that call each other stay calls" {
+    let before = [calls_in_order([1]), calling_func("ping", 2), calling_func("pong", 1)]
+    let funcs = leaves_inlined(before)
+    assert funcs == before
+}
+
+test "a function with a call is not inlined into a transparent caller, whose calls are not counted as nesting" {
+    let mut transparent = calls_in_order([2])
+    transparent.transparent = true
+    let funcs = leaves_inlined([transparent, large_func("large"), quick_return_or_tail_call("quick", 1)])
+    assert callees_of(funcs[0]) == [2]
+}
+
+test "a function holding a File stays a call, so an abort in the File's drop names its caller" {
+    let mut holds_file = quick_return_or_tail_call("holds_file", 1)
+    holds_file.value_types[2] = TyList(TyAdt(0, []))
+    let mut program = program_of([calls_in_order([2]), large_func("large"), holds_file])
+    program.adts = [AdtDef { name: "File", params: [], kind: AdtStruct([]) }]
+    let mut wrapped = program
+    inline_small_leaves(mut program)
+    assert callees_of(program.funcs[0]) == [2]
+    inline_small_wrappers(mut wrapped)
+    assert callees_of(wrapped.funcs[0]) == [2]
+}
+
+test "the size check with a budget agrees with the hot size" {
+    let large = large_func("large")
+    assert hot_size(large) == 40
+    assert hot_size_within(large, 40)
+    assert !hot_size_within(large, 39)
+}
+
+fn masks_of_first(name: Str, hot: Int) -> Func {
+    let last = hot + 1
+    let mask = Inst { results: [2], op: OInt(255) }
+    let steps = range(3, last + 1).map(fn(v) { Inst { results: [v], op: OBuiltin { name: "band", args: [if v == 3 { 0 } else { v - 1 }, 2], site: test_site() } } })
+    let entry = IrBlock { params: [0, 1], insts: [mask] + steps, term: TReturn([last]) }
+    Func { name: name, module_index: 0, results: [TyInt], value_types: range(0, last + 1).map(fn(_) { TyInt }), blocks: [entry], transparent: false, borrowed_params: [], effects: 0 }
+}
+
+fn loop_calling(callee: Int, args: List[Int]) -> Func {
+    let entry = IrBlock { params: [0, 1], insts: [Inst { results: [2], op: OInt(0) }], term: TJump(Edge { target: 1, args: [2] }) }
+    let header = IrBlock { params: [3], insts: [Inst { results: [4], op: OCompare { op: OpLt, lhs: 3, rhs: 1 } }], term: TBranch { cond: 4, then_edge: Edge { target: 2, args: [] }, else_edge: Edge { target: 3, args: [] } } }
+    let step = IrBlock { params: [], insts: [
+        Inst { results: [5], op: OCall { func: callee, args: args, site: test_site() } },
+        Inst { results: [6], op: OInt(1) },
+        Inst { results: [7], op: OArith { op: OpAdd, lhs: 3, rhs: 6, site: test_site() } },
+    ], term: TJump(Edge { target: 1, args: [7] }) }
+    let done = IrBlock { params: [], insts: [], term: TReturn([3]) }
+    let types = range(0, 8).map(fn(v) { if v == 4 { TyBool } else { TyInt } })
+    Func { name: "looping_caller", module_index: 0, results: [TyInt], value_types: types, blocks: [entry, header, step, done], transparent: false, borrowed_params: [], effects: 0 }
+}
+
+test "a call in a loop whose work depends only on a fixed argument is inlined, the same call on the counter stays a call" {
+    let mut fixed = program_of([loop_calling(1, [0, 3]), masks_of_first("masks", 18)])
+    inline_calls_for_hoisting(mut fixed)
+    assert callees_of(fixed.funcs[0]) == []
+    let mut varying = program_of([loop_calling(1, [3, 0]), masks_of_first("masks", 18)])
+    inline_calls_for_hoisting(mut varying)
+    assert callees_of(varying.funcs[0]) == [1]
+}
+
+test "a callee of up to 128 hot instructions, room for a set-up and its own scan loop, is copied into a loop; a larger one stays a call" {
+    assert hot_size(masks_of_first("masks", 128)) == 128
+    let mut fitting = program_of([loop_calling(1, [0, 3]), masks_of_first("masks", 128)])
+    inline_calls_for_hoisting(mut fitting)
+    assert callees_of(fitting.funcs[0]) == []
+    let mut larger = program_of([loop_calling(1, [0, 3]), masks_of_first("masks", 129)])
+    inline_calls_for_hoisting(mut larger)
+    assert callees_of(larger.funcs[0]) == [1]
 }

@@ -147,12 +147,12 @@ let conn = start_tls(conn, "smtp.example.com")?
   reads only what the server sends after it. A protocol that waits for a go-ahead (`220`, PostgreSQL's `S`) must
   refuse any byte that came in the same read after it: an attacker on the path who appends plaintext there would
   otherwise have it read as if it came over TLS (CVE-2011-0411 in SMTP servers, CVE-2021-23222 in libpq).
-  std.postgres does (database §9); bytes after the go-ahead that arrive later are handshake input and fail it.
+  The PostgreSQL client does (database §9); bytes after the go-ahead that arrive later are handshake input and fail it.
 - Run policy: none of its own. The socket came from `connect` or `accept`, which the policy already checked; `host`
   only names the certificate to expect. Under the kernel layer the bundle reads are those of `connect_tls`
   ([sandbox](sandbox.md) §3.2).
-- `start_tls` is TLS-capable (§7, `tls_capable()`): a module that imports it links std.tls, so std.postgres
-  links it into every program that imports std.postgres, `sslmode=disable` or not (the scheme of §7's last point
+- `start_tls` is TLS-capable (§7, `tls_capable()`): a module that imports it links std.tls, so the PostgreSQL client
+  links it into every program that imports it, `sslmode=disable` or not (the scheme of §7's last point
   holds: the mode is run-time data). wasm refuses it with the rest of std.net.
 - E0204 hints (`suggest.zt`): `starttls`, `start_ssl`, `upgrade_tls`, `tls_upgrade` → `start_tls`.
 - Tests: `tests/tls/starttls.zt` against the Go fixture's SMTP listener (a second port: SMTP greets first, so it

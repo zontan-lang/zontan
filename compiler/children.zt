@@ -1,0 +1,124 @@
+module children
+
+import arm64 (Asm, ZR, CONTEXT_SPAN, HS, NE, bind, here, emit, new_label, b, b_cond, cbz, cbnz, adr_bss, context_base, mov_imm, mov, add_imm, add_lsl, and_imm, orr, cmp, cmp_imm, ldr, stlr, ldaxr, stlxr, logical_immediate, ret)
+import rt (Rt, syscall, enter, leave, saved_pairs, SYS_KILL, SYS_WAIT4, CHILD_LIMIT)
+
+const SIGKILL: Int = 9
+const EINTR: Int = 4
+const PID_MASK: Int = CONTEXT_SPAN - 1
+
+pub fn emit_child_routines(rt: Rt, asm: mut Asm) -> Unit {
+    emit_child_enter(rt, mut asm)
+    emit_child_leave(rt, mut asm)
+    emit_end_children(rt, mut asm)
+}
+
+fn pid_bits(asm: mut Asm, rd: Int, rn: Int) -> Unit {
+    emit(mut asm, and_imm(rd, rn, logical_immediate(PID_MASK).unwrap_or(0)))
+}
+
+fn owner_bits(asm: mut Asm, rd: Int, rn: Int) -> Unit {
+    emit(mut asm, and_imm(rd, rn, logical_immediate(0 - CONTEXT_SPAN).unwrap_or(0)))
+}
+
+fn emit_child_enter(rt: Rt, asm: mut Asm) -> Unit {
+    let table = 9
+    let entry = 10
+    let index = 11
+    let address = 12
+    let seen = 13
+    let status = 14
+    let full = new_label(mut asm)
+    let next = new_label(mut asm)
+    bind(mut asm, rt.child_enter)
+    context_base(mut asm, entry)
+    emit(mut asm, orr(entry, entry, 0))
+    adr_bss(mut asm, table, rt.children)
+    mov_imm(mut asm, index, 0)
+    let top = here(mut asm)
+    emit(mut asm, cmp_limit(index))
+    b_cond(mut asm, HS, full)
+    emit(mut asm, add_lsl(address, table, index, 3))
+    let again = here(mut asm)
+    emit(mut asm, ldaxr(seen, address))
+    cbnz(mut asm, seen, next)
+    emit(mut asm, stlxr(status, entry, address))
+    cbnz(mut asm, status, again)
+    emit(mut asm, mov(0, index))
+    emit(mut asm, ret())
+    bind(mut asm, next)
+    emit(mut asm, add_imm(index, index, 1))
+    b(mut asm, top)
+    bind(mut asm, full)
+    mov_imm(mut asm, 0, -1)
+    emit(mut asm, ret())
+}
+
+fn cmp_limit(index: Int) -> Int {
+    cmp_imm(index, CHILD_LIMIT)
+}
+
+fn emit_child_leave(rt: Rt, asm: mut Asm) -> Unit {
+    let outside = new_label(mut asm)
+    bind(mut asm, rt.child_leave)
+    emit(mut asm, cmp_limit(0))
+    b_cond(mut asm, HS, outside)
+    adr_bss(mut asm, 9, rt.children)
+    emit(mut asm, add_lsl(9, 9, 0, 3))
+    emit(mut asm, stlr(ZR, 9))
+    bind(mut asm, outside)
+    emit(mut asm, ret())
+}
+
+fn emit_end_children(rt: Rt, asm: mut Asm) -> Unit {
+    let pairs = saved_pairs(3)
+    let every = 19
+    let mine = 20
+    let table = 21
+    let index = 22
+    let pid = 23
+    let done = new_label(mut asm)
+    let next = new_label(mut asm)
+    let take = new_label(mut asm)
+    bind(mut asm, rt.end_children)
+    enter(mut asm, pairs)
+    emit(mut asm, mov(every, 0))
+    context_base(mut asm, mine)
+    adr_bss(mut asm, table, rt.children)
+    mov_imm(mut asm, index, 0)
+    let top = here(mut asm)
+    emit(mut asm, cmp_limit(index))
+    b_cond(mut asm, HS, done)
+    emit(mut asm, add_lsl(9, table, index, 3))
+    emit(mut asm, ldr(10, 9, 0))
+    cbz(mut asm, 10, next)
+    cbnz(mut asm, every, take)
+    owner_bits(mut asm, 11, 10)
+    emit(mut asm, cmp(11, mine))
+    b_cond(mut asm, NE, next)
+    bind(mut asm, take)
+    let again = here(mut asm)
+    emit(mut asm, ldaxr(11, 9))
+    emit(mut asm, cmp(11, 10))
+    b_cond(mut asm, NE, next)
+    mov_imm(mut asm, 13, 0)
+    emit(mut asm, stlxr(12, 13, 9))
+    cbnz(mut asm, 12, again)
+    pid_bits(mut asm, pid, 10)
+    emit(mut asm, mov(0, pid))
+    mov_imm(mut asm, 1, SIGKILL)
+    syscall(mut asm, SYS_KILL)
+    let reap = here(mut asm)
+    emit(mut asm, mov(0, pid))
+    mov_imm(mut asm, 1, 0)
+    mov_imm(mut asm, 2, 0)
+    mov_imm(mut asm, 3, 0)
+    syscall(mut asm, SYS_WAIT4)
+    emit(mut asm, add_imm(9, 0, EINTR))
+    cbz(mut asm, 9, reap)
+    bind(mut asm, next)
+    emit(mut asm, add_imm(index, index, 1))
+    b(mut asm, top)
+    bind(mut asm, done)
+    leave(mut asm, pairs)
+}

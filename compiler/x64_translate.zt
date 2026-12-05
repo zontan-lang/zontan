@@ -1,6 +1,6 @@
 module x64_translate
 
-import arm64 (Asm, is_bound, name_label, name_user_function, StopHandler, SignalHandler, CONTEXT_SPAN, BSS_FLAG, resolve_data, reserve_bss, new_asm, emit, add_imm, new_label, bind, b, here, cbnz, ldaxr, stlxr, yield_hint, scvtf, fsqrt, frintm, frinta, fadd, ldr_d, str_d, bl, fmov_dd)
+import arm64 (Asm, is_bound, name_label, name_user_function, StopHandler, SignalHandler, RestoreHandler, CONTEXT_SPAN, BSS_FLAG, resolve_data, reserve_bss, new_asm, emit, add_imm, new_label, bind, b, here, cbnz, ldaxr, stlxr, yield_hint, scvtf, fsqrt, frintm, frinta, fadd, ldr_d, str_d, bl, fmov_dd)
 import elf (Image, Placed, layout_for, data_size_of, placed_symbols, write_image)
 import x64 (lock_cmpxchg, rdtsc, pause, X64, Operand, Target, new_x64, new_local, bind_local, mem, mem_index, fits_i32, mov_load, mov_store, mov_rr, mov_imm, mov_store_imm, test_imm, test_rr, movzx_byte, mov_store_byte, mov_store_byte_imm, movzx_word, mov_store_word, mov_store_word_imm, mov_store32, mov_store32_imm, lea, alu_rr, alu_imm, alu_rr32, imul32, shift_imm32, shrd_imm, cmc, imul, neg, imul_wide, mul_wide, div, idiv, cqo, shift_imm, shift_reg, shift_reg32, mov32, movsxd, alu_imm32, lzcnt, bswap, bt_imm, setcc, cmov, jmp, jcc, jmp_indirect, push_mem, pop_mem, pushfq, popfq, syscall, cpuid, mfence, ret, ud2, movsd_load, movsd_store, movupd_load, movupd_store, movq_to_xmm, movq_from_xmm, sse, movapd, movddup, cvtsi2sd, cvttsd2si, roundsd, RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15, CC_O, CC_NO, CC_B, CC_AE, CC_E, CC_NE, CC_BE, CC_A, CC_S, CC_NS, CC_P, CC_NP, CC_L, CC_GE, CC_LE, CC_G, ADD, OR, AND, SUB, CMP, ADC, SBB, ROR, SHR, SHL, SAR, P66, PF2, SSE_ADD, SSE_MUL, SSE_SQRT, SSE_AND, SSE_OR, SSE_XOR, SSE_UNPCKL, SSE_UNPCKH, SSE_HADD, SSE_UCOMI, SSE_ANDN, SSE_CMP, CMP_UNORD, sse_imm, ROUND_TRUNC)
 import x64_decode (Inst, Addr, Decoded, decode_all, SP_REG, ZR_REG, NO_REG, PRE_INDEX, POST_INDEX, F_ADD, F_MUL, ROUND_AWAY, ARITH_SUB)
@@ -29,6 +29,10 @@ const CLONE_SETTLS: Int = 524_288
 const CLONE_SETTLS_BIT: Int = 19
 const X86_RT_SIGACTION: Int = 13
 const X86_RT_SIGRETURN: Int = 15
+const X86_IOCTL: Int = 16
+const X86_GETPID: Int = 39
+const X86_KILL: Int = 62
+const X86_TCSETS: Int = 21_506
 const SA_RESTORER: Int = 67_108_864
 const SIGACTION_FLAGS: Int = 8
 const SIGACTION_RESTORER: Int = 16
@@ -214,6 +218,10 @@ fn translate(asm: mut Asm, entry_word: Int) -> Result[Translated, Str] {
         Some(handler) => asm.labels[handler.label],
         None => -1,
     }
+    let restore_at = match asm.restore_handler {
+        Some(handler) => asm.labels[handler.label],
+        None => -1,
+    }
     let entered = entered_other_than_by_fallthrough(asm, entry_word)
     let mut offsets: List[Int] = []
     for _ in range(0, asm.code.len() + 1) {
@@ -239,6 +247,12 @@ fn translate(asm: mut Asm, entry_word: Int) -> Result[Translated, Str] {
         if d.at == signal_at {
             match asm.signal_handler {
                 Some(handler) => emit_signal_handler(mut tx, handler),
+                None => (),
+            }
+        }
+        if d.at == restore_at {
+            match asm.restore_handler {
+                Some(handler) => emit_restore_handler(mut tx, handler),
                 None => (),
             }
         }
@@ -355,6 +369,29 @@ fn emit_signal_handler(tx: mut Tx, handler: SignalHandler) -> Unit {
     mov_imm(mut tx.x, RSI, X86_FUTEX_WAKE_PRIVATE)
     mov_imm(mut tx.x, RDX, X86_WAKE_EVERY_WAITER)
     mov_imm(mut tx.x, RAX, X86_SYS_FUTEX)
+    syscall(mut tx.x)
+    ret(mut tx.x)
+}
+
+fn emit_restore_handler(tx: mut Tx, handler: RestoreHandler) -> Unit {
+    let disarmed = new_local(mut tx.x)
+    mov_rr(mut tx.x, R8, RDI)
+    lea(mut tx.x, R9, Rip(Data(bor(BSS_FLAG, handler.armed))))
+    mov_load(mut tx.x, RAX, mem(R9, 0))
+    test_rr(mut tx.x, RAX, RAX)
+    jcc(mut tx.x, CC_E, Local(disarmed))
+    mov_store_imm(mut tx.x, mem(R9, 0), 0)
+    mov_imm(mut tx.x, RDI, 0)
+    mov_imm(mut tx.x, RSI, X86_TCSETS)
+    lea(mut tx.x, RDX, Rip(Data(bor(BSS_FLAG, handler.saved))))
+    mov_imm(mut tx.x, RAX, X86_IOCTL)
+    syscall(mut tx.x)
+    bind_local(mut tx.x, disarmed)
+    mov_imm(mut tx.x, RAX, X86_GETPID)
+    syscall(mut tx.x)
+    mov_rr(mut tx.x, RDI, RAX)
+    mov_rr(mut tx.x, RSI, R8)
+    mov_imm(mut tx.x, RAX, X86_KILL)
     syscall(mut tx.x)
     ret(mut tx.x)
 }
@@ -829,6 +866,10 @@ fn fpr_entries(asm: Asm, decoded: List[Decoded], inst_at: List[Int], entry_word:
         None => (),
     }
     match asm.signal_handler {
+        Some(handler) => { words = words.push(asm.labels[handler.label]) }
+        None => (),
+    }
+    match asm.restore_handler {
         Some(handler) => { words = words.push(asm.labels[handler.label]) }
         None => (),
     }
@@ -2022,6 +2063,10 @@ fn x86_syscall(number: Int) -> Option[Int] {
         56 => Some(257),
         57 => Some(3),
         62 => Some(8),
+        67 => Some(17),
+        68 => Some(18),
+        46 => Some(77),
+        82 => Some(74),
         222 => Some(9),
         215 => Some(11),
         226 => Some(10),
@@ -2032,6 +2077,7 @@ fn x86_syscall(number: Int) -> Option[Int] {
         98 => Some(202),
         131 => Some(234),
         135 => Some(14),
+        29 => Some(16),
         139 => Some(15),
         178 => Some(186),
         113 => Some(228),
@@ -2046,6 +2092,7 @@ fn x86_syscall(number: Int) -> Option[Int] {
         73 => Some(271),
         25 => Some(72),
         260 => Some(61),
+        434 => Some(434),
         52 => Some(91),
         198 => Some(41),
         200 => Some(49),
@@ -2054,6 +2101,7 @@ fn x86_syscall(number: Int) -> Option[Int] {
         204 => Some(51),
         123 => Some(204),
         206 => Some(44),
+        207 => Some(45),
         208 => Some(54),
         242 => Some(288),
         48 => Some(269),

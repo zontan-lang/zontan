@@ -1,0 +1,92 @@
+module peer
+
+import std.io (print)
+import std.env (args)
+import std.fs (open, create, read_at, write_at, try_lock, try_lock_shared, unlock, close, write_file, File, FsError)
+import std.time (sleep_millis)
+
+const READ_STEP: Int = 3
+
+fn ranges() -> List[List[Int]] {
+    [[0, 0], [0, 4], [1_073_741_824, 1], [1_073_741_825, 1], [1_073_741_826, 510]]
+}
+
+fn shown(error: FsError) -> Str {
+    "${error}"
+}
+
+fn hex_of(data: Bytes) -> Str {
+    let digits = "0123456789abcdef"
+    let mut out = ""
+    for i in range(0, data.len()) {
+        out = out + digits.slice(data[i] / 16, data[i] / 16 + 1) + digits.slice(data[i] % 16, data[i] % 16 + 1)
+    }
+    out
+}
+
+fn shown_file(path: Str) -> Result[Unit, Str] uses io, fs {
+    let file = open(path).map_err(shown)?
+    let mut at = 0
+    let mut text = ""
+    while true {
+        let chunk = read_at(file, at, READ_STEP).map_err(shown)?
+        if chunk.len() == 0 {
+            break
+        }
+        text = text + hex_of(chunk)
+        at += chunk.len()
+    }
+    print("bytes ${text} size ${at}")
+    close(file).map_err(shown)
+}
+
+fn written(path: Str) -> Result[Unit, Str] uses fs {
+    let file = create(path).map_err(shown)?
+    write_at(file, 0, b"hello").map_err(shown)?
+    write_at(file, 8, b"page").map_err(shown)?
+    write_at(file, 1, b"EL").map_err(shown)?
+    close(file).map_err(shown)
+}
+
+fn probed(path: Str) -> Result[Unit, Str] uses io, fs {
+    let file = open(path).map_err(shown)?
+    for range in ranges() {
+        let taken = try_lock(file, range[0], range[1]).map_err(shown)?
+        if taken {
+            unlock(file, range[0], range[1]).map_err(shown)?
+        }
+        print("${range[0]}+${range[1]} ${if taken { "taken" } else { "busy" }}")
+    }
+    close(file).map_err(shown)
+}
+
+fn held(path: Str, kind: Str, offset: Int, length: Int, millis: Int) -> Result[Unit, Str] uses fs, time {
+    let file = open(path).map_err(shown)?
+    let taken = if kind == "shared" { try_lock_shared(file, offset, length) } else { try_lock(file, offset, length) }
+    if !taken.map_err(shown)? {
+        return Err("hold: busy")
+    }
+    write_file("${path}.held", "").map_err(shown)?
+    sleep_millis(millis)
+    close(file).map_err(shown)
+}
+
+fn main() -> Result[Unit, Str] uses io, fs, env, time {
+    let given = args()
+    if given.len() == 2 && given[0] == "write" {
+        return written(given[1])
+    }
+    if given.len() == 2 && given[0] == "read" {
+        return shown_file(given[1])
+    }
+    if given.len() == 2 && given[0] == "probe" {
+        return probed(given[1])
+    }
+    if given.len() == 6 && given[0] == "hold" {
+        let offset = to_int(given[3]).ok_or("offset")?
+        let length = to_int(given[4]).ok_or("length")?
+        let millis = to_int(given[5]).ok_or("millis")?
+        return held(given[1], given[2], offset, length, millis)
+    }
+    Err("usage: peer write|read|probe <path> | peer hold <path> shared|exclusive <offset> <length> <millis>")
+}

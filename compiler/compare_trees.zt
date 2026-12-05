@@ -1,0 +1,426 @@
+module compare_trees
+
+import ast (BinaryOp)
+import types (Ty)
+import ir (Op, Inst, IrBlock, Edge, Term, Func, IrProgram, new_value, value_use_counts, term_edges, with_edges)
+import legalize (no_site)
+import merge (drop_unreachable_blocks)
+import version (Scope, scope_of, int_value)
+
+const MIN_ARMS: Int = 4
+const NO_BOUND_BELOW: Int = -9_223_372_036_854_775_807 - 1
+const NO_BOUND_ABOVE: Int = 9_223_372_036_854_775_807
+
+pub fn split_int_match_chains(program: mut IrProgram) -> Unit {
+    program.funcs = program.funcs.map(compare_trees_in)
+}
+
+struct Arm {
+    key: Int,
+    edge: Edge,
+}
+
+struct Chain {
+    tested: Int,
+    arms: List[Arm],
+    otherwise: Edge,
+    tests: List[Int],
+    links: List[Int],
+}
+
+struct Step {
+    cond: Int,
+    then_edge: Edge,
+    else_edge: Edge,
+}
+
+struct Bounds {
+    lo: Int,
+    hi: Int,
+}
+
+struct Tree {
+    tested: Int,
+    otherwise: Edge,
+    made: List[IrBlock],
+}
+
+fn compare_trees_in(start: Func) -> Func {
+    let mut func = start
+    let mut scope = scope_of(func)
+    let mut use_counts = value_use_counts(func)
+    let mut preds = predecessor_counts(func)
+    let mut changed = false
+    let mut b = 0
+    while b < func.blocks.len() {
+        match chain_from(func, scope, use_counts, preds, b) {
+            Some(chain) => {
+                func = with_tree(func, b, chain)
+                scope = scope_of(func)
+                use_counts = value_use_counts(func)
+                preds = predecessor_counts(func)
+                changed = true
+            }
+            None => {}
+        }
+        b += 1
+    }
+    if changed { drop_unreachable_blocks(func) } else { func }
+}
+
+fn equality_test(scope: Scope, func: Func, cond: Int) -> Option[Arm] {
+    match scope.defs.get(cond) {
+        Some(OCompare { op, lhs, rhs }) if op == OpEq && func.value_types[lhs] == TyInt => {
+            match int_value(scope, rhs) {
+                Some(key) => Some(Arm { key: key, edge: Edge { target: lhs, args: [] } }),
+                None => match int_value(scope, lhs) {
+                    Some(key) => Some(Arm { key: key, edge: Edge { target: rhs, args: [] } }),
+                    None => None,
+                },
+            }
+        }
+        _ => None,
+    }
+}
+
+fn tested_in(scope: Scope, func: Func, block: IrBlock) -> Option[Arm] {
+    match block.term {
+        TBranch { cond, .. } => equality_test(scope, func, cond),
+        _ => None,
+    }
+}
+
+fn only_constants_and(block: IrBlock, test: Int) -> Bool {
+    block.insts.all(fn(inst) {
+        match inst.op {
+            OInt(_) => true,
+            OBool(_) => true,
+            _ => inst.results == [test],
+        }
+    })
+}
+
+fn predecessor_counts(func: Func) -> List[Int] {
+    let mut counts = func.blocks.map(fn(_) { 0 })
+    for block in func.blocks {
+        for edge in term_edges(block.term) {
+            counts[edge.target] += 1
+        }
+    }
+    counts
+}
+
+fn chain_from(func: Func, scope: Scope, use_counts: List[Int], preds: List[Int], head: Int) -> Option[Chain] {
+    let first = tested_in(scope, func, func.blocks[head])?
+    let tested = first.edge.target
+    let mut arms: List[Arm] = []
+    let mut tests: List[Int] = []
+    let mut links: List[Int] = []
+    let mut at = head
+    while true {
+        let step = match func.blocks[at].term {
+            TBranch { cond, then_edge, else_edge } => Step { cond: cond, then_edge: then_edge, else_edge: else_edge },
+            _ => break,
+        }
+        let cond = step.cond
+        let then_edge = step.then_edge
+        let else_edge = step.else_edge
+        if use_counts[cond] != 1 {
+            break
+        }
+        let arm = match tested_in(scope, func, func.blocks[at]) {
+            Some(found) if found.edge.target == tested => found,
+            _ => break,
+        }
+        if at != head && (preds[at] != 1 || func.blocks[at].params.len() > 0 || !only_constants_and(func.blocks[at], cond)) {
+            break
+        }
+        if at != head {
+            links = links.push(at)
+        }
+        tests = tests.push(cond)
+        if !arms.any(fn(seen) { seen.key == arm.key }) {
+            arms = arms.push(Arm { key: arm.key, edge: then_edge })
+        }
+        if else_edge.args.len() > 0 || else_edge.target == head || links.contains(else_edge.target) {
+            return finished(tested, arms, Edge { target: else_edge.target, args: else_edge.args }, tests, links)
+        }
+        at = else_edge.target
+    }
+    let last = if links.len() == 0 { head } else { links[links.len() - 1] }
+    let otherwise = match func.blocks[last].term {
+        TBranch { else_edge, .. } => else_edge,
+        _ => return None,
+    }
+    finished(tested, arms, otherwise, tests, links)
+}
+
+fn finished(tested: Int, arms: List[Arm], otherwise: Edge, tests: List[Int], links: List[Int]) -> Option[Chain] {
+    if arms.len() < MIN_ARMS {
+        return None
+    }
+    Some(Chain { tested: tested, arms: arms.sort_by(fn(a, b) { a.key < b.key }), otherwise: otherwise, tests: tests, links: links })
+}
+
+fn compare_block(func: mut Func, op: BinaryOp, tested: Int, key: Int, then_edge: Edge, else_edge: Edge) -> IrBlock {
+    let constant = new_value(mut func, TyInt)
+    let cond = new_value(mut func, TyBool)
+    IrBlock {
+        params: [],
+        insts: [Inst { results: [constant], op: OInt(key) }, Inst { results: [cond], op: OCompare { op: op, lhs: tested, rhs: constant } }],
+        term: TBranch { cond: cond, then_edge: then_edge, else_edge: else_edge },
+    }
+}
+
+fn made_edge(tree: mut Tree, block: IrBlock) -> Edge {
+    tree.made = tree.made.push(block)
+    Edge { target: -tree.made.len(), args: [] }
+}
+
+fn subtree(func: mut Func, tree: mut Tree, arms: List[Arm], bounds: Bounds) -> Edge {
+    if arms.len() == 0 {
+        return tree.otherwise
+    }
+    if arms.len() == 1 {
+        let arm = arms[0]
+        if bounds.lo == arm.key && bounds.hi == arm.key {
+            return arm.edge
+        }
+        let block = compare_block(mut func, OpEq, tree.tested, arm.key, arm.edge, tree.otherwise)
+        return made_edge(mut tree, block)
+    }
+    let block = split_block(mut func, mut tree, arms, bounds)
+    made_edge(mut tree, block)
+}
+
+fn split_block(func: mut Func, tree: mut Tree, arms: List[Arm], bounds: Bounds) -> IrBlock {
+    let middle = arms.len() / 2
+    let key = arms[middle].key
+    let below = subtree(mut func, mut tree, arms.take(middle), Bounds { lo: bounds.lo, hi: key - 1 })
+    let above = subtree(mut func, mut tree, arms.drop(middle), Bounds { lo: key, hi: bounds.hi })
+    compare_block(mut func, OpLt, tree.tested, key, below, above)
+}
+
+fn placed(edge: Edge, head: Int, made_count: Int) -> Edge {
+    if edge.target < 0 {
+        return Edge { target: head - edge.target, args: edge.args }
+    }
+    Edge { target: if edge.target > head { edge.target + made_count } else { edge.target }, args: edge.args }
+}
+
+fn placed_term(term: Term, head: Int, made_count: Int) -> Term {
+    with_edges(term, term_edges(term).map(fn(edge) { placed(edge, head, made_count) }))
+}
+
+fn is_test_of(chain: Chain, inst: Inst) -> Bool {
+    inst.results.len() == 1 && chain.tests.contains(inst.results[0])
+}
+
+fn with_tree(start: Func, head: Int, chain: Chain) -> Func {
+    let mut func = start
+    let mut tree = Tree { tested: chain.tested, otherwise: chain.otherwise, made: [] }
+    let root = split_block(mut func, mut tree, chain.arms, Bounds { lo: NO_BOUND_BELOW, hi: NO_BOUND_ABOVE })
+    let mut constants: List[Inst] = []
+    for link in chain.links {
+        constants = constants + func.blocks[link].insts.filter(fn(inst) { !is_test_of(chain, inst) })
+        func.blocks[link].insts = []
+        func.blocks[link].term = TUnreachable
+    }
+    let kept = func.blocks[head].insts.filter(fn(inst) { !is_test_of(chain, inst) })
+    func.blocks[head].insts = kept + constants + root.insts
+    func.blocks[head].term = root.term
+    let count = tree.made.len()
+    let shifted = func.blocks.map(fn(block) { IrBlock { params: block.params, insts: block.insts, term: placed_term(block.term, head, count) } })
+    let made = tree.made.map(fn(block) { IrBlock { params: block.params, insts: block.insts, term: placed_term(block.term, head, count) } })
+    func.blocks = shifted.take(head + 1) + made + shifted.drop(head + 1)
+    func
+}
+
+const NO_MATCH_RESULT: Int = -1
+const ARM_RESULT_BASE: Int = 1000
+const STUCK: Int = -999
+
+fn returning(value: Int, constant: Int) -> IrBlock {
+    IrBlock { params: [], insts: [Inst { results: [value], op: OInt(constant) }], term: TReturn([value]) }
+}
+
+fn key_value(i: Int) -> Int {
+    1 + 2 * i
+}
+
+fn test_value(i: Int) -> Int {
+    2 + 2 * i
+}
+
+fn arm_block(keys: List[Int], i: Int) -> Int {
+    keys.len() + 1 + i
+}
+
+fn chain_of(keys: List[Int]) -> Func {
+    let n = keys.len()
+    let mut blocks: List[IrBlock] = []
+    let mut types: List[Ty] = [TyInt]
+    let mut i = 0
+    while i < n {
+        let compare = Inst { results: [test_value(i)], op: OCompare { op: OpEq, lhs: 0, rhs: key_value(i) } }
+        blocks = blocks.push(IrBlock {
+            params: if i == 0 { [0] } else { [] },
+            insts: [Inst { results: [key_value(i)], op: OInt(keys[i]) }, compare],
+            term: TBranch { cond: test_value(i), then_edge: Edge { target: arm_block(keys, i), args: [] }, else_edge: Edge { target: i + 1, args: [] } },
+        })
+        types = types + [TyInt, TyBool]
+        i += 1
+    }
+    blocks = blocks.push(returning(1 + 3 * n, NO_MATCH_RESULT))
+    i = 0
+    while i < n {
+        blocks = blocks.push(returning(1 + 2 * n + i, ARM_RESULT_BASE + i))
+        types = types.push(TyInt)
+        i += 1
+    }
+    types = types.push(TyInt)
+    Func { name: "chain", module_index: 0, results: [TyInt], value_types: types, blocks: blocks, transparent: false, borrowed_params: [], effects: 0 }
+}
+
+fn truth(b: Bool) -> Int {
+    if b { 1 } else { 0 }
+}
+
+fn evaluated(op: Op, values: List[Int]) -> Int {
+    match op {
+        OInt(k) => k,
+        OCompare { op, lhs, rhs } if op == OpEq => truth(values[lhs] == values[rhs]),
+        OCompare { op, lhs, rhs } if op == OpLt => truth(values[lhs] < values[rhs]),
+        OArith { lhs, rhs, .. } => values[lhs] + values[rhs],
+        _ => STUCK,
+    }
+}
+
+fn run_chain(func: Func, x: Int) -> Int {
+    let mut values = func.value_types.map(fn(_) { 0 })
+    values[0] = x
+    let mut at = 0
+    let mut steps = 0
+    while steps < func.blocks.len() {
+        let block = func.blocks[at]
+        for inst in block.insts {
+            values[inst.results[0]] = evaluated(inst.op, values)
+        }
+        let edge = match block.term {
+            TBranch { cond, then_edge, else_edge } => if values[cond] == 1 { then_edge } else { else_edge },
+            TJump(edge) => edge,
+            TReturn(results) => return values[results[0]],
+            _ => return STUCK,
+        }
+        let params = func.blocks[edge.target].params
+        let mut p = 0
+        while p < edge.args.len() {
+            values[params[p]] = values[edge.args[p]]
+            p += 1
+        }
+        at = edge.target
+        steps += 1
+    }
+    STUCK
+}
+
+fn same_results(before: Func, after: Func, inputs: List[Int]) -> Bool {
+    inputs.all(fn(x) { run_chain(before, x) == run_chain(after, x) })
+}
+
+fn compares_with(func: Func, op: BinaryOp) -> Int {
+    let mut count = 0
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OCompare { op: found, .. } if found == op => count += 1,
+                _ => {}
+            }
+        }
+    }
+    count
+}
+
+fn around(lo: Int, hi: Int) -> List[Int] {
+    let mut inputs: List[Int] = []
+    let mut x = lo
+    while x <= hi {
+        inputs = inputs.push(x)
+        x += 1
+    }
+    inputs
+}
+
+test "a chain of five keys with gaps becomes a tree with equality leaves and keeps every result" {
+    let before = chain_of([7, 2, 9, 4, 5])
+    let after = compare_trees_in(before)
+    assert compares_with(after, OpLt) == 4
+    assert compares_with(after, OpEq) == 4
+    assert same_results(before, after, around(-2, 12))
+}
+
+test "a dense chain tests equality only at its two outer leaves" {
+    let before = chain_of([3, 0, 6, 1, 7, 2, 5, 4])
+    let after = compare_trees_in(before)
+    assert compares_with(after, OpEq) == 2
+    assert same_results(before, after, around(-3, 10))
+}
+
+test "a chain of three keys stays a chain" {
+    let before = chain_of([1, 2, 3])
+    let after = compare_trees_in(before)
+    assert after.blocks.len() == before.blocks.len()
+    assert compares_with(after, OpLt) == 0
+}
+
+test "a repeated key keeps the arm of its first test" {
+    let before = chain_of([1, 2, 1, 3, 4])
+    let after = compare_trees_in(before)
+    assert compares_with(after, OpLt) > 0
+    assert run_chain(after, 1) == ARM_RESULT_BASE
+    assert same_results(before, after, around(-1, 6))
+}
+
+test "keys next to the smallest Int still send the smallest Int to the default" {
+    let lowest = -9_223_372_036_854_775_807 - 1
+    let before = chain_of([lowest + 1, lowest + 2, lowest + 3, lowest + 4])
+    let after = compare_trees_in(before)
+    assert compares_with(after, OpLt) > 0
+    assert run_chain(after, lowest) == NO_MATCH_RESULT
+    assert same_results(before, after, around(lowest, lowest + 6))
+}
+
+test "a link block with other work ends the chain there" {
+    let mut before = chain_of([1, 2, 3, 4, 5, 6])
+    before.blocks[4].insts = before.blocks[4].insts.push(Inst { results: [new_value(mut before, TyInt)], op: OArith { op: OpAdd, lhs: 0, rhs: 0, site: no_site() } })
+    let after = compare_trees_in(before)
+    assert compares_with(after, OpLt) > 0
+    assert after.blocks.any(fn(block) { block.insts.any(fn(inst) { inst.op == OArith { op: OpAdd, lhs: 0, rhs: 0, site: no_site() } }) })
+    assert same_results(before, after, around(-1, 8))
+}
+
+test "a test whose result is used again ends the chain before it" {
+    let keys = [1, 2, 3, 4, 5, 6]
+    let mut before = chain_of(keys)
+    before.blocks[arm_block(keys, 0)].term = TReturn([1 + 2 * keys.len(), test_value(4)])
+    let after = compare_trees_in(before)
+    assert compares_with(after, OpLt) > 0
+    assert compares_with(after, OpEq) >= 3
+    assert same_results(before, after, around(-1, 8))
+}
+
+test "arm and default edges keep their arguments" {
+    let keys = [1, 2, 3, 4, 5]
+    let mut before = chain_of(keys)
+    let arm_param = new_value(mut before, TyInt)
+    let default_param = new_value(mut before, TyInt)
+    before.blocks[2].term = TBranch { cond: test_value(2), then_edge: Edge { target: arm_block(keys, 2), args: [0] }, else_edge: Edge { target: 3, args: [] } }
+    before.blocks[arm_block(keys, 2)] = IrBlock { params: [arm_param], insts: [], term: TReturn([arm_param]) }
+    before.blocks[4].term = TBranch { cond: test_value(4), then_edge: Edge { target: arm_block(keys, 4), args: [] }, else_edge: Edge { target: 5, args: [0] } }
+    before.blocks[5] = IrBlock { params: [default_param], insts: [], term: TReturn([default_param]) }
+    let after = compare_trees_in(before)
+    assert compares_with(after, OpLt) > 0
+    assert run_chain(after, 3) == 3
+    assert run_chain(after, 40) == 40
+    assert same_results(before, after, around(-1, 8))
+}

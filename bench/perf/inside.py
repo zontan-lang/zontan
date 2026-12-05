@@ -11,6 +11,7 @@ On macOS (host mode, no cgroups: CPU and peak come from wait4) only the TLS netw
 import argparse
 import json
 import os
+import platform
 import re
 import shutil
 import socket
@@ -21,6 +22,7 @@ import time
 from pathlib import Path
 
 HOST = sys.platform == "darwin"
+MUSL_TARGET = "x86_64-unknown-linux-musl" if platform.machine() in ("x86_64", "AMD64") else "aarch64-unknown-linux-musl"
 CGROUP = Path("/sys/fs/cgroup")
 REPO = Path(__file__).resolve().parent.parent.parent
 BENCH = REPO / "bench" / "perf" if HOST else Path("/w/src/bench")
@@ -247,7 +249,7 @@ def build_command(lang, source, target):
     if lang == "zt":
         return [ZONTAN, "build", source, "-o", target]
     if lang == "rs":
-        return ["rustc", "-C", "opt-level=3", "--target", "aarch64-unknown-linux-musl", "-o", target, source]
+        return ["rustc", "-C", "opt-level=3", "--target", MUSL_TARGET, "-o", target, source]
     if lang == "gnu":
         return ["rustc", "-C", "opt-level=3", "-o", target, source]
     if lang == "rn":
