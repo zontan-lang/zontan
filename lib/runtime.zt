@@ -1,19 +1,20 @@
 module runtime
 
-import std.native (raw_byte_at, str_word, raw_byte_slice, text_is_ascii, ascii_char, str_from_bytes, new_list, poke, new_str, put_str, reserved_texts)
-import std.native (arg_count, arg_text, sys_open, sys_read, sys_write, sys_close, sys_fchmod, sys_exec)
+import std.native (str_word, raw_byte_slice, text_is_ascii, ascii_char, str_from_bytes, new_list, poke, reserved_texts, str_with_room, zeroed_str, append_text, room, shorten, sys_read_more, sys_pread_more)
+import std.native (arg_count, arg_text, sys_open, sys_write, sys_close, sys_fchmod, sys_exec)
 import std.native (sys_access, sys_mkdir, sys_unlink, sys_rmdir, sys_getdents)
 import std.native (test_manifest, spawn_test, wait_test, next_random)
 import std.native (sys_socket, sys_connect, sys_bind, sys_listen, sys_accept, sys_getsockname, sys_setsockopt, sys_send, sys_sendto, sys_recvfrom)
 import std.native (sys_pipe, sys_wait4, sys_kill, sys_poll, sys_fcntl, task_slots)
-import std.native (sys_spawn, sys_sigpipe, sys_signal_claim, signal_take, signal_sleep, sys_exit_descriptor, child_enter, child_leave, sys_terminal, terminal_keep, terminal_restore, terminal_hold, key_wait, put_str_word, sys_pread, sys_pwrite, sys_ftruncate, sys_fsync, sys_file_lock, sys_fstat)
-import std.native (scan_byte, ascii_range, ascii_case, set_byte_len, sys_lseek, stdin_lines, file_table, object_address, object_at, float_from_bits)
-import std.native (policy_text, policy_table, keep_object, share_object, sys_close_range, take_object, tls_slots, task_identity, running_task, owned_here, connection_task, serve_reap, own_fd, disown_fd, tls_parse_roots_hook, tls_embedded_roots_hook, tls_handshake_hook, tls_read_hook, tls_failure_hook, tls_write_hook, tls_close_hook)
+import std.native (sys_spawn, sys_sigpipe, sys_signal_claim, signal_take, signal_sleep, sys_exit_descriptor, child_enter, child_leave, sys_terminal, terminal_keep, terminal_restore, terminal_hold, key_wait, put_str_word, sys_pwrite, sys_ftruncate, sys_fsync, sys_file_lock, sys_fstat)
+import std.native (scan_byte, ascii_range, ascii_case, sys_lseek, stdin_lines, float_from_bits, slot_full, slot_get, slot_take, slot_put)
+import std.native (policy_text, swap_item, fail, sys_close_range, task_identity, running_task, owned_here, connection_task, serve_reap, own_fd, disown_fd, tls_parse_roots_hook, tls_embedded_roots_hook, tls_handshake_hook, tls_read_hook, tls_failure_hook, tls_write_hook, tls_close_hook)
 import std.native (sys_openat, sys_openat2, sys_stat_at, sys_readlinkat, sys_mkdirat, sys_unlinkat, sys_renameat, sys_fchmodat, sys_utimensat, sys_symlinkat, sys_futimens)
+import std.native (put_range)
 import std.native (sys_prctl, sys_landlock_abi, sys_landlock_create_ruleset, sys_landlock_add_rule, sys_landlock_restrict_self, sys_seccomp_filter)
-import std.native (sys_sandbox_init, sys_fcntl_path, mul_high)
+import std.native (sys_sandbox_init, sys_fcntl_path, mul_high, sys_smc_call, smc_reached)
 import std.sandbox (read_rights, write_rights, handles_net, ruleset_attr, path_rule, port_rule, port_rules_apply, distinct_ports, system_paths, read_devices, null_device_rights, seccomp_program, program_bytes, LANDLOCK_MAKE_SOCK)
-import std.sandbox (SeatbeltPath, SeatbeltPort, SeatbeltRules, seatbelt_profile, seatbelt_system_paths, seatbelt_devices, XCODE_SELECT_LINK)
+import std.sandbox (SeatbeltPath, SeatbeltPort, SeatbeltRules, seatbelt_profile, seatbelt_desktop_profile, seatbelt_window_profile, seatbelt_system_paths, seatbelt_devices, XCODE_SELECT_LINK)
 import std.io (eprint)
 import std.fs (FsError, File, FileInfo)
 import std.net (Conn, Listener, NetError, HttpResponse, HttpRequest, UdpSocket)
@@ -31,6 +32,7 @@ const LIMBS: Int = 40
 const INT_MIN_TENTH: Int = -922337203685477580
 const PATH_LIMIT: Int = 4096
 const READ_CHUNK: Int = 65536
+const WHOLE_ROOM: Int = 9_223_372_036_854_775_807
 const SEEK_SET: Int = 0
 const SEEK_END: Int = 2
 const DIRECTORY_END_OFFSET: Int = 2_147_483_647
@@ -55,7 +57,8 @@ const FILE_ERROR: Int = 2
 const FILE_SLOT: Int = 3
 const FILE_STATE_WORDS: Int = 4
 const FILE_BUFFER_BYTES: Int = 65536
-const FILE_COUNT: Int = 0
+const OPEN_FILES_SLOT: Str = "open_files"
+const OPEN_FILE_LIMIT: Int = 8191
 const EMFILE: Int = 24
 const EXECUTABLE_MODE: Int = 493
 const EPERM: Int = 1
@@ -178,7 +181,7 @@ pub fn int_text(n: Int) -> Str {
     let digits = new_list(20)
     let mut at = 20
     let mut rest = if n < 0 { n } else { -n }
-    while true {
+    while at > 1 {
         at -= 1
         poke(digits, at, 48 - rest % 10)
         rest = rest / 10
@@ -504,7 +507,7 @@ fn float_bytes_only(s: Str) -> Bool {
     let mut any_digit = false
     let mut i = 0
     while i < byte_len(s) {
-        let b = raw_byte_at(s, i)
+        let b = byte_at(s, i)
         if !is_float_byte(b) {
             return false
         }
@@ -518,8 +521,8 @@ fn written_exponent(s: Str, start: Int) -> Option[Int] {
     let n = byte_len(s)
     let mut i = start
     let mut negative = false
-    if i < n && is_sign_byte(raw_byte_at(s, i)) {
-        negative = raw_byte_at(s, i) == 45
+    if i < n && is_sign_byte(byte_at(s, i)) {
+        negative = byte_at(s, i) == 45
         i += 1
     }
     if i == n {
@@ -527,7 +530,7 @@ fn written_exponent(s: Str, start: Int) -> Option[Int] {
     }
     let mut written = 0
     while i < n {
-        let b = raw_byte_at(s, i)
+        let b = byte_at(s, i)
         if !is_digit_byte(b) {
             return None
         }
@@ -545,8 +548,8 @@ fn decimal_of(s: Str) -> Option[Decimal] {
     }
     let n = byte_len(s)
     let mut i = 0
-    let negative = n > 0 && raw_byte_at(s, 0) == 45
-    if n > 0 && is_sign_byte(raw_byte_at(s, 0)) {
+    let negative = n > 0 && byte_at(s, 0) == 45
+    if n > 0 && is_sign_byte(byte_at(s, 0)) {
         i = 1
     }
     let digits = new_list(KEPT_DIGITS + 1)
@@ -555,8 +558,8 @@ fn decimal_of(s: Str) -> Option[Decimal] {
     let mut mantissa_digits = 0
     let mut dropped_nonzero = false
     let mut seen_point = false
-    while i < n && (is_digit_byte(raw_byte_at(s, i)) || raw_byte_at(s, i) == 46) {
-        let b = raw_byte_at(s, i)
+    while i < n && (is_digit_byte(byte_at(s, i)) || byte_at(s, i) == 46) {
+        let b = byte_at(s, i)
         if b == 46 {
             if seen_point {
                 return None
@@ -588,7 +591,7 @@ fn decimal_of(s: Str) -> Option[Decimal] {
         return None
     }
     if i < n {
-        let marker = raw_byte_at(s, i)
+        let marker = byte_at(s, i)
         if marker != 101 && marker != 69 {
             return None
         }
@@ -742,15 +745,15 @@ fn decimal_value(d: Decimal) -> Float {
 
 fn short_plain_float(s: Str) -> Option[Float] {
     let n = byte_len(s)
-    let negative = n > 0 && raw_byte_at(s, 0) == 45
-    let mut i = if n > 0 && is_sign_byte(raw_byte_at(s, 0)) { 1 } else { 0 }
+    let negative = n > 0 && byte_at(s, 0) == 45
+    let mut i = if n > 0 && is_sign_byte(byte_at(s, 0)) { 1 } else { 0 }
     let mut mantissa = 0
     let mut count = 0
     let mut exponent = 0
     let mut any_digit = false
     let mut seen_point = false
     while i < n {
-        let b = raw_byte_at(s, i)
+        let b = byte_at(s, i)
         if b == 46 {
             if seen_point {
                 return None
@@ -1529,18 +1532,17 @@ fn padded(s: Str, width: Int, fill: Str, left: Bool) -> Str {
     if missing <= 0 {
         return s
     }
-    let text = new_str(byte_len(s) + missing * byte_len(fill))
-    let mut at = 0
+    let text = str_with_room(byte_len(s) + missing * byte_len(fill))
     if !left {
-        at = put_str(text, at, s)
+        append_text(text, s)
     }
     let mut i = 0
     while i < missing {
-        at = put_str(text, at, fill)
+        append_text(text, fill)
         i += 1
     }
     if left {
-        at = put_str(text, at, s)
+        append_text(text, s)
     }
     text
 }
@@ -1560,7 +1562,7 @@ fn chars_before(s: Str, end: Int) -> Int {
     let mut count = 0
     let mut i = 0
     while i < end {
-        if band(raw_byte_at(s, i), 192) != 128 {
+        if band(byte_at(s, i), 192) != 128 {
             count += 1
         }
         i += 1
@@ -1584,8 +1586,8 @@ pub fn parse_int(s: Str) -> Option[Int] {
     let n = byte_len(s)
     let mut i = 0
     let mut negative = false
-    if n > 0 && (raw_byte_at(s, 0) == 43 || raw_byte_at(s, 0) == 45) {
-        negative = raw_byte_at(s, 0) == 45
+    if n > 0 && (byte_at(s, 0) == 43 || byte_at(s, 0) == 45) {
+        negative = byte_at(s, 0) == 45
         i = 1
     }
     if i == n {
@@ -1593,7 +1595,7 @@ pub fn parse_int(s: Str) -> Option[Int] {
     }
     let mut acc = 0
     while i < n {
-        let b = raw_byte_at(s, i)
+        let b = byte_at(s, i)
         if b < 48 || b > 57 {
             return None
         }
@@ -1614,11 +1616,11 @@ pub fn parse_int(s: Str) -> Option[Int] {
 }
 
 fn continuation(s: Str, i: Int) -> Int {
-    band(raw_byte_at(s, i), 63)
+    band(byte_at(s, i), 63)
 }
 
 fn code_at(s: Str, i: Int) -> Int {
-    let b = raw_byte_at(s, i)
+    let b = byte_at(s, i)
     if b < 128 {
         return b
     }
@@ -1632,7 +1634,7 @@ fn code_at(s: Str, i: Int) -> Int {
 }
 
 fn width_at(s: Str, i: Int) -> Int {
-    let b = raw_byte_at(s, i)
+    let b = byte_at(s, i)
     if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
 }
 
@@ -1650,7 +1652,7 @@ pub fn trim_text(s: Str) -> Str {
     let mut end = n
     while end > start {
         let mut at = end - 1
-        while band(raw_byte_at(s, at), 192) == 128 {
+        while band(byte_at(s, at), 192) == 128 {
             at -= 1
         }
         if !is_space_code(code_at(s, at)) {
@@ -1669,7 +1671,7 @@ pub fn char_count(s: Str) -> Int {
     let mut count = 0
     let mut i = 0
     while i < n {
-        if band(raw_byte_at(s, i), 192) != 128 {
+        if band(byte_at(s, i), 192) != 128 {
             count += 1
         }
         i += 1
@@ -1700,7 +1702,7 @@ pub fn show_str(s: Str) -> Str {
     let mut at = 1
     let mut i = 0
     while i < n {
-        let b = raw_byte_at(s, i)
+        let b = byte_at(s, i)
         let escaped = escape_of(b)
         if escaped != 0 {
             poke(out, at, 92)
@@ -1724,7 +1726,7 @@ pub fn truncate(text: Str, limit: Int) -> Str {
     let mut kept = 0
     let mut at = 0
     while at < n {
-        if band(raw_byte_at(text, at), 192) != 128 {
+        if band(byte_at(text, at), 192) != 128 {
             if kept == limit {
                 break
             }
@@ -1742,11 +1744,11 @@ fn message_lines(message: Str, indent: Str) -> Str {
     let mut start = 0
     while start < n {
         let mut end = start
-        while end < n && raw_byte_at(message, end) != 10 {
+        while end < n && byte_at(message, end) != 10 {
             end += 1
         }
         let mut line_end = end
-        if end < n && line_end > start && raw_byte_at(message, line_end - 1) == 13 {
+        if end < n && line_end > start && byte_at(message, line_end - 1) == 13 {
             line_end -= 1
         }
         let line = raw_byte_slice(message, start, line_end)
@@ -1772,7 +1774,7 @@ fn site_lines(sites: List[Str], ids: List[Int]) -> List[Str] {
         let mut start = 0
         let mut at = 0
         while at < byte_len(text) {
-            if raw_byte_at(text, at) == 10 {
+            if byte_at(text, at) == 10 {
                 lines = lines.push(raw_byte_slice(text, start, at))
                 start = at + 1
             }
@@ -2034,7 +2036,7 @@ pub fn chars_list(s: Str) -> List[Str] {
     let mut out = reserved_texts(s.len())
     let mut i = 0
     while i < n {
-        let b = raw_byte_at(s, i)
+        let b = byte_at(s, i)
         if b < 128 {
             out = out.push(ascii_char(b))
             i += 1
@@ -2050,7 +2052,7 @@ pub fn chars_list(s: Str) -> List[Str] {
 fn matches_at(s: Str, at: Int, part: Str, m: Int) -> Bool {
     let mut k = 0
     while k < m {
-        if raw_byte_at(s, at + k) != raw_byte_at(part, k) {
+        if byte_at(s, at + k) != byte_at(part, k) {
             return false
         }
         k += 1
@@ -2078,7 +2080,7 @@ pub fn split_text(s: Str, sep: Str) -> List[Str] {
 pub fn split_prefix(s: Str, sep: Str, limit: Int) -> List[Str] {
     let m = byte_len(sep)
     if m == 1 {
-        return split_on_byte(s, raw_byte_at(sep, 0), limit)
+        return split_on_byte(s, byte_at(sep, 0), limit)
     }
     let mut out: List[Str] = []
     let mut start = 0
@@ -2105,15 +2107,15 @@ pub fn join_wrapped(pre: Str, items: List[Str], sep: Str, post: Str) -> Str {
     if count > 1 {
         total += byte_len(sep) * (count - 1)
     }
-    let text = new_str(total)
-    let mut at = put_str(text, 0, pre)
+    let text = str_with_room(total)
+    append_text(text, pre)
     for i in range(0, count) {
         if i > 0 {
-            at = put_str(text, at, sep)
+            append_text(text, sep)
         }
-        at = put_str(text, at, items[i])
+        append_text(text, items[i])
     }
-    let end = put_str(text, at, post)
+    append_text(text, post)
     text
 }
 
@@ -2123,7 +2125,7 @@ fn find_text(s: Str, part: Str, from: Int) -> Int {
         return if from <= byte_len(s) { from } else { -1 }
     }
     let past_last = byte_len(s) - m + 1
-    let first = raw_byte_at(part, 0)
+    let first = byte_at(part, 0)
     let mut at = scan_byte(s, first, from, past_last)
     while at < past_last {
         if matches_at(s, at, part, m) {
@@ -2303,7 +2305,7 @@ fn has_nul(path: Str) -> Bool {
     let n = byte_len(path)
     let mut i = 0
     while i < n {
-        if raw_byte_at(path, i) == 0 {
+        if byte_at(path, i) == 0 {
             return true
         }
         i += 1
@@ -2353,17 +2355,17 @@ fn second_byte_fits(lead: Int, b: Int) -> Bool {
 }
 
 fn utf8_step(s: Str, i: Int, end: Int) -> Int {
-    let lead = raw_byte_at(s, i)
+    let lead = byte_at(s, i)
     let width = utf8_width(lead)
     if width < 2 {
         return if width == 1 { 1 } else { -1 }
     }
-    if i + 1 >= end || !second_byte_fits(lead, raw_byte_at(s, i + 1)) {
+    if i + 1 >= end || !second_byte_fits(lead, byte_at(s, i + 1)) {
         return -1
     }
     let mut k = 2
     while k < width {
-        if i + k >= end || band(raw_byte_at(s, i + k), 192) != 128 {
+        if i + k >= end || band(byte_at(s, i + k), 192) != 128 {
             return 0 - k
         }
         k += 1
@@ -2378,15 +2380,16 @@ fn first_invalid_utf8(s: Str, start: Int, end: Int) -> Int {
             i += WORD_BYTES
             continue
         }
-        if raw_byte_at(s, i) < 128 {
+        if byte_at(s, i) < 128 {
             i += 1
             continue
         }
         let step = utf8_step(s, i, end)
-        if step < 0 {
-            return i
+        if step > 0 {
+            i += step
+            continue
         }
-        i += step
+        return i
     }
     end
 }
@@ -2426,7 +2429,7 @@ fn line_text(s: Str, start: Int, at: Int) -> Str {
 }
 
 fn line_known_ascii(s: Str, start: Int, at: Int, ascii: Bool) -> Str {
-    let end = if at > start && raw_byte_at(s, at - 1) == CARRIAGE_RETURN { at - 1 } else { at }
+    let end = if at > start && byte_at(s, at - 1) == CARRIAGE_RETURN { at - 1 } else { at }
     if ascii || ascii_range(s, start, end) { raw_byte_slice(s, start, end) } else { lossy_text(s, start, end) }
 }
 
@@ -2435,8 +2438,8 @@ fn grown(buffer: Str) -> Str {
 }
 
 fn grown_to(buffer: Str, capacity: Int) -> Str {
-    let bigger = new_str(capacity)
-    let copied = put_str(bigger, 0, buffer)
+    let bigger = str_with_room(capacity)
+    append_text(bigger, buffer)
     bigger
 }
 
@@ -2462,13 +2465,12 @@ fn read_raw(path: Str) -> Result[Str, FsError] {
 
 fn read_opened(path: Str, fd: Int) -> Result[Str, FsError] {
     let length = file_length(fd)
-    let mut buffer = new_str(if length > 0 { length + 1 } else { READ_CHUNK })
-    let mut size = 0
+    let mut buffer = str_with_room(if length > 0 { length + 1 } else { READ_CHUNK })
     while true {
-        if size == byte_len(buffer) {
+        if room(buffer) == 0 {
             buffer = grown(buffer)
         }
-        let n = sys_read(fd, buffer, size, byte_len(buffer) - size)
+        let n = sys_read_more(fd, buffer, WHOLE_ROOM)
         if n < 0 {
             let closed = sys_close(fd)
             return Err(fs_error(path, 0 - n))
@@ -2476,10 +2478,8 @@ fn read_opened(path: Str, fd: Int) -> Result[Str, FsError] {
         if n == 0 {
             break
         }
-        size += n
     }
     let closed = sys_close(fd)
-    set_byte_len(buffer, size)
     Ok(buffer)
 }
 
@@ -2508,7 +2508,7 @@ fn byte_list(raw: Str) -> List[Int] {
     let n = byte_len(raw)
     let mut i = 0
     while i < n {
-        bytes = bytes.push(raw_byte_at(raw, i))
+        bytes = bytes.push(byte_at(raw, i))
         i += 1
     }
     bytes
@@ -2531,8 +2531,8 @@ fn open_stream(path: Str) -> Result[OpenedStream, FsError] {
 }
 
 fn stream_opened(path: Str, fd: Int) -> Result[OpenedStream, FsError] {
-    let buffer = new_str(READ_CHUNK)
-    let n = sys_read(fd, buffer, 0, READ_CHUNK)
+    let buffer = str_with_room(READ_CHUNK)
+    let n = sys_read_more(fd, buffer, READ_CHUNK)
     if n < 0 {
         let closed = sys_close(fd)
         return Err(fs_error(path, 0 - n))
@@ -2585,7 +2585,8 @@ fn refill_buffer(state: List[Int], buffer: Str) -> Bool {
         return false
     }
     let fd = state[STREAM_FD]
-    let n = sys_read(fd, buffer, 0, byte_len(buffer))
+    shorten(buffer, 0)
+    let n = sys_read_more(fd, buffer, READ_CHUNK)
     poke(state, STREAM_ASCII, ascii_flag(buffer, n))
     if n > 0 {
         poke(state, STREAM_END, n)
@@ -2662,6 +2663,19 @@ pub fn bytes_index_error(i: Int, n: Int) -> Str {
     "index " + int_text(i) + " is out of bounds for Bytes of length " + int_text(n)
 }
 
+pub fn put_word_error(i: Int, data: Str) -> Str {
+    put_problem(i, data, 8)
+}
+
+pub fn put_half_error(i: Int, data: Str) -> Str {
+    put_problem(i, data, 2)
+}
+
+fn put_problem(at: Int, data: Str, width: Int) -> Str {
+    let problem = bytes_int_problem("put", data, at, width)
+    if problem == "" { "put cannot write into an inline Bytes" } else { problem }
+}
+
 pub fn byte_range_error(x: Int) -> Str {
     "push(" + int_text(x) + "): a byte must be in 0..=255"
 }
@@ -2675,8 +2689,8 @@ pub fn byte_set_error(i: Int, x: Int) -> Str {
 }
 
 pub fn bytes_unshared(b: Str) -> Str {
-    let out = new_str(byte_len(b))
-    let end = put_str(out, 0, b)
+    let out = str_with_room(byte_len(b))
+    append_text(out, b)
     out
 }
 
@@ -2692,7 +2706,7 @@ pub fn bytes_int_at(b: Str, at: Int, width: Int, big: Bool) -> Int {
     let mut value = 0
     let mut i = 0
     while i < width {
-        value = bor(shl(value, 8), raw_byte_at(b, if big { at + i } else { at + width - 1 - i }))
+        value = bor(shl(value, 8), byte_at(b, if big { at + i } else { at + width - 1 - i }))
         i += 1
     }
     value
@@ -2720,7 +2734,7 @@ pub fn int_bytes(n: Int, width: Int, big: Bool) -> Str {
 }
 
 pub fn bytes_get(b: Str, i: Int) -> Option[Int] {
-    if i < 0 || i >= byte_len(b) { None } else { Some(raw_byte_at(b, i)) }
+    if i < 0 || i >= byte_len(b) { None } else { Some(byte_at(b, i)) }
 }
 
 pub fn bytes_to_text(b: Str) -> Option[Str] {
@@ -2768,7 +2782,7 @@ pub fn bytes_text(b: Str) -> Str {
     let mut at = 2
     let mut i = 0
     while i < n {
-        let byte = raw_byte_at(b, i)
+        let byte = byte_at(b, i)
         let escaped = byte_escape_of(byte)
         if escaped != 0 {
             poke(out, at, 92)
@@ -2882,7 +2896,7 @@ fn info_of(buffer: Str, darwin: Bool) -> FileInfo {
 }
 
 fn info_at(flags: FsFlags, dirfd: Int, name: Str, follow: Bool) -> Result[FileInfo, Int] {
-    let buffer = new_str(STAT_BUFFER_BYTES)
+    let buffer = zeroed_str(STAT_BUFFER_BYTES)
     let code = sys_stat_at(dirfd, c_path(name), buffer, if follow { 0 } else { flags.at_no_follow })
     if code < 0 {
         return Err(0 - code)
@@ -3004,7 +3018,7 @@ pub fn symlink_result(target: Str, path: Str) -> Result[Unit, FsError] {
 }
 
 fn link_read_at(path: Str, place: Place) -> Result[Str, FsError] {
-    let buffer = new_str(PATH_LIMIT)
+    let buffer = str_with_room(PATH_LIMIT)
     let n = sys_readlinkat(place.fd, c_path(place.name), buffer)
     if n == 0 - EINVAL {
         return Err(Other(path + ": not a symbolic link"))
@@ -3015,7 +3029,6 @@ fn link_read_at(path: Str, place: Place) -> Result[Str, FsError] {
     if n >= PATH_LIMIT {
         return Err(fs_error(path, ENAMETOOLONG))
     }
-    set_byte_len(buffer, n)
     if !valid_utf8(buffer) {
         return Err(Other(path + ": link target is not valid UTF-8"))
     }
@@ -3046,11 +3059,11 @@ fn slash_names_directory(flags: FsFlags, from: Str, to: Str, source: Place) -> R
 
 fn parent_dir(path: Str) -> Str {
     let mut end = byte_len(path)
-    while end > 1 && raw_byte_at(path, end - 1) == SLASH {
+    while end > 1 && byte_at(path, end - 1) == SLASH {
         end -= 1
     }
     let mut cut = end - 1
-    while cut >= 0 && raw_byte_at(path, cut) != SLASH {
+    while cut >= 0 && byte_at(path, cut) != SLASH {
         cut -= 1
     }
     if cut < 0 {
@@ -3092,14 +3105,14 @@ pub fn make_dir_result(path: Str) -> Result[Unit, FsError] {
 fn dirent_name(buffer: Str, at: Int, name_at: Int) -> Str {
     let start = at + name_at
     let mut end = start
-    while raw_byte_at(buffer, end) != 0 {
+    while byte_at(buffer, end) != 0 {
         end += 1
     }
     raw_byte_slice(buffer, start, end)
 }
 
 fn read_dir_names(path: Str, fd: Int, opened_as_dir: Bool) -> Result[List[Str], FsError] {
-    let buffer = new_str(READ_CHUNK)
+    let buffer = str_with_room(READ_CHUNK)
     let name_at = if on_darwin() { DARWIN_DIRENT_NAME_AT } else { LINUX_DIRENT_NAME_AT }
     let mut names: List[Str] = []
     while true {
@@ -3119,7 +3132,7 @@ fn read_dir_names(path: Str, fd: Int, opened_as_dir: Bool) -> Result[List[Str], 
                 }
                 names = names.push(name)
             }
-            at += raw_byte_at(buffer, at + DIRENT_LENGTH_AT) + 256 * raw_byte_at(buffer, at + DIRENT_LENGTH_AT + 1)
+            at += byte_at(buffer, at + DIRENT_LENGTH_AT) + 256 * byte_at(buffer, at + DIRENT_LENGTH_AT + 1)
         }
     }
     Ok(names.sort())
@@ -3229,10 +3242,23 @@ pub fn create_file_result(path: Str) -> Result[File, FsError] {
     file_opened(path, fd)
 }
 
+struct OpenFile {
+    state: List[Int],
+    buffer: Str,
+    path: Str,
+}
+
+fn taken_open_files() -> List[OpenFile] {
+    if slot_full(OPEN_FILES_SLOT) {
+        return slot_take(OPEN_FILES_SLOT)
+    }
+    []
+}
+
 fn file_opened(path: Str, fd: Int) -> Result[File, FsError] {
-    let table = file_table()
-    let count = table[FILE_COUNT]
-    if count + 1 >= table.len() {
+    let mut files = taken_open_files()
+    if files.len() >= OPEN_FILE_LIMIT {
+        slot_put(OPEN_FILES_SLOT, files)
         let closed = sys_close(fd)
         return Err(Other(path + ": " + os_reason(EMFILE)))
     }
@@ -3240,26 +3266,18 @@ fn file_opened(path: Str, fd: Int) -> Result[File, FsError] {
     poke(state, FILE_FD, fd)
     poke(state, FILE_USED, 0)
     poke(state, FILE_ERROR, 0)
-    poke(state, FILE_SLOT, count + 1)
-    let file = File { state: state, buffer: new_str(FILE_BUFFER_BYTES), path: path }
-    poke(table, count + 1, object_address(file))
-    poke(table, FILE_COUNT, count + 1)
+    poke(state, FILE_SLOT, files.len())
+    let file = File { state: state, buffer: str_with_room(FILE_BUFFER_BYTES), path: path }
+    files = files.push(OpenFile { state: file.state, buffer: file.buffer, path: path })
+    slot_put(OPEN_FILES_SLOT, files)
     Ok(file)
 }
 
 fn flush_buffer(state: List[Int], buffer: Str) -> Int {
-    let used = state[FILE_USED]
     poke(state, FILE_USED, 0)
-    let fd = state[FILE_FD]
-    let mut at = 0
-    while at < used {
-        let written = sys_write(fd, buffer, at, used - at)
-        if written < 0 {
-            return written
-        }
-        at += written
-    }
-    0
+    let written = write_fully(state[FILE_FD], buffer)
+    shorten(buffer, 0)
+    written
 }
 
 fn taken_error(state: List[Int]) -> Int {
@@ -3286,7 +3304,8 @@ pub fn file_write_result(file: File, text: Str) -> Result[Unit, FsError] {
     let n = byte_len(text)
     let used = state[FILE_USED]
     if used + n <= FILE_BUFFER_BYTES {
-        poke(state, FILE_USED, put_str(file.buffer, used, text))
+        append_text(file.buffer, text)
+        poke(state, FILE_USED, used + n)
         return Ok(())
     }
     let flushed = flush_buffer(state, file.buffer)
@@ -3294,7 +3313,8 @@ pub fn file_write_result(file: File, text: Str) -> Result[Unit, FsError] {
         return Err(fs_error(file.path, 0 - flushed))
     }
     if n < FILE_BUFFER_BYTES {
-        poke(state, FILE_USED, put_str(file.buffer, 0, text))
+        append_text(file.buffer, text)
+        poke(state, FILE_USED, n)
         return Ok(())
     }
     let written = write_fully(state[FILE_FD], text)
@@ -3313,16 +3333,16 @@ fn borrowed_file_write(file: File, text: Str) -> Result[Unit, FsError] {
 }
 
 fn forget_file(state: List[Int]) -> Unit {
-    let table = file_table()
+    let mut files: List[OpenFile] = slot_take(OPEN_FILES_SLOT)
     let slot = state[FILE_SLOT]
-    let last = table[FILE_COUNT]
+    let last = files.len() - 1
     if slot != last {
-        let moved: File = object_at(table[last])
-        poke(table, slot, table[last])
+        let moved = files[last]
         poke(moved.state, FILE_SLOT, slot)
+        files[slot] = moved
     }
-    poke(table, last, 0)
-    poke(table, FILE_COUNT, last - 1)
+    files = files.take(last)
+    slot_put(OPEN_FILES_SLOT, files)
 }
 
 fn shut_file(state: List[Int], buffer: Str) -> Int {
@@ -3374,12 +3394,12 @@ pub fn stdout_problem(errno: Int) -> Str {
 }
 
 pub fn flush_open_files(at_exit: Bool) -> Str {
-    let table = file_table()
-    let count = table[FILE_COUNT]
+    if !slot_full(OPEN_FILES_SLOT) {
+        return ""
+    }
+    let files: List[OpenFile] = slot_get(OPEN_FILES_SLOT)
     let mut problem = ""
-    let mut slot = 1
-    while slot <= count {
-        let file: File = object_at(table[slot])
+    for file in files {
         let state = file.state
         let flushed = flush_buffer(state, file.buffer)
         if flushed < 0 && state[FILE_ERROR] == 0 {
@@ -3388,7 +3408,6 @@ pub fn flush_open_files(at_exit: Bool) -> Str {
         if at_exit && state[FILE_ERROR] != 0 && byte_len(problem) == 0 {
             problem = implicit_close_problem(file.path, state[FILE_ERROR])
         }
-        slot += 1
     }
     problem
 }
@@ -3416,11 +3435,10 @@ fn argument_blob(args: List[Str]) -> Str {
     for arg in args {
         total += byte_len(arg) + 1
     }
-    let blob = new_str(total)
-    let mut at = 0
+    let blob = str_with_room(total)
     for arg in args {
-        at = put_str(blob, at, arg)
-        at = put_str(blob, at, ascii_char(0))
+        append_text(blob, arg)
+        append_text(blob, ascii_char(0))
     }
     blob
 }
@@ -3447,7 +3465,7 @@ pub fn exit_in_test(code: Int) -> Str {
 
 fn colon_after(text: Str, start: Int) -> Int {
     let mut at = start
-    while raw_byte_at(text, at) != 58 {
+    while byte_at(text, at) != 58 {
         at += 1
     }
     at
@@ -3455,7 +3473,7 @@ fn colon_after(text: Str, start: Int) -> Int {
 
 fn colon_before(text: Str, end: Int) -> Int {
     let mut at = end - 1
-    while raw_byte_at(text, at) != 58 {
+    while byte_at(text, at) != 58 {
         at -= 1
     }
     at
@@ -3496,8 +3514,8 @@ fn manifest_names(manifest: Str) -> List[Str] {
     let mut at = 0
     while at < n {
         let mut size = 0
-        while raw_byte_at(manifest, at) != 58 {
-            size = size * 10 + raw_byte_at(manifest, at) - 48
+        while byte_at(manifest, at) != 58 {
+            size = size * 10 + byte_at(manifest, at) - 48
             at += 1
         }
         names = names.push(raw_byte_slice(manifest, at + 1, at + 1 + size))
@@ -3507,19 +3525,17 @@ fn manifest_names(manifest: Str) -> List[Str] {
 }
 
 fn read_all(fd: Int) -> Str {
-    let mut buffer = new_str(READ_CHUNK)
-    let mut size = 0
+    let mut buffer = str_with_room(READ_CHUNK)
     while true {
-        if size == byte_len(buffer) {
+        if room(buffer) == 0 {
             buffer = grown(buffer)
         }
-        let n = sys_read(fd, buffer, size, byte_len(buffer) - size)
+        let n = sys_read_more(fd, buffer, WHOLE_ROOM)
         if n <= 0 {
             break
         }
-        size += n
     }
-    raw_byte_slice(buffer, 0, size)
+    raw_byte_slice(buffer, 0, byte_len(buffer))
 }
 
 fn ended_record(reason: Str) -> Str {
@@ -3571,7 +3587,7 @@ fn json_text(s: Str) -> Str {
     let mut start = 0
     let mut i = 0
     while i < n {
-        let escaped = json_escape(raw_byte_at(s, i))
+        let escaped = json_escape(byte_at(s, i))
         if byte_len(escaped) > 0 {
             out = out + raw_byte_slice(s, start, i) + escaped
             start = i + 1
@@ -3777,13 +3793,13 @@ fn net_error(endpoint: Str, errno: Int) -> NetError {
 
 fn decimal_part(text: Str, start: Int, end: Int) -> Int {
     let size = end - start
-    if size == 0 || size > 3 || (size > 1 && raw_byte_at(text, start) == 48) {
+    if size == 0 || size > 3 || (size > 1 && byte_at(text, start) == 48) {
         return -1
     }
     let mut value = 0
     let mut i = start
     while i < end {
-        let b = raw_byte_at(text, i)
+        let b = byte_at(text, i)
         if b < 48 || b > 57 {
             return -1
         }
@@ -3799,7 +3815,7 @@ fn ipv4_bytes(text: Str) -> Option[List[Int]] {
     let mut start = 0
     let mut i = 0
     while i <= n {
-        if i == n || raw_byte_at(text, i) == 46 {
+        if i == n || byte_at(text, i) == 46 {
             let part = decimal_part(text, start, i)
             if part < 0 {
                 return None
@@ -3825,7 +3841,7 @@ fn ipv6_groups(text: Str, start: Int, end: Int) -> Option[List[Int]] {
     let mut digits = 0
     let mut i = start
     while i <= end {
-        if i == end || raw_byte_at(text, i) == 58 {
+        if i == end || byte_at(text, i) == 58 {
             if digits == 0 {
                 return None
             }
@@ -3833,7 +3849,7 @@ fn ipv6_groups(text: Str, start: Int, end: Int) -> Option[List[Int]] {
             value = 0
             digits = 0
         } else {
-            let digit = hex_value(raw_byte_at(text, i))
+            let digit = hex_value(byte_at(text, i))
             if digit < 0 || digits == 4 {
                 return None
             }
@@ -3849,7 +3865,7 @@ fn double_colon(text: Str, from: Int) -> Int {
     let n = byte_len(text)
     let mut i = from
     while i + 1 < n {
-        if raw_byte_at(text, i) == 58 && raw_byte_at(text, i + 1) == 58 {
+        if byte_at(text, i) == 58 && byte_at(text, i + 1) == 58 {
             return i
         }
         i += 1
@@ -3894,7 +3910,7 @@ fn has_colon(text: Str) -> Bool {
     let n = byte_len(text)
     let mut i = 0
     while i < n {
-        if raw_byte_at(text, i) == 58 {
+        if byte_at(text, i) == 58 {
             return true
         }
         i += 1
@@ -3904,7 +3920,7 @@ fn has_colon(text: Str) -> Bool {
 
 fn unbracketed(host: Str) -> Str {
     let n = byte_len(host)
-    if n >= 2 && raw_byte_at(host, 0) == 91 && raw_byte_at(host, n - 1) == 93 {
+    if n >= 2 && byte_at(host, 0) == 91 && byte_at(host, n - 1) == 93 {
         return raw_byte_slice(host, 1, n - 1)
     }
     host
@@ -3974,7 +3990,7 @@ fn endpoint_text(bytes: List[Int], port: Int) -> Str {
 }
 
 fn given_endpoint(host: Str, port: Int) -> Str {
-    if has_colon(host) && raw_byte_at(host, 0) != 91 {
+    if has_colon(host) && byte_at(host, 0) != 91 {
         return "[" + host + "]:" + int_text(port)
     }
     host + ":" + int_text(port)
@@ -4004,8 +4020,8 @@ fn folds_to(text: Str, start: Int, lower: Str) -> Bool {
     }
     let mut k = 0
     while k < m {
-        let b = raw_byte_at(text, start + k)
-        if (if b >= 65 && b <= 90 { b + 32 } else { b }) != raw_byte_at(lower, k) {
+        let b = byte_at(text, start + k)
+        if (if b >= 65 && b <= 90 { b + 32 } else { b }) != byte_at(lower, k) {
             return false
         }
         k += 1
@@ -4015,7 +4031,7 @@ fn folds_to(text: Str, start: Int, lower: Str) -> Bool {
 
 fn without_root_dot(name: Str) -> Str {
     let n = byte_len(name)
-    if n > 0 && raw_byte_at(name, n - 1) == 46 { raw_byte_slice(name, 0, n - 1) } else { name }
+    if n > 0 && byte_at(name, n - 1) == 46 { raw_byte_slice(name, 0, n - 1) } else { name }
 }
 
 fn host_name_byte(b: Int) -> Bool {
@@ -4025,7 +4041,7 @@ fn host_name_byte(b: Int) -> Bool {
 fn numeric_label(name: Str, start: Int, end: Int) -> Bool {
     let mut i = start
     while i < end {
-        let b = raw_byte_at(name, i)
+        let b = byte_at(name, i)
         if b < 48 || b > 57 {
             return false
         }
@@ -4042,7 +4058,7 @@ fn valid_host_name(name: Str) -> Bool {
     let mut start = 0
     let mut i = 0
     while i <= n {
-        if i == n || raw_byte_at(name, i) == 46 {
+        if i == n || byte_at(name, i) == 46 {
             if i == start || i - start > LABEL_LIMIT {
                 return false
             }
@@ -4050,7 +4066,7 @@ fn valid_host_name(name: Str) -> Bool {
                 return false
             }
             start = i + 1
-        } else if !host_name_byte(raw_byte_at(name, i)) {
+        } else if !host_name_byte(byte_at(name, i)) {
             return false
         }
         i += 1
@@ -4064,7 +4080,7 @@ fn in_domain(name: Str, domain: Str) -> Bool {
     if n == d {
         return name == domain
     }
-    n > d && raw_byte_at(name, n - d - 1) == 46 && raw_byte_slice(name, n - d, n) == domain
+    n > d && byte_at(name, n - d - 1) == 46 && raw_byte_slice(name, n - d, n) == domain
 }
 
 fn config_lines(text: Str) -> List[List[Str]] {
@@ -4075,7 +4091,7 @@ fn config_lines(text: Str) -> List[List[Str]] {
     let mut comment = false
     let mut i = 0
     while i <= n {
-        let b = if i == n { 10 } else { raw_byte_at(text, i) }
+        let b = if i == n { 10 } else { byte_at(text, i) }
         let ends_word = b == 10 || b == 32 || b == 9 || b == 13 || b == 35 || b == 59
         if start >= 0 && ends_word {
             words = words.push(raw_byte_slice(text, start, i))
@@ -4178,7 +4194,7 @@ fn dot_count(name: Str) -> Int {
     let mut count = 0
     let mut i = 0
     while i < n {
-        if raw_byte_at(name, i) == 46 {
+        if byte_at(name, i) == 46 {
             count += 1
         }
         i += 1
@@ -4203,11 +4219,11 @@ fn query_packet(id: Int, name: Str, record: Int) -> Str {
     let mut start = 0
     let mut i = 0
     while i <= n {
-        if i == n || raw_byte_at(name, i) == 46 {
+        if i == n || byte_at(name, i) == 46 {
             bytes = bytes.push(i - start)
             let mut k = start
             while k < i {
-                bytes = bytes.push(raw_byte_at(name, k))
+                bytes = bytes.push(byte_at(name, k))
                 k += 1
             }
             start = i + 1
@@ -4219,14 +4235,14 @@ fn query_packet(id: Int, name: Str, record: Int) -> Str {
 }
 
 fn word_at(packet: Str, at: Int) -> Int {
-    raw_byte_at(packet, at) * 256 + raw_byte_at(packet, at + 1)
+    byte_at(packet, at) * 256 + byte_at(packet, at + 1)
 }
 
 fn after_name(packet: Str, from: Int) -> Int {
     let n = byte_len(packet)
     let mut at = from
     while at < n {
-        let b = raw_byte_at(packet, at)
+        let b = byte_at(packet, at)
         if b == 0 {
             return at + 1
         }
@@ -4245,7 +4261,7 @@ fn packet_bytes(packet: Str, start: Int, count: Int) -> List[Int] {
     let mut bytes: List[Int] = []
     let mut i = start
     while i < start + count {
-        bytes = bytes.push(raw_byte_at(packet, i))
+        bytes = bytes.push(byte_at(packet, i))
         i += 1
     }
     bytes
@@ -4263,10 +4279,10 @@ fn reply_code_text(code: Int) -> Str {
 
 fn reply_addresses(packet: Str, record: Int) -> Result[Option[List[List[Int]]], Str] {
     let n = byte_len(packet)
-    if band(raw_byte_at(packet, 2), 128) == 0 {
+    if band(byte_at(packet, 2), 128) == 0 {
         return Err("malformed reply")
     }
-    let code = band(raw_byte_at(packet, 3), 15)
+    let code = band(byte_at(packet, 3), 15)
     if code == 3 {
         return Ok(None)
     }
@@ -4302,7 +4318,7 @@ fn reply_addresses(packet: Str, record: Int) -> Result[Option[List[List[Int]]], 
         at = data + length
         answers -= 1
     }
-    if found.len() == 0 && band(raw_byte_at(packet, 2), 2) != 0 {
+    if found.len() == 0 && band(byte_at(packet, 2), 2) != 0 {
         return Err("reply truncated (DNS over TCP is not supported)")
     }
     Ok(Some(found))
@@ -4328,7 +4344,7 @@ fn dns_reply(fd: Int, server: List[Int], query: Str, id: Int, endpoint: Str) -> 
     let shown = endpoint_text(server, DNS_PORT)
     let bounded = set_option(fd, socket_level(), receive_timeout_option(), timeval(DNS_TIMEOUT_MILLIS))
     let address = sockaddr_text(server, DNS_PORT)
-    let connected = sys_connect(fd, address, byte_len(address))
+    let connected = sys_connect(fd, address)
     if connected < 0 {
         return Err(dns_failure(endpoint, shown, 0 - connected))
     }
@@ -4336,10 +4352,11 @@ fn dns_reply(fd: Int, server: List[Int], query: Str, id: Int, endpoint: Str) -> 
     if sent < 0 {
         return Err(dns_failure(endpoint, shown, 0 - sent))
     }
-    let buffer = new_str(DNS_REPLY_SPACE)
+    let buffer = str_with_room(DNS_REPLY_SPACE)
     let mut n = 0
     while n < 12 || word_at(buffer, 0) != id {
-        n = sys_read(fd, buffer, 0, DNS_REPLY_SPACE)
+        shorten(buffer, 0)
+        n = sys_read_more(fd, buffer, DNS_REPLY_SPACE)
         if n < 0 {
             return Err(dns_failure(endpoint, shown, 0 - n))
         }
@@ -4454,7 +4471,7 @@ fn option_value(value: Int) -> Str {
 }
 
 fn set_option(fd: Int, level: Int, name: Int, value: Str) -> Int {
-    sys_setsockopt(fd, level, name, value, byte_len(value))
+    sys_setsockopt(fd, level, name, value)
 }
 
 fn tune_connection(fd: Int) -> Unit {
@@ -4486,7 +4503,7 @@ fn connect_pending_errno() -> Int {
 }
 
 fn connect_through_signals(fd: Int, sockaddr: Str) -> Int {
-    let first = sys_connect(fd, sockaddr, byte_len(sockaddr))
+    let first = sys_connect(fd, sockaddr)
     if first != 0 - EINTR {
         return first
     }
@@ -4496,7 +4513,7 @@ fn connect_through_signals(fd: Int, sockaddr: Str) -> Int {
         if ready <= 0 {
             continue
         }
-        let again = sys_connect(fd, sockaddr, byte_len(sockaddr))
+        let again = sys_connect(fd, sockaddr)
         if again == 0 || again == 0 - EISCONN {
             return 0
         }
@@ -4531,12 +4548,12 @@ pub fn connect_result(host: Str, port: Int) -> Result[Conn, NetError] uses time 
 }
 
 fn sockaddr_port(buffer: Str) -> Int {
-    raw_byte_at(buffer, SOCKADDR_SLOT + 2) * 256 + raw_byte_at(buffer, SOCKADDR_SLOT + 3)
+    byte_at(buffer, SOCKADDR_SLOT + 2) * 256 + byte_at(buffer, SOCKADDR_SLOT + 3)
 }
 
 fn bound_listener(fd: Int, address: SocketAddress) -> Result[Listener, NetError] {
     let reused = set_option(fd, socket_level(), reuse_address_option(), option_value(1))
-    let bound = sys_bind(fd, address.sockaddr, byte_len(address.sockaddr))
+    let bound = sys_bind(fd, address.sockaddr)
     if bound < 0 {
         return Err(net_error(address.label, 0 - bound))
     }
@@ -4544,7 +4561,7 @@ fn bound_listener(fd: Int, address: SocketAddress) -> Result[Listener, NetError]
     if listening < 0 {
         return Err(net_error(address.label, 0 - listening))
     }
-    let buffer = new_str(SOCKADDR_SLOT + SOCKADDR_SPACE)
+    let buffer = zeroed_str(SOCKADDR_SLOT + SOCKADDR_SPACE)
     let named = sys_getsockname(fd, buffer)
     if named < 0 {
         return Err(net_error(address.label, 0 - named))
@@ -4565,7 +4582,7 @@ pub fn listen_result(host: Str, port: Int) -> Result[Listener, NetError] uses ti
 }
 
 fn peer_family(buffer: Str) -> Int {
-    if on_darwin() { raw_byte_at(buffer, SOCKADDR_SLOT + 1) } else { raw_byte_at(buffer, SOCKADDR_SLOT) }
+    if on_darwin() { byte_at(buffer, SOCKADDR_SLOT + 1) } else { byte_at(buffer, SOCKADDR_SLOT) }
 }
 
 fn peer_bytes(buffer: Str) -> List[Int] {
@@ -4574,7 +4591,7 @@ fn peer_bytes(buffer: Str) -> List[Int] {
     let mut bytes: List[Int] = []
     let mut i = start
     while i < start + count {
-        bytes = bytes.push(raw_byte_at(buffer, i))
+        bytes = bytes.push(byte_at(buffer, i))
         i += 1
     }
     bytes
@@ -4593,7 +4610,7 @@ fn listener_label(listener: Listener) -> Str {
 }
 
 pub fn accept_result(listener: Listener) -> Result[Conn, NetError] {
-    let buffer = new_str(SOCKADDR_SLOT + SOCKADDR_SPACE)
+    let buffer = zeroed_str(SOCKADDR_SLOT + SOCKADDR_SPACE)
     let fd = closing_on_exec(sys_accept(listener.fd, buffer, close_on_exec_flag()))
     if fd < 0 {
         return Err(net_error(listener_label(listener), 0 - fd))
@@ -4609,7 +4626,7 @@ pub fn accept_result(listener: Listener) -> Result[Conn, NetError] {
 fn missing_tail(buffer: Str, size: Int) -> Int {
     let mut at = size - 1
     while at >= 0 && at > size - 4 {
-        let b = raw_byte_at(buffer, at)
+        let b = byte_at(buffer, at)
         if band(b, 192) != 128 {
             let needed = at + utf8_width(b) - size
             return if needed > 0 { needed } else { 0 }
@@ -4624,15 +4641,15 @@ fn not_utf8(conn: Conn) -> NetError {
 }
 
 pub fn net_read_result(conn: Conn) -> Result[Str, NetError] {
-    let buffer = new_str(READ_CHUNK + 3)
-    let first = conn_chunk(conn, buffer, 0, READ_CHUNK)
+    let buffer = str_with_room(READ_CHUNK + 3)
+    let first = conn_chunk(conn, buffer, READ_CHUNK)
     if first < 0 {
         return Err(conn_error(conn, 0 - first))
     }
     let mut size = first
     let mut missing = missing_tail(buffer, size)
     while missing > 0 {
-        let n = conn_chunk(conn, buffer, size, missing)
+        let n = conn_chunk(conn, buffer, missing)
         if n < 0 {
             return Err(conn_error(conn, 0 - n))
         }
@@ -4650,8 +4667,8 @@ pub fn net_read_result(conn: Conn) -> Result[Str, NetError] {
 }
 
 pub fn net_read_bytes_result(conn: Conn) -> Result[Str, NetError] {
-    let buffer = new_str(READ_CHUNK)
-    let n = conn_chunk(conn, buffer, 0, READ_CHUNK)
+    let buffer = str_with_room(READ_CHUNK)
+    let n = conn_chunk(conn, buffer, READ_CHUNK)
     if n < 0 {
         return Err(conn_error(conn, 0 - n))
     }
@@ -4659,22 +4676,20 @@ pub fn net_read_bytes_result(conn: Conn) -> Result[Str, NetError] {
 }
 
 pub fn net_read_all_result(conn: Conn) -> Result[Str, NetError] {
-    let mut buffer = new_str(READ_CHUNK)
-    let mut size = 0
+    let mut buffer = str_with_room(READ_CHUNK)
     while true {
-        if size == byte_len(buffer) {
+        if room(buffer) == 0 {
             buffer = grown(buffer)
         }
-        let n = conn_chunk(conn, buffer, size, byte_len(buffer) - size)
+        let n = conn_chunk(conn, buffer, WHOLE_ROOM)
         if n < 0 {
             return Err(conn_error(conn, 0 - n))
         }
         if n == 0 {
             break
         }
-        size += n
     }
-    let text = raw_byte_slice(buffer, 0, size)
+    let text = raw_byte_slice(buffer, 0, byte_len(buffer))
     if !valid_utf8(text) {
         return Err(not_utf8(conn))
     }
@@ -4732,7 +4747,7 @@ struct ReceivedDatagram {
 }
 
 fn local_port(fd: Int, label: Str) -> Result[Int, NetError] {
-    let buffer = new_str(SOCKADDR_SLOT + SOCKADDR_SPACE)
+    let buffer = zeroed_str(SOCKADDR_SLOT + SOCKADDR_SPACE)
     let named = sys_getsockname(fd, buffer)
     if named < 0 {
         return Err(net_error(label, 0 - named))
@@ -4759,7 +4774,7 @@ fn closed_on_error[T](fd: Int, result: Result[T, NetError]) -> Result[T, NetErro
 }
 
 fn bound_port(fd: Int, address: SocketAddress) -> Result[Int, NetError] {
-    let bound = sys_bind(fd, address.sockaddr, byte_len(address.sockaddr))
+    let bound = sys_bind(fd, address.sockaddr)
     if bound < 0 {
         return Err(net_error(address.label, 0 - bound))
     }
@@ -4774,7 +4789,7 @@ pub fn udp_bind_result(host: Str, port: Int) -> Result[UdpSocket, NetError] uses
 }
 
 fn connected_port(fd: Int, address: SocketAddress) -> Result[Int, NetError] {
-    let done = sys_connect(fd, address.sockaddr, byte_len(address.sockaddr))
+    let done = sys_connect(fd, address.sockaddr)
     if done < 0 {
         return Err(net_error(address.label, 0 - done))
     }
@@ -4839,8 +4854,8 @@ pub fn udp_send_to_result(socket: UdpSocket, host: Str, port: Int, data: Str) ->
 }
 
 pub fn receive_from_result(socket: UdpSocket) -> Result[ReceivedDatagram, NetError] {
-    let buffer = new_str(DATAGRAM_BUFFER)
-    let address = new_str(SOCKADDR_SLOT + SOCKADDR_SPACE)
+    let buffer = str_with_room(DATAGRAM_BUFFER)
+    let address = zeroed_str(SOCKADDR_SLOT + SOCKADDR_SPACE)
     let n = sys_recvfrom(socket.fd, buffer, address)
     if n < 0 {
         return Err(net_error(udp_label(socket), 0 - n))
@@ -4872,15 +4887,15 @@ fn unix_sockaddr(path: Str) -> Result[Str, NetError] {
 }
 
 fn listener_path(fd: Int) -> Str {
-    let buffer = new_str(SOCKADDR_SLOT + UNIX_SOCKADDR_SPACE)
+    let buffer = zeroed_str(SOCKADDR_SLOT + UNIX_SOCKADDR_SPACE)
     let named = sys_getsockname(fd, buffer)
     if named < 0 {
         return ""
     }
     let start = SOCKADDR_SLOT + 2
-    let end = SOCKADDR_SLOT + smaller(raw_byte_at(buffer, 0) + 256 * raw_byte_at(buffer, 1), UNIX_SOCKADDR_SPACE)
+    let end = SOCKADDR_SLOT + smaller(byte_at(buffer, 0) + 256 * byte_at(buffer, 1), UNIX_SOCKADDR_SPACE)
     let mut at = start
-    while at < end && raw_byte_at(buffer, at) != 0 {
+    while at < end && byte_at(buffer, at) != 0 {
         at += 1
     }
     raw_byte_slice(buffer, start, at)
@@ -4908,7 +4923,7 @@ fn unix_listen_error(path: Str, errno: Int) -> NetError {
 pub fn listen_unix_result(path: Str) -> Result[Listener, NetError] {
     let sockaddr = unix_sockaddr(path)?
     let fd = opened_socket(AF_UNIX, SOCK_STREAM, path)?
-    let bound = sys_bind(fd, sockaddr, byte_len(sockaddr))
+    let bound = sys_bind(fd, sockaddr)
     if bound < 0 {
         let closed = sys_close(fd)
         return Err(unix_listen_error(path, 0 - bound))
@@ -4978,7 +4993,7 @@ fn byte_index(text: Str, wanted: Int, start: Int, end: Int) -> Int {
 
 fn last_byte_index(text: Str, wanted: Int) -> Int {
     let mut i = byte_len(text) - 1
-    while i >= 0 && raw_byte_at(text, i) != wanted {
+    while i >= 0 && byte_at(text, i) != wanted {
         i -= 1
     }
     i
@@ -4999,7 +5014,7 @@ fn is_token(text: Str) -> Bool {
 fn token_span(text: Str, start: Int, end: Int) -> Bool {
     let mut i = start
     while i < end {
-        if !token_byte(raw_byte_at(text, i)) {
+        if !token_byte(byte_at(text, i)) {
             return false
         }
         i += 1
@@ -5015,7 +5030,7 @@ fn authority_end(url: Str, start: Int) -> Int {
     let n = byte_len(url)
     let mut i = start
     while i < n {
-        let b = raw_byte_at(url, i)
+        let b = byte_at(url, i)
         if b == 47 || b == 63 || b == 35 {
             return i
         }
@@ -5032,7 +5047,7 @@ fn url_port(url: Str, digits: Str, default_port: Int) -> Result[Int, NetError] {
     let mut port = 0
     let mut i = 0
     while i < n {
-        let b = raw_byte_at(digits, i)
+        let b = byte_at(digits, i)
         if b < 48 || b > 57 {
             return Err(bad_url(url, "the port must be a number"))
         }
@@ -5046,12 +5061,12 @@ fn url_port(url: Str, digits: Str, default_port: Int) -> Result[Int, NetError] {
 }
 
 fn plain_path_end(url: Str, start: Int, n: Int) -> Int {
-    if start >= n || raw_byte_at(url, start) != 47 {
+    if start >= n || byte_at(url, start) != 47 {
         return -1
     }
     let mut i = start
     while i < n {
-        let b = raw_byte_at(url, i)
+        let b = byte_at(url, i)
         if b == 35 {
             return i
         }
@@ -5064,12 +5079,12 @@ fn plain_path_end(url: Str, start: Int, n: Int) -> Int {
 }
 
 fn url_host(url: Str, start: Int, n: Int, default_port: Int) -> Result[HttpTarget, NetError] {
-    if n > start && raw_byte_at(url, start) == 91 {
+    if n > start && byte_at(url, start) == 91 {
         let close = byte_index(url, 93, start, n)
         if close < 0 {
             return Err(bad_url(url, "an IPv6 host needs a closing `]`"))
         }
-        if close + 1 < n && raw_byte_at(url, close + 1) != 58 {
+        if close + 1 < n && byte_at(url, close + 1) != 58 {
             return Err(bad_url(url, "expected `:` and a port after `]`"))
         }
         let digits = if close + 1 < n { raw_byte_slice(url, close + 2, n) } else { "" }
@@ -5092,17 +5107,17 @@ fn request_path(url: Str, start: Int) -> Result[Str, NetError] {
         return Ok(raw_byte_slice(url, start, plain_end))
     }
     let mut bytes: List[Int] = []
-    if start >= n || raw_byte_at(url, start) != 47 {
+    if start >= n || byte_at(url, start) != 47 {
         bytes = bytes.push(47)
     }
     let mut i = start
-    while i < n && raw_byte_at(url, i) != 35 {
-        let b = raw_byte_at(url, i)
+    while i < n && byte_at(url, i) != 35 {
+        let b = byte_at(url, i)
         if b < 32 || b == 127 {
             return Err(bad_url(url, "the URL contains a control character"))
         }
         if b == 32 || b >= 128 {
-            bytes = bytes.push(37).push(raw_byte_at(UPPER_HEX, shr(b, 4))).push(raw_byte_at(UPPER_HEX, band(b, 15)))
+            bytes = bytes.push(37).push(byte_at(UPPER_HEX, shr(b, 4))).push(byte_at(UPPER_HEX, band(b, 15)))
         } else {
             bytes = bytes.push(b)
         }
@@ -5138,7 +5153,7 @@ fn bad_header(line: Str, reason: Str) -> NetError {
 
 fn blanks_end(text: Str, start: Int, end: Int) -> Int {
     let mut from = start
-    while from < end && blank_byte(raw_byte_at(text, from)) {
+    while from < end && blank_byte(byte_at(text, from)) {
         from += 1
     }
     from
@@ -5146,7 +5161,7 @@ fn blanks_end(text: Str, start: Int, end: Int) -> Int {
 
 fn blanks_start(text: Str, start: Int, end: Int) -> Int {
     let mut to = end
-    while to > start && blank_byte(raw_byte_at(text, to - 1)) {
+    while to > start && blank_byte(byte_at(text, to - 1)) {
         to -= 1
     }
     to
@@ -5164,7 +5179,7 @@ fn has_control_byte(text: Str) -> Bool {
 fn control_in(text: Str, start: Int, end: Int) -> Bool {
     let mut i = start
     while i < end {
-        let b = raw_byte_at(text, i)
+        let b = byte_at(text, i)
         if (b < 32 && b != 9) || b == 127 {
             return true
         }
@@ -5190,7 +5205,7 @@ fn header_line(line: Str) -> Result[Str, NetError] {
     if header_named(line, "content-length") || header_named(line, "transfer-encoding") {
         return Err(bad_header(line, "Content-Length is set from the body"))
     }
-    if from == colon + 2 && to == n && raw_byte_at(line, colon + 1) == 32 {
+    if from == colon + 2 && to == n && byte_at(line, colon + 1) == 32 {
         return Ok(line)
     }
     Ok(raw_byte_slice(line, 0, colon) + ": " + raw_byte_slice(line, from, to))
@@ -5198,7 +5213,7 @@ fn header_line(line: Str) -> Result[Str, NetError] {
 
 fn header_named(line: Str, lower: Str) -> Bool {
     let m = byte_len(lower)
-    m < byte_len(line) && raw_byte_at(line, m) == 58 && folds_to(line, 0, lower)
+    m < byte_len(line) && byte_at(line, m) == 58 && folds_to(line, 0, lower)
 }
 
 fn request_text(method: Str, target: HttpTarget, headers: List[Str], body: Str, closing: Bool) -> Result[Str, NetError] {
@@ -5234,10 +5249,10 @@ fn request_text(method: Str, target: HttpTarget, headers: List[Str], body: Str, 
 }
 
 fn receive(incoming: mut Incoming) -> Result[Bool, NetError] {
-    if incoming.size == byte_len(incoming.buffer) {
+    if room(incoming.buffer) == 0 {
         incoming.buffer = grown(incoming.buffer)
     }
-    let n = conn_chunk(incoming.conn, incoming.buffer, incoming.size, byte_len(incoming.buffer) - incoming.size)
+    let n = conn_chunk(incoming.conn, incoming.buffer, WHOLE_ROOM)
     if n < 0 {
         return Err(conn_error(incoming.conn, 0 - n))
     }
@@ -5278,21 +5293,21 @@ fn next_line(incoming: mut Incoming, from: Int) -> Result[Line, NetError] {
         }
         at = scan_byte(incoming.buffer, 10, at, incoming.size)
     }
-    let end = if at > from && raw_byte_at(incoming.buffer, at - 1) == 13 { at - 1 } else { at }
+    let end = if at > from && byte_at(incoming.buffer, at - 1) == 13 { at - 1 } else { at }
     Ok(Line { start: from, end: end, next: at + 1 })
 }
 
 fn status_code(incoming: Incoming, line: Line) -> Result[Int, NetError] {
     let text = incoming.buffer
     let s = line.start
-    let shaped = line.end - s >= 12 && matches_at(text, s, "HTTP/1.", 7) && raw_byte_at(text, s + 8) == 32 &&
-        (line.end == s + 12 || raw_byte_at(text, s + 12) == 32)
+    let shaped = line.end - s >= 12 && matches_at(text, s, "HTTP/1.", 7) && byte_at(text, s + 8) == 32 &&
+        (line.end == s + 12 || byte_at(text, s + 12) == 32)
     if !shaped {
         return Err(malformed(incoming, "the reply does not start with an HTTP/1.x status line"))
     }
     let mut code = 0
     for i in range(s + 9, s + 12) {
-        let b = raw_byte_at(text, i)
+        let b = byte_at(text, i)
         if b < 48 || b > 57 {
             return Err(malformed(incoming, "the status code is not a number"))
         }
@@ -5328,7 +5343,7 @@ fn read_fields(incoming: mut Incoming, from: Int, start: Int) -> Result[Fields, 
         if line.next - from > HTTP_HEAD_LIMIT {
             return Err(head_too_long(incoming))
         }
-        if blank_byte(raw_byte_at(incoming.buffer, line.start)) && last != "" {
+        if blank_byte(byte_at(incoming.buffer, line.start)) && last != "" {
             let folded = header_value(incoming, line.start, line.end)?
             headers = headers.insert(last, headers.get(last).unwrap_or("") + " " + folded)
         } else {
@@ -5354,14 +5369,14 @@ fn read_fields(incoming: mut Incoming, from: Int, start: Int) -> Result[Fields, 
 fn chunk_size(incoming: Incoming, line: Line) -> Result[Int, NetError] {
     let mut size = 0
     let mut at = line.start
-    while at < line.end && hex_value(raw_byte_at(incoming.buffer, at)) >= 0 {
+    while at < line.end && hex_value(byte_at(incoming.buffer, at)) >= 0 {
         if at - line.start < CHUNK_SIZE_DIGITS {
-            size = size * 16 + hex_value(raw_byte_at(incoming.buffer, at))
+            size = size * 16 + hex_value(byte_at(incoming.buffer, at))
         }
         at += 1
     }
     let digits = at - line.start
-    let rest_ok = at == line.end || raw_byte_at(incoming.buffer, at) == 59 || blank_byte(raw_byte_at(incoming.buffer, at))
+    let rest_ok = at == line.end || byte_at(incoming.buffer, at) == 59 || blank_byte(byte_at(incoming.buffer, at))
     if digits == 0 || digits > CHUNK_SIZE_DIGITS || !rest_ok {
         return Err(malformed(incoming, "malformed chunk size"))
     }
@@ -5390,10 +5405,11 @@ fn first_capacity(incoming: Incoming) -> Int {
 }
 
 fn make_room(incoming: Incoming, body: mut Body, wanted: Int, limit: Int) -> Unit {
-    if body.size + wanted <= byte_len(body.data) {
+    let space = room(body.data)
+    if wanted <= space {
         return ()
     }
-    let capacity = smaller(larger(BODY_GROWTH * byte_len(body.data), body.size + smaller(wanted, first_capacity(incoming))), limit)
+    let capacity = smaller(larger(BODY_GROWTH * (body.size + space), body.size + smaller(wanted, first_capacity(incoming))), limit)
     body.data = grown_to(body.data, capacity)
 }
 
@@ -5403,7 +5419,7 @@ fn take_buffered(incoming: Incoming, body: mut Body, from: Int, count: Int, limi
         return 0
     }
     make_room(incoming, mut body, taken, limit)
-    let copied = put_str(body.data, body.size, raw_byte_slice(incoming.buffer, from, from + taken))
+    append_text(body.data, raw_byte_slice(incoming.buffer, from, from + taken))
     body.size += taken
     taken
 }
@@ -5411,10 +5427,10 @@ fn take_buffered(incoming: Incoming, body: mut Body, from: Int, count: Int, limi
 fn receive_body(incoming: Incoming, body: mut Body, count: Int, limit: Int) -> Result[Unit, NetError] {
     let end = body.size + count
     while body.size < end {
-        if body.size == byte_len(body.data) {
+        if room(body.data) == 0 {
             make_room(incoming, mut body, end - body.size, limit)
         }
-        let n = conn_chunk(incoming.conn, body.data, body.size, smaller(byte_len(body.data), end) - body.size)
+        let n = conn_chunk(incoming.conn, body.data, end - body.size)
         if n < 0 {
             return Err(conn_error(incoming.conn, 0 - n))
         }
@@ -5430,19 +5446,21 @@ fn body_text(body: Body) -> Str {
     if body.size == 0 {
         return ""
     }
-    set_byte_len(body.data, body.size)
     body.data
 }
 
 fn compacted(incoming: mut Incoming, from: Int) -> Int {
     if from == incoming.size {
+        shorten(incoming.buffer, 0)
         incoming.size = 0
         return 0
     }
-    if 2 * from < byte_len(incoming.buffer) {
+    if 2 * from < incoming.size + room(incoming.buffer) {
         return from
     }
-    let copied = put_str(incoming.buffer, 0, raw_byte_slice(incoming.buffer, from, incoming.size))
+    let tail = raw_byte_slice(incoming.buffer, from, incoming.size)
+    shorten(incoming.buffer, 0)
+    append_text(incoming.buffer, tail)
     incoming.size -= from
     0
 }
@@ -5473,7 +5491,7 @@ fn content_length(incoming: Incoming, text: Str) -> Result[Int, NetError] {
     let n = byte_len(text)
     let mut length = 0
     for i in range(0, n) {
-        let b = raw_byte_at(text, i)
+        let b = byte_at(text, i)
         if b < 48 || b > 57 || n > CONTENT_LENGTH_DIGITS {
             return Err(malformed(incoming, "invalid Content-Length \"" + text + "\""))
         }
@@ -5492,7 +5510,7 @@ fn body_until_close(incoming: mut Incoming, start: Int) -> Result[Str, NetError]
 
 fn receive_more(incoming: Incoming, body: mut Body) -> Result[Bool, NetError] {
     make_room(incoming, mut body, HTTP_BUFFER, NO_BODY_LIMIT)
-    let n = conn_chunk(incoming.conn, body.data, body.size, byte_len(body.data) - body.size)
+    let n = conn_chunk(incoming.conn, body.data, WHOLE_ROOM)
     if n < 0 {
         return Err(conn_error(incoming.conn, 0 - n))
     }
@@ -5506,7 +5524,7 @@ fn ends_chunked(codings: Str) -> Bool {
 
 fn sized_body(incoming: mut Incoming, start: Int, length_text: Str) -> Result[Str, NetError] {
     let length = content_length(incoming, length_text)?
-    if start + length <= byte_len(incoming.buffer) {
+    if start + length <= incoming.size + room(incoming.buffer) {
         received(mut incoming, start + length)?
         return Ok(raw_byte_slice(incoming.buffer, start, start + length))
     }
@@ -5531,7 +5549,7 @@ fn without_body(method: Str, status: Int) -> Bool {
 }
 
 pub fn read_response_bytes_result(conn: Conn, method: Str) -> Result[HttpResponse, NetError] {
-    let mut incoming = Incoming { conn: conn, peer: conn.peer, buffer: new_str(HTTP_BUFFER), size: 0, serving: false }
+    let mut incoming = Incoming { conn: conn, peer: conn.peer, buffer: str_with_room(HTTP_BUFFER), size: 0, serving: false }
     let mut head = read_head(mut incoming, 0)?
     while head.status >= 100 && head.status < 200 && head.status != 101 {
         head = read_head(mut incoming, head.next)?
@@ -5562,7 +5580,7 @@ fn request_line(incoming: Incoming, line: Line) -> Result[RequestLine, NetError]
         return Err(malformed(incoming, "the method must be a token such as GET or POST"))
     }
     let version = raw_byte_slice(text, last_space + 1, n)
-    let minor = if byte_len(version) == 8 && starts_with_text(version, "HTTP/1.") { raw_byte_at(version, 7) - 48 } else { -1 }
+    let minor = if byte_len(version) == 8 && starts_with_text(version, "HTTP/1.") { byte_at(version, 7) - 48 } else { -1 }
     if minor < 0 || minor > 9 {
         return Err(malformed(incoming, "the version must be HTTP/1.1 or HTTP/1.0"))
     }
@@ -5575,14 +5593,14 @@ fn request_line(incoming: Incoming, line: Line) -> Result[RequestLine, NetError]
 }
 
 fn origin_target(incoming: Incoming, target: Str) -> Result[Str, NetError] {
-    if raw_byte_at(target, 0) == 47 || target == "*" {
+    if byte_at(target, 0) == 47 || target == "*" {
         return Ok(target)
     }
     if !starts_with_text(lower_text(target), "http://") {
         return Err(malformed(incoming, "the request target must start with /"))
     }
     let rest = raw_byte_slice(target, authority_end(target, 7), byte_len(target))
-    if byte_len(rest) > 0 && raw_byte_at(rest, 0) == 47 { Ok(rest) } else { Ok("/" + rest) }
+    if byte_len(rest) > 0 && byte_at(rest, 0) == 47 { Ok(rest) } else { Ok("/" + rest) }
 }
 
 fn first_request_line(incoming: mut Incoming) -> Result[Line, NetError] {
@@ -5635,7 +5653,7 @@ pub fn read_request_result(conn: Conn) -> Result[HttpRequest, NetError] {
 }
 
 pub fn read_request_bytes_result(conn: Conn) -> Result[HttpRequest, NetError] {
-    let mut incoming = Incoming { conn: conn, peer: conn.peer, buffer: new_str(HTTP_BUFFER), size: 0, serving: true }
+    let mut incoming = Incoming { conn: conn, peer: conn.peer, buffer: str_with_room(HTTP_BUFFER), size: 0, serving: true }
     if !receive(mut incoming)? {
         return Err(Closed(conn.peer))
     }
@@ -5771,6 +5789,7 @@ const WORKER_LIMIT: Int = 1024
 const POLL_IN: Int = 1
 const F_GETFL: Int = 3
 const F_SETFL: Int = 4
+const F_SETNOSIGPIPE_DARWIN: Int = 73
 const F_SETFD: Int = 2
 const FD_CLOEXEC: Int = 1
 
@@ -5778,14 +5797,14 @@ fn int32_at(bytes: Str, at: Int) -> Int {
     let mut value = 0
     let mut i = 3
     while i >= 0 {
-        value = value * 256 + raw_byte_at(bytes, at + i)
+        value = value * 256 + byte_at(bytes, at + i)
         i -= 1
     }
     value
 }
 
 fn pipe_ends() -> List[Int] {
-    let fds = new_str(8)
+    let fds = zeroed_str(8)
     let piped = sys_pipe(fds)
     if piped < 0 {
         return [piped]
@@ -5803,26 +5822,20 @@ pub fn task_fork_problem(pid: Int) -> Str {
     "cannot start a task: " + os_reason(0 - pid)
 }
 
-fn task_index(slots: List[Int], pid: Int) -> Int {
+fn finished_problem(pid: Int) -> Str {
+    let slots = task_slots()
     let mut i = 0
     while i < slots[TASK_COUNT] {
         if slots[TASK_PAIRS + 2 * i] == pid {
-            return i
+            return ""
         }
         i += 1
-    }
-    -1
-}
-
-fn finished_problem(pid: Int) -> Str {
-    if task_index(task_slots(), pid) >= 0 {
-        return ""
     }
     "task " + int_text(pid) + " was already waited for or stopped"
 }
 
 fn reaped_status(pid: Int) -> Int {
-    let status = new_str(8)
+    let status = zeroed_str(8)
     let waited = sys_wait4(pid, status, 0)
     int32_at(status, 0)
 }
@@ -5838,7 +5851,7 @@ pub fn task_stop_problem(pid: Int) -> Str {
 pub fn task_failure_text(status: Int, report: Str) -> Str {
     if band(status, 255) == TASK_ABORTED {
         let size = byte_len(report)
-        let end = if size > 0 && raw_byte_at(report, size - 1) == 10 { size - 1 } else { size }
+        let end = if size > 0 && byte_at(report, size - 1) == 10 { size - 1 } else { size }
         return raw_byte_slice(report, 0, end)
     }
     if band(status, 255) == TASK_EXITED {
@@ -5908,13 +5921,13 @@ pub fn serve_threads(listener: Listener, workers: Int, handle: fn(Conn) -> Unit)
 
 fn polled(fds: Str, entry: Int) -> Bool {
     let at = entry * POLL_ENTRY_BYTES + REVENTS_OFFSET
-    raw_byte_at(fds, at) != 0 || raw_byte_at(fds, at + 1) != 0
+    byte_at(fds, at) != 0 || byte_at(fds, at + 1) != 0
 }
 
 fn reaped_announced(fd: Int) -> Int {
-    let buffer = new_str(DRAIN_BYTES)
+    let buffer = str_with_room(DRAIN_BYTES)
     let mut reaped = 0
-    let mut got = sys_read(fd, buffer, 0, DRAIN_BYTES)
+    let mut got = sys_read_more(fd, buffer, DRAIN_BYTES)
     while got > 0 {
         let mut at = 0
         while at < got {
@@ -5925,7 +5938,8 @@ fn reaped_announced(fd: Int) -> Int {
             reaped += 1
             at += NOTIFY_RECORD_BYTES
         }
-        got = sys_read(fd, buffer, 0, DRAIN_BYTES)
+        shorten(buffer, 0)
+        got = sys_read_more(fd, buffer, DRAIN_BYTES)
     }
     reaped
 }
@@ -5934,14 +5948,14 @@ fn announced_task(records: Str, at: Int) -> Int {
     let mut task = 0
     let mut i = NOTIFY_RECORD_BYTES - 1
     while i >= 0 {
-        task = task * 256 + raw_byte_at(records, at + i)
+        task = task * 256 + byte_at(records, at + i)
         i -= 1
     }
     task
 }
 
 fn connection_task_for(listener: Listener, handle: fn(Conn) -> Unit, notify: Int) -> Int {
-    let buffer = new_str(SOCKADDR_SLOT + SOCKADDR_SPACE)
+    let buffer = zeroed_str(SOCKADDR_SLOT + SOCKADDR_SPACE)
     let fd = closing_on_exec(sys_accept(listener.fd, buffer, close_on_exec_flag()))
     if fd < 0 {
         return 0
@@ -6253,10 +6267,10 @@ fn spawn_failure(cmd: Command, errno: Int) -> Str {
 }
 
 fn failure_word(fd: Int) -> Int {
-    let buffer = new_str(4)
+    let buffer = str_with_room(4)
     let mut size = 0
     while size < 4 {
-        let n = sys_read(fd, buffer, size, 4 - size)
+        let n = sys_read_more(fd, buffer, 4 - size)
         if n == 0 - EINTR {
             continue
         }
@@ -6284,7 +6298,7 @@ fn poll_bytes(fd: Int, events: Int) -> List[Int] {
 }
 
 fn revents(fds: Str, index: Int) -> Int {
-    raw_byte_at(fds, 8 * index + 6) + 256 * raw_byte_at(fds, 8 * index + 7)
+    byte_at(fds, 8 * index + 6) + 256 * byte_at(fds, 8 * index + 7)
 }
 
 fn feed_ready(feed: mut Feed) -> Unit {
@@ -6301,10 +6315,10 @@ fn feed_ready(feed: mut Feed) -> Unit {
 }
 
 fn drain_ready(sink: mut Sink) -> Unit {
-    if sink.size == byte_len(sink.buffer) {
-        sink.buffer = if sink.size == 0 { new_str(PIPE_CHUNK) } else { grown(sink.buffer) }
+    if room(sink.buffer) == 0 {
+        sink.buffer = if sink.size == 0 { str_with_room(PIPE_CHUNK) } else { grown(sink.buffer) }
     }
-    let n = sys_read(sink.fd, sink.buffer, sink.size, byte_len(sink.buffer) - sink.size)
+    let n = sys_read_more(sink.fd, sink.buffer, WHOLE_ROOM)
     if n > 0 {
         sink.size += n
         return
@@ -6320,7 +6334,6 @@ fn sink_text(sink: Sink) -> Str {
     if sink.size == 0 {
         return ""
     }
-    set_byte_len(sink.buffer, sink.size)
     if valid_utf8(sink.buffer) { sink.buffer } else { lossy_text(sink.buffer, 0, sink.size) }
 }
 
@@ -6379,7 +6392,7 @@ fn exit_before(exit_fd: Int, deadline: Int) -> Bool uses time {
 fn reaped_by_naps(pid: Int, deadline: Int) -> Int uses time {
     let mut nap = 1
     while true {
-        let status = new_str(8)
+        let status = zeroed_str(8)
         let waited = sys_wait4(pid, status, WNOHANG)
         if waited == pid {
             return int32_at(status, 0)
@@ -6442,6 +6455,12 @@ struct Spawned {
     errors: Int,
 }
 
+fn thread_sigpipe_held(held: Bool) -> Unit {
+    if !on_darwin() {
+        let changed = sys_sigpipe(held)
+    }
+}
+
 fn spawned_child(cmd: Command, path: Str, environment: List[Str], envc: Int) -> Result[Spawned, Str] {
     let strings = [cmd.dir, path, cmd.program] + cmd.args + environment
     if !fits_exec(strings) {
@@ -6451,6 +6470,9 @@ fn spawned_child(cmd: Command, path: Str, environment: List[Str], envc: Int) -> 
     let ends = open_pipes(if cmd.show_output { 2 } else { 4 })
     if ends.len() == 1 {
         return Err(start_failure(cmd, STEP_START, 0 - ends[0]))
+    }
+    if on_darwin() {
+        let quiet = sys_fcntl(ends[3], F_SETNOSIGPIPE_DARWIN, 1)
     }
     let report = lifted(ends[1])
     let input = lifted(ends[2])
@@ -6479,7 +6501,7 @@ fn spawned_output(cmd: Command, path: Str, environment: List[Str], envc: Int, st
     let mut feed = Feed { fd: spawned.input, text: cmd.stdin, at: 0 }
     if feeding {
         set_blocking(feed.fd, false)
-        let ignored = sys_sigpipe(true)
+        thread_sigpipe_held(true)
     } else {
         close_all([feed.fd])
         feed.fd = NOT_OPEN
@@ -6489,7 +6511,7 @@ fn spawned_output(cmd: Command, path: Str, environment: List[Str], envc: Int, st
     let deadline = run_deadline(started, cmd.timeout_millis)
     let mut timed_out = pipe_through(mut feed, mut out, mut err, deadline)
     if feeding {
-        let restored = sys_sigpipe(false)
+        thread_sigpipe_held(false)
     }
     let mut status = if timed_out { -1 } else { reaped_before(pid, deadline) }
     if status < 0 {
@@ -6503,6 +6525,7 @@ fn spawned_output(cmd: Command, path: Str, environment: List[Str], envc: Int, st
 
 const CHILD_OWNER: Int = 0
 const CHILD_IO: Int = 1
+const CHILD_IO_SLOT: Str = "child_io"
 const CHILD_FINAL: Int = 2
 const CHILD_STATE_WORDS: Int = 3
 const CHILD_RUNNING: Int = -1
@@ -6599,7 +6622,7 @@ fn started_child(cmd: Command, path: Str, environment: List[Str], envc: Int, inp
     }
     let state = new_list(CHILD_STATE_WORDS)
     poke(state, CHILD_OWNER, task_identity())
-    poke(state, CHILD_IO, keep_object(io))
+    poke(state, CHILD_IO, child_cell(io))
     poke(state, CHILD_FINAL, CHILD_RUNNING)
     Ok(Child { pid: pid, state: state })
 }
@@ -6612,12 +6635,42 @@ pub fn child_task_problem(child: Child) -> Str {
     if child.state[CHILD_OWNER] != task_identity() { OTHER_TASK_CHILD } else { "" }
 }
 
+fn child_cell(io: ChildIo) -> Int {
+    let mut cells: List[Option[ChildIo]] = if slot_full(CHILD_IO_SLOT) { slot_take(CHILD_IO_SLOT) } else { [] }
+    let at = free_cell(cells)
+    if at == cells.len() {
+        cells = cells.push(Some(io))
+    } else {
+        let was = swap_item(cells, at, Some(io))
+    }
+    slot_put(CHILD_IO_SLOT, cells)
+    at
+}
+
 fn taken_io(child: Child) -> ChildIo {
-    take_object(child.state[CHILD_IO])
+    let cells: List[Option[ChildIo]] = slot_get(CHILD_IO_SLOT)
+    taken_cell(cells, child.state[CHILD_IO])
 }
 
 fn kept_io(child: Child, io: ChildIo) -> Unit {
-    poke(child.state, CHILD_IO, keep_object(io))
+    let cells: List[Option[ChildIo]] = slot_get(CHILD_IO_SLOT)
+    let was = swap_item(cells, child.state[CHILD_IO], Some(io))
+}
+
+fn free_cell[T](cells: List[Option[T]]) -> Int {
+    for at in range(0, cells.len()) {
+        if cells[at].is_none() {
+            return at
+        }
+    }
+    cells.len()
+}
+
+fn taken_cell[T](cells: List[Option[T]], at: Int) -> T {
+    match swap_item(cells, at, None) {
+        Some(value) => value,
+        None => fail("a kept value was taken twice"),
+    }
 }
 
 fn finished_child(child: Child, io: mut ChildIo) -> Int {
@@ -6694,7 +6747,7 @@ fn line_end(stream: mut ChildStream) -> Int {
 
 fn taken_line(stream: mut ChildStream, at: Int) -> Str {
     let start = stream.start
-    let plain = start >= stream.wide_until && (at == start || raw_byte_at(stream.buffer, at - 1) != CARRIAGE_RETURN)
+    let plain = start >= stream.wide_until && (at == start || byte_at(stream.buffer, at - 1) != CARRIAGE_RETURN)
     stream.start = min(at + 1, stream.size)
     stream.scanned = stream.start
     if plain {
@@ -6746,7 +6799,7 @@ fn exit_by_wait(io: mut ChildIo, options: Int) -> Unit {
     if !exit_unknown(io) {
         return
     }
-    let status = new_str(8)
+    let status = zeroed_str(8)
     let mut waited = 0 - EINTR
     while waited == 0 - EINTR {
         waited = sys_wait4(io.pid, status, options)
@@ -6794,7 +6847,7 @@ fn drain_after_exit(stream: mut ChildStream) -> Unit {
 
 fn read_child_stream(stream: mut ChildStream) -> Unit {
     make_child_room(mut stream)
-    let n = sys_read(stream.fd, stream.buffer, stream.size, byte_len(stream.buffer) - stream.size)
+    let n = sys_read_more(stream.fd, stream.buffer, WHOLE_ROOM)
     if n > 0 {
         if !ascii_range(stream.buffer, stream.size, stream.size + n) {
             stream.wide_until = stream.size + n
@@ -6815,31 +6868,30 @@ fn make_child_room(stream: mut ChildStream) -> Unit {
         stream.size = 0
         stream.scanned = 0
         stream.wide_until = 0
-    }
-    if byte_len(stream.buffer) == 0 {
-        stream.buffer = new_str(PIPE_CHUNK)
-        return
+        if byte_len(stream.buffer) > 0 {
+            shorten(stream.buffer, 0)
+        }
     }
     if stream.start > 0 {
         let kept = stream.size - stream.start
-        let moved = new_str(max(PIPE_CHUNK, 2 * kept))
-        let copied = put_str(moved, 0, raw_byte_slice(stream.buffer, stream.start, stream.size))
+        let moved = str_with_room(max(PIPE_CHUNK, 2 * kept))
+        append_text(moved, raw_byte_slice(stream.buffer, stream.start, stream.size))
         stream.buffer = moved
         stream.scanned -= stream.start
         stream.wide_until = max(0, stream.wide_until - stream.start)
         stream.size = kept
         stream.start = 0
     }
-    if stream.size == byte_len(stream.buffer) {
-        stream.buffer = grown(stream.buffer)
+    if room(stream.buffer) == 0 {
+        stream.buffer = if stream.size == 0 { str_with_room(PIPE_CHUNK) } else { grown(stream.buffer) }
     }
 }
 
 fn feed_child(io: mut ChildIo) -> Unit {
     let left = byte_len(io.input) - io.input_at
-    let ignored = sys_sigpipe(true)
+    thread_sigpipe_held(true)
     let n = sys_write(io.input_fd, io.input, io.input_at, min(left, PIPE_CHUNK))
-    let restored = sys_sigpipe(false)
+    thread_sigpipe_held(false)
     if n > 0 {
         io.input_at += n
         if io.input_at == byte_len(io.input) {
@@ -6961,7 +7013,7 @@ pub fn child_send_signal(child: Child, signal: Signal) -> Unit {
     kept_io(child, io)
 }
 
-const POLICY_SLOT: Int = 0
+const POLICY_SLOT: Str = "policy"
 const ALL_ITEMS: Str = "*"
 const ANY_PORT: Int = -1
 const LOOPBACK_KEY: Str = "loopback"
@@ -7140,6 +7192,7 @@ struct Policy {
     beneath_opens: List[Int],
     hows: List[Str],
     os_reason: Str,
+    smc: Grant,
 }
 
 struct LayerRule {
@@ -7174,7 +7227,7 @@ fn last_component(path: Str) -> Str {
     let n = byte_len(path)
     let mut i = 0
     while i < n {
-        if raw_byte_at(path, i) == SLASH {
+        if byte_at(path, i) == SLASH {
             start = i + 1
         }
         i += 1
@@ -7190,7 +7243,7 @@ fn run_grant(item: Str, search: Str) -> RunGrant {
 fn net_grant(item: Str) -> NetGrant {
     let n = byte_len(item)
     let mut split = -1
-    if n > 0 && raw_byte_at(item, 0) == 91 {
+    if n > 0 && byte_at(item, 0) == 91 {
         let close = find_text(item, "]", 0)
         if close + 1 < n {
             split = close + 1
@@ -7209,7 +7262,7 @@ fn net_grant(item: Str) -> NetGrant {
 }
 
 fn parsed_policy(text: Str) -> Policy {
-    let mut policy = Policy { read: no_grant(), write: no_grant(), net: no_grant(), env: no_grant(), run: no_grant(), hosts: [], unix: [], programs: [], flags: fs_flags(), cwd: no_dir(), slash: no_dir(), reads: no_scope(), writes: no_scope(), beneath_opens: [0], hows: [], os_reason: KERNEL_LAYER_NOT_APPLIED }
+    let mut policy = Policy { read: no_grant(), write: no_grant(), net: no_grant(), env: no_grant(), run: no_grant(), hosts: [], unix: [], programs: [], flags: fs_flags(), cwd: no_dir(), slash: no_dir(), reads: no_scope(), writes: no_scope(), beneath_opens: [0], hows: [], os_reason: KERNEL_LAYER_NOT_APPLIED, smc: no_grant() }
     let search = start_search_path()
     for line in split_text(text, "\n") {
         if !starts_with_text(line, "allow-") {
@@ -7227,6 +7280,8 @@ fn parsed_policy(text: Str) -> Policy {
             policy.write = widened(policy.write, item)
         } else if kind == "env" {
             policy.env = widened(policy.env, item)
+        } else if kind == "smc" {
+            policy.smc = widened(policy.smc, item)
         } else if kind == "net" && starts_with_text(item, UNIX_GRANT_PREFIX) {
             policy.unix = policy.unix.push(normal_path(raw_byte_slice(item, byte_len(UNIX_GRANT_PREFIX), byte_len(item))))
         } else if kind == "net" {
@@ -7245,11 +7300,10 @@ fn parsed_policy(text: Str) -> Policy {
 }
 
 fn active_policy() -> Policy {
-    let table = policy_table()
-    if table[POLICY_SLOT] == 0 {
-        poke(table, POLICY_SLOT, keep_object(parsed_policy(manifest_text())))
+    if !slot_full(POLICY_SLOT) {
+        slot_put(POLICY_SLOT, parsed_policy(manifest_text()))
     }
-    let policy: Policy = object_at(table[POLICY_SLOT])
+    let policy: Policy = slot_get(POLICY_SLOT)
     policy
 }
 
@@ -7292,8 +7346,7 @@ pub fn policy_start() -> Unit uses io {
     mark_inherited_descriptors()
     let mut policy = parsed_policy(manifest_text())
     policy.os_reason = kernel_layer(policy)
-    share_object(policy)
-    poke(policy_table(), POLICY_SLOT, keep_object(policy))
+    slot_put(POLICY_SLOT, policy)
     for grant in policy.programs {
         if byte_len(grant.path) == 0 {
             eprint("zontan: --allow-run=" + grant.written + ": not found in PATH")
@@ -7353,7 +7406,7 @@ fn kernel_layer(policy: Policy) -> Str {
 
 fn seccomp_layer(policy: Policy) -> Str {
     let program = seccomp_program(target() == "linux-x86-64", policy.net.given, policy.unix.len() > 0)
-    let installed = sys_seccomp_filter(program_bytes(program), program.len())
+    let installed = sys_seccomp_filter(program_bytes(program))
     if installed < 0 { failed_call("seccomp", installed) } else { "" }
 }
 
@@ -7379,7 +7432,7 @@ fn landlock_layer(policy: Policy) -> Str {
     }
     let tcp = handles_tcp(policy, abi)
     let attr = ruleset_attr(abi, tcp)
-    let ruleset = sys_landlock_create_ruleset(attr, byte_len(attr))
+    let ruleset = sys_landlock_create_ruleset(attr)
     if ruleset < 0 {
         return failed_call("landlock_create_ruleset", ruleset)
     }
@@ -7511,21 +7564,21 @@ fn layer_rules(policy: Policy, abi: Int) -> LayerRules {
 
 fn seatbelt_layer(policy: Policy) -> Str {
     let profile = seatbelt_profile(seatbelt_rules(policy))
-    let applied = sys_sandbox_init(c_path(profile), new_str(SANDBOX_ERROR_SLOT_BYTES))
+    let applied = sys_sandbox_init(c_path(profile), zeroed_str(SANDBOX_ERROR_SLOT_BYTES))
     if applied < 0 { failed_call("sandbox_init", applied) } else { "" }
 }
 
 fn canonical_path(fd: Int) -> Option[Str] {
-    let buffer = new_str(CANONICAL_PATH_BYTES)
+    let buffer = zeroed_str(CANONICAL_PATH_BYTES)
     if sys_fcntl_path(fd, buffer) < 0 {
         return None
     }
     let mut n = 0
-    while n < CANONICAL_PATH_BYTES && raw_byte_at(buffer, n) != 0 {
+    while n < CANONICAL_PATH_BYTES && byte_at(buffer, n) != 0 {
         n += 1
     }
-    set_byte_len(buffer, n)
-    Some(buffer)
+    shorten(buffer, n)
+    if valid_utf8(buffer) { Some(buffer) } else { None }
 }
 
 fn seatbelt_paths(flags: FsFlags, path: Str, subpath: Bool) -> List[SeatbeltPath] {
@@ -7636,7 +7689,7 @@ fn seatbelt_rules(policy: Policy) -> SeatbeltRules {
     if policy.net.given {
         readable = readable + seatbelt_paths(flags, HOSTS_PATH, false) + seatbelt_paths(flags, RESOLV_CONF_PATH, false) + cert_file_seatbelt_paths(flags)
     }
-    SeatbeltRules { executable: executable, readable: readable, writable: grant_seatbelt_paths(policy.write, policy.writes), run: policy.run.given, net: policy.net.given, net_all: policy.net.all, ports: seatbelt_ports(policy), resolves: resolves_names(policy), unix: unix_seatbelt_paths(policy) }
+    SeatbeltRules { executable: executable, readable: readable, writable: grant_seatbelt_paths(policy.write, policy.writes), run: policy.run.given, net: policy.net.given, net_all: policy.net.all, ports: seatbelt_ports(policy), resolves: resolves_names(policy), unix: unix_seatbelt_paths(policy), smc: policy.smc.given && smc_reached() }
 }
 
 fn unix_seatbelt_paths(policy: Policy) -> List[Str] {
@@ -7730,7 +7783,7 @@ fn no_scope() -> Scope {
 }
 
 fn status_at(flags: FsFlags, dirfd: Int, name: Str, follow: Bool) -> Status {
-    let buffer = new_str(STAT_BUFFER_BYTES)
+    let buffer = zeroed_str(STAT_BUFFER_BYTES)
     let code = sys_stat_at(dirfd, c_path(name), buffer, if follow { 0 } else { flags.at_no_follow })
     if code < 0 {
         return Status { code: code, mode: 0, dev: 0, ino: 0 }
@@ -7776,18 +7829,17 @@ fn same_dir(a: Dir, b: Dir) -> Bool {
 }
 
 fn link_target(dirfd: Int, name: Str) -> Option[Str] {
-    let buffer = new_str(PATH_LIMIT)
+    let buffer = str_with_room(PATH_LIMIT)
     let n = sys_readlinkat(dirfd, c_path(name), buffer)
-    if n <= 0 || n >= PATH_LIMIT {
+    if n <= 0 || n >= PATH_LIMIT || !valid_utf8(buffer) {
         return None
     }
-    set_byte_len(buffer, n)
     Some(buffer)
 }
 
 fn without_trailing_slashes(path: Str) -> Str {
     let mut end = byte_len(path)
-    while end > 1 && raw_byte_at(path, end - 1) == SLASH {
+    while end > 1 && byte_at(path, end - 1) == SLASH {
         end -= 1
     }
     raw_byte_slice(path, 0, end)
@@ -8120,7 +8172,7 @@ fn quick_base(policy: Policy, scope: Scope, path: Str, slash: Int) -> Int {
     if scope.climbs >= 0 {
         return policy.cwd.fd
     }
-    if slash <= 0 || slash + 1 >= byte_len(path) || raw_byte_at(path, slash + 1) == SLASH {
+    if slash <= 0 || slash + 1 >= byte_len(path) || byte_at(path, slash + 1) == SLASH {
         return -1
     }
     match entered_root(scope.roots, policy.cwd, raw_byte_slice(path, 0, slash)) {
@@ -8952,10 +9004,10 @@ pub fn archive_read_result(fd: Int, at: Int, count: Int) -> Result[Str, Str] {
     if moved < 0 {
         return Err(os_reason(0 - moved))
     }
-    let buffer = new_str(count)
+    let buffer = str_with_room(count)
     let mut size = 0
     while size < count {
-        let n = sys_read(fd, buffer, size, count - size)
+        let n = sys_read_more(fd, buffer, count - size)
         if n < 0 {
             return Err(os_reason(0 - n))
         }
@@ -8964,7 +9016,6 @@ pub fn archive_read_result(fd: Int, at: Int, count: Int) -> Result[Str, Str] {
         }
         size += n
     }
-    set_byte_len(buffer, size)
     Ok(buffer)
 }
 
@@ -9021,7 +9072,7 @@ fn extraction_policy(flags: FsFlags, root: Int) -> Policy {
     let beneath = Scope { roots: [Root { dir: here, entry: RootEntry { dev: 0, ino: 0, name: "" }, tail: [], exact: false }], climbs: 0, restricted: false }
     let slash = opened_dir(flags, flags.at_cwd, "/", true).unwrap_or(no_dir())
     let opens = new_list(1)
-    Policy { read: no_grant(), write: no_grant(), net: no_grant(), env: no_grant(), run: no_grant(), hosts: [], unix: [], programs: [], flags: flags, cwd: here, slash: slash, reads: beneath, writes: beneath, beneath_opens: opens, hows: [], os_reason: "" }
+    Policy { read: no_grant(), write: no_grant(), net: no_grant(), env: no_grant(), run: no_grant(), hosts: [], unix: [], programs: [], flags: flags, cwd: here, slash: slash, reads: beneath, writes: beneath, beneath_opens: opens, hows: [], os_reason: "", smc: no_grant() }
 }
 
 fn entry_reason(errno: Int) -> Str {
@@ -9348,6 +9399,34 @@ pub fn checked_getenv(name: Str) -> Option[Str] uses io {
     None
 }
 
+const SMC_KEY_BYTES: Int = 4
+const SMC_NOT_GRANTED: Int = -2
+
+pub fn smc_call_result(record: Str, reply: Str) -> Int {
+    sys_smc_call(record, reply)
+}
+
+pub fn checked_smc_call(record: Str, reply: Str) -> Int uses io {
+    let smc = active_policy().smc
+    let key = smc_record_key(record)
+    if smc.all || listed(smc.items, key) {
+        return smc_call_result(record, reply)
+    }
+    let reason = if smc.given { "not in " + flag_text("smc", smc) } else { "needs --allow-smc=" + key }
+    let refused = denied("smc(" + show_str(key) + "): " + reason)
+    SMC_NOT_GRANTED
+}
+
+fn smc_record_key(record: Str) -> Str {
+    let reversed = new_list(SMC_KEY_BYTES)
+    let mut at = 0
+    while at < SMC_KEY_BYTES {
+        poke(reversed, at, byte_at(record, SMC_KEY_BYTES - 1 - at))
+        at += 1
+    }
+    str_from_bytes(reversed, 0, SMC_KEY_BYTES)
+}
+
 fn is_mapped_ipv4(bytes: List[Int]) -> Bool {
     if bytes.len() != 16 || bytes[10] != 255 || bytes[11] != 255 {
         return false
@@ -9657,12 +9736,11 @@ pub fn checked_run_program(program: Str, args: List[Str]) -> Result[Output, Str]
     checked_run_command(command_value(program, args))
 }
 
-const ROOTS_STATE_SLOT: Int = 0
-const ROOTS_STORE_SLOT: Int = 1
+const ROOTS_STATE_SLOT: Str = "tls_roots_state"
+const ROOTS_STORE_SLOT: Str = "tls_roots_store"
 const ROOTS_NOT_LOOKED_UP: Int = 0
 const ROOTS_EMBEDDED: Int = 1
 const ROOTS_CUSTOM: Int = 2
-const NO_KEPT_STORE: Int = 0
 const CODE_STORE: Int = 83
 const CODE_BAD_CERTIFICATE: Int = 67
 const CODE_BAD_RESPONSE: Int = 82
@@ -9675,7 +9753,10 @@ const BUNDLE_ROOTS: Int = 1
 const NO_ROOTS_TEXT: Str = "no trusted root certificates: none were embedded at build time and no system CA bundle was found; install the ca-certificates package, set SSL_CERT_FILE to a PEM bundle, or call set_ca_certs(pem)"
 
 fn tls_failure(endpoint: Str, code: Str) -> NetError {
-    let tag = raw_byte_at(code, 0)
+    if byte_len(code) == 0 {
+        return NetOther(endpoint)
+    }
+    let tag = byte_at(code, 0)
     let text = raw_byte_slice(code, 1, byte_len(code))
     if tag == CODE_ERRNO {
         return net_error(endpoint, parse_int(text).unwrap_or(0))
@@ -9694,32 +9775,30 @@ fn tls_failure(endpoint: Str, code: Str) -> NetError {
     }
 }
 
-fn release_custom_roots(slots: List[Int]) -> Unit {
-    if slots[ROOTS_STORE_SLOT] != NO_KEPT_STORE {
-        let released: Str = take_object(slots[ROOTS_STORE_SLOT])
-        poke(slots, ROOTS_STORE_SLOT, NO_KEPT_STORE)
+fn release_custom_roots() -> Unit {
+    if slot_full(ROOTS_STORE_SLOT) {
+        let released: Str = slot_take(ROOTS_STORE_SLOT)
     }
 }
 
 pub fn set_ca_certs_result(pem: Str) -> Result[Unit, NetError] {
-    let slots = tls_slots()
     if byte_len(pem) == 0 {
-        release_custom_roots(slots)
-        poke(slots, ROOTS_STATE_SLOT, ROOTS_NOT_LOOKED_UP)
+        release_custom_roots()
+        slot_put(ROOTS_STATE_SLOT, ROOTS_NOT_LOOKED_UP)
         return Ok(())
     }
     let parsed = tls_parse_roots_hook(pem, STRICT_ROOTS)
-    if raw_byte_at(parsed, 0) != CODE_STORE {
+    if byte_at(parsed, 0) != CODE_STORE {
         return Err(tls_failure(CUSTOM_ROOTS_ENDPOINT, parsed))
     }
-    release_custom_roots(slots)
-    let kept = kept_roots(slots, raw_byte_slice(parsed, 1, byte_len(parsed)))
+    release_custom_roots()
+    let kept = kept_roots(raw_byte_slice(parsed, 1, byte_len(parsed)))
     Ok(())
 }
 
-fn kept_roots(slots: List[Int], store: Str) -> Str {
-    poke(slots, ROOTS_STORE_SLOT, keep_object(store))
-    poke(slots, ROOTS_STATE_SLOT, ROOTS_CUSTOM)
+fn kept_roots(store: Str) -> Str {
+    slot_put(ROOTS_STORE_SLOT, store)
+    slot_put(ROOTS_STATE_SLOT, ROOTS_CUSTOM)
     store
 }
 
@@ -9727,6 +9806,7 @@ const SSL_CERT_FILE_VARIABLE: Str = "SSL_CERT_FILE"
 const TLS_SESSION_SLOT: Int = 0
 const TLS_PENDING_SLOT: Int = 1
 const NOTHING_KEPT: Int = 0
+const TLS_PENDING_CELLS: Str = "tls_pending"
 const TLS_FAILED: Int = -1
 const CLOSE_NOTIFY_SEND_MILLIS: Int = 5000
 const TLS_OWNER_SLOT: Int = 2
@@ -9769,17 +9849,17 @@ fn file_problem(path: Str, error: FsError) -> Str {
     }
 }
 
-fn cert_file_roots(slots: List[Int], path: Str) -> Result[Str, NetError] {
+fn cert_file_roots(path: Str) -> Result[Str, NetError] {
     let endpoint = SSL_CERT_FILE_VARIABLE + "=" + path
     let text = match read_file_result(path) {
         Ok(text) => text,
         Err(error) => return Err(BadCertificate(endpoint + ": " + file_problem(path, error))),
     }
     let parsed = tls_parse_roots_hook(text, BUNDLE_ROOTS)
-    if raw_byte_at(parsed, 0) != CODE_STORE {
+    if byte_at(parsed, 0) != CODE_STORE {
         return Err(tls_failure(endpoint, parsed))
     }
-    Ok(kept_roots(slots, raw_byte_slice(parsed, 1, byte_len(parsed))))
+    Ok(kept_roots(raw_byte_slice(parsed, 1, byte_len(parsed))))
 }
 
 fn system_roots() -> Option[Str] {
@@ -9787,7 +9867,7 @@ fn system_roots() -> Option[Str] {
         match read_file_result(path) {
             Ok(text) => {
                 let parsed = tls_parse_roots_hook(text, BUNDLE_ROOTS)
-                if raw_byte_at(parsed, 0) == CODE_STORE {
+                if byte_at(parsed, 0) == CODE_STORE {
                     return Some(raw_byte_slice(parsed, 1, byte_len(parsed)))
                 }
             }
@@ -9798,25 +9878,25 @@ fn system_roots() -> Option[Str] {
 }
 
 fn handshake_roots(host: Str, port: Int) -> Result[Str, NetError] {
-    let slots = tls_slots()
-    if slots[ROOTS_STATE_SLOT] == ROOTS_EMBEDDED {
+    let state: Int = slot_get(ROOTS_STATE_SLOT)
+    if state == ROOTS_EMBEDDED {
         return Ok(tls_embedded_roots_hook())
     }
-    if slots[ROOTS_STATE_SLOT] == ROOTS_CUSTOM {
-        let store: Str = object_at(slots[ROOTS_STORE_SLOT])
+    if state == ROOTS_CUSTOM {
+        let store: Str = slot_get(ROOTS_STORE_SLOT)
         return Ok(store)
     }
     let path = cert_file_path()
     if byte_len(path) > 0 {
-        return cert_file_roots(slots, path)
+        return cert_file_roots(path)
     }
     let embedded = tls_embedded_roots_hook()
     if byte_len(embedded) > 0 {
-        poke(slots, ROOTS_STATE_SLOT, ROOTS_EMBEDDED)
+        slot_put(ROOTS_STATE_SLOT, ROOTS_EMBEDDED)
         return Ok(embedded)
     }
     match system_roots() {
-        Some(store) => Ok(kept_roots(slots, store)),
+        Some(store) => Ok(kept_roots(store)),
         None => Err(BadCertificate(given_endpoint(host, port) + ": " + NO_ROOTS_TEXT)),
     }
 }
@@ -9836,7 +9916,7 @@ pub fn connect_tls_result(host: Str, port: Int) -> Result[Conn, NetError] uses t
 
 fn peer_port(peer: Str) -> Int {
     let mut at = byte_len(peer)
-    while at > 0 && raw_byte_at(peer, at - 1) != 58 {
+    while at > 0 && byte_at(peer, at - 1) != 58 {
         at -= 1
     }
     parse_int(raw_byte_slice(peer, at, byte_len(peer))).unwrap_or(0)
@@ -9866,14 +9946,31 @@ fn next_record(state: List[Int]) -> Str {
     if state[TLS_PENDING_SLOT] == NOTHING_KEPT {
         return tls_read_hook(state)
     }
-    let pending: Str = take_object(state[TLS_PENDING_SLOT])
+    taken_pending(state)
+}
+
+fn taken_pending(state: List[Int]) -> Str {
+    let cells: List[Option[Str]] = slot_get(TLS_PENDING_CELLS)
+    let pending = taken_cell(cells, state[TLS_PENDING_SLOT] - 1)
     poke(state, TLS_PENDING_SLOT, NOTHING_KEPT)
     pending
 }
 
-fn conn_chunk(conn: Conn, buffer: Str, at: Int, count: Int) -> Int {
+fn kept_pending(state: List[Int], record: Str) -> Unit {
+    let mut cells: List[Option[Str]] = if slot_full(TLS_PENDING_CELLS) { slot_take(TLS_PENDING_CELLS) } else { [] }
+    let at = free_cell(cells)
+    if at == cells.len() {
+        cells = cells.push(Some(record))
+    } else {
+        let was = swap_item(cells, at, Some(record))
+    }
+    slot_put(TLS_PENDING_CELLS, cells)
+    poke(state, TLS_PENDING_SLOT, at + 1)
+}
+
+fn conn_chunk(conn: Conn, buffer: Str, count: Int) -> Int {
     if conn.tls.len() == 0 {
-        return sys_read(conn.fd, buffer, at, count)
+        return sys_read_more(conn.fd, buffer, count)
     }
     if conn.tls[TLS_OWNER_SLOT] != task_identity() {
         return TLS_FAILED
@@ -9883,13 +9980,14 @@ fn conn_chunk(conn: Conn, buffer: Str, at: Int, count: Int) -> Int {
     if size == 0 {
         return if byte_len(tls_failure_hook(conn.tls)) == 0 { 0 } else { TLS_FAILED }
     }
-    if size <= count {
-        let put = put_str(buffer, at, record)
+    let fit = smaller(count, room(buffer))
+    if size <= fit {
+        append_text(buffer, record)
         return size
     }
-    let put = put_str(buffer, at, raw_byte_slice(record, 0, count))
-    poke(conn.tls, TLS_PENDING_SLOT, keep_object(raw_byte_slice(record, count, size)))
-    count
+    append_text(buffer, raw_byte_slice(record, 0, fit))
+    kept_pending(conn.tls, raw_byte_slice(record, fit, size))
+    fit
 }
 
 fn conn_send(conn: Conn, text: Str, at: Int, count: Int) -> Int {
@@ -9917,8 +10015,7 @@ fn closed_connection(conn: Conn) -> Int {
             tls_close_hook(conn.tls)
         }
         if conn.tls[TLS_PENDING_SLOT] != NOTHING_KEPT {
-            let released: Str = take_object(conn.tls[TLS_PENDING_SLOT])
-            poke(conn.tls, TLS_PENDING_SLOT, NOTHING_KEPT)
+            let released = taken_pending(conn.tls)
         }
     }
     sys_close(conn.fd)
@@ -10169,7 +10266,7 @@ pub fn raw_mode_result(on: Bool) -> Result[Unit, Str] {
         }
         return Ok(())
     }
-    let settings = new_str(TERMINAL_SETTINGS_BYTES)
+    let settings = zeroed_str(TERMINAL_SETTINGS_BYTES)
     let got = sys_terminal(STREAM_FD, TERMINAL_GET, settings)
     if got < 0 {
         return Err(terminal_reason(got))
@@ -10194,7 +10291,7 @@ fn terminal_reason(code: Int) -> Str {
 fn little_endian_word(s: Str, at: Int) -> Int {
     let mut word = 0
     for i in range(0, WORD_BYTES) {
-        word = bor(word, shl(raw_byte_at(s, at + i), 8 * i))
+        word = bor(word, shl(byte_at(s, at + i), 8 * i))
     }
     word
 }
@@ -10230,7 +10327,7 @@ fn make_darwin_raw(settings: Str) -> Unit {
 }
 
 pub fn terminal_size_value() -> Option[TerminalSizeRead] {
-    let window = new_str(WINDOW_SIZE_BYTES)
+    let window = zeroed_str(WINDOW_SIZE_BYTES)
     if sys_terminal(1, TERMINAL_WINDOW, window) < 0 {
         return None
     }
@@ -10281,7 +10378,8 @@ fn next_key(deadline: Int) -> Option[KeyRead] uses time {
 }
 
 fn fill_keys(state: List[Int], buffer: Str, kept: Int) -> Bool {
-    let n = sys_read(state[STREAM_FD], buffer, kept, byte_len(buffer) - kept)
+    shorten(buffer, kept)
+    let n = sys_read_more(state[STREAM_FD], buffer, READ_CHUNK - kept)
     if n == KEY_INTERRUPTED {
         return false
     }
@@ -10293,6 +10391,12 @@ fn fill_keys(state: List[Int], buffer: Str, kept: Int) -> Bool {
         return false
     }
     true
+}
+
+fn move_to_front(buffer: Str, start: Int, end: Int) -> Unit {
+    let tail = raw_byte_slice(buffer, start, end)
+    shorten(buffer, 0)
+    append_text(buffer, tail)
 }
 
 fn buffered_key(state: List[Int], buffer: Str) -> KeyRead {
@@ -10307,7 +10411,7 @@ fn buffered_key(state: List[Int], buffer: Str) -> KeyRead {
         None => {},
     }
     let kept = end - start
-    let moved = put_str(buffer, 0, raw_byte_slice(buffer, start, end))
+    move_to_front(buffer, start, end)
     poke(state, STREAM_START, 0)
     poke(state, STREAM_END, kept)
     let woke = key_wait(SEQUENCE_WAIT_MILLIS)
@@ -10323,7 +10427,7 @@ fn buffered_key(state: List[Int], buffer: Str) -> KeyRead {
 }
 
 pub fn decode_key(b: Str, start: Int, end: Int, forced: Bool) -> DecodedKey {
-    let first = raw_byte_at(b, start)
+    let first = byte_at(b, start)
     if first == ESCAPE_BYTE {
         return escape_key(b, start, end, forced)
     }
@@ -10386,7 +10490,7 @@ fn second_byte_high(lead: Int) -> Int {
 }
 
 fn utf8_extent(b: Str, start: Int, end: Int) -> Int {
-    let lead = raw_byte_at(b, start)
+    let lead = byte_at(b, start)
     let size = utf8_size(lead)
     if size == 0 {
         return -1
@@ -10396,7 +10500,7 @@ fn utf8_extent(b: Str, start: Int, end: Int) -> Int {
         if at >= end {
             return 0
         }
-        let byte = raw_byte_at(b, at)
+        let byte = byte_at(b, at)
         let low = if at == start + 1 { second_byte_low(lead) } else { FIRST_CONTINUATION }
         let high = if at == start + 1 { second_byte_high(lead) } else { LAST_CONTINUATION }
         if byte < low || byte > high {
@@ -10422,7 +10526,7 @@ fn escape_key(b: Str, start: Int, end: Int, forced: Bool) -> DecodedKey {
     if start + 1 >= end {
         return more_or(Escape, 1, forced)
     }
-    let next = raw_byte_at(b, start + 1)
+    let next = byte_at(b, start + 1)
     if next == CSI_BYTE {
         return csi_key(b, start, end, forced)
     }
@@ -10447,7 +10551,7 @@ fn escape_key(b: Str, start: Int, end: Int, forced: Bool) -> DecodedKey {
 fn csi_key(b: Str, start: Int, end: Int, forced: Bool) -> DecodedKey {
     let mut at = start + 2
     while at < end && at - start < SEQUENCE_LIMIT {
-        let byte = raw_byte_at(b, at)
+        let byte = byte_at(b, at)
         if byte >= FIRST_FINAL && byte < DELETE_BYTE {
             return match csi_named(raw_byte_slice(b, start + 2, at), byte) {
                 Some(key) => known(key, at + 1 - start),
@@ -10531,7 +10635,7 @@ fn ss3_key(b: Str, start: Int, end: Int, forced: Bool) -> DecodedKey {
     if start + 2 >= end {
         return more_or(Alt("O"), 2, forced)
     }
-    let final = raw_byte_at(b, start + 2)
+    let final = byte_at(b, start + 2)
     if final < FIRST_FINAL || final >= DELETE_BYTE {
         return known(Alt("O"), 2)
     }
@@ -10688,7 +10792,7 @@ pub fn checked_sync_dir(path: Str) -> Result[Unit, FsError] uses io {
 }
 
 fn dir_synced(path: Str, fd: Int) -> Result[Unit, FsError] {
-    let buffer = new_str(STAT_BUFFER_BYTES)
+    let buffer = zeroed_str(STAT_BUFFER_BYTES)
     let status = sys_fstat(fd, buffer)
     let synced = if status < 0 { status } else if info_of(buffer, on_darwin()).is_dir { sys_fsync(fd) } else { 0 - ENOTDIR }
     let closed = sys_close(fd)
@@ -10727,7 +10831,7 @@ fn flushed_first(file: File) -> Result[Int, FsError] {
 }
 
 fn descriptor_size(fd: Int) -> Int {
-    let buffer = new_str(STAT_BUFFER_BYTES)
+    let buffer = zeroed_str(STAT_BUFFER_BYTES)
     let code = sys_fstat(fd, buffer)
     if code < 0 {
         return code
@@ -10757,10 +10861,10 @@ pub fn file_read_at_result(file: File, offset: Int, count: Int) -> Result[Str, F
     if wanted < 0 {
         return Err(offset_error(file.path, 0 - wanted))
     }
-    let buffer = new_str(wanted)
+    let buffer = str_with_room(wanted)
     let mut got = 0
     while got < wanted {
-        let n = sys_pread(fd, buffer, got, wanted - got, offset + got)
+        let n = sys_pread_more(fd, buffer, wanted - got, offset + got)
         if n < 0 {
             return Err(offset_error(file.path, 0 - n))
         }
@@ -10769,7 +10873,6 @@ pub fn file_read_at_result(file: File, offset: Int, count: Int) -> Result[Str, F
         }
         got += n
     }
-    set_byte_len(buffer, got)
     Ok(buffer)
 }
 
@@ -10873,7 +10976,7 @@ fn ipv4_word(text: Str) -> Int {
     let mut start = 0
     let mut i = 0
     while i <= n {
-        if i == n || raw_byte_at(text, i) == 46 {
+        if i == n || byte_at(text, i) == 46 {
             let part = decimal_part(text, start, i)
             if part < 0 || parts == 4 {
                 return -1
@@ -10890,7 +10993,7 @@ fn ipv4_word(text: Str) -> Int {
 fn ipv4_sockaddr(address: Int, port: Int) -> Str {
     let family = if on_darwin() { bor(16, shl(AF_INET, 8)) } else { AF_INET }
     let port_in_network_order = bor(shl(shr(port, 8), 16), shl(band(port, 255), 24))
-    let sockaddr = new_str(16)
+    let sockaddr = zeroed_str(16)
     put_str_word(sockaddr, 0, bor(bor(family, port_in_network_order), shl(address, 32)))
     put_str_word(sockaddr, 8, 0)
     sockaddr
@@ -10901,16 +11004,16 @@ fn peer_host(buffer: Str) -> Str {
         return address_host(peer_bytes(buffer))
     }
     let at = SOCKADDR_SLOT + 4
-    let a = raw_byte_at(buffer, at)
-    let b = raw_byte_at(buffer, at + 1)
-    let c = raw_byte_at(buffer, at + 2)
-    let d = raw_byte_at(buffer, at + 3)
+    let a = byte_at(buffer, at)
+    let b = byte_at(buffer, at + 1)
+    let c = byte_at(buffer, at + 2)
+    let d = byte_at(buffer, at + 3)
     let front_size = decimal_width(a) + 1 + decimal_width(b)
     let back_size = 1 + decimal_width(c) + 1 + decimal_width(d)
-    let text = new_str(16)
+    let text = zeroed_str(16)
     put_str_word(text, 0, dotted_pair(a, b))
     put_str_word(text, front_size, bor(46, shl(dotted_pair(c, d), 8)))
-    set_byte_len(text, front_size + back_size)
+    shorten(text, front_size + back_size)
     text
 }
 
@@ -10931,4 +11034,34 @@ fn decimal_word(value: Int) -> Int {
         return bor(48 + value / 10, shl(48 + value % 10, 8))
     }
     48 + value
+}
+
+pub fn desktop_policy_start() -> Unit uses io {
+    let policy = inherited_closed_policy()
+    apply_desktop_profile(policy, seatbelt_desktop_profile(seatbelt_rules(policy)))
+}
+
+pub fn window_policy_start() -> Unit uses io {
+    let policy = inherited_closed_policy()
+    apply_desktop_profile(policy, seatbelt_window_profile(seatbelt_rules(policy)))
+}
+
+fn inherited_closed_policy() -> Policy uses io {
+    mark_inherited_descriptors()
+    parsed_policy(manifest_text())
+}
+
+fn apply_desktop_profile(parsed: Policy, profile: Str) -> Unit uses io {
+    let mut policy = parsed
+    let applied = sys_sandbox_init(c_path(profile), zeroed_str(SANDBOX_ERROR_SLOT_BYTES))
+    policy.os_reason = if applied < 0 { failed_call("sandbox_init", applied) } else { "" }
+    slot_put(POLICY_SLOT, policy)
+    for grant in policy.programs {
+        if byte_len(grant.path) == 0 {
+            eprint("zontan: --allow-run=" + grant.written + ": not found in PATH")
+        }
+    }
+    if policy.run.given && byte_len(policy.os_reason) > 0 {
+        eprint("zontan: " + run_flag_text(policy.run) + ": will not start, no OS sandbox here (" + policy.os_reason + ")")
+    }
 }

@@ -113,3 +113,15 @@ S10a, 2026-12-02, branch `s10`: 5a5079c (scripts, CI, docs), 79e8ff7 (seeds), 66
 S10b rehearsal, 2026-12-03: **passed** on the tree of main f581870, run 47055941814; the cold run of §3 step 3 is
 green. Details and the deviation from a parentless commit: [real-chains](real-chains.md) §8. Left: delete the staging
 repository (§3 step 4, asked separately) and the publication root (§3 step 5).
+
+## Sources read and not opened
+
+Read: this repository for the design (sources §10 and §10.3 to §10.4, direction §8, the scripts, CI file, seeds and
+notes named in §1, and [real-chains](real-chains.md)). Outside names, with no record of anything read of them: Go 1.26.5
+(the pinned toolchain whose `go run` gave the signature and limbo verdicts, §1, used as a black-box oracle), crt.sh (a
+certificate fetch service whose failures are measurements, §6) and the GitHub Actions `setup-go` and `cache` actions (§2
+step 4). The third-party material the note removes is named, not read: the earlier TLS port that the seeds still carry
+(§1), the converted third-party vectors of the `ci-vectors` release (§2), and the `THIRD_PARTY.md` allowlists. No record
+of what was not opened.
+Section added 2026-12-10 from the note's text and its commit messages; the sessions that wrote the note kept no reading
+list.

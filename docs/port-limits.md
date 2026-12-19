@@ -337,6 +337,13 @@ from it, then `zontan test std.tls_crypto` with `ZONTAN_TLS_VECTORS` (vectors, W
 | writer taint dropped | tests/tls/constant_time.zt | golden `constant_time ir`, `x64`, `bad` |
 | no `cmc` before `adc`/`sbb` after flags of the other kind | x64_translate.zt `emit_carrying` | `tools/oracle_x64.sh test std.tls_crypto`: Poly1305, ChaCha20-Poly1305, Go sweep digest |
 
+Since 2026-12-14 the two `regalloc.zt` rows are also caught at build time by the allocation validator
+([memory-safety](notes/memory-safety.md) §5.5.1), in its record form; the strict self-build stops:
+
+- x1 dropped from `scratch_clobbers`: `regalloc: user f0 main b0 v0 A4: its home is a place a call writes at any time`
+- `free_home` without the pool test: `regalloc: user f1 run_command b0 v0 A3: its home holds nothing: an operation
+  that does not keep scratch cleared it`
+
 The crypto suite alone missed the two flag rules and the trace chain: the ported code never puts a compare or a
 depth-checked marker between a carry out and the add-with-carry that reads it, and its call chains abort nowhere.
 `tests/native/carries.zt` gained the two functions, called through function values so they stay out of line.

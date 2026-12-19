@@ -226,3 +226,20 @@ dropped: unlinking the blocks inside a released granule needs the same list walk
   bitmap; the young page starting at 192.
 - `SPARE_LIMIT` 8 MB and `IDLE_MILLIS` 100 ms are the policy a program sees (memory kept while busy, given back
   after 100 ms idle). Both are constants, cheap to change, but users will measure them.
+
+## Sources read and not opened
+
+Read: this repository (compiler/rt.zt, compiler/threads.zt, the notes direction §8, native-audit, burst-memory-stage2).
+Operating-system behaviour was measured as a black box: `/proc/<pid>/smaps` and VmHWM on Linux, and a C probe on macOS
+that touches 64 MB and then advises it with `MADV_DONTNEED`, `MADV_FREE`, `MADV_FREE_REUSABLE` and `mmap(MAP_FIXED)`
+(§1). Rust (musl), C (glibc) and Go builds of the burst program are measured baselines (§1). Named as prior art, with no
+record of what was read of each: mimalloc, for keeping a live count per page ("mimalloc keeps the same count
+(`page->used`)", §3.1, and "mimalloc pays the same `page->used` update", §4); libmalloc and Go, for using
+`MADV_FREE_REUSABLE` and `MADV_FREE_REUSE` ("what libmalloc and Go do", Decisions at a glance). The note does not say
+whether the `page->used` field name came from mimalloc's documentation or paper or from its source. No record of any
+implementation code of another project opened.
+No record of what was not opened.
+Section added 2026-12-10 from the note's text and its commit messages; the sessions that wrote the note kept no reading
+list.
+Decided by the user 2026-12-10 ([sources](../sources.md) §4.2): origin not recorded (mimalloc, libmalloc and Go named as
+prior art); recorded as such.

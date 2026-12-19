@@ -1,0 +1,472 @@
+module check
+
+import std.io (print, read_line)
+import std.url (parse_url, resolve_url, encode_component, decode_component, query_pairs, query_text, Url)
+
+const HEX_DIGITS: Str = "0123456789abcdef"
+
+struct Finding { count: Int, example: Str }
+
+struct Tally {
+    checked: Int,
+    failures: Map[Str, Finding],
+    classes: Map[Str, Finding],
+}
+
+fn noted(findings: Map[Str, Finding], kind: Str, example: Str) -> Map[Str, Finding] {
+    match findings.get(kind) {
+        Some(found) => findings.insert(kind, Finding { count: found.count + 1, example: found.example }),
+        None => findings.insert(kind, Finding { count: 1, example: example }),
+    }
+}
+
+fn fail_with(tally: mut Tally, kind: Str, example: Str) -> Unit {
+    tally.failures = noted(tally.failures, kind, example)
+}
+
+fn known(tally: mut Tally, class: Str, example: Str) -> Unit {
+    tally.classes = noted(tally.classes, class, example)
+}
+
+fn unescaped(field: Str) -> Str {
+    if !field.contains("\\") {
+        return field
+    }
+    let mut pieces: List[Str] = []
+    let mut run = 0
+    let mut at = 0
+    let n = byte_len(field)
+    while at < n {
+        if byte_at(field, at) == 92 && at + 1 < n {
+            pieces = pieces.push(byte_slice(field, run, at))
+            let next = byte_at(field, at + 1)
+            pieces = pieces.push(if next == 116 { "\t" } else if next == 110 { "\n" } else if next == 114 { "\r" } else { "\\" })
+            at += 2
+            run = at
+        } else {
+            at += 1
+        }
+    }
+    pieces = pieces.push(byte_slice(field, run, n))
+    pieces.join("")
+}
+
+fn hex_byte(byte: Int) -> Str {
+    "${byte_slice(HEX_DIGITS, shr(byte, 4), shr(byte, 4) + 1)}${byte_slice(HEX_DIGITS, band(byte, 15), band(byte, 15) + 1)}"
+}
+
+fn hex_of(text: Str) -> Str {
+    let mut pieces: List[Str] = []
+    for at in range(0, byte_len(text)) {
+        pieces = pieces.push(hex_byte(byte_at(text, at)))
+    }
+    pieces.join("")
+}
+
+fn hex_value(byte: Int) -> Int {
+    if byte >= 48 && byte <= 57 {
+        return byte - 48
+    }
+    if byte >= 65 && byte <= 70 {
+        return byte - 55
+    }
+    if byte >= 97 && byte <= 102 {
+        return byte - 87
+    }
+    -1
+}
+
+fn hex_of_decoded(text: Str) -> Str {
+    let mut pieces: List[Str] = []
+    let n = byte_len(text)
+    let mut at = 0
+    while at < n {
+        let byte = byte_at(text, at)
+        if byte == 37 && at + 2 < n && hex_value(byte_at(text, at + 1)) >= 0 && hex_value(byte_at(text, at + 2)) >= 0 {
+            pieces = pieces.push(hex_byte(hex_value(byte_at(text, at + 1)) * 16 + hex_value(byte_at(text, at + 2))))
+            at += 3
+        } else {
+            pieces = pieces.push(hex_byte(byte))
+            at += 1
+        }
+    }
+    pieces.join("")
+}
+
+fn default_port(scheme: Str) -> Int {
+    match scheme {
+        "http" => 80,
+        "ws" => 80,
+        "https" => 443,
+        "wss" => 443,
+        _ => 0,
+    }
+}
+
+fn hex_has_control(hexed: Str) -> Bool {
+    let mut at = 0
+    while at + 1 < byte_len(hexed) {
+        let byte = hex_value(byte_at(hexed, at)) * 16 + hex_value(byte_at(hexed, at + 1))
+        if byte < 32 || byte == 127 {
+            return true
+        }
+        at += 2
+    }
+    false
+}
+
+fn host_of(url: Url) -> Str {
+    if url.host.starts_with("[") && url.host.ends_with("]") {
+        return byte_slice(url.host, 1, byte_len(url.host) - 1)
+    }
+    url.host
+}
+
+fn compare_parts(tally: mut Tally, what: Str, url: Url, go: List[Str], first: Int, base: Str, reference: Str, resolving: Bool) -> Unit {
+    let scheme = go[first]
+    let opaque = go[first + 1]
+    let has_user = go[first + 2]
+    let host = go[first + 3]
+    let host_had_upper = go[first + 4]
+    let port = go[first + 6]
+    let escaped_path = go[first + 7]
+    let path_hex = go[first + 8]
+    let query = go[first + 9]
+    let escaped_fragment = go[first + 10]
+    let fragment_hex = go[first + 11]
+    if url.scheme != scheme {
+        fail_with(mut tally, "scheme", "${what}: go `${scheme}`, zontan `${url.scheme}`")
+    }
+    if url.user_info != "" && has_user != "true" {
+        fail_with(mut tally, "user info", "${what}: go has no user, zontan `${url.user_info}`")
+    }
+    let go_keeps_base_authority = resolving && empty_authority(reference)
+    if host_of(url) != host && go_keeps_base_authority && url.host == "" {
+        known(mut tally, "Go cannot tell an empty authority from none and keeps the base's", what)
+    } else if host_of(url) != host {
+        fail_with(mut tally, "host", "${what}: go `${host}`, zontan `${url.host}`")
+    } else if host_had_upper == "true" {
+        known(mut tally, "Go keeps the host's case", what)
+    }
+    let wanted_port = if port == "" { default_port(scheme) } else { port.to_int().unwrap_or(-1) }
+    if url.port != wanted_port && go_keeps_base_authority && url.port == 0 {
+        known(mut tally, "Go cannot tell an empty authority from none and keeps the base's", what)
+    } else if url.port != wanted_port {
+        fail_with(mut tally, "port", "${what}: go `${port}`, zontan ${url.port}")
+    }
+    if opaque != "" {
+        if url.path == opaque && escaped_path == "" {
+            known(mut tally, "Go puts a path without a leading `/` after the scheme in Opaque", what)
+        } else if resolving && has_scheme(reference) {
+            known(mut tally, "Go keeps a reference with a scheme and a rootless path as Opaque and removes no dots", what)
+        } else if go_keeps_base_authority {
+            known(mut tally, "Go cannot tell an empty authority from none and keeps the base's", what)
+        } else {
+            fail_with(mut tally, "opaque", "${what}: go opaque `${opaque}` path `${escaped_path}`, zontan path `${url.path}`")
+        }
+    } else if url.path != escaped_path {
+        if hex_of_decoded(url.path) == path_hex {
+            known(mut tally, "Go decodes its Path and writes its own escaping of it", what)
+        } else if go_keeps_base_authority {
+            known(mut tally, "Go cannot tell an empty authority from none and keeps the base's", what)
+        } else if resolving && url.path.starts_with("/.//") && escaped_path == byte_slice(url.path, 2, byte_len(url.path)) {
+            known(mut tally, "Go keeps `//` at the start of a path without an authority", what)
+        } else if resolving && squeezed_hex(hex_of_decoded(url.path)) == squeezed_hex(path_hex) {
+            known(mut tally, "Go resolves on the decoded path and differs from RFC 3986 5.2.4 in the count of empty segments", what)
+        } else if resolving && (base.lower().contains("%2f") || reference.lower().contains("%2f")) {
+            known(mut tally, "Go resolves on the decoded path, so a %2F in the base or reference path counts as a separator", what)
+        } else if resolving && reference_path_is_empty(reference) {
+            known(mut tally, "Go removes the dots of the base path when the reference has no path", what)
+        } else if resolving && url.host == "" && path_hex.starts_with("2f") && hex_of_decoded(url.path).ends_with(byte_slice(path_hex, 2, byte_len(path_hex))) {
+            known(mut tally, "Go's resolution always starts the path with `/`", what)
+        } else if url.path == "" && escaped_path == "/" {
+            known(mut tally, "Go's resolution always starts the path with `/`", what)
+        } else {
+            fail_with(mut tally, "path", "${what}: go `${escaped_path}`, zontan `${url.path}`")
+        }
+    }
+    if url.query != query && go_keeps_base_authority && url.query == "" {
+        known(mut tally, "Go cannot tell an empty authority from none and keeps the base's", what)
+    } else if url.query != query {
+        fail_with(mut tally, "query", "${what}: go `${query}`, zontan `${url.query}`")
+    }
+    if url.fragment != escaped_fragment {
+        if go_keeps_base_authority && url.fragment == "" {
+            known(mut tally, "Go cannot tell an empty authority from none and keeps the base's", what)
+        } else if resolving && (reference == "" || reference == "#") && url.fragment == "" {
+            known(mut tally, "Go keeps the base's fragment for an empty reference", what)
+        } else if hex_of_decoded(url.fragment) == fragment_hex {
+            known(mut tally, "Go decodes its Fragment and writes its own escaping of it", what)
+        } else {
+            fail_with(mut tally, "fragment", "${what}: go `${escaped_fragment}`, zontan `${url.fragment}`")
+        }
+    }
+}
+
+fn reason_of(message: Str) -> Str {
+    let parts = message.split("\": ")
+    let last = parts[parts.len() - 1]
+    match last.index_of(" (at") {
+        Some(at) => byte_slice(last, 0, at),
+        None => byte_slice(last, 0, min(byte_len(last), 60)),
+    }
+}
+
+fn only_go_accepts(tally: mut Tally, what: Str, reason: Str, go: List[Str], first: Int) -> Unit {
+    let class = if reason.contains("a URL needs a scheme") || reason.contains("a base URL needs a scheme") {
+        "Go reads a text without a scheme as a reference"
+    } else if reason.contains("xn--") {
+        "Go accepts a non-ASCII host or a `%` in it"
+    } else if reason.contains("0..=65535") {
+        "Go accepts a port above 65535"
+    } else if reason.contains("has no host") {
+        "Go accepts an empty host"
+    } else if reason.contains("may hold letters, digits") {
+        "Go accepts a host of sub-delimiters"
+    } else if reason.contains("the port must be a number") {
+        "Go splits host and port at the last `:`"
+    } else if reason.contains("hex digits, `:` and `.` only") {
+        "Go validates the IPv6 literal and accepts a zone"
+    } else if reason.contains("control character") && go.len() > first + 11 && hex_has_control(go[first + 11]) {
+        "Go accepts a control byte in a fragment"
+    } else {
+        ""
+    }
+    if class == "" {
+        fail_with(mut tally, "only Go accepts: ${reason_of(reason)}", "${what}: zontan ${reason}")
+    } else {
+        known(mut tally, class, what)
+    }
+}
+
+fn has_scheme(reference: Str) -> Bool {
+    let n = byte_len(reference)
+    for at in range(0, n) {
+        let byte = byte_at(reference, at)
+        if byte == 58 {
+            return at > 0
+        }
+        if byte == 47 || byte == 63 || byte == 35 {
+            return false
+        }
+    }
+    false
+}
+
+fn reference_stands_alone(reference: Str) -> Bool {
+    reference.starts_with("//") || has_scheme(reference)
+}
+
+fn squeezed_hex(hexed: Str) -> Str {
+    let mut pieces: List[Str] = []
+    let mut previous_slash = false
+    let mut at = 0
+    while at + 1 < byte_len(hexed) {
+        let pair = byte_slice(hexed, at, at + 2)
+        let slash = pair == "2f"
+        if !(slash && previous_slash) {
+            pieces = pieces.push(pair)
+        }
+        previous_slash = slash
+        at += 2
+    }
+    pieces.join("")
+}
+
+fn reference_path_is_empty(reference: Str) -> Bool {
+    reference == "" || reference.starts_with("?") || reference.starts_with("#")
+}
+
+fn empty_authority(reference: Str) -> Bool {
+    if !reference.starts_with("//") {
+        return false
+    }
+    if byte_len(reference) == 2 {
+        return true
+    }
+    let after = byte_at(reference, 2)
+    after == 47 || after == 63 || after == 35
+}
+
+fn only_zontan_accepts(tally: mut Tally, what: Str, reason: Str, reference: Str) -> Unit {
+    let class = if reason.starts_with("base:") && reference_stands_alone(reference) {
+        "Go refuses a base that the reference makes unused"
+    } else if (reason.starts_with("base:") || reason.starts_with("reference:")) && reason.contains("invalid control character") {
+        "Go refuses a control byte in a base or reference part the result drops"
+    } else if reason.contains("invalid URL escape") {
+        "Go refuses a bad escape at parse time"
+    } else if reason.contains("invalid host: ParseAddr") {
+        "Go validates the IPv6 literal and accepts a zone"
+    } else if reason.contains("invalid userinfo") {
+        "Go refuses some bytes in user info"
+    } else {
+        ""
+    }
+    if class == "" {
+        fail_with(mut tally, "only zontan accepts: ${reason_of(reason)}", "${what}: go ${reason}")
+    } else {
+        known(mut tally, class, what)
+    }
+}
+
+fn one_parse(tally: mut Tally, fields: List[Str]) -> Unit {
+    let text = fields[1]
+    let what = "parse_url(`${text}`)"
+    match parse_url(text) {
+        Ok(url) => {
+            if fields[2] == "false" {
+                only_zontan_accepts(mut tally, what, fields[3], "")
+            } else {
+                compare_parts(mut tally, what, url, fields, 3, "", "", false)
+            }
+        },
+        Err(reason) => {
+            if fields[2] == "true" {
+                only_go_accepts(mut tally, what, reason, fields, 3)
+            }
+        },
+    }
+}
+
+fn one_resolve(tally: mut Tally, fields: List[Str]) -> Unit {
+    let base = fields[1]
+    let reference = fields[2]
+    let what = "resolve_url(`${base}`, `${reference}`)"
+    match resolve_url(base, reference) {
+        Ok(target) => {
+            match parse_url(target) {
+                Ok(url) => {
+                    if fields[3] == "false" {
+                        only_zontan_accepts(mut tally, what, fields[4], reference)
+                    } else {
+                        compare_parts(mut tally, "${what} = `${target}`", url, fields, 4, base, reference, true)
+                    }
+                },
+                Err(reason) => fail_with(mut tally, "a result of resolve_url does not parse", "${what} = `${target}`: ${reason}"),
+            }
+        },
+        Err(reason) => {
+            if fields[3] == "true" {
+                only_go_accepts(mut tally, what, reason, fields, 4)
+            }
+        },
+    }
+}
+
+fn one_encoding(tally: mut Tally, fields: List[Str]) -> Unit {
+    let text = fields[1]
+    let encoded = encode_component(text)
+    if encoded != fields[2] {
+        fail_with(mut tally, "encode_component", "encode_component(`${text}`): go `${fields[2]}`, zontan `${encoded}`")
+    }
+    if decode_component(encoded) != Ok(text) {
+        fail_with(mut tally, "round trip", "decode_component(encode_component(`${text}`)) is not the text")
+    }
+    match decode_component(text) {
+        Ok(decoded) => {
+            if fields[3] != "true" || hex_of(decoded) != fields[4] {
+                fail_with(mut tally, "decode_component", "decode_component(`${text}`): go ${fields[3]} `${fields[4]}`, zontan `${hex_of(decoded)}`")
+            }
+        },
+        Err(reason) => {
+            if fields[3] == "true" && reason.contains("not UTF-8") {
+                known(mut tally, "Go decodes bytes that are not UTF-8", "decode_component(`${text}`)")
+            } else if fields[3] == "true" {
+                fail_with(mut tally, "decode_component", "decode_component(`${text}`): go accepts, zontan ${reason}")
+            }
+        },
+    }
+}
+
+fn grouped(pairs: List[MapEntry[Str, Str]]) -> Str {
+    let mut groups: Map[Str, List[Str]] = empty_map()
+    for pair in pairs {
+        let key = hex_of(pair.key)
+        groups = groups.insert(key, groups.get(key).unwrap_or([]).push(hex_of(pair.value)))
+    }
+    let mut written: List[Str] = []
+    for key in groups.keys().sort() {
+        written = written.push("${key}=${groups.get(key).unwrap_or([]).join(",")}")
+    }
+    written.join(";")
+}
+
+fn one_query(tally: mut Tally, fields: List[Str]) -> Unit {
+    let query = fields[1]
+    let what = "query_pairs(`${query}`)"
+    if query.contains(";") {
+        known(mut tally, "Go refuses `;` in ParseQuery", what)
+        return
+    }
+    match query_pairs(query) {
+        Ok(pairs) => {
+            if fields[2] != "true" || grouped(pairs) != fields[3] {
+                fail_with(mut tally, "query_pairs", "${what}: go ${fields[2]} `${fields[3]}`, zontan `${grouped(pairs)}`")
+            }
+        },
+        Err(reason) => {
+            if fields[2] == "true" && reason.contains("not UTF-8") {
+                known(mut tally, "Go decodes bytes that are not UTF-8", what)
+            } else if fields[2] == "true" {
+                fail_with(mut tally, "query_pairs", "${what}: go accepts, zontan ${reason}")
+            }
+        },
+    }
+}
+
+fn one_write(tally: mut Tally, fields: List[Str]) -> Unit {
+    let mut pairs: List[MapEntry[Str, Str]] = []
+    let mut at = 1
+    while at + 1 < fields.len() {
+        pairs = pairs.push(MapEntry { key: fields[at], value: fields[at + 1] })
+        at += 2
+    }
+    let text = query_text(pairs)
+    if query_pairs(text) != Ok(pairs) {
+        fail_with(mut tally, "query round trip", "query_pairs(query_text(...)) differs for `${text}`")
+    }
+    print("w\t${text}")
+}
+
+fn main() -> Result[Unit, Str] uses io {
+    let mut tally = Tally { checked: 0, failures: empty_map(), classes: empty_map() }
+    let mut next = read_line()
+    while next.is_some() {
+        let line = next.unwrap_or("")
+        next = read_line()
+        if line == "" {
+            continue
+        }
+        let fields = line.split("\t").map(unescaped)
+        tally.checked += 1
+        let kind = fields[0]
+        if kind == "p" && (fields.len() == 15 || fields.len() == 4) {
+            one_parse(mut tally, fields)
+        } else if kind == "r" && (fields.len() == 16 || fields.len() == 5) {
+            one_resolve(mut tally, fields)
+        } else if kind == "e" && fields.len() == 5 {
+            one_encoding(mut tally, fields)
+        } else if kind == "q" && fields.len() == 4 {
+            one_query(mut tally, fields)
+        } else if kind == "w" {
+            one_write(mut tally, fields)
+        } else {
+            fail_with(mut tally, "unreadable line", line)
+        }
+    }
+    let mut mismatches = 0
+    for kind in tally.failures.keys().sort() {
+        let found = tally.failures.get(kind).unwrap_or(Finding { count: 0, example: "" })
+        mismatches += found.count
+        print("MISMATCH ${kind}: ${found.count}, e.g. ${found.example}")
+    }
+    for class in tally.classes.keys().sort() {
+        let found = tally.classes.get(class).unwrap_or(Finding { count: 0, example: "" })
+        print("known difference: ${class}: ${found.count}, e.g. ${found.example}")
+    }
+    print("url oracle: ${tally.checked} lines, ${mismatches} mismatches")
+    if mismatches > 0 || tally.checked == 0 {
+        return Err("mismatches")
+    }
+    Ok(())
+}

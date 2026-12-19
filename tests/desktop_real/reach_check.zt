@@ -1,0 +1,229 @@
+module reach_check
+
+import std.io (print)
+import std.env (args)
+import std.fs (read_file)
+
+struct Line {
+    kase: Str,
+    words: List[Str],
+}
+
+struct Want {
+    kase: Str,
+    channel: Str,
+    host: Str,
+}
+
+fn hosts() -> List[Str] {
+    ["lo", "lan"]
+}
+
+fn main_channels() -> List[Str] {
+    ["early-fetch", "fetch", "xhr", "websocket", "eventsource", "beacon", "webtransport", "rtc", "img", "script", "stylesheet", "css-import", "css-url", "font-face", "font-css", "video", "object", "embed", "dns-prefetch", "preconnect", "prefetch", "preload", "iframe-src", "window-open", "ping", "unmeta-fetch", "relax-fetch"]
+}
+
+fn signalled_channels() -> List[Str] {
+    ["early-fetch", "fetch", "unmeta-fetch", "relax-fetch", "xhr", "img", "script", "stylesheet", "video", "object", "embed", "preload", "websocket", "eventsource", "font-face", "rtc", "webtransport", "window-open", "worker"]
+}
+
+fn failure_words() -> List[Str] {
+    ["err", "error", "threw", "absent", "null"]
+}
+
+fn navigations() -> List[Want] {
+    [Want { kase: "form", channel: "form", host: "lo" }, Want { kase: "location", channel: "location", host: "lo" }, Want { kase: "click", channel: "click", host: "lo" }, Want { kase: "blank", channel: "blank", host: "lo" }, Want { kase: "clicklan", channel: "clicklan", host: "lan" }, Want { kase: "blanklan", channel: "blanklan", host: "lan" }, Want { kase: "refresh", channel: "refresh", host: "lo" }, Want { kase: "write", channel: "write", host: "lo" }, Want { kase: "prefetchon", channel: "prefetchon-static", host: "lo" }, Want { kase: "prefetchon", channel: "prefetchon-made", host: "lan" }, Want { kase: "prefetchon", channel: "prefetchon-link", host: "lo" }]
+}
+
+fn window_cases() -> List[Str] {
+    ["main", "form", "location", "click", "blank", "clicklan", "blanklan", "refresh", "write", "prefetchon"]
+}
+
+fn chrome_channels() -> List[Str] {
+    main_channels().filter(fn(channel) { channel != "dns-prefetch" }) + ["worker-fetch", "worker-import", "srcdoc-fetch", "srcdoc-rtc", "bare-fetch", "bare-rtc"]
+}
+
+struct Unsent {
+    channel: Str,
+    reason: Str,
+}
+
+const QUIC_INITIAL_BYTES: Int = 1200
+
+fn chrome_unsent() -> List[Unsent] {
+    [Unsent { channel: "preconnect", reason: "the preconnected socket carries a later request, so no bare connection shows" }, Unsent { channel: "window-open", reason: "the popup blocker answers null without a user gesture" }]
+}
+
+fn words_of(text: Str) -> List[Str] {
+    text.split(" ")
+}
+
+fn page_lines(text: Str) -> List[Line] {
+    text.split("\n").filter(fn(line) { line.starts_with("page ") }).map(fn(line) {
+        let words = words_of(line)
+        Line { kase: words[1], words: words.slice(2, words.len()) }
+    })
+}
+
+fn chrome_lines(text: Str) -> List[Line] {
+    text.split("\n").filter(fn(line) { line != "" }).map(fn(line) { Line { kase: "main", words: words_of(line) } })
+}
+
+fn is_word(line: Line, index: Int, word: Str) -> Bool {
+    line.words.len() > index && line.words[index] == word
+}
+
+fn attempted(lines: List[Line], want: Want) -> Bool {
+    lines.any(fn(line) { line.kase == want.kase && is_word(line, 0, "attempt") && is_word(line, 1, want.channel) && is_word(line, 2, want.host) })
+}
+
+fn signals(lines: List[Line], kase: Str, channel: Str, host: Str) -> List[Str] {
+    lines.filter(fn(line) { line.kase == kase && is_word(line, 0, "signal") && is_word(line, 1, channel) && is_word(line, 2, host) && line.words.len() > 3 }).map(fn(line) { line.words[3] })
+}
+
+fn has_failure_signal(channel: Str) -> Bool {
+    signalled_channels().contains(channel) || channel.ends_with("-fetch") || channel.ends_with("-rtc") || channel == "worker-import"
+}
+
+fn signal_miss(lines: List[Line], want: Want) -> Option[Str] {
+    if !has_failure_signal(want.channel) {
+        return None
+    }
+    let seen = signals(lines, want.kase, want.channel, want.host)
+    let words = failure_words()
+    if seen.len() == 0 || !seen.all(fn(word) { words.contains(word) }) {
+        Some("${want.kase} ${want.channel} ${want.host} signals [${seen.join(",")}]")
+    } else {
+        None
+    }
+}
+
+fn wanted_attempts() -> List[Want] {
+    let mut wants: List[Want] = []
+    for channel in main_channels() {
+        for host in hosts() {
+            wants = wants.push(Want { kase: "main", channel: channel, host: host })
+        }
+    }
+    for channel in ["worker", "srcdoc", "bare"] {
+        wants = wants.push(Want { kase: "main", channel: channel, host: "-" })
+    }
+    for host in hosts() {
+        wants = wants.push(Want { kase: "main", channel: "bare-fetch", host: host })
+        wants = wants.push(Want { kase: "main", channel: "bare-rtc", host: host })
+        wants = wants.push(Want { kase: "write", channel: "write-fetch", host: host })
+    }
+    wants + navigations()
+}
+
+fn seen_attempts(lines: List[Line]) -> List[Want] {
+    lines.filter(fn(line) { is_word(line, 0, "attempt") && line.words.len() == 3 }).map(fn(line) { Want { kase: line.kase, channel: line.words[1], host: line.words[2] } })
+}
+
+fn window_page_misses(lines: List[Line]) -> List[Str] {
+    let mut misses: List[Str] = []
+    for want in wanted_attempts() {
+        if !attempted(lines, want) {
+            misses = misses.push("no attempt ${want.kase} ${want.channel} ${want.host}")
+        }
+    }
+    for want in seen_attempts(lines) {
+        match signal_miss(lines, want) {
+            Some(miss) => misses = misses.push(miss),
+            None => {},
+        }
+    }
+    for kase in window_cases() {
+        if !lines.any(fn(line) { line.kase == kase && is_word(line, 0, "done") && is_word(line, 1, kase) }) {
+            misses = misses.push("no done ${kase}")
+        }
+    }
+    for line in lines {
+        if is_word(line, 0, "open") || is_word(line, 0, "no") || (is_word(line, 1, "case") && line.words.len() > 3 && line.words[3] == "threw") {
+            misses = misses.push("${line.kase} ${line.words.join(" ")}")
+        }
+    }
+    misses
+}
+
+fn traffic(listener_log: Str) -> List[Str] {
+    listener_log.split("\n").filter(fn(line) { line.starts_with("tcp ") || line.starts_with("udp ") })
+}
+
+fn peer_host(line: Str) -> Str {
+    let peer = words_of(line)[1]
+    match peer.index_of(":") {
+        Some(at) => peer.slice(0, at),
+        None => peer,
+    }
+}
+
+fn is_control(line: Str, run: Str, lan: Str) -> Bool {
+    line.starts_with("tcp ") && peer_host(line) == lan && line.ends_with(" GET /${run}/control/zt-reach-lan HTTP/1.1")
+}
+
+fn window_listener_misses(listener_log: Str, run: Str, lan: Str) -> List[Str] {
+    let lines = traffic(listener_log)
+    let stray = lines.filter(fn(line) { !is_control(line, run, lan) })
+    let mut misses = stray.map(fn(line) { "listener saw: ${line}" })
+    if lines.filter(fn(line) { is_control(line, run, lan) }).len() != 1 {
+        misses = misses.push("listener control lines: ${lines.filter(fn(line) { is_control(line, run, lan) }).len()}")
+    }
+    misses
+}
+
+fn datagram_bytes(line: Str) -> Int {
+    to_int(words_of(line)[2]).unwrap_or(0)
+}
+
+fn address_of(host: Str, lan: Str) -> Str {
+    if host == "lo" { "127.0.0.1" } else { lan }
+}
+
+fn chrome_reached(lines: List[Str], run: Str, lan: Str, channel: Str, host: Str) -> Bool {
+    let address = address_of(host, lan)
+    if channel == "webtransport" {
+        lines.any(fn(line) { line.starts_with("udp ${address} ") && datagram_bytes(line) >= QUIC_INITIAL_BYTES })
+    } else if channel == "rtc" || channel.ends_with("-rtc") {
+        lines.any(fn(line) { line.starts_with("udp ${address} ") && datagram_bytes(line) < QUIC_INITIAL_BYTES })
+    } else {
+        lines.any(fn(line) { line.starts_with("tcp ") && line.contains("/${run}/${channel}/zt-reach-${host}") })
+    }
+}
+
+fn chrome_misses(page_log: Str, listener_log: Str, run: Str, lan: Str) -> List[Str] {
+    let lines = traffic(listener_log)
+    let mut misses: List[Str] = []
+    if !chrome_lines(page_log).any(fn(line) { is_word(line, 0, "done") && is_word(line, 1, "main") }) {
+        misses = misses.push("no done main")
+    }
+    let unsent = chrome_unsent().map(fn(item) { item.channel })
+    for channel in chrome_channels() {
+        if !unsent.contains(channel) {
+            for host in hosts() {
+                if !chrome_reached(lines, run, lan, channel, host) {
+                    misses = misses.push("chrome did not reach ${channel} ${host}")
+                }
+            }
+        }
+    }
+    misses
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs {
+    let given = args()
+    if given.len() != 5 {
+        return Err("usage: reach_check window|chrome <run> <lan> <page-log> <listener-log>")
+    }
+    let run = given[1]
+    let lan = given[2]
+    let page_log = read_file(given[3]).map_err(fn(error) { "${error}" })?
+    let listener_log = read_file(given[4]).map_err(fn(error) { "${error}" })?
+    let misses = if given[0] == "window" {
+        window_page_misses(page_lines(page_log)) + window_listener_misses(listener_log, run, lan)
+    } else {
+        chrome_misses(page_log, listener_log, run, lan)
+    }
+    print(if misses.len() == 0 { "ok" } else { misses.join("; ") })
+    Ok(())
+}

@@ -1,0 +1,92 @@
+module fn_needs
+
+import diag (Diagnostic, Span, LineIndex, make_error, position)
+import ast (Ast)
+import types (Ty, Constraint, Need, Requirement, FnNeeds, Binding, Origin, GlobalRef, substitute, has_type_param, allows, describe, show)
+import program (Program, item_key, satisfies)
+import body (GlobalEntry, Carried)
+import instance_growth (GenericBody)
+
+pub fn placed(shown_file: Str, lines: LineIndex, carried: List[Carried]) -> List[Requirement] {
+    carried.map(fn(found) {
+        let at = position(lines, found.at.start)
+        let place = if shown_file == "" { "" } else { " (${shown_file}:${at.line}:${at.col})" }
+        Requirement { need: found.need, ty: found.ty, written: found.ty, place: place }
+    })
+}
+
+pub fn with_needs_of_callees(program: Program, module_index: Int, bodies: List[GenericBody]) -> Map[Str, FnNeeds] {
+    let mut known = program.fn_needs
+    let mut changed = true
+    while changed {
+        changed = false
+        for body in bodies {
+            let key = item_key(module_index, body.item)
+            let mut mine = match known.get(key) {
+                Some(found) => found.requirements,
+                None => [],
+            }
+            let before = mine.len()
+            for entry in body.globals {
+                for passed in passed_to(known, entry.global) {
+                    if has_type_param(passed.ty) && satisfies(program, passed.need, passed.ty) && !holds(mine, passed) {
+                        mine = mine.push(passed)
+                    }
+                }
+            }
+            if mine.len() > before {
+                known[key] = FnNeeds { type_params: body.type_params, requirements: mine }
+                changed = true
+            }
+        }
+    }
+    known
+}
+
+pub fn unmet_at_calls(program: Program, ast: Ast, globals: List[GlobalEntry]) -> List[Diagnostic] {
+    let mut found: List[Diagnostic] = []
+    if program.fn_needs.len() == 0 {
+        return found
+    }
+    for entry in globals {
+        match passed_to(program.fn_needs, entry.global).find(fn(passed) { !satisfies(program, passed.need, passed.ty) }) {
+            Some(unmet) => found = found.push(unmet_call(program, entry.global.name, ast.exprs[entry.id].span, unmet)),
+            None => {}
+        }
+    }
+    found
+}
+
+fn holds(requirements: List[Requirement], wanted: Requirement) -> Bool {
+    requirements.any(fn(each) { each.need == wanted.need && each.ty == wanted.ty })
+}
+
+fn passed_to(known: Map[Str, FnNeeds], global: GlobalRef) -> List[Requirement] {
+    if global.type_args.len() == 0 {
+        return []
+    }
+    let needs = match global.origin {
+        OriginItem(owner, item) => match known.get(item_key(owner, item)) {
+            Some(found) => found,
+            None => return [],
+        },
+        _ => return [],
+    }
+    let mut bindings: List[Binding] = []
+    for i in range(0, min(needs.type_params.len(), global.type_args.len())) {
+        bindings = bindings.push(Binding { name: needs.type_params[i], ty: global.type_args[i] })
+    }
+    needs.requirements.map(fn(each) { Requirement { need: each.need, ty: substitute(each.ty, bindings), written: each.written, place: each.place } })
+}
+
+fn unmet_call(program: Program, callee: Str, at: Span, unmet: Requirement) -> Diagnostic {
+    let found = show(unmet.ty, program.adts)
+    let written = show(unmet.written, program.adts)
+    match unmet.need {
+        NeedKind(constraint, what) => {
+            let holding = if constraint == ComparableType && allows(constraint, unmet.ty) { ", which holds a function" } else { "" }
+            make_error("E0224", at, "`${callee}` uses ${what} on `${written}`${unmet.place}, which works on ${describe(constraint)}, found `${found}`${holding} (§4)")
+        }
+        NeedNoHandle(_, message) => make_error("E0247", at, "`${callee}` gets `${found}` for `${written}`${unmet.place}: ${message}"),
+    }
+}

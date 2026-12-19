@@ -1,0 +1,117 @@
+module listener
+
+import std.io (eprint)
+import std.env (args, exit)
+import std.fs (write_file, append_file)
+import std.time (sleep_millis)
+import std.net (listen, serve, read_bytes, set_timeout, write, udp_bind, receive_from, Conn, UdpSocket, NetError)
+import std.task (spawn)
+
+const READ_TIMEOUT_MILLIS: Int = 2000
+const WORKERS: Int = 8
+const LOWEST_PRINTABLE: Int = 32
+const HIGHEST_PRINTABLE: Int = 126
+const LINE_FEED: Int = 10
+const CARRIAGE_RETURN: Int = 13
+
+fn described(error: NetError) -> Str {
+    "${error}"
+}
+
+fn first_line(data: Bytes) -> Bytes {
+    let mut end = 0
+    while end < data.len() && data[end] != LINE_FEED && data[end] != CARRIAGE_RETURN {
+        end = end + 1
+    }
+    data.slice(0, end)
+}
+
+fn printable(line: Bytes) -> Bool {
+    for byte in line {
+        if byte < LOWEST_PRINTABLE || byte > HIGHEST_PRINTABLE {
+            return false
+        }
+    }
+    true
+}
+
+fn shown_request(data: Bytes) -> Str {
+    if data.len() == 0 {
+        return "bare"
+    }
+    let line = first_line(data)
+    if line.len() == 0 || !printable(line) {
+        return "bin ${data.len()}"
+    }
+    line.to_text().unwrap_or("bin ${data.len()}")
+}
+
+fn content_type(line: Str) -> Str {
+    let path = line.split(" ").get(1).unwrap_or("")
+    if path.ends_with(".png") {
+        "image/png"
+    } else if path.ends_with(".js") {
+        "text/javascript"
+    } else if path.ends_with(".css") {
+        "text/css"
+    } else if path.contains("/eventsource/") {
+        "text/event-stream"
+    } else {
+        "text/html; charset=utf-8"
+    }
+}
+
+fn body_for(kind: Str) -> Str {
+    if kind == "text/javascript" {
+        "void 0;"
+    } else if kind == "text/event-stream" {
+        "data: zt\n\n"
+    } else if kind.starts_with("text/html") {
+        "<p>zt</p>"
+    } else {
+        ""
+    }
+}
+
+fn answer(conn: Conn, line: Str) -> Result[Unit, NetError] uses net {
+    let kind = content_type(line)
+    let body = body_for(kind)
+    write(conn, "HTTP/1.1 200 OK\r\nContent-Type: ${kind}\r\nContent-Length: ${byte_len(body)}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n${body}")
+}
+
+fn logged(log: Str, conn: Conn) -> Unit uses fs, net {
+    let _ = set_timeout(conn, READ_TIMEOUT_MILLIS)
+    let data = read_bytes(conn).unwrap_or(to_bytes(""))
+    let shown = shown_request(data)
+    let _ = append_file(log, "tcp ${conn.peer} ${shown}\n")
+    if shown.contains(" HTTP/") {
+        let _ = answer(conn, shown)
+    }
+}
+
+fn datagrams(log: Str, socket: UdpSocket) -> Unit uses fs, net {
+    while true {
+        let line = match receive_from(socket) {
+            Ok(datagram) => "udp ${datagram.host} ${datagram.data.len()}\n",
+            Err(error) => "udp error ${error}\n",
+        }
+        let _ = append_file(log, line)
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs, net, task, time {
+    let given = args()
+    if given.len() != 3 {
+        return Err("usage: listener <port-file> <log-file> <limit-millis>")
+    }
+    let limit = to_int(given[2]).unwrap_or(0)
+    let listener = listen("0.0.0.0", 0).map_err(described)?
+    let socket = udp_bind("0.0.0.0", listener.port).map_err(described)?
+    let _ = spawn(fn() { serve(listener, WORKERS, fn(conn) { logged(given[1], conn) }) })
+    let _ = spawn(fn() { datagrams(given[1], socket) })
+    write_file(given[0], "${listener.port} ${socket.port}\n").map_err(fn(error) { "${error}" })?
+    eprint("ready ${listener.port} ${socket.port}")
+    sleep_millis(limit)
+    exit(0)
+    Ok(())
+}

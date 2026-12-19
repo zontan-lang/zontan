@@ -291,7 +291,7 @@ Two runtime routines, reached only from IR (no std.native builtin, so lib/native
   call: it checks `0 <= start <= end`; an ASCII string checks `end <= byte length` and takes `raw_byte_slice`;
   otherwise `first = seek_char(s, start)`; -1 keeps the stage-1 path (`len` check, then `slice_chars`, which keeps
   its walk); a negative `first` or `last` aborts; when `end - start == 1` (stage 2c, §7.5), `first` must be below
-  the byte length and `last` is `first` plus the width of the lead byte at `first`, read in IR (`raw_byte_at`, then
+  the byte length and `last` is `first` plus the width of the lead byte at `first`, read in IR (`checked_byte_at` since memory-safety part 3; `raw_byte_at` when built, then
   the two-bit field of the lead byte's top nibble in the constant 0xE5000000, plus one), with no second call; else
   `last = seek_char_from(s, end, start, first)`; then `raw_byte_slice(s, first, last)`. The abort branch calls `len` itself, so the message is the one before 2b:
   `slice(a, b) is out of bounds for a string of length N`.
@@ -645,3 +645,10 @@ mode of §4.4 and the tests of 1b-1c are what test them.
   (every participant borrows every SHARED object; inputs and captures are share-walked; objects born in a unit
   are not SHARED and stay with the unit until the join). Holds for level B only: level-A regions share nothing (§4.2
   amended in 1c). Tested by tests/parallel/captured_text.zt.
+
+## Sources read and not opened
+
+Read: this repository (its code, SPEC and measurements made here). The note names no source outside this repository.
+No record of what was not opened.
+Section added 2026-12-10 from the note's text and its commit messages; the sessions that wrote the note kept no reading
+list.

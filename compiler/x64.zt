@@ -554,6 +554,37 @@ pub fn rdtsc(x: mut X64) -> Unit {
     byte(mut x, 49)
 }
 
+pub fn nop(x: mut X64) -> Unit {
+    byte(mut x, 144)
+}
+
+fn recommended_nop(size: Int) -> List[Int] {
+    [
+        [144],
+        [102, 144],
+        [15, 31, 0],
+        [15, 31, 64, 0],
+        [15, 31, 68, 0, 0],
+        [102, 15, 31, 68, 0, 0],
+        [15, 31, 128, 0, 0, 0, 0],
+        [15, 31, 132, 0, 0, 0, 0, 0],
+        [102, 15, 31, 132, 0, 0, 0, 0, 0],
+    ][size - 1]
+}
+
+const LONGEST_RECOMMENDED_NOP: Int = 9
+
+pub fn nop_fill(x: mut X64, count: Int) -> Unit {
+    let mut left = count
+    while left > 0 {
+        let size = min(left, LONGEST_RECOMMENDED_NOP)
+        for value in recommended_nop(size) {
+            byte(mut x, value)
+        }
+        left -= size
+    }
+}
+
 pub fn pause(x: mut X64) -> Unit {
     byte(mut x, 243)
     byte(mut x, 144)
@@ -630,6 +661,12 @@ struct Case {
 fn hex(bytes: List[Int]) -> Str {
     let digits = "0123456789abcdef".chars()
     bytes.map(fn(b) { digits[b / 16] + digits[b % 16] }).join(" ")
+}
+
+test "a long nop fill is made of the longest recommended nops, the rest last" {
+    let mut x = new_x64()
+    nop_fill(mut x, 20)
+    assert hex(x.bytes) == "66 0f 1f 84 00 00 00 00 00 66 0f 1f 84 00 00 00 00 00 66 90"
 }
 
 test "encodings match GNU as" {
@@ -949,6 +986,10 @@ test "encodings match GNU as" {
     ends = ends.push(x.bytes.len())
     pause(mut x)
     ends = ends.push(x.bytes.len())
+    for size in range(1, 10) {
+        nop_fill(mut x, size)
+        ends = ends.push(x.bytes.len())
+    }
     shift_reg(mut x, SHL, RAX, Fs(16), R13)
     ends = ends.push(x.bytes.len())
     lzcnt(mut x, RCX, Fs(24))
@@ -1121,6 +1162,15 @@ test "encodings match GNU as" {
         Case { text: "lock cmpxchg qword ptr [r13+8], rsi", want: "f0 49 0f b1 75 08" },
         Case { text: "rdtsc", want: "0f 31" },
         Case { text: "pause", want: "f3 90" },
+        Case { text: "nop", want: "90" },
+        Case { text: "xchg ax, ax", want: "66 90" },
+        Case { text: "nop dword ptr [rax]", want: "0f 1f 00" },
+        Case { text: "nop dword ptr [rax+0x0]", want: "0f 1f 40 00" },
+        Case { text: "nop dword ptr [rax+rax*1+0x0]", want: "0f 1f 44 00 00" },
+        Case { text: "nop word ptr [rax+rax*1+0x0]", want: "66 0f 1f 44 00 00" },
+        Case { text: "nop dword ptr [rax+0x00000000]", want: "0f 1f 80 00 00 00 00" },
+        Case { text: "nop dword ptr [rax+rax*1+0x00000000]", want: "0f 1f 84 00 00 00 00 00" },
+        Case { text: "nop word ptr [rax+rax*1+0x00000000]", want: "66 0f 1f 84 00 00 00 00 00" },
         Case { text: "shlx rax, qword ptr fs:[16], r13", want: "64 c4 e2 91 f7 04 25 10 00 00 00" },
         Case { text: "lzcnt rcx, qword ptr fs:[24]", want: "64 f3 48 0f bd 0c 25 18 00 00 00" },
         Case { text: "cvtsi2sd xmm1, qword ptr fs:[32]", want: "64 f2 48 0f 2a 0c 25 20 00 00 00" },

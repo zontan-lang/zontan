@@ -1,6 +1,6 @@
 module calendar
 
-import std.native (raw_byte_at, str_word, ascii_char, new_str, put_str_word, set_byte_len, fail)
+import std.native (str_word, ascii_char, zeroed_str, put_str_word, shorten, fail)
 
 pub struct DateTime {
     year: Int,
@@ -120,7 +120,7 @@ fn seconds_since_1970(time: DateTime) -> Int {
 pub fn format_rfc3339(nanos: Int) -> Str {
     let time = utc(nanos)
     let fraction = time.nanosecond
-    let out = new_str(LONGEST_RFC3339_Z + WORD_BYTES)
+    let out = zeroed_str(LONGEST_RFC3339_Z + WORD_BYTES)
     put_str_word(out, 0, DATE_TEXT_ZEROS + digit_pair(time.year / 100) + shl(digit_pair(time.year % 100), 16) + shl(digit_pair(time.month), 40))
     put_str_word(out, WORD_BYTES, CLOCK_TEXT_ZEROS + digit_pair(time.day) + shl(digit_pair(time.hour), 24) + shl(digit_pair(time.minute), 48))
     put_str_word(out, 2 * WORD_BYTES, SECOND_TEXT_ZEROS + shl(digit_pair(time.second), 8) + shl(digit_pair(fraction / 10_000_000), 32) + shl(digit_pair(fraction / 100_000 % 100), 48))
@@ -130,7 +130,7 @@ pub fn format_rfc3339(nanos: Int) -> Str {
         end += 1 + fraction_digits(fraction)
     }
     put_str_word(out, end, UPPER_Z)
-    set_byte_len(out, end + 1)
+    shorten(out, end + 1)
     out
 }
 
@@ -142,7 +142,7 @@ pub fn parse_rfc3339(text: Str) -> Result[Int, Str] {
     let date = bxor(str_word(text, 0), DATE_WORD_DIGITS)
     let clock = bxor(str_word(text, WORD_BYTES), CLOCK_WORD_DIGITS)
     let seconds_part = bxor(ushr(str_word(text, 2 * WORD_BYTES), 40), SECOND_DIGITS)
-    if !digits_fit(date, DATE_WORD_MASK, DATE_WORD_SIX) || !digits_fit(clock, CLOCK_WORD_MASK, CLOCK_WORD_SIX) || !digits_fit(seconds_part, SECOND_MASK, SECOND_SIX) || !is_date_time_separator(raw_byte_at(text, 10)) {
+    if !digits_fit(date, DATE_WORD_MASK, DATE_WORD_SIX) || !digits_fit(clock, CLOCK_WORD_MASK, CLOCK_WORD_SIX) || !digits_fit(seconds_part, SECOND_MASK, SECOND_SIX) || !is_date_time_separator(byte_at(text, 10)) {
         return Err(invalid(text, "expected YYYY-MM-DDTHH:MM:SS at the start"))
     }
     let year = digit_in(date, 0) * 1000 + digit_in(date, 1) * 100 + digit_in(date, 2) * 10 + digit_in(date, 3)
@@ -153,7 +153,7 @@ pub fn parse_rfc3339(text: Str) -> Result[Int, Str] {
     let second = digit_in(seconds_part, 6) * 10 + digit_in(seconds_part, 7)
     let mut at = RFC3339_LENGTH_WITHOUT_ZONE
     let mut nanosecond = 0
-    if raw_byte_at(text, at) == DOT {
+    if byte_at(text, at) == DOT {
         let fraction_word = bxor(str_word(text, at + 1), ZERO_DIGITS)
         let digit_values = band(fraction_word, LOW_NIBBLES)
         let not_digits = band(bor(fraction_word, digit_values + SIX_EACH), HIGH_NIBBLES)
@@ -167,10 +167,10 @@ pub fn parse_rfc3339(text: Str) -> Result[Int, Str] {
             nanosecond = value * nanos_scale(digits)
         } else {
             nanosecond = value * 10
-            if at < n && is_digit_byte(raw_byte_at(text, at)) {
-                nanosecond += raw_byte_at(text, at) - ZERO
+            if at < n && is_digit_byte(byte_at(text, at)) {
+                nanosecond += byte_at(text, at) - ZERO
             }
-            while at < n && is_digit_byte(raw_byte_at(text, at)) {
+            while at < n && is_digit_byte(byte_at(text, at)) {
                 at += 1
             }
         }
@@ -178,13 +178,13 @@ pub fn parse_rfc3339(text: Str) -> Result[Int, Str] {
     if at >= n {
         return Err(invalid(text, "expected `Z` or an offset like `+07:00` after the seconds"))
     }
-    let zone = raw_byte_at(text, at)
+    let zone = byte_at(text, at)
     let mut offset_seconds = 0
     if zone == UPPER_Z || zone == LOWER_Z {
         at += 1
     } else if zone == PLUS || zone == DASH {
         let offset_hour = if at + 6 <= n { digits_at(text, at + 1, 2) } else { -1 }
-        let offset_minute = if offset_hour >= 0 && raw_byte_at(text, at + 3) == COLON { digits_at(text, at + 4, 2) } else { -1 }
+        let offset_minute = if offset_hour >= 0 && byte_at(text, at + 3) == COLON { digits_at(text, at + 4, 2) } else { -1 }
         if offset_minute < 0 {
             return Err(invalid(text, "expected an offset like `+07:00` after `${ascii_char(zone)}`"))
         }
@@ -335,7 +335,7 @@ fn nanos_scale(fraction_digits: Int) -> Int {
 fn digits_at(text: Str, at: Int, count: Int) -> Int {
     let mut value = 0
     for i in range(at, at + count) {
-        let b = raw_byte_at(text, i)
+        let b = byte_at(text, i)
         if !is_digit_byte(b) {
             return -1
         }

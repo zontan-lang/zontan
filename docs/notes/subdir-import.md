@@ -224,3 +224,11 @@ Verify: `tools/verify.sh` in Docker and `--mac`, x86-64 by `zt-x64-golden` only.
 | `zontan doc <file.zt>` (the `pub` signatures and `uses` of a module) and a per-module effects listing | Tooling with no SPEC change; the next item after this one, since an agent otherwise reads a library's whole source to use it |
 | `zontan test <directory>` | Tooling; `zontan test <file>` works per module |
 | Letter case on case-insensitive file systems | `import shapes.area` finds `Shapes/area.zt` on macOS and not on Linux. The same holds for file names today; the snake_case rule of §1 keeps the import side lowercase, the directory on disk is the writer's |
+
+## Sources read and not opened
+
+Read: this repository (its code, SPEC and measurements made here: SPEC §1, direction §6.3-§6.4, capabilities,
+goals, `compiler/check.zt` and `lower.zt`, the existing `tests/modules` and `tests/errors`). Go and Python are named
+once (§5, second row) as the languages whose root-style import path agents know; no record of what was read of either.
+No record of what was not opened. Section added 2026-12-10 from the note's text and its commit messages; the sessions
+that wrote the note kept no reading list.

@@ -5,18 +5,23 @@ import std.env (args, exit, target, exec, getenv)
 import std.fs (read_file, write_file, write_executable, read_executable, text_of_bytes, FsError)
 import diag (Diagnostic, make_error, json_string, render_json, render_human, render_fixed_json, render_fixed_human, json_items, apply_fixes)
 import ca_bundle (host_roots_store, roots_module_source, system_bundle_paths)
-import check (Checked, LoadedModule, check_source, check_program, check_program_with, check_linked_program, find_std_body)
+import check (Checked, LoadedModule, check_source, check_program, check_program_with, check_reached_from, check_linked_program, find_std_body)
 import ast (Ident, ItemKind)
-import ir (print_program, Op, IrProgram, Func, func_params, called_builtins, runtime_routines, fs_env_routines, policy_wrappers, tls_hooks)
-import lower (lower_program, lower_web_program, lower_tests, lower_roots, remove_trivial_params)
-import web_gate (reaches_web_start, web_gate)
-import stdlib (std_bodies, native_std, runtime_source, runtime_roots, wasm_engine_host, web_host_script, doc_topics, DocTopic)
+import ir (print_program, print_program_witness, Op, IrProgram, Func, func_params, called_builtins, runtime_routines, fs_env_routines, policy_wrappers, tls_hooks, web_entry_names)
+import lower (lower_program, lower_desktop_program, lower_web_program, lower_tests, lower_roots, remove_trivial_params, LoweredRoots)
+import web_gate (reaches_web_start, web_gate, wasm_gate, GateReport)
+import desktop_gate (reaches_desktop, desktop_gate)
+import desktop (reaches_desktop_intrinsics, reaches_window)
+import stdlib (std_bodies, std_body_paths, native_std, runtime_source, runtime_roots, wasm_engine_host, web_host_script, doc_topics, DocTopic)
 import web_page (page_html, page_module)
+import doc_items (is_item_topic, item_text, short_text, item_names, unknown_item_hint)
+import suggest (closest)
 import split_loops (fuse_split_loops)
 import closures (lower_closure_builtins)
 import pipelines (fuse_pipelines)
 import legalize (expand_composites)
-import bytes (lower_bytes, erase_bytes, mentions_bytes, binary_int_names, BYTES_SET)
+import bytes (lower_bytes, erase_bytes, binary_int_names, BYTES_SET)
+import gcm_kernels (is_gcm_kernel)
 import tasks (expand_tasks, SHARED_MAKE)
 import maps (lower_maps, lower_runtime_maps)
 import map_takes (take_map_values)
@@ -52,29 +57,49 @@ import drop_keeping (keep_fields_on_drop)
 import exit_drops (skip_drops_before_exit)
 import slp (pair_float_operations)
 import layout (order_blocks)
+import decide (decide_checks)
+import writes (decide_writes)
 import codegen (build, build_engine, branch_report, terminal_builtins, file_offset_builtins, HostFunc, EngineImage, LINUX_ARM64, LINUX_X86_64, MACOS_ARM64)
 import wasm_codegen (build_module, WASM_MANIFEST_SECTION)
 import elf (elf_section, ELF_MANIFEST_SECTION)
 import macho (macho_section, MACHO_MANIFEST_SECTION)
 import wasm_encode (custom_section_content)
-import wasm_load (load_module)
-import wasm_rt (web_import_list)
+import wasm_load (Loaded, load_module)
+import wasm_rt (HostImport, engine_host_imports)
+import safe_builtins (root_rows, host_rows, web_entry_rows, hook_names)
+import ir_mutants (apply_mutant, apply_mutant_kept, mutant_listing, mutant_spots)
+import safe_ir (check, fails_build, rebuild_cause, rejection_line, HostEntry, Mode, Rejection, SafeReport)
 
 const WASM_TARGET: Str = "wasm"
 const WEB_TARGET: Str = "web"
 const LINUX_ALIAS: Str = "linux"
 const MACOS_ALIAS: Str = "macos"
-const USAGE: Str = "usage: zontan check <file.zt> [--json] [--fix] | zontan test [<policy>] [<limits>] <file.zt|std.name> [--json] [--no-opt] | zontan run [<policy>] [<limits>] [--no-opt] <file.zt> [args...] | zontan effects <file.zt|binary> [--json] | zontan ir <file.zt> [--passes <n> | --branches [--target linux-arm64|linux-x86-64|macos-arm64]] | zontan ir --runtime | zontan build [<policy>] [<limits>] <file.zt> [-o <out>] [--target web|wasm|linux-arm64|linux-x86-64|macos-arm64] [--no-opt] [--test] | zontan doc [<topic>|all] | zontan --version; <policy> = --sandbox --allow-read --allow-write --allow-net[=<hosts>] --allow-env[=<names>] --allow-run[=<programs>]; <limits> = --max-memory=<n>k|m|g --max-cpu-time=<seconds>"
+const USAGE: Str = "usage: zontan check <file.zt> [--json] [--fix] | zontan test [<policy>] [<limits>] <file.zt|std.name> [--json] [--no-opt] [--session] | zontan run [<policy>] [<limits>] [--no-opt] [--session] <file.zt> [args...] | zontan effects <file.zt|binary> [--json] | zontan ir <file.zt> [--passes <n> | --branches [--target linux-arm64|linux-x86-64|macos-arm64]] | zontan ir --witness <file.zt> | zontan ir --runtime | zontan build [<policy>] [<limits>] <file.zt> [-o <out>] [--target web|wasm|linux-arm64|linux-x86-64|macos-arm64] [--no-opt] [--test] [--session] | zontan doc [<topic> [<name>|--short]|<name>|all] | zontan --version; <policy> = --sandbox --allow-read --allow-write --allow-net[=<hosts>] --allow-env[=<names>] --allow-run[=<programs>] --allow-desktop --allow-keys --allow-smc[=<keys>]; <limits> = --max-memory=<n>k|m|g --max-cpu-time=<seconds>"
 const NO_OPT: Str = "--no-opt"
+const SESSION_FLAG: Str = "--session"
 const PARALLEL_ALWAYS_FLAG: Str = "--parallel-always"
 const ALL_SHARED_VARIABLE: Str = "ZONTAN_ALL_SHARED"
 const CHECK_TEXT_VARIABLE: Str = "ZONTAN_CHECK_TEXT"
 const REPORT_CHARGED_VARIABLE: Str = "ZONTAN_REPORT_CHARGED"
+const X64_PAD_VARIABLE: Str = "ZONTAN_X64_PAD"
+const MAX_X64_PAD: Int = 4096
+const SAFE_IR_VARIABLE: Str = "ZONTAN_SAFE_IR"
+const SAFE_IR_STRICT: Str = "strict"
+const REGALLOC_DEGRADE_VARIABLE: Str = "ZONTAN_REGALLOC_DEGRADE"
+const REGALLOC_DEGRADE_ALL: Str = "all"
+const REGALLOC_PREFIX: Str = "regalloc: "
 const GUARD_HEAP_FLAG: Str = "--guard-heap"
 const TRIM_ALWAYS_FLAG: Str = "--trim-always"
+const IR_MUTANT_FLAG: Str = "--ir-mutant"
+const IR_MUTANT_UNCHECKED_FLAG: Str = "--ir-mutant-unchecked"
+const IR_MUTANT_KEPT_FLAG: Str = "--ir-mutant-kept"
+const IR_MUTANT_LIST: Str = "list"
 const EXIT_FAILED: Int = 1
 const EXIT_USAGE: Int = 2
-const VERSION: Str = "zontan 0.2.0"
+const SAFE_IR_REPORT: Str = "report"
+const SAFE_IR_REBUILD_VARIABLE: Str = "ZONTAN_SAFE_IR_REBUILD"
+const SAFE_IR_REBUILD_ALL: Str = "all"
+const VERSION: Str = "zontan 0.3.0"
 const MAX_FIX_ROUNDS: Int = 20
 
 struct CheckOptions {
@@ -122,7 +147,7 @@ fn without_final_newline(text: Str) -> Str {
     if size > 0 && byte_at(text, size - 1) == 10 { byte_slice(text, 0, size - 1) } else { text }
 }
 
-fn check(options: CheckOptions) -> Int uses io, fs {
+fn check_command(options: CheckOptions) -> Int uses io, fs {
     let source = match read_file(options.path) {
         Ok(text) => text,
         Err(error) => {
@@ -188,24 +213,30 @@ struct IrOptions {
     path: Str,
     passes: Int,
     branches: Bool,
+    witness: Bool,
     target: Str,
     parallel: Int,
 }
 
 fn ir_options(given: List[Str]) -> Option[IrOptions] {
-    if given.len() < 2 || given[0] != "ir" || is_flag(given[1]) {
+    if given.len() < 2 || given[0] != "ir" {
         return None
     }
-    let mut options = IrOptions { path: given[1], passes: 0, branches: false, target: native_default(), parallel: PARALLEL_OFF }
-    let mut at = 2
+    let witness = given[1] == "--witness"
+    let first = if witness { 2 } else { 1 }
+    if given.len() <= first || is_flag(given[first]) {
+        return None
+    }
+    let mut options = IrOptions { path: given[first], passes: 0, branches: false, witness: witness, target: native_default(), parallel: PARALLEL_OFF }
+    let mut at = first + 1
     while at < given.len() {
         let arg = given[at]
-        if arg == "--passes" && at + 1 < given.len() && !options.branches {
+        if arg == "--passes" && at + 1 < given.len() && !options.branches && !options.witness {
             options.passes = to_int(given[at + 1])?
             at += 1
         } else if arg == PARALLEL_ALWAYS_FLAG {
             options.parallel = PARALLEL_ALWAYS
-        } else if arg == "--branches" && options.passes == 0 {
+        } else if arg == "--branches" && options.passes == 0 && !options.witness {
             options.branches = true
         } else if arg == "--target" && options.branches && at + 1 < given.len() && !is_wasm_family(canonical_target(given[at + 1])) && known_target(canonical_target(given[at + 1])) {
             options.target = canonical_target(given[at + 1])
@@ -335,6 +366,9 @@ fn print_ir(options: IrOptions) -> Int uses io, fs, env {
     if options.branches {
         return print_branches(program, options.target)
     }
+    if options.witness {
+        return print_witness(program)
+    }
     for index in range(0, min(options.passes, PASS_COUNT)) {
         apply_pass(mut program, index)
     }
@@ -342,13 +376,39 @@ fn print_ir(options: IrOptions) -> Int uses io, fs, env {
     0
 }
 
+fn print_witness(start: IrProgram) -> Int uses io, fs, env {
+    let checked = match safe_prepared(NativePath { start: start, parallel: start.parallel, policy: false, mutant: None }, true) {
+        Ok(parts) => parts,
+        Err(problem) => {
+            eprint(problem)
+            return EXIT_USAGE
+        }
+    }
+    let text = print_program_witness(checked.program)
+    if byte_len(text) > 0 {
+        print(without_final_newline(text))
+    }
+    0
+}
+
 fn print_branches(start: IrProgram, chosen: Str) -> Int uses io, fs, env {
-    let mut program = start
-    apply_passes(mut program, PASS_COUNT, true)
-    let runtime = runtime_for(program, true, false, has_parallel_site(program))
-    let mut runtime_program = runtime.program
-    order_blocks(mut runtime_program)
-    match branch_report(program, runtime_program, runtime.roots, chosen) {
+    let mut asked = start
+    match set_allocation_checks(mut asked) {
+        Ok(_) => {}
+        Err(problem) => {
+            eprint(problem)
+            return EXIT_USAGE
+        }
+    }
+    let checked = match safe_prepared(NativePath { start: asked, parallel: asked.parallel, policy: false, mutant: None }, true) {
+        Ok(parts) => parts,
+        Err(problem) => {
+            eprint(problem)
+            return EXIT_USAGE
+        }
+    }
+    let program = checked.program
+    match branch_report(program, checked.runtime, checked.roots, chosen) {
         Ok(lines) => {
             print_program_text(program)
             for line in lines {
@@ -357,7 +417,7 @@ fn print_branches(start: IrProgram, chosen: Str) -> Int uses io, fs, env {
             0
         }
         Err(thing) => {
-            eprint("native backend does not support ${thing} yet")
+            eprint(native_problem(thing))
             EXIT_USAGE
         }
     }
@@ -455,6 +515,9 @@ fn optional_roots() -> List[OptionalRoot] {
         OptionalRoot { root: "bytes_slice_error", builtin: "bytes_slice" },
         OptionalRoot { root: "bytes_of_list", builtin: "bytes_from_list" },
         OptionalRoot { root: "bytes_index_error", builtin: BYTES_SET },
+        OptionalRoot { root: "put_word_error", builtin: "put_le64" },
+        OptionalRoot { root: "put_word_error", builtin: "put_be64" },
+        OptionalRoot { root: "put_half_error", builtin: "put_le16" },
         OptionalRoot { root: "byte_set_error", builtin: BYTES_SET },
         OptionalRoot { root: "bytes_unshared", builtin: BYTES_SET },
         OptionalRoot { root: "create_file_result", builtin: "create" },
@@ -509,10 +572,19 @@ fn optional_roots() -> List[OptionalRoot] {
 }
 
 const POLICY_BUILTIN: Str = "policy"
+const DESKTOP_POLICY_BUILTIN: Str = "desktop policy"
+const WINDOW_POLICY_BUILTIN: Str = "window policy"
+
+fn policy_builtin(called: List[Str]) -> Str {
+    if reaches_window(called) {
+        return WINDOW_POLICY_BUILTIN
+    }
+    if reaches_desktop_intrinsics(called) { DESKTOP_POLICY_BUILTIN } else { POLICY_BUILTIN }
+}
 
 fn policy_roots() -> List[OptionalRoot] {
     policy_wrappers().map(fn(triple) { OptionalRoot { root: triple[2], builtin: "${POLICY_BUILTIN} ${triple[0]}" } }) +
-        [OptionalRoot { root: "policy_start", builtin: POLICY_BUILTIN }]
+        [OptionalRoot { root: "policy_start", builtin: POLICY_BUILTIN }, OptionalRoot { root: "desktop_policy_start", builtin: DESKTOP_POLICY_BUILTIN }, OptionalRoot { root: "window_policy_start", builtin: WINDOW_POLICY_BUILTIN }]
 }
 
 fn binary_int_roots() -> List[OptionalRoot] {
@@ -550,16 +622,17 @@ fn runtime_text() -> Str uses fs, env {
     parts.join("\n")
 }
 
-fn prepare_runtime(called: List[Str]) -> PreparedRuntime uses fs, env {
+fn prepare_runtime(called: List[Str], optimize: Bool) -> PreparedRuntime uses fs, env {
     let source = runtime_text()
-    let checked = check_program_with("runtime.zt", source, [native_std()], None)
+    let roots = runtime_roots().map(fn(name) { wanted_root(name, called) })
+    let checked = check_reached_from("runtime.zt", source, [native_std()], roots.filter(fn(name) { name != "" }))
     if checked.diagnostics.len() > 0 {
         unreachable("runtime.zt checks clean\n${render_human("runtime.zt", source, checked.diagnostics)}")
     }
-    let lowered = lower_roots(checked, runtime_roots().map(fn(name) { wanted_root(name, called) }))
+    let lowered = lower_roots(checked, roots)
     let mut program = lowered.program
     lower_runtime_maps(mut program, called.contains("str_slot_order"), called.contains("int_slot_order"))
-    for index in runtime_optimizing_passes() {
+    for index in if optimize { runtime_optimizing_passes() } else { [] } {
         apply_pass(mut program, index)
     }
     hoist_loop_float_constants(mut program)
@@ -569,8 +642,12 @@ fn prepare_runtime(called: List[Str]) -> PreparedRuntime uses fs, env {
     PreparedRuntime { program: program, roots: roots }
 }
 
+test "every runtime function checks clean, also those no build reaches" uses fs {
+    assert check_program_with("runtime.zt", runtime_source(), [native_std()], None).diagnostics == []
+}
+
 fn print_runtime_ir() -> Int uses io, fs, env {
-    print_program_text(prepare_runtime([]).program)
+    print_program_text(prepare_runtime([], true).program)
     0
 }
 
@@ -582,7 +659,28 @@ struct BuildOptions {
     parallel: Int,
     heap: HeapFlags,
     tests: Bool,
+    session: Bool,
     policy: RunPolicy,
+    mutant: Option[MutantAsk],
+}
+
+enum MutantAsk {
+    MutantList,
+    MutantChecked(Int),
+    MutantUnchecked(Int),
+    MutantKept(Int),
+}
+
+fn mutant_ask(flag: Str, value: Str) -> Result[MutantAsk, Str] {
+    if flag == IR_MUTANT_FLAG && value == IR_MUTANT_LIST {
+        return Ok(MutantList)
+    }
+    match value.to_int() {
+        Some(n) if flag == IR_MUTANT_FLAG => Ok(MutantChecked(n)),
+        Some(n) if flag == IR_MUTANT_KEPT_FLAG => Ok(MutantKept(n)),
+        Some(n) => Ok(MutantUnchecked(n)),
+        None => Err("zontan: ${flag} ${value}: give a mutant number${if flag == IR_MUTANT_FLAG { " or `list`" } else { "" }}"),
+    }
 }
 
 struct HeapFlags {
@@ -658,6 +756,8 @@ fn build_options(given: List[Str]) -> Result[Option[BuildOptions], Str] {
     let mut parallel = PARALLEL_GATED
     let mut heap = plain_heap()
     let mut tests = false
+    let mut session = false
+    let mut mutant: Option[MutantAsk] = None
     let mut at = 1
     while at < given.len() {
         let arg = given[at]
@@ -674,6 +774,11 @@ fn build_options(given: List[Str]) -> Result[Option[BuildOptions], Str] {
         } else if heap_flag(arg, mut heap) {
         } else if arg == "--test" && !tests {
             tests = true
+        } else if arg == SESSION_FLAG && !session {
+            session = true
+        } else if (arg == IR_MUTANT_FLAG || arg == IR_MUTANT_UNCHECKED_FLAG || arg == IR_MUTANT_KEPT_FLAG) && mutant == None && at + 1 < given.len() {
+            mutant = Some(mutant_ask(arg, given[at + 1])?)
+            at += 1
         } else if policy_flag(arg, mut policy)? {
         } else if path == "" && !is_flag(arg) {
             path = arg
@@ -686,6 +791,12 @@ fn build_options(given: List[Str]) -> Result[Option[BuildOptions], Str] {
         return Ok(None)
     }
     let chosen_target = if chosen == "" { native_default() } else { chosen }
+    if mutant != None && is_wasm_family(chosen_target) {
+        return Err("zontan: ${IR_MUTANT_FLAG} is for native targets only")
+    }
+    if session && is_wasm_family(chosen_target) {
+        return Err("zontan: ${SESSION_FLAG} is for native targets: a wasm program or web page cannot use std.desktop")
+    }
     if chosen_target == WEB_TARGET {
         if tests {
             return Err("zontan: --test does not apply to --target web: run the tests with `zontan test`")
@@ -703,13 +814,19 @@ fn build_options(given: List[Str]) -> Result[Option[BuildOptions], Str] {
         let stem = file_stem(path)
         out = if stem == "" { "a.out" } else if chosen_target == WASM_TARGET { "${stem}.wasm" } else { stem }
     }
-    Ok(Some(BuildOptions { path: path, out: out, target: chosen_target, optimize: optimize, parallel: parallel, heap: heap, tests: tests, policy: policy }))
+    Ok(Some(BuildOptions { path: path, out: out, target: chosen_target, optimize: optimize, parallel: parallel, heap: heap, tests: tests, session: session, policy: policy, mutant: mutant }))
 }
 
 const READ_GRANT: Int = 0
 const WRITE_GRANT: Int = 1
 const NET_GRANT: Int = 2
 const RUN_GRANT: Int = 4
+const DESKTOP_GRANT: Int = 5
+const KEYS_GRANT: Int = 6
+const SMC_GRANT: Int = 7
+const SMC_KEY_BYTES: Int = 4
+const LOWEST_SMC_KEY_BYTE: Int = 32
+const HIGHEST_SMC_KEY_BYTE: Int = 126
 const SANDBOX: Str = "--sandbox"
 const PORT_LIMIT: Int = 65535
 
@@ -731,7 +848,11 @@ struct RunPolicy {
 }
 
 fn grant_kinds() -> List[Str] {
-    ["read", "write", "net", "env", "run"]
+    ["read", "write", "net", "env", "run", "desktop", "keys", "smc"]
+}
+
+fn takes_no_list(kind: Str) -> Bool {
+    kind == "desktop" || kind == "keys"
 }
 
 fn no_policy() -> RunPolicy {
@@ -927,6 +1048,9 @@ fn find_byte_index(text: Str, wanted: Int) -> Int {
 }
 
 fn item_problem(kind: Str, item: Str) -> Str {
+    if takes_no_list(kind) {
+        return "`--allow-${kind}` takes no list; write `--allow-${kind}`"
+    }
     if item == "" {
         return "an empty item in the list"
     }
@@ -936,7 +1060,14 @@ fn item_problem(kind: Str, item: Str) -> Str {
     if kind == "net" {
         return net_item_problem(item)
     }
+    if kind == "smc" && !is_smc_key(item) {
+        return "an SMC key is four characters, each a printable ASCII byte"
+    }
     ""
+}
+
+fn is_smc_key(item: Str) -> Bool {
+    byte_len(item) == SMC_KEY_BYTES && range(0, SMC_KEY_BYTES).all(fn(at) { byte_at(item, at) >= LOWEST_SMC_KEY_BYTE && byte_at(item, at) <= HIGHEST_SMC_KEY_BYTE })
 }
 
 fn policy_flag(arg: Str, policy: mut RunPolicy) -> Result[Bool, Str] {
@@ -985,6 +1116,9 @@ fn policy_problem(policy: RunPolicy, chosen: Str, heap: HeapFlags) -> Str {
     }
     let run = policy.grants[RUN_GRANT]
     let write = policy.grants[WRITE_GRANT]
+    if run.given && policy.grants[SMC_GRANT].given {
+        return "zontan: --allow-smc with --allow-run: a child keeps the SMC rule of the sandbox and no key list binds it"
+    }
     if run.given && write.all {
         let named = if run.all { "--allow-run" } else { "--allow-run=${run.items[0]}" }
         return "zontan: ${named}: inside --allow-write, so the program could replace it"
@@ -1154,6 +1288,12 @@ fn missing_grant(policy: RunPolicy, effect: Str) -> Str {
         "`--allow-net=<host>`"
     } else if effect == "process" && !policy.grants[RUN_GRANT].given {
         "`--allow-run=<program>`"
+    } else if effect == "desktop" && !policy.grants[DESKTOP_GRANT].given {
+        "`--allow-desktop`"
+    } else if effect == "keys" && !policy.grants[KEYS_GRANT].given {
+        "`--allow-keys`"
+    } else if effect == "smc" && !policy.grants[SMC_GRANT].given {
+        "`--allow-smc=<key>`"
     } else {
         ""
     }
@@ -1210,7 +1350,7 @@ fn json_names(names: List[Str]) -> Str {
 }
 
 fn is_source_path(path: Str) -> Bool {
-    path.ends_with(".zt") || std_bodies().any(fn(body) { body.path == path })
+    path.ends_with(".zt") || std_body_paths().contains(path)
 }
 
 fn embedded_manifest(bytes: List[Int]) -> Option[List[Int]] {
@@ -1383,19 +1523,21 @@ fn checked_clean(given: Str, json: Bool, links_tls: Bool) -> Result[Checked, Int
     Err(EXIT_FAILED)
 }
 
-fn compiled(path: Str, chosen: Str, optimize: Bool, parallel: Int, heap: HeapFlags, policy: RunPolicy) -> Result[List[Int], Int] uses io, fs, env {
+fn compiled(path: Str, chosen: Str, optimize: Bool, parallel: Int, heap: HeapFlags, session: Bool, policy: RunPolicy, mutant: Option[MutantAsk]) -> Result[List[Int], Int] uses io, fs, env {
     let checked = checked_clean(path, false, !is_wasm_family(chosen))?
     let manifest = gated_manifest(checked, policy, false, false)?
-    let program = lower_program(checked)
+    let program = if chosen == MACOS_ARM64 && !session { lower_desktop_program(checked) } else { lower_program(checked) }
     if program.main == None {
         eprint("error: ${path} has no `fn main() -> Result[Unit, Str]`")
         return Err(EXIT_USAGE)
     }
+    desktop_allowed(checked, program, chosen, session)?
     if chosen == WASM_TARGET && reaches_web_start(checked, program) {
         eprint("error: ${path} calls `start` (std.web), which a wasm program cannot: build it with --target web")
         return Err(EXIT_USAGE)
     }
-    binary(program, chosen, optimize, parallel, heap, manifest)
+    wasm_allowed(checked, program, chosen)?
+    binary(program, chosen, optimize, parallel, heap, manifest, mutant)
 }
 
 struct Page {
@@ -1411,11 +1553,16 @@ fn compiled_page(path: Str, optimize: Bool, policy: RunPolicy) -> Result[Page, I
         eprint("error: ${path} has no `fn main() -> Result[Unit, Str]`")
         return Err(EXIT_USAGE)
     }
+    desktop_allowed(checked, program, WEB_TARGET, false)?
     page_allowed(path, checked, program)?
+    let plain = program
     if optimize {
         fold_unmade_variant_tests(mut program, checked.fns)
     }
-    let wasm = binary(program, WASM_TARGET, optimize, PARALLEL_OFF, plain_heap(), manifest)?
+    let wasm = wasm_binary(program, plain, optimize, manifest.text).map_err(fn(problem) {
+        eprint(problem)
+        EXIT_USAGE
+    })?
     let title = match root_module(checked).tree.name {
         Some(name) => name.text,
         None => file_stem(path),
@@ -1463,7 +1610,37 @@ fn page_allowed(path: Str, checked: Checked, program: IrProgram) -> Result[Unit,
         eprint("error: --target web needs a `main` that calls `start` (std.web); ${path} never does")
         return Err(EXIT_USAGE)
     }
-    let reports = web_gate(checked, program)
+    gate_passed(checked, web_gate(checked, program))
+}
+
+fn wasm_allowed(checked: Checked, program: IrProgram, chosen: Str) -> Result[Unit, Int] uses io {
+    if chosen != WASM_TARGET {
+        return Ok(())
+    }
+    gate_passed(checked, wasm_gate(checked, program))
+}
+
+fn desktop_allowed(checked: Checked, program: IrProgram, chosen: Str, session: Bool) -> Result[Unit, Int] uses io {
+    if session && !is_wasm_family(chosen) || !reaches_desktop(checked, program) {
+        return Ok(())
+    }
+    if chosen == MACOS_ARM64 && program.main != None {
+        return Ok(())
+    }
+    gate_passed(checked, desktop_gate(checked, desktop_refusal(chosen)))
+}
+
+fn desktop_refusal(chosen: Str) -> Str {
+    if is_wasm_family(chosen) {
+        "`std.desktop` runs on macOS, not in a wasm program or a web page (zontan doc std.desktop)"
+    } else if chosen == MACOS_ARM64 {
+        "`std.desktop` tests run on the session; use `${SESSION_FLAG}` (zontan doc std.desktop)"
+    } else {
+        "`std.desktop` runs on macOS; use `${SESSION_FLAG}` here (zontan doc std.desktop)"
+    }
+}
+
+fn gate_passed(checked: Checked, reports: List[GateReport]) -> Result[Unit, Int] uses io {
     if reports.len() == 0 {
         return Ok(())
     }
@@ -1474,12 +1651,12 @@ fn page_allowed(path: Str, checked: Checked, program: IrProgram) -> Result[Unit,
     Err(EXIT_FAILED)
 }
 
-fn binary(program: IrProgram, chosen: Str, optimize: Bool, parallel: Int, heap: HeapFlags, manifest: Manifest) -> Result[List[Int], Int] uses io, fs, env {
+fn binary(program: IrProgram, chosen: Str, optimize: Bool, parallel: Int, heap: HeapFlags, manifest: Manifest, mutant: Option[MutantAsk]) -> Result[List[Int], Int] uses io, fs, env {
     if heap.guard && chosen == WASM_TARGET {
         eprint("error: ${GUARD_HEAP_FLAG} is for native targets only")
         return Err(EXIT_USAGE)
     }
-    let built = if chosen == WASM_TARGET { wasm_binary(program, optimize, manifest.text) } else { native_binary(program, chosen, optimize, parallel, heap, manifest) }
+    let built = if chosen == WASM_TARGET { wasm_binary(program, program, optimize, manifest.text) } else { native_binary(program, chosen, optimize, parallel, heap, manifest, mutant) }
     built.map_err(fn(problem) {
         eprint(problem)
         EXIT_USAGE
@@ -1496,7 +1673,7 @@ fn has_parallel_site(program: IrProgram) -> Bool {
     regions || has_parallel_sort(program)
 }
 
-fn runtime_for(program: IrProgram, native: Bool, policy: Bool, regions: Bool) -> PreparedRuntime uses fs, env {
+fn runtime_for(program: IrProgram, native: Bool, policy: Bool, regions: Bool, optimize: Bool) -> PreparedRuntime uses fs, env {
     let mut called = called_builtins(program)
     if regions {
         called = called.push(PARALLEL_REGIONS)
@@ -1507,7 +1684,7 @@ fn runtime_for(program: IrProgram, native: Bool, policy: Bool, regions: Bool) ->
                 called = called.push("${POLICY_BUILTIN} ${triple[0]}")
             }
         }
-        called = called.push(POLICY_BUILTIN)
+        called = called.push(policy_builtin(called))
     }
     if program.main == None {
         called = called.push(TEST_RUNNER)
@@ -1521,7 +1698,7 @@ fn runtime_for(program: IrProgram, native: Bool, policy: Bool, regions: Bool) ->
     if called.contains("serve") {
         called = called.push(SERVE_ON_THREADS)
     }
-    prepare_runtime(called)
+    prepare_runtime(called, optimize)
 }
 
 fn stream_builtins() -> List[Str] {
@@ -1544,34 +1721,246 @@ fn file_builtins() -> List[Str] {
     ["create", "file_write", "file_write_bytes", "file_close", "append_file"]
 }
 
-fn native_binary(start: IrProgram, chosen: Str, optimize: Bool, parallel: Int, heap: HeapFlags, manifest: Manifest) -> Result[List[Int], Str] uses fs, env {
+fn x64_pad(chosen: Str) -> Result[Int, Str] uses env {
+    if chosen != LINUX_X86_64 {
+        return Ok(0)
+    }
+    match getenv(X64_PAD_VARIABLE) {
+        None => Ok(0),
+        Some(text) => match to_int(text) {
+            Some(bytes) if bytes >= 0 && bytes <= MAX_X64_PAD => Ok(bytes),
+            _ => Err("${X64_PAD_VARIABLE} must be a byte count from 0 to ${MAX_X64_PAD}"),
+        },
+    }
+}
+
+fn set_allocation_checks(program: mut IrProgram) -> Result[Unit, Str] uses env {
+    program.strict_checks = getenv(SAFE_IR_VARIABLE) == Some(SAFE_IR_STRICT)
+    program.degrade_all = match getenv(REGALLOC_DEGRADE_VARIABLE) {
+        None => false,
+        Some(text) if text == REGALLOC_DEGRADE_ALL => true,
+        Some(_) => return Err("${REGALLOC_DEGRADE_VARIABLE} must be ${REGALLOC_DEGRADE_ALL}"),
+    }
+    Ok(())
+}
+
+fn native_problem(thing: Str) -> Str {
+    if thing.starts_with(REGALLOC_PREFIX) { thing } else { "native backend does not support ${thing} yet" }
+}
+
+fn native_binary(start: IrProgram, chosen: Str, optimize: Bool, parallel: Int, heap: HeapFlags, manifest: Manifest, mutant: Option[MutantAsk]) -> Result[List[Int], Str] uses io, fs, env {
     let mut program = start
     program.guard_heap = heap.guard
     program.trim_always = heap.trim_always
     program.all_shared = getenv(ALL_SHARED_VARIABLE).is_some()
     program.check_text = getenv(CHECK_TEXT_VARIABLE).is_some()
     program.report_charged = getenv(REPORT_CHARGED_VARIABLE).is_some()
-    if optimize {
-        program.parallel = parallel
+    program.x64_pad = x64_pad(chosen)?
+    set_allocation_checks(mut program)?
+    let checked = safe_prepared(NativePath { start: program, parallel: parallel, policy: manifest.policy, mutant: mutant }, optimize)?
+    build(checked.program, checked.runtime, checked.roots, chosen, manifest.text, manifest.policy).map_err(native_problem)
+}
+
+enum BuildPath {
+    NativePath { start: IrProgram, parallel: Int, policy: Bool, mutant: Option[MutantAsk] },
+    WasmPath { start: IrProgram, plain: IrProgram },
+    EnginePath { lowered: LoweredRoots, fields: List[Str] },
+}
+
+struct Prepared {
+    program: IrProgram,
+    runtime: IrProgram,
+    roots: List[Int],
+    hosts: List[HostFunc],
+}
+
+fn prepared(path: BuildPath, plain_user: Bool, plain_runtime: Bool) -> Result[Prepared, Str] uses fs, env {
+    match path {
+        NativePath { start, parallel, policy, .. } => {
+            let mut program = start
+            if !plain_user {
+                program.parallel = parallel
+            }
+            apply_passes(mut program, PASS_COUNT, !plain_user)
+            Ok(native_prepared(program, policy, plain_runtime, []))
+        }
+        WasmPath { start, plain } => wasm_prepared(if plain_user { plain } else { start }, plain_user, plain_runtime),
+        EnginePath { lowered, fields } => engine_prepared(lowered, fields, plain_user, plain_runtime),
     }
-    apply_passes(mut program, PASS_COUNT, optimize)
-    let runtime = runtime_for(program, true, manifest.policy, has_parallel_site(program))
+}
+
+fn native_prepared(program: IrProgram, policy: Bool, plain_runtime: Bool, hosts: List[HostFunc]) -> Prepared uses fs, env {
+    let runtime = runtime_for(program, true, policy, has_parallel_site(program), !plain_runtime)
     let mut runtime_program = runtime.program
     order_blocks(mut runtime_program)
-    build(program, runtime_program, runtime.roots, chosen, manifest.text, manifest.policy).map_err(fn(thing) { "native backend does not support ${thing} yet" })
+    Prepared { program: decide_writes(decide_checks(program, true, true), true, true), runtime: decide_writes(decide_checks(runtime_program, true, false), true, false), roots: runtime.roots, hosts: hosts }
+}
+
+fn builds_wasm(path: BuildPath) -> Bool {
+    match path {
+        WasmPath { .. } => true,
+        _ => false,
+    }
+}
+
+fn safe_prepared(path: BuildPath, optimized: Bool) -> Result[Prepared, Str] uses io, fs, env {
+    let mode = safe_ir_mode()?
+    let forced = forced_rebuild()?
+    let mut plain_user = !optimized
+    let mut plain_runtime = false
+    let mut rebuilt_user = false
+    let mut rebuilt_runtime = false
+    while true {
+        let parts = match mutant_of(path) {
+            Some(ask) => with_mutant(prepared(path, plain_user, plain_runtime)?, ask, mode)?,
+            None => prepared(path, plain_user, plain_runtime)?,
+        }
+        if skips_check(path) {
+            return Ok(parts)
+        }
+        let entries = parts.hosts.map(fn(host) { HostEntry { field: host.field, func: host.func } })
+        let report = check(parts.program, parts.runtime, parts.roots, entries, builds_wasm(path), mode)
+        for line in report.lines {
+            eprint(line)
+        }
+        if fails_build(report, mode) {
+            let _: Unit = exit(EXIT_FAILED)
+        }
+        for found in report.rejections {
+            if (found.program == "user" && (rebuilt_user || plain_user && report.rebuild_user)) || (found.program == "runtime" && (rebuilt_runtime || plain_runtime && report.rebuild_runtime)) {
+                unreachable("the build without optimization failed the safety check: ${rejection_line(found)}")
+            }
+        }
+        let first_build = !rebuilt_user && !rebuilt_runtime
+        let again_user = !plain_user && (report.rebuild_user || forced && first_build)
+        let again_runtime = !plain_runtime && (report.rebuild_runtime || forced && first_build)
+        if !again_user && !again_runtime {
+            return Ok(Prepared { program: report.program, runtime: report.runtime, roots: parts.roots, hosts: parts.hosts })
+        }
+        let asked_by = rebuild_cause(report)
+        match lowered_program(path) {
+            Some(lowered) if optimized => stop_if_constant_time(lowered, asked_by, report.lines),
+            _ => {}
+        }
+        match asked_by {
+            Some(found) => eprint(rebuild_note(found)),
+            None => {}
+        }
+        plain_user = plain_user || again_user
+        plain_runtime = plain_runtime || again_runtime
+        rebuilt_user = rebuilt_user || again_user
+        rebuilt_runtime = rebuilt_runtime || again_runtime
+    }
+    unreachable("safe_prepared returns once no program is built again")
+}
+
+fn mutant_of(path: BuildPath) -> Option[MutantAsk] {
+    match path {
+        NativePath { mutant, .. } => mutant,
+        _ => None,
+    }
+}
+
+fn skips_check(path: BuildPath) -> Bool {
+    match mutant_of(path) {
+        Some(MutantUnchecked(_)) => true,
+        Some(MutantKept(_)) => true,
+        _ => false,
+    }
+}
+
+fn with_mutant(parts: Prepared, ask: MutantAsk, mode: Mode) -> Result[Prepared, Str] uses io, env {
+    let n = match ask {
+        MutantList => {
+            for line in mutant_listing(mutant_spots(parts.program, parts.runtime)) {
+                print(line)
+            }
+            exit(0)
+        }
+        MutantChecked(_) if mode != ModeStrict => return Err("zontan: ${IR_MUTANT_FLAG} <n> needs ${SAFE_IR_VARIABLE}=${SAFE_IR_STRICT}: in the other modes a rejection rebuilds another IR"),
+        MutantChecked(n) => n,
+        MutantUnchecked(n) => n,
+        MutantKept(n) => n,
+    }
+    let mutated = match ask {
+        MutantKept(_) => apply_mutant_kept(parts.program, parts.runtime, n)?,
+        _ => apply_mutant(parts.program, parts.runtime, n)?,
+    }
+    eprint(mutated.line)
+    Ok(Prepared { program: mutated.program, runtime: mutated.runtime, roots: parts.roots, hosts: parts.hosts })
+}
+
+fn lowered_program(path: BuildPath) -> Option[IrProgram] {
+    match path {
+        NativePath { start, .. } => Some(start),
+        WasmPath { start, .. } => Some(start),
+        EnginePath { .. } => None,
+    }
+}
+
+fn constant_time_modules() -> List[Str] {
+    ["std.tls_ec", "std.tls_ec_curves", "std.tls_cipher", "std.tls_keys", "std.tls_rsa", "std.tls_x25519", "std.tls_f25519"]
+}
+
+fn stop_if_constant_time(lowered: IrProgram, asked_by: Option[Rejection], printed: List[Str]) -> Unit uses io, fs, env {
+    let promised = match constant_time_function(lowered) {
+        Some(found) => found,
+        None => return,
+    }
+    match asked_by {
+        Some(found) if !printed.contains(rejection_line(found)) => eprint(rejection_line(found)),
+        _ => {}
+    }
+    eprint("safe-ir: not built: a build without optimization would break the constant-time promise of ${promised}")
+    let _: Unit = exit(EXIT_FAILED)
+}
+
+fn constant_time_function(program: IrProgram) -> Option[Str] uses fs, env {
+    for promised in constant_time_modules() {
+        let body = match find_std_body(std_dir(), promised) {
+            Some(found) => found.source,
+            None => continue,
+        }
+        for func in program.funcs {
+            if func.module_index >= 0 && func.module_index < program.files.len() && program.files[func.module_index].source == body {
+                return Some("`${promised}` (`${func.name}`)")
+            }
+        }
+    }
+    None
+}
+
+fn rebuild_note(found: Rejection) -> Str {
+    "note: the optimizer's output failed the safety check (${found.rule} in ${found.name}); built without optimization"
+}
+
+fn forced_rebuild() -> Result[Bool, Str] uses env {
+    match getenv(SAFE_IR_REBUILD_VARIABLE) {
+        None => Ok(false),
+        Some(text) if text == SAFE_IR_REBUILD_ALL => Ok(true),
+        Some(text) => Err("${SAFE_IR_REBUILD_VARIABLE} must be ${SAFE_IR_REBUILD_ALL}, not `${text}`"),
+    }
 }
 
 const WASM_PASS_COUNT: Int = 28
 
-fn wasm_binary(start: IrProgram, optimize: Bool, manifest: Str) -> Result[List[Int], Str] uses fs, env {
-    let mut program = start
+fn wasm_binary(start: IrProgram, plain: IrProgram, optimize: Bool, manifest: Str) -> Result[List[Int], Str] uses io, fs, env {
     if called_builtins(start).any(fn(name) { datagram_unix_builtins().contains(name) }) {
         return Err("wasm backend does not support std.net UDP and unix sockets (`udp_bind`, `udp_connect`, `connect_unix`, `listen_unix`)")
     }
-    if mentions_bytes(start) {
-        return Err("wasm backend does not support `Bytes`, `Chunks` or the functions that use them yet")
+    if called_builtins(start).any(fn(name) { chunk_builtins().contains(name) }) {
+        return Err("wasm backend does not support `Chunks` (`read_chunks`) yet")
     }
-    apply_passes(mut program, WASM_PASS_COUNT, optimize)
+    let checked = safe_prepared(WasmPath { start: start, plain: plain }, optimize)?
+    build_module(checked.program, checked.runtime, checked.roots, manifest).map_err(fn(thing) { "wasm backend does not support ${thing} yet" })
+}
+
+fn wasm_prepared(start: IrProgram, plain_user: Bool, plain_runtime: Bool) -> Result[Prepared, Str] uses fs, env {
+    let mut program = start
+    apply_passes(mut program, WASM_PASS_COUNT, !plain_user)
+    if called_builtins(program).any(fn(name) { native_text_kernels().contains(name) || is_gcm_kernel(name) }) {
+        return Err("wasm backend does not support std.crypto `hex`, `from_hex`, `base64`, `from_base64`, `constant_time_equal`, `random_bytes` and the ciphers yet")
+    }
     if called_builtins(program).any(fn(name) { stream_builtins().contains(name) }) {
         return Err("wasm backend does not support std.io streams (`read_lines`, `read_all()`) yet")
     }
@@ -1596,26 +1985,53 @@ fn wasm_binary(start: IrProgram, optimize: Bool, manifest: Str) -> Result[List[I
     if called_builtins(program).any(fn(name) { name == "terminal_size" || terminal_builtins().contains(name) }) {
         return Err("wasm backend does not support std.io `raw_mode`, `read_key`, `read_key_within` and `terminal_size`")
     }
-    let runtime = runtime_for(program, false, false, false)
-    build_module(program, runtime.program, runtime.roots, manifest).map_err(fn(thing) { "wasm backend does not support ${thing} yet" })
+    let runtime = runtime_for(program, false, false, false, !plain_runtime)
+    Ok(Prepared { program: decide_writes(decide_checks(program, false, true), false, true), runtime: decide_writes(decide_checks(runtime.program, false, false), false, false), roots: runtime.roots, hosts: [] })
+}
+
+fn safe_ir_mode() -> Result[Mode, Str] uses env {
+    match getenv(SAFE_IR_VARIABLE) {
+        None => Ok(ModeUser),
+        Some(text) if text == SAFE_IR_STRICT => Ok(ModeStrict),
+        Some(text) if text == SAFE_IR_REPORT => Ok(ModeReport),
+        Some(text) => Err("${SAFE_IR_VARIABLE} must be ${SAFE_IR_STRICT} or ${SAFE_IR_REPORT}, not `${text}`"),
+    }
+}
+
+fn chunk_builtins() -> List[Str] {
+    ["read_chunks", "read_chunks_input", "next_chunk"]
+}
+
+fn native_text_kernels() -> List[Str] {
+    ["hex_encode", "hex_decode", "base64_encode", "base64_decode", "equal_constant_time", "sys_getrandom"]
 }
 
 fn datagram_unix_builtins() -> List[Str] {
     ["udp_bind", "udp_connect", "send", "send_to", "receive_from", "udp_set_timeout", "udp_close", "connect_unix", "listen_unix"]
 }
 
-fn test_image(path: Str, chosen: Str, optimize: Bool, parallel: Int, heap: HeapFlags, policy: RunPolicy) -> Result[List[Int], Int] uses io, fs, env {
+fn test_image(path: Str, chosen: Str, optimize: Bool, parallel: Int, heap: HeapFlags, session: Bool, policy: RunPolicy, mutant: Option[MutantAsk]) -> Result[List[Int], Int] uses io, fs, env {
     let checked = checked_clean(path, false, !is_wasm_family(chosen))?
     let manifest = gated_manifest(checked, policy, true, false)?
-    binary(lower_tests(checked), chosen, optimize, parallel, heap, manifest)
+    let program = lower_tests(checked)
+    desktop_allowed(checked, program, chosen, session)?
+    wasm_allowed(checked, program, chosen)?
+    binary(program, chosen, optimize, parallel, heap, manifest, mutant)
 }
 
 fn is_wasm_path(path: Str) -> Bool {
     path.ends_with(".wasm")
 }
 
-fn engine_fields() -> List[Str] {
-    ["write", "read", "exit", "trace", "arg_count", "arg_len", "arg_copy", "open", "read_fd", "write_fd", "close", "fchmod", "exec", "spawn_test", "wait_test", "clock", "entropy", "access", "mkdir", "unlink", "rmdir", "getdents", "sleep"]
+fn checked_import_types(wasm: Loaded, table: List[HostImport]) -> Result[Unit, Str] {
+    for entry in wasm.imports {
+        let wanted = table.find(fn(host) { host.field == entry.field }).ok_or("wasm: import `${entry.field}` has no host function")?
+        let given = wasm.types[entry.ty]
+        if given.params != wanted.ty.params || given.results != wanted.ty.results {
+            return Err("wasm: import `${entry.field}` has a type other than its host function's")
+        }
+    }
+    Ok(())
 }
 
 fn engine_problem(policy: RunPolicy, chosen: Str) -> Str {
@@ -1631,7 +2047,7 @@ fn engine_problem(policy: RunPolicy, chosen: Str) -> Str {
     ""
 }
 
-fn engine_image(path: Str, chosen: Str) -> Result[EngineImage, Str] uses fs, env {
+fn engine_image(path: Str, chosen: Str) -> Result[EngineImage, Str] uses io, fs, env {
     let bytes = read_executable(path).map_err(fn(error) { "cannot read ${path}: ${describe_fs_error(error)}" })?
     let wasm = load_module(bytes)?
     let source = wasm_engine_host()
@@ -1639,11 +2055,24 @@ fn engine_image(path: Str, chosen: Str) -> Result[EngineImage, Str] uses fs, env
     if checked.diagnostics.len() > 0 {
         unreachable("wasm_host.zt checks clean\n${render_human("wasm_host.zt", source, checked.diagnostics)}")
     }
-    let fields = if wasm.imports.any(fn(entry) { entry.field == "web_apply" }) { engine_fields() + web_import_list().map(fn(entry) { entry.field }) } else { engine_fields() }
+    let table = engine_host_imports(wasm.imports.any(fn(entry) { entry.field == "web_apply" }))
+    checked_import_types(wasm, table)?
+    let fields = table.map(fn(host) { host.field })
     let lowered = lower_roots(checked, ["main"] + fields.map(fn(field) { "env_${field}" }))
+    let manifest = text_of_bytes(wasm.manifest).unwrap_or("")
+    let checked = safe_prepared(EnginePath { lowered: lowered, fields: fields }, true)?
+    let image = build_engine(checked.program, checked.runtime, checked.roots, chosen, manifest, wasm, checked.hosts)?
+    if getenv("ZONTAN_ENGINE_STATS").is_some() {
+        eprint("wasm engine: largest frame ${image.largest_frame} bytes in ${image.largest_func}")
+    }
+    Ok(image)
+}
+
+fn engine_prepared(lowered: LoweredRoots, fields: List[Str], plain_user: Bool, plain_runtime: Bool) -> Result[Prepared, Str] uses fs, env {
     let mut program = lowered.program
     program.main = lowered.roots[0]
-    apply_passes(mut program, PASS_COUNT, true)
+    apply_passes(mut program, PASS_COUNT, !plain_user)
+    set_allocation_checks(mut program)?
     let mut hosts: List[HostFunc] = []
     for index in range(0, fields.len()) {
         let wanted = "env_${fields[index]}"
@@ -1653,15 +2082,7 @@ fn engine_image(path: Str, chosen: Str) -> Result[EngineImage, Str] uses fs, env
         }
         hosts = hosts.push(HostFunc { field: fields[index], func: func })
     }
-    let runtime = runtime_for(program, true, false, has_parallel_site(program))
-    let mut runtime_program = runtime.program
-    order_blocks(mut runtime_program)
-    let manifest = text_of_bytes(wasm.manifest).unwrap_or("")
-    let image = build_engine(program, runtime_program, runtime.roots, chosen, manifest, wasm, hosts)?
-    if getenv("ZONTAN_ENGINE_STATS").is_some() {
-        eprint("wasm engine: largest frame ${image.largest_frame} bytes in ${image.largest_func}")
-    }
-    Ok(image)
+    Ok(native_prepared(program, false, plain_runtime, hosts))
 }
 
 fn engine_bytes(path: Str, chosen: Str, policy: RunPolicy) -> Result[List[Int], Int] uses io, fs, env {
@@ -1707,9 +2128,9 @@ fn build_file(options: BuildOptions) -> Int uses io, fs, env {
         return reported(problem)
     }
     let built = if options.tests {
-        test_image(options.path, options.target, options.optimize, options.parallel, options.heap, options.policy)
+        test_image(options.path, options.target, options.optimize, options.parallel, options.heap, options.session, options.policy, options.mutant)
     } else {
-        compiled(options.path, options.target, options.optimize, options.parallel, options.heap, options.policy)
+        compiled(options.path, options.target, options.optimize, options.parallel, options.heap, options.session, options.policy, options.mutant)
     }
     let binary = match built {
         Ok(bytes) => bytes,
@@ -1730,17 +2151,20 @@ struct RunOptions {
     optimize: Bool,
     parallel: Int,
     heap: HeapFlags,
+    session: Bool,
     policy: RunPolicy,
 }
 
 fn run_options(given: List[Str]) -> Result[Option[RunOptions], Str] {
-    let mut options = RunOptions { path: "", program_args: [], optimize: true, parallel: PARALLEL_GATED, heap: plain_heap(), policy: no_policy() }
+    let mut options = RunOptions { path: "", program_args: [], optimize: true, parallel: PARALLEL_GATED, heap: plain_heap(), session: false, policy: no_policy() }
     for at in range(1, given.len()) {
         let arg = given[at]
         if arg == NO_OPT {
             options.optimize = false
         } else if arg == PARALLEL_ALWAYS_FLAG {
             options.parallel = PARALLEL_ALWAYS
+        } else if arg == SESSION_FLAG && !options.session {
+            options.session = true
         } else if heap_flag(arg, mut options.heap) {
         } else if policy_flag(arg, mut options.policy)? {
         } else if is_flag(arg) {
@@ -1765,7 +2189,7 @@ fn run_file(options: RunOptions) -> Int uses io, fs, env {
     if problem != "" {
         return reported(problem)
     }
-    match compiled(options.path, target(), options.optimize, options.parallel, options.heap, options.policy) {
+    match compiled(options.path, target(), options.optimize, options.parallel, options.heap, options.session, options.policy, None) {
         Ok(binary) => exec(binary, [options.path] + options.program_args),
         Err(code) => code,
     }
@@ -1776,17 +2200,20 @@ struct TestOptions {
     json: Bool,
     optimize: Bool,
     heap: HeapFlags,
+    session: Bool,
     policy: RunPolicy,
 }
 
 fn test_options(given: List[Str]) -> Result[Option[TestOptions], Str] {
-    let mut options = TestOptions { path: "", json: false, optimize: true, heap: plain_heap(), policy: no_policy() }
+    let mut options = TestOptions { path: "", json: false, optimize: true, heap: plain_heap(), session: false, policy: no_policy() }
     for at in range(1, given.len()) {
         let arg = given[at]
         if arg == "--json" && !options.json {
             options.json = true
         } else if arg == NO_OPT {
             options.optimize = false
+        } else if arg == SESSION_FLAG && !options.session {
+            options.session = true
         } else if heap_flag(arg, mut options.heap) {
         } else if options.path != "" {
             return Ok(None)
@@ -1814,7 +2241,16 @@ fn test_file(options: TestOptions) -> Int uses io, fs, env {
         Err(code) => return code,
     }
     let runner_args = if options.json { [options.path, "--json"] } else { [options.path] }
-    match binary(lower_tests(checked), target(), options.optimize, PARALLEL_GATED, options.heap, manifest) {
+    let program = lower_tests(checked)
+    match desktop_allowed(checked, program, target(), options.session) {
+        Ok(_) => {}
+        Err(code) => return code,
+    }
+    match wasm_allowed(checked, program, target()) {
+        Ok(_) => {}
+        Err(code) => return code,
+    }
+    match binary(program, target(), options.optimize, PARALLEL_GATED, options.heap, manifest, None) {
         Ok(image) => exec(image, [options.path] + runner_args),
         Err(code) => code,
     }
@@ -1827,7 +2263,7 @@ fn print_program_text(program: IrProgram) -> Unit uses io {
     }
 }
 
-const DOC_INTRO: Str = "zontan doc <topic> prints one topic; zontan doc all prints them all. Start with spec."
+const DOC_INTRO: Str = "zontan doc <topic> prints one topic; zontan doc <name> one function or type; zontan doc <topic> --short its signatures; zontan doc all every topic. Start with spec."
 
 fn doc_listing(topics: List[DocTopic]) -> List[Str] {
     let width = topics.fold(0, fn(widest, t) { max(widest, t.name.len()) })
@@ -1844,6 +2280,79 @@ fn find_topic(topics: List[DocTopic], name: Str) -> Option[DocTopic] {
 
 fn print_topic(topic: DocTopic) -> Unit uses io {
     print(without_final_newline(topic.text))
+}
+
+fn unknown_topic(topics: List[DocTopic], name: Str) -> Int uses io {
+    eprint("unknown topic `${name}`; ${topic_hint(topics, name)}")
+    EXIT_USAGE
+}
+
+fn topic_hint(topics: List[DocTopic], name: Str) -> Str {
+    let names = topics.map(fn(t) { t.name })
+    let close = match closest(name, names) {
+        Some(found) => Some(found),
+        None => closest("std.${name}", names),
+    }
+    match close {
+        Some(found) => "did you mean `${found}`?",
+        None => "run `zontan doc` for the list",
+    }
+}
+
+fn print_topic_item(topics: List[DocTopic], topic: DocTopic, item: Str) -> Int uses io {
+    match item_text(topic.name, topic.text, item) {
+        Some(text) => {
+            print(text)
+            return 0
+        }
+        None => {}
+    }
+    let elsewhere = topics_defining(topics, item).map(fn(t) { "`${t.name}`" })
+    let hint = if elsewhere.len() > 0 { "; it is in ${elsewhere.join(", ")}" } else { unknown_item_hint(item, item_names(topic.text)) }
+    eprint("topic `${topic.name}` has no item `${item}`${hint}")
+    EXIT_USAGE
+}
+
+fn topics_defining(topics: List[DocTopic], item: Str) -> List[DocTopic] {
+    topics.filter(fn(t) { is_item_topic(t.name) && item_text(t.name, t.text, item).is_some() })
+}
+
+fn print_named_item(topics: List[DocTopic], name: Str) -> Int uses io {
+    let parts = name.split(".")
+    let item = parts[parts.len() - 1]
+    if parts.len() > 1 && item != "" {
+        match find_topic(topics, parts.take(parts.len() - 1).join(".")) {
+            Some(topic) => return print_topic_item(topics, topic, item),
+            None => {}
+        }
+    }
+    let item_topics = topics.filter(fn(t) { is_item_topic(t.name) })
+    let found = item_topics.map(fn(t) { item_text(t.name, t.text, name) }).filter(fn(text) { text.is_some() }).map(fn(text) { text.unwrap_or("") })
+    if found.len() > 0 {
+        print(found.join("\n\n"))
+        return 0
+    }
+    let hint = unknown_item_hint(name, every_item_name(item_topics))
+    let tail = if hint == "" { "; ${topic_hint(topics, name)}" } else { hint }
+    eprint("unknown topic or item `${name}`${tail}")
+    EXIT_USAGE
+}
+
+fn note_item_named_like_topic(topics: List[DocTopic], name: Str) -> Unit uses io {
+    let defining = topics_defining(topics, name).map(fn(t) { "`zontan doc ${t.name}.${name}`" })
+    if defining.len() > 0 {
+        eprint("note: `${name}` is also an item: ${defining.join(", ")}")
+    }
+}
+
+fn every_item_name(topics: List[DocTopic]) -> List[Str] {
+    let mut names: Map[Str, Bool] = empty_map()
+    for topic in topics {
+        for name in item_names(topic.text) {
+            names = names.insert(name, true)
+        }
+    }
+    names.keys()
 }
 
 fn doc_command(given: List[Str]) -> Int uses io {
@@ -1868,12 +2377,21 @@ fn doc_command(given: List[Str]) -> Int uses io {
         [name] => match find_topic(topics, name) {
             Some(topic) => {
                 print_topic(topic)
+                note_item_named_like_topic(topics, name)
                 0
             }
-            None => {
-                eprint("unknown topic `${name}`; run `zontan doc` for the list")
-                EXIT_USAGE
+            None => print_named_item(topics, name),
+        },
+        [name, "--short"] => match find_topic(topics, name) {
+            Some(topic) => {
+                print(short_text(topic.text))
+                0
             }
+            None => unknown_topic(topics, name),
+        },
+        [name, item] => match find_topic(topics, name) {
+            Some(topic) => print_topic_item(topics, topic, item),
+            None => unknown_topic(topics, name),
         },
         _ => {
             eprint(USAGE)
@@ -1929,7 +2447,7 @@ fn run_command(given: List[Str]) -> Int uses io, fs, env {
         Err(problem) => return reported(problem),
     }
     match check_options(given) {
-        Some(options) => check(options),
+        Some(options) => check_command(options),
         None => {
             eprint(USAGE)
             EXIT_USAGE
@@ -2268,4 +2786,149 @@ test "the runtime and the std.tls_cert tests read the same system bundle paths a
         assert runtime_source().contains("\"${path}\"")
         assert cert.contains("\"${path}\"")
     }
+}
+
+fn desktop_program(body: Str) -> Str {
+    "module main\n\nimport std.desktop (open_shell, Shell)\n\nfn main() -> Result[Unit, Str] uses desktop {\n${body}\n    Ok(())\n}\n"
+}
+
+test "only a program that reaches std.desktop is gated, at its import; --session lifts the gate on native targets, and macOS builds programs but not tests" uses fs, io {
+    let calling = check_program("main.zt", desktop_program("    let _ = open_shell()?"))
+    assert calling.diagnostics == []
+    let program = lower_program(calling)
+    assert reaches_desktop(calling, program)
+    let reports = desktop_gate(calling, desktop_refusal(LINUX_ARM64))
+    assert reports.len() == 1
+    assert reports[0].diagnostics.map(fn(found) { found.code }) == ["E0305"]
+    assert reports[0].diagnostics[0].span.start == byte_len("module main\n\n")
+    assert desktop_allowed(calling, lower_desktop_program(calling), MACOS_ARM64, false) == Ok(())
+    assert desktop_refusal(MACOS_ARM64).contains("tests run on the session")
+    assert desktop_refusal(WASM_TARGET) == desktop_refusal(WEB_TARGET)
+    let naming = check_program("main.zt", desktop_program("    let _: Option[Shell] = None"))
+    assert !reaches_desktop(naming, lower_program(naming))
+}
+
+test "a macOS lowering of std.desktop reaches the desktop intrinsics and a session lowering does not" uses fs {
+    let calling = check_program("main.zt", desktop_program("    let _ = open_shell()?"))
+    assert calling.diagnostics == []
+    assert called_builtins(lower_desktop_program(calling)).contains("desktop_open")
+    assert !called_builtins(lower_program(calling)).any(fn(name) { name.starts_with("desktop_") })
+}
+
+test "a macOS lowering of set_status and front_app reaches the status, front and text intrinsics and a session lowering none" uses fs {
+    let source = "module main\n\nimport std.desktop (open_shell, set_status, front_app)\n\nfn main() -> Result[Unit, Str] uses desktop {\n    let shell = open_shell()?\n    set_status(shell, front_app(shell), [])\n    Ok(())\n}\n"
+    let calling = check_program("main.zt", source)
+    assert calling.diagnostics == []
+    let real = called_builtins(lower_desktop_program(calling))
+    assert real.contains("desktop_status") && real.contains("desktop_front") && real.contains("desktop_text")
+    assert !called_builtins(lower_program(calling)).any(fn(name) { name.starts_with("desktop_") })
+}
+
+test "a macOS lowering of the window functions reaches the window, page and close intrinsics and a session lowering none" uses fs {
+    let source = "module main\n\nimport std.desktop (open_shell, open_window, send_page, close_window)\n\nfn main() -> Result[Unit, Str] uses desktop {\n    let shell = open_shell()?\n    open_window(shell, \"t\", \"<p>\", 400, 300)?\n    send_page(shell, \"hi\")\n    close_window(shell)\n    Ok(())\n}\n"
+    let calling = check_program("main.zt", source)
+    assert calling.diagnostics == []
+    let real = called_builtins(lower_desktop_program(calling))
+    assert real.contains("desktop_window") && real.contains("desktop_page") && real.contains("desktop_close")
+    assert !called_builtins(lower_program(calling)).any(fn(name) { name.starts_with("desktop_") })
+}
+
+fn macos_binary_holds(source: Str, text: Str, policy: RunPolicy) -> Bool uses io, fs, env {
+    bytes_hold(macos_binary(source, policy), text)
+}
+
+fn macos_binary(source: Str, policy: RunPolicy) -> List[Int] uses io, fs, env {
+    let checked = check_program("main.zt", source)
+    assert checked.diagnostics == []
+    let manifest = match gated_manifest(checked, policy, false, false) {
+        Ok(found) => found,
+        Err(problem) => {
+            assert problem == 0
+            return []
+        },
+    }
+    match binary(lower_desktop_program(checked), MACOS_ARM64, true, PARALLEL_OFF, plain_heap(), manifest, None) {
+        Ok(found) => found,
+        Err(problem) => {
+            assert problem == 0
+            []
+        },
+    }
+}
+
+fn bytes_hold(bytes: List[Int], text: Str) -> Bool {
+    let size = byte_len(text)
+    for at in range(0, bytes.len() - size + 1) {
+        if range(0, size).all(fn(index) { bytes[at + index] == byte_at(text, index) }) {
+            return true
+        }
+    }
+    false
+}
+
+const WINDOW_PROGRAM: Str = "module main\n\nimport std.desktop (open_shell, open_window)\n\nfn main() -> Result[Unit, Str] uses desktop {\n    let shell = open_shell()?\n    open_window(shell, \"t\", \"<p>\", 400, 300)?\n    Ok(())\n}\n"
+
+test "only a macOS program that opens a window links WebKit" uses io, fs, env {
+    assert macos_binary_holds(WINDOW_PROGRAM, "WebKit.framework", no_policy())
+    assert !macos_binary_holds(desktop_program("    let _ = open_shell()?"), "WebKit.framework", no_policy())
+}
+
+fn sandboxed_desktop_policy() -> RunPolicy {
+    let mut policy = no_policy()
+    for flag in [SANDBOX, "--allow-desktop"] {
+        assert policy_flag(flag, mut policy) == Ok(true)
+    }
+    policy
+}
+
+test "of the sandboxed desktop programs only one that opens a window may reach WebKit's services or open the surface client" uses io, fs, env {
+    let policy = sandboxed_desktop_policy()
+    let keys_only = macos_binary(desktop_program("    let _ = open_shell()?"), policy)
+    let window = macos_binary(WINDOW_PROGRAM, policy)
+    assert bytes_hold(keys_only, "com.apple.tccd.system")
+    assert bytes_hold(window, "com.apple.tccd.system")
+    for rule_text in ["com.apple.webkit.mach-bootstrap", "com.apple.WebKit.Networking", "xpc-service-name", "IOSurfaceRootUserClient"] {
+        assert !bytes_hold(keys_only, rule_text)
+        assert bytes_hold(window, rule_text)
+    }
+}
+
+fn web_page_program(first_commands: Str) -> Str {
+    let sends = first_commands != "[]"
+    let imports = if sends { "Html, Step, el, text, app, start, send_js" } else { "Html, Step, el, text, app, start" }
+    let effects = if sends { "web, js" } else { "web" }
+    "module main\n\nimport std.web (${imports})\n\nenum Msg {\n    Tick,\n}\n\nfn update(model: Int, msg: Msg) -> Step[Int, Msg] {\n    Step { model: model + 1, commands: [] }\n}\n\nfn view(model: Int) -> Html[Msg] {\n    el(\"p\", [], [text(\"\${model}\")])\n}\n\nfn main() -> Result[Unit, Str] uses ${effects} {\n    start(app(Step { model: 0, commands: ${first_commands} }, update, view))\n}\n"
+}
+
+fn page_imports(source: Str) -> List[Str] uses io, fs, env {
+    let checked = check_program("main.zt", source)
+    assert checked.diagnostics == []
+    let mut program = lower_web_program(checked)
+    fold_unmade_variant_tests(mut program, checked.fns)
+    let manifest = match gated_manifest(checked, no_policy(), false, false) {
+        Ok(found) => found,
+        Err(_) => return [],
+    }
+    let bytes = match binary(program, WASM_TARGET, true, PARALLEL_OFF, plain_heap(), manifest, None) {
+        Ok(found) => found,
+        Err(_) => return [],
+    }
+    match load_module(bytes) {
+        Ok(loaded) => loaded.imports.map(fn(entry) { entry.field }),
+        Err(_) => [],
+    }
+}
+
+test "an optimized page imports web_send only when it still sends to a script" uses io, fs, env {
+    let plain = page_imports(web_page_program("[]"))
+    assert plain.contains("web_read") && !plain.contains("web_send")
+    let sending = page_imports(web_page_program("[send_js(\"shell\", \"ready\")]"))
+    assert sending.last() == Some("web_send")
+}
+
+test "the entry rows of the builtin table keep the order of the lists they are found by" {
+    assert root_rows().map(fn(row) { row.name }) == runtime_roots()
+    assert hook_names() == tls_hooks().map(fn(pair) { pair[0] })
+    assert web_entry_rows().map(fn(row) { row.name }) == web_entry_names()
+    assert host_rows().map(fn(row) { row.name }) == engine_host_imports(true).map(fn(host) { host.field })
 }

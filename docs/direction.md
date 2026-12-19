@@ -1,7 +1,7 @@
 # Direction: Zontan against C, C++, Rust and Go
 
 Status: decided 2026-11-21; §6.3-§6.5 and §7 revised 2026-11-23 (what each give-up costs and how it is won back);
-§6.1 gained the reasons for Windows, native GUI and mobile on 2026-11-26; §8 (the closed list of release 0.1) was added 2026-11-30; gate 7 and the rule test of §6.4 were added 2026-12-01; §9 (the lists after 0.1) was added 2026-12-04. It answers what Zontan is for and how it becomes faster than C/C++, Rust and Go (goal 4) without breaking goals 1-3
+§6.1 gained the reasons for Windows, native GUI and mobile on 2026-11-26; §8 (the closed list of release 0.1) was added 2026-11-30; gate 7 and the rule test of §6.4 were added 2026-12-01; §9 (the lists after 0.1) was added 2026-12-04 and amended 2026-12-05 after 0.2.0 (the head of 0.3, a third condition of 1.0) and on 2026-12-19 (native x86-64 comes after 0.3; the end order of 0.3). §6.1's native-GUI entry was amended 2026-12-06 (the webview request, [desktop-shell](notes/desktop-shell.md)). It answers what Zontan is for and how it becomes faster than C/C++, Rust and Go (goal 4) without breaking goals 1-3
 ([goals](goals.md), [performance goals](performance-goals.md)). Numbers come from this
 repo: the measurement of 2026-11-21 in §5 (`bench/perf/resources.zt`, main at f90e623, linux/arm64 container on the
 M4 Pro, best of 3, full tables in [bench/perf/README](../bench/perf/README.md#zontan-rust-and-go-2026-11-21-direction-analysis)),
@@ -21,7 +21,7 @@ against Rust and Go; the C/C++ measurement, the targets and the ordered gap list
 | Language semantics | No change now. One change is decided for the vectorizer stage: an Int `sum` aborts only when its total does not fit (§6.5). Two runtime decisions are flagged with their cost: D1 the concurrency runtime (decided 2026-11-23: threads with one heap per task), D2 automatic data parallelism (§6.4). |
 | Roadmap (§7) | P1 part 2; the goal-4 baselines (done: 1.11x the best of C/C++, Rust and Go); in parallel the capability-safety design; TLS T2-T6; then the agent-shaped gaps in the goal-4 order (the HTTP client path, JSON, list-shaped loops, the Collatz codegen, integer ranges through struct fields, tokenize, grid, line copy, servers, memory, the math routines); D1's stages after the process-start fix (done); the vectorizer after the scalar list and integer items (its trigger is met, §6.5). |
 | Release 0.1 (§8) | Approved 2026-11-30: a closed list of six gates (no third-party code or notice, Zontan's own licence, one library outside the repository, CI green on real x86-64, every missed bar decided, the package); a seventh since 2026-12-01: the reason to exist measured against a container. Nothing outside the list gates the release; the row without third-party code sets the date. Published 2026-12-04. |
-| After 0.1 (§9) | Approved 2026-12-04: the public history only grows (from the `v0.2.0` tag on, amended 2026-12-05) and 0.1.x carries fixes only; 0.2 is a closed list of five gates (the operating-system primitives, two published libraries, code outside std near std's speed, the std boundary, speed measured on x86-64 and on three more program shapes); 0.3 is memory-safety stages 3 to 8; 1.0 needs no `preview` module, that checker and x86-64 bars. |
+| After 0.1 (§9) | Approved 2026-12-04: the public history only grows (from the `v0.2.0` tag on, amended 2026-12-05) and 0.1.x carries fixes only; 0.2 is a closed list of five gates (the operating-system primitives, two published libraries, code outside std near std's speed, the std boundary, speed measured on x86-64 and on three more program shapes); 0.3 is memory-safety stages 3 to 8, headed since 2026-12-05 by four language items for libraries, with the x86-64 architecture decided before stage 7; 1.0 needs no `preview` module, that checker, x86-64 bars and code written outside the project. |
 
 ## 1. What "faster" means
 
@@ -172,8 +172,8 @@ Being called is accepted as a direction, in three steps, each a separate decisio
 1. A process protocol: a library outside the repository served as framed messages on stdin and stdout, with thin
    Node and Python shims; the host runs the worker under `--sandbox` with no grant. No compiler work. Pilot: the
    commonmark port served to Python and Node, measuring the per-call cost against a native binding.
-2. Wasm exports of user functions on `--target wasm`: an ABI for `Str` and `Bytes` across the boundary (wasm `Bytes`
-   is deferred, [wasm-engine](notes/wasm-engine.md)), after step 1's numbers.
+2. Wasm exports of user functions on `--target wasm`: an ABI for `Str` and `Bytes` across the boundary (wasm has
+   `Bytes` since 2026-12-11), after step 1's numbers.
 3. `zontan build --lib`: every `pub fn` of the root module with exportable types, as `.a`, `.so` or `.dylib` plus a C
    header, no new syntax. Needs shared-object output in the ELF and Mach-O writers, a runtime start without `_start`,
    a stack switch per call, an error instead of an abort that ends the host, and values copied at the boundary. It
@@ -190,6 +190,11 @@ Kept exclusions, with the reason and what would reopen each:
 | Native toolkits and GPU | three toolkits, none part of the Linux OS (goal 2); not comparable as text in verify | a system webview window, on a concrete request |
 | OS interfaces beyond today's syscalls | each is runtime work per OS, a sandbox rule and an audit | a named request, one function at a time inside std under an effect and a grant |
 | Packages | supply chain and the no-download rule; the blocker for F1 is library breadth | none; copied-in directories ([subdir-import](notes/subdir-import.md)) |
+
+A named request for an OS interface beyond the syscalls came on 2026-12-15, after the window of `std.desktop`, and
+the user approved it on 2026-12-16: `std.smc` ([smc-charge](notes/smc-charge.md)) reads and writes one key of the
+Mac's System Management Controller under the effect `smc` and the grant `--allow-smc[=<keys>]`. The macOS boundary
+grows by six IOKit functions, imported by one runtime shim for `std.smc` only; user code still has no `extern`.
 
 Order, all after 0.1, nothing here needs syntax before the freeze (checked by reasoning only): (1) docs and meter;
 (2) approved work unchanged: memsafe checker stages, os-primitives stages 2-6, the library tier; (3) the process
@@ -223,7 +228,9 @@ built or measured, and the statements about other platforms are general knowledg
   is what verify rests on. Drawing over a display protocol (Wayland, X11) needs Zontan's own fonts, text shaping,
   input methods and accessibility, for the Linux desktop alone. A desktop application is a native server on
   localhost plus a page built with `--target web`. A window around that page (a system webview) is considered only on
-  a concrete request, macOS first.
+  a concrete request, macOS first. The request came on 2026-12-06 and the user approved it: `std.desktop`
+  ([desktop-shell](notes/desktop-shell.md)) opens that window, with a menu bar item and key events beside it. There
+  is still no widget, layout or drawing interface.
 - **Native mobile applications: no.** iOS needs an Apple developer identity, provisioning, an application bundle
   and UIKit through the Objective-C runtime. Android needs a signed package, a binary manifest, a dynamically linked
   shared object (Zontan writes static executables only) and a user interface that only Java reaches. Neither can run
@@ -409,9 +416,8 @@ program means. Three of them stay additive only under a condition, and that cond
   function at any time; the prelude closes at 0.1. Rejected: adding the names to the prelude while it is still open.
   One library's need is not evidence for a name in every program, and the same speed may come with no new name at
   all (a runtime fast path for `contains` with a one-byte needle, the vectorizer on the byte loop).
-- An import alias, if it is added, is `import m (a as b)`, with `as` a word only inside an import list. `as` never
-  becomes a reserved keyword: it is a valid name today (`fn as(x: Int)` compiles). Until then a bridge module renames
-  a function, and a type with a clashing name is used unnamed, by inference.
+- The import alias is `import m (a as b)`, with `as` a word only inside an import list (added for 0.3, 2026-12-05).
+  `as` never becomes a reserved keyword: it stays a valid name (`fn as(x: Int)` compiles).
 - Every field of a `pub struct` stays public by default; private fields, if they come, are opt-in per field. Rejected:
   flipping the default before the freeze. It would break every importer that builds or reads such a struct, the
   opt-in form can be added later, and the pilot gave no evidence either way: csv has no type of its own. The evidence
@@ -493,7 +499,8 @@ hand (`total += x`) and `fold` keep their exact order and checks.
    2026-11-21-zontan-capability-safety-design.md, large max). L5's safety side, the guarantee Go and Rust cannot give.
 4. **TLS T1-T7**: done (TLS 1.3 and 1.2, [tls](tls.md)). The stages of [sources](sources.md) §10 replace the ports with Zontan's own code; S1-S3 and S7 are done.
 5. **Agent-shaped gaps**, in the order of the [goal-4 gap list](goals.md#gap-list-ordered), profile first, one at a
-   time on main (never beside another branch that changes the compiler): the HTTP client path (done, 1.45x), JSON
+   time on main (never beside another branch that changes the compiler; one exception, approved 2026-12-08: memory-safety
+   stage 7 runs beside stages 5 and 6, [memory-safety](notes/memory-safety.md) §7): the HTTP client path (done, 1.45x), JSON
    (done 2026-11-23), list-shaped loops (gap 11: a `map` or `filter` with a lambda that builds a list calls a
    closure per element, `range(a, b).map` 25x the best; `stats` joins the goal-4 programs first), the Collatz codegen
    of §6.5 (gap 12, 2.33x C, prototype 1.07x), integer ranges through struct fields (pipeline 1.55x, tokenize's
@@ -620,7 +627,7 @@ collects too, never measured against a container).
   lever left for the drafting gap, and the only lever that grows familiarity is publication (§6.5). The meter is kept
   honest instead (gate 6).
 - **After 0.1, the memory-safety checker comes before the speed threads.** The runner's guarantee is as good as the
-  trusted base under it: about 80,000 lines today, about 20,000 after [memory-safety](notes/memory-safety.md), whose
+  trusted base under it: 155,842 lines of compiler and std count today, 51,311 of them trusted after [memory-safety](notes/memory-safety.md) (§8 recounted 2026-12-19; the design said 20,000 to 23,000), whose
   stages 1 and 2 are in main. Its next stages go before the frozen speed threads; information-flow control (§6.4)
   comes after them.
 - **Server p99 stays accepted for 0.1; after it, measure before fixing** (user, 2026-12-02). First an open-loop load
@@ -690,8 +697,8 @@ What the review found, each number read the same day from its source:
 - **Code outside std pays for being outside.** The csv library written outside std takes 1.15x to 1.21x std's time
   to parse and 1.30x to 1.59x to write ([goals](goals.md#missed-bars)).
 - **The core, by its own definition, is not finished.** [os-primitives](notes/os-primitives.md) has 1 of 6 stages
-  (signals); [memory-safety](notes/memory-safety.md) has stages 1, 2 and 9 of 14, and the trusted base is about
-  80,000 lines against about 20,000 after stage 8.
+  (signals); [memory-safety](notes/memory-safety.md) has stages 1, 2 and 9 of 14, and the trusted base is
+  51,311 lines of 155,842 once stage 8 is read (§8 of the note, recounted 2026-12-19).
 - **The speed meter is narrower than the claim.** Goal 4 is measured on linux-arm64 only. A session of 2026-12-03 ran
   eight programs outside the goal-4 set against `rustc -O`: 3.31x on the x86-64 host before the register homes of
   dc2a8e87, and 2x to 4x on arm64 for call-heavy recursion, a `Bytes` interpreter and a parser over a `mut` struct,
@@ -705,8 +712,8 @@ What the review found, each number read the same day from its source:
 - **The public history only grows, from the `v0.2.0` tag on.** No root replacement and no force push on
   `zontan-lang/zontan` after that tag. Amended 2026-12-05 by the user's decision: the repository was recreated with a
   new root, 0.1.0 with cleaned documents (no local paths, models named by tier), and 0.2.0 on top, because nobody
-  depended on it yet (0 stars, forks and watchers; 27 views from 1 visitor; 25 clones from 16, mostly CI checkouts;
-  the 0.1.0 assets downloaded twice). The cleanup changed the `skill` topic text inside `compiler/` after the 0.2.0
+  depended on it yet (0 stars, forks and watchers; 27 views from 1 visitor; 25 clones from 16, read then as mostly CI checkouts,
+  which was wrong: see the thirteenth review below; the 0.1.0 assets downloaded twice). The cleanup changed the `skill` topic text inside `compiler/` after the 0.2.0
   bump, which the freeze rule below allows only by that decision, and refreshed the 0.1.0 seeds.
 - **Development continues in the private repository.** A public release is the new commits replayed onto the public
   history. Each outward step (push, tag, release, a new public repository) is asked again.
@@ -714,7 +721,8 @@ What the review found, each number read the same day from its source:
 - **A closed list is locked on the day it is approved.** A new finding joins it only when leaving it out would break
   old programs (the rule of 2026-12-03). From the version bump to the tag nobody edits `compiler/` (§8, end order).
 - **No announcement before 0.2 is tagged**: a first reader most likely runs Linux x86-64, the backend with the
-  weakest numbers today. The user decides the announcement itself.
+  weakest numbers today. The user decides the announcement itself. Since
+  2026-12-05 0.2 is tagged, so that condition is met and the announcement is the user's open decision; none is made.
 
 **Release 0.2: a library outside the repository is first class.** It happens when every gate below is done, and
 nothing outside the list gates it.
@@ -762,10 +770,80 @@ Steps 5 to 7 are each asked again.
 `build --lib` design, the vectorizer, Windows, the TLS server, the server allocation fix, and more libraries (xml,
 yaml, sqlite, image codecs).
 
-**Release 0.3: the trusted base.** Done when stage 8 of [memory-safety](notes/memory-safety.md) §7 is done (stages 3
-to 8). It follows 0.2 because the runner's claim is already measured (§8 gate 7), while nobody outside the project
+**Release 0.3: the trusted base.** Done when the four language items below are in, and then stage 8 of
+[memory-safety](notes/memory-safety.md) §7 is done (stages 3 to 8, as approved). It follows 0.2 because the runner's claim is already measured (§8 gate 7), while nobody outside the project
 has tested "general-purpose".
 
+**Amendment of 2026-12-05 to the list of 0.3** (approved by the user the same day, after a twelfth review of the core
+focus and of the path to a release; the list is locked, so this approval is the explicit exception). What the review
+found, on c62baa45: `zontan check` of 0.2.0 refuses an import alias (E0100), a `List` constant (E0235), the escapes
+`\x1b` and `\u{1F600}` (E0003) and the literal `-9223372036854775808` (E0006); `lib/std` is 39,863 lines, 25,332 of
+them `tls*` and `crypto`; the four public repositories had no star or fork and the releases no download.
+
+1. Before memory-safety stage 3, in this order: the import alias (the rule of 2026-11-30 in §6.4: `as` is a word only
+   inside an import list), `List` and struct constants, the `\x` and `\u{}` escapes, the `Int` minimum literal.
+   Private fields and generic bounds get a design note only: [private-fields](notes/private-fields.md) and
+   [generic-bounds](notes/generic-bounds.md) (approved 2026-12-05). The second reports a checker
+   hole; its fix, stage B1 of that note, is ordered the same day as a change of its own, and built (note §11).
+2. Before memory-safety stage 7, which validates the arm64 register allocation, a design note decides the x86-64
+   architecture: keep the translator, or select x86-64 code from the IR. The note is
+   [x64-architecture](notes/x64-architecture.md) (2026-12-05): the translator stays, and stage 7's validator reads
+   the register pool from a record of the target (approved 2026-12-05). Reversed by the user 2026-12-19: x86-64
+   code is to be selected from the IR and the translator retired (note `x64-native` on branch `x64-native-note`,
+   its items 1 to 6 approved the same day). The user decided the same day that this comes after 0.3: it is not in
+   the closed list, `v0.3.0` ships the translator, and no stage of that note merges into main before the tag.
+
+**End order of 0.3.** The list was done on 2026-12-19: the four language items on 2026-12-05, memory-safety stage 8
+on 2026-12-19. The user ordered the version bump the same day. The steps are the eight of 0.2's end order above with
+`0.3.0` and `v0.3.0`, except that the verify of step 1 runs on the bumped tree; steps 5 to 7 are each asked again.
+
+No review of this kind is made again until `v0.3.0` is tagged or an outside signal arrives (a star, an issue, a
+download, a program written by someone else).
+
+**Thirteenth review (2026-12-08)**, of the core focus and of the path to a release, made on the user's request. The
+closed list of 0.3 does not change. Approved by the user the same day:
+
+- Desktop stage 3 (menu bar item and front application) runs right after memory-safety stage 3 part 3 merges, before
+  its part 4; stage 4 (the window) was to wait for a later memory-safety stage boundary; the user chose on 2026-12-09 to build
+  it before part 4 ([desktop-shell](notes/desktop-shell.md) §9, §16).
+- The input method runs for real now, keys only (E3a), with no compiler change ([desktop-shell](notes/desktop-shell.md)
+  §9).
+- Desktop bar 3 is accepted at 1.006x ([Missed bars](goals.md#missed-bars)).
+- Two memory-safety items run beside the stage chain: the rule set of stage 5 as a design note now, and stage 7
+  beside stages 5 and 6 once stage 4 is merged ([memory-safety](notes/memory-safety.md) §7).
+- The announcement waits for an installable input method (E3b). The announcement itself is still asked then, like every
+  outward step. Replaced 2026-12-11: see the decisions below.
+
+It also corrects the reading of the clone counts in the rules above. From the GitHub traffic API on 2026-12-08: on
+2026-12-05 `zontan` had 45 clones from 29 sources and one CI run; `zontan-csv`, `zontan-toml` and `zontan-postgres`
+have no CI run and had 41, 25 and 52 clones from 23, 16 and 31 sources, with 1 or 2 page viewers each; 0 to 6 clones
+the next day. The reading, not proven per source: automated cloners of new public repositories. None of the four had a
+star, fork or issue; release assets were downloaded 1 or 2 times each.
+
+**Reinvention direction (2026-12-11)**, approved by the user the same day, every point as proposed. Everything stays
+100% Zontan. The three ideas:
+
+- **One base.** Each wheel exists once: wasm learns `Bytes`, and the compiler uses std instead of its own copies.
+- **One factory.** One mutation runner and one timing test live in `tools/`, written in Zontan.
+- **One boundary.** Core keeps what needs compiler privilege; the other wheels become separate Zontan libraries, as
+  zontan-csv, zontan-toml and zontan-dbus already are.
+
+Decisions:
+
+1. Steps, in order: (1) the mutation runner; (2) wasm `Bytes`, then deleting the compiler's copies of std; (3) a
+   statistical timing test for code that depends on a secret, with a design note first.
+2. Desktop stops at stage 4. A new desktop stage opens only when a concrete program needs it. ZTKey keeps its settings
+   in the menu bar item and uses the window only when the menu is not enough. The open stage-4 fix (WebKit lookups out
+   of the non-window profile) is a fix, not a stage, and stays.
+3. The announcement no longer waits for an installable input method (E3b); this replaces the line of the thirteenth
+   review. The announcement itself is still the user's decision, like every outward step.
+4. TLS is not described as production-ready until the timing test of step 3 passes and an outside review is done.
+5. Not now: a generator for binary formats. The six `tests/*_oracle` directories stay as they are.
+6. `compiler/` never rewrites a std function; it changes std instead. A std item the committed seeds do not carry
+   waits for the next seed refresh (a seed builds `compiler/` with its own embedded std), so no refresh is made only
+   for it. First case: `compiler/ca_bundle.zt` keeps its root-store reader until the seeds carry `std.tls_store`.
+
 **What 1.0 needs.** Not a closed list yet; it closes when 0.3 is tagged. No std module is `preview`; memory-safety
-stage 8 is done; x86-64 has bars of its own in [goals](goals.md), measured on real hardware. Until an outside audit
+stage 8 is done; x86-64 has bars of its own in [goals](goals.md), measured on real hardware; since 2026-12-05, at least one program or
+library is written by someone outside the project. Until an outside audit
 of TLS and the cryptography has happened, the README keeps saying there was none.

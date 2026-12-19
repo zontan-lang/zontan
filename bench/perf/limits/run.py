@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 import argparse
+import os
 import pathlib
 import subprocess
 import tempfile
 import time
+
+os.environ["ZONTAN_SAFE_IR"] = "strict"
 
 HERE = pathlib.Path(__file__).resolve().parent
 ZONTAN = HERE.parents[2] / "bin" / "zontan"

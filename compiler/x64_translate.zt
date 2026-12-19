@@ -1,14 +1,15 @@
 module x64_translate
 
-import arm64 (Asm, is_bound, name_label, name_user_function, StopHandler, SignalHandler, RestoreHandler, CONTEXT_SPAN, BSS_FLAG, resolve_data, reserve_bss, new_asm, emit, add_imm, new_label, bind, b, here, cbnz, ldaxr, stlxr, yield_hint, scvtf, fsqrt, frintm, frinta, fadd, ldr_d, str_d, bl, fmov_dd)
-import elf (Image, Placed, layout_for, data_size_of, placed_symbols, write_image)
-import x64 (lock_cmpxchg, rdtsc, pause, X64, Operand, Target, new_x64, new_local, bind_local, mem, mem_index, fits_i32, mov_load, mov_store, mov_rr, mov_imm, mov_store_imm, test_imm, test_rr, movzx_byte, mov_store_byte, mov_store_byte_imm, movzx_word, mov_store_word, mov_store_word_imm, mov_store32, mov_store32_imm, lea, alu_rr, alu_imm, alu_rr32, imul32, shift_imm32, shrd_imm, cmc, imul, neg, imul_wide, mul_wide, div, idiv, cqo, shift_imm, shift_reg, shift_reg32, mov32, movsxd, alu_imm32, lzcnt, bswap, bt_imm, setcc, cmov, jmp, jcc, jmp_indirect, push_mem, pop_mem, pushfq, popfq, syscall, cpuid, mfence, ret, ud2, movsd_load, movsd_store, movupd_load, movupd_store, movq_to_xmm, movq_from_xmm, sse, movapd, movddup, cvtsi2sd, cvttsd2si, roundsd, RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15, CC_O, CC_NO, CC_B, CC_AE, CC_E, CC_NE, CC_BE, CC_A, CC_S, CC_NS, CC_P, CC_NP, CC_L, CC_GE, CC_LE, CC_G, ADD, OR, AND, SUB, CMP, ADC, SBB, ROR, SHR, SHL, SAR, P66, PF2, SSE_ADD, SSE_MUL, SSE_SQRT, SSE_AND, SSE_OR, SSE_XOR, SSE_UNPCKL, SSE_UNPCKH, SSE_HADD, SSE_UCOMI, SSE_ANDN, SSE_CMP, CMP_UNORD, sse_imm, ROUND_TRUNC)
+import arm64 (Asm, is_bound, name_label, name_user_function, StopHandler, SignalHandler, RestoreHandler, CONTEXT_SPAN, BSS_FLAG, resolve_data, reserve_bss, new_asm, emit, add_imm, new_label, bind, b, here, cbz, cbnz, ldaxr, stlxr, yield_hint, scvtf, fsqrt, frintm, frinta, fadd, ldr_d, str_d, bl, fmov_dd, ubfx)
+import elf (Image, Placed, text_offset, layout_for, data_size_of, placed_symbols, write_image)
+import x64 (lock_cmpxchg, rdtsc, nop, nop_fill, pause, X64, Operand, Target, new_x64, new_local, bind_local, mem, mem_index, fits_i32, mov_load, mov_store, mov_rr, mov_imm, mov_store_imm, test_imm, test_rr, movzx_byte, mov_store_byte, mov_store_byte_imm, movzx_word, mov_store_word, mov_store_word_imm, mov_store32, mov_store32_imm, lea, alu_rr, alu_imm, alu_rr32, imul32, shift_imm32, shrd_imm, cmc, imul, neg, imul_wide, mul_wide, div, idiv, cqo, shift_imm, shift_reg, shift_reg32, mov32, movsxd, alu_imm32, lzcnt, bswap, bt_imm, setcc, cmov, jmp, jcc, jmp_indirect, push_mem, pop_mem, pushfq, popfq, syscall, cpuid, mfence, ret, ud2, movsd_load, movsd_store, movupd_load, movupd_store, movq_to_xmm, movq_from_xmm, sse, movapd, movddup, cvtsi2sd, cvttsd2si, roundsd, RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15, CC_O, CC_NO, CC_B, CC_AE, CC_E, CC_NE, CC_BE, CC_A, CC_S, CC_NS, CC_P, CC_NP, CC_L, CC_GE, CC_LE, CC_G, ADD, OR, AND, SUB, CMP, ADC, SBB, ROR, SHR, SHL, SAR, P66, PF2, SSE_ADD, SSE_MUL, SSE_SQRT, SSE_AND, SSE_OR, SSE_XOR, SSE_UNPCKL, SSE_UNPCKH, SSE_HADD, SSE_UCOMI, SSE_ANDN, SSE_CMP, CMP_UNORD, sse_imm, ROUND_TRUNC)
 import x64_decode (Inst, Addr, Decoded, decode_all, SP_REG, ZR_REG, NO_REG, PRE_INDEX, POST_INDEX, F_ADD, F_MUL, ROUND_AWAY, ARITH_SUB)
 
 const X86_SYS_FUTEX: Int = 202
 const X86_FUTEX_WAKE_PRIVATE: Int = 129
 const X86_WAKE_EVERY_WAITER: Int = 2_147_483_647
 const EM_X86_64: Int = 62
+const LOOP_HEAD_ALIGN: Int = 64
 const NO_HOME: Int = -1
 const GPR_SLOTS: Int = 0
 const RDX_SAVE: Int = 248
@@ -223,13 +224,17 @@ fn translate(asm: mut Asm, entry_word: Int) -> Result[Translated, Str] {
         None => -1,
     }
     let entered = entered_other_than_by_fallthrough(asm, entry_word)
+    let heads = loop_heads(decoded, asm.code.len())
     let mut offsets: List[Int] = []
     for _ in range(0, asm.code.len() + 1) {
         offsets = offsets.push(0)
     }
-    emit_entry(mut tx, entry_word)
+    emit_entry(mut tx, entry_word, asm.x64_pad)
     for k in range(0, decoded.len()) {
         let d = decoded[k]
+        if heads[d.at] {
+            align_loop_head(mut tx)
+        }
         for word in range(d.at, d.at + d.words) {
             offsets[word] = tx.x.bytes.len()
         }
@@ -319,7 +324,7 @@ fn emit_cpu_check(tx: mut Tx) -> Unit {
     bind_local(mut tx.x, supported)
 }
 
-fn emit_entry(tx: mut Tx, entry_word: Int) -> Unit {
+fn emit_entry(tx: mut Tx, entry_word: Int, dead_pad: Int) -> Unit {
     emit_cpu_check(mut tx)
     lea(mut tx.x, RSI, Rip(Data(bor(BSS_FLAG, tx.area))))
     mov_store(mut tx.x, mem(RSI, SELF), RSI)
@@ -331,6 +336,9 @@ fn emit_entry(tx: mut Tx, entry_word: Int) -> Unit {
     }
     if entry_word != 0 {
         jmp(mut tx.x, Word(entry_word))
+        for _ in range(0, dead_pad) {
+            nop(mut tx.x)
+        }
     }
 }
 
@@ -407,6 +415,46 @@ fn entered_other_than_by_fallthrough(asm: Asm, entry_word: Int) -> List[Bool] {
     entered
 }
 
+fn is_branch(inst: Inst) -> Bool {
+    is_jump(inst) || is_conditional_branch(inst)
+}
+
+fn loop_heads(decoded: List[Decoded], words: Int) -> List[Bool] {
+    let mut first_source = range(0, words + 1).map(fn(_) { words + 1 })
+    for d in decoded {
+        if is_branch(d.inst) {
+            let target = branch_target_word(d.inst)
+            first_source[target] = min(first_source[target], d.at)
+        }
+    }
+    let mut heads = range(0, words + 1).map(fn(_) { false })
+    for d in decoded {
+        if is_branch(d.inst) {
+            let target = branch_target_word(d.inst)
+            if target <= d.at && !heads[target] && entered_only_from_before_at_head(first_source, target, d.at) {
+                heads[target] = true
+            }
+        }
+    }
+    heads
+}
+
+fn entered_only_from_before_at_head(first_source: List[Int], head: Int, back_edge: Int) -> Bool {
+    for word in range(head + 1, back_edge + 1) {
+        if first_source[word] < head {
+            return false
+        }
+    }
+    true
+}
+
+fn align_loop_head(tx: mut Tx) -> Unit {
+    let past_boundary = (text_offset() + tx.x.bytes.len()) % LOOP_HEAD_ALIGN
+    if past_boundary != 0 {
+        nop_fill(mut tx.x, LOOP_HEAD_ALIGN - past_boundary)
+    }
+}
+
 fn instruction_index(decoded: List[Decoded], words: Int) -> List[Int] {
     let mut inst_at: List[Int] = []
     for _ in range(0, words + 1) {
@@ -462,6 +510,7 @@ fn gpr_operands(inst: Inst) -> List[Int] {
         Div { rd, rn, rm, .. } => [rd, rn, rm],
         ShiftReg { rd, rn, rm, .. } => [rd, rn, rm],
         ShiftImm { rd, rn, .. } => [rd, rn],
+        BitField { rd, rn, .. } => [rd, rn, rd, rd],
         Cset { rd, .. } => [rd],
         Csel { rd, rn, rm, .. } => [rd, rn, rm],
         Csinc { rd, rn, rm, .. } => [rd, rn, rm],
@@ -619,6 +668,7 @@ fn clobbers_flags(inst: Inst) -> Bool {
         Msub { .. } => true,
         Div { .. } => true,
         ShiftImm { amount, .. } => amount != 0,
+        BitField { .. } => true,
         Clz { .. } => true,
         StoreExclusive { .. } => true,
         ReadCounter { frequency, .. } => !frequency,
@@ -1286,6 +1336,7 @@ fn emit_inst(tx: mut Tx, d: Decoded, previous: Option[Inst], live_out: Bool, kin
             }
             store_result(mut tx, rd, t)
         }
+        BitField { rd, rn, lsb, width } => emit_bit_field(mut tx, rd, rn, lsb, width),
         Cset { rd, cond } => emit_cset(mut tx, rd, condition(cond, kind, d.at)?),
         Csel { rd, rn, rm, cond } => emit_csel(mut tx, rd, rn, rm, condition(cond, kind, d.at)?),
         Csinc { rd, rn, rm, cond } => emit_csinc(mut tx, rd, rn, rm, condition(cond, kind, d.at)?),
@@ -1611,6 +1662,23 @@ fn emit_logic_imm(tx: mut Tx, op: Int, rd: Int, rn: Int, value: Int) -> Unit {
         let mask = scratch(mut tx)
         mov_imm(mut tx.x, mask, value)
         alu_rr(mut tx.x, op, t, Reg(mask))
+    }
+    store_result(mut tx, rd, t)
+}
+
+fn emit_bit_field(tx: mut Tx, rd: Int, rn: Int, lsb: Int, width: Int) -> Unit {
+    let t = target_reg(mut tx, rd)
+    load_into(mut tx, t, rn)
+    if lsb != 0 {
+        shift_imm(mut tx.x, SHR, Reg(t), lsb)
+    }
+    let mask = ushr(-1, 64 - width)
+    if fits_i32(mask) {
+        alu_imm(mut tx.x, AND, Reg(t), mask)
+    } else {
+        let wide = scratch(mut tx)
+        mov_imm(mut tx.x, wide, mask)
+        alu_rr(mut tx.x, AND, t, Reg(wide))
     }
     store_result(mut tx, rd, t)
 }
@@ -2114,6 +2182,7 @@ fn x86_syscall(number: Int) -> Option[Int] {
         61 => Some(217),
         49 => Some(80),
         134 => Some(13),
+        137 => Some(128),
         172 => Some(39),
         436 => Some(436),
         444 => Some(444),
@@ -2264,6 +2333,99 @@ test "a spilled register is reloaded where a branch enters after its store" {
     assert slot_loads(spilling_snippet(true, false), 14) == 1
 }
 
+fn entered_program_offset(dead_pad: Int) -> Int {
+    let mut asm = new_asm()
+    asm.x64_pad = dead_pad
+    emit(mut asm, add_imm(0, 0, 1))
+    let entry = here(mut asm)
+    emit(mut asm, add_imm(1, 1, 1))
+    match translate(mut asm, asm.labels[entry]) {
+        Ok(translated) => translated.offsets[asm.labels[entry]],
+        Err(message) => unreachable(message),
+    }
+}
+
+test "dead pad bytes move every instruction after the entry jump by the pad" {
+    assert entered_program_offset(37) - entered_program_offset(0) == 37
+}
+
+fn loop_head_address(asm_before_loop: Int) -> Int {
+    let mut asm = new_asm()
+    for _ in range(0, asm_before_loop) {
+        emit(mut asm, add_imm(0, 0, 1))
+    }
+    let head = here(mut asm)
+    emit(mut asm, add_imm(1, 1, 1))
+    cbnz(mut asm, 1, head)
+    match translate(mut asm, 0) {
+        Ok(translated) => text_offset() + translated.offsets[asm.labels[head]],
+        Err(message) => unreachable(message),
+    }
+}
+
+test "a loop head starts on a loop alignment boundary wherever the code before it ends" {
+    for before in range(0, 12) {
+        assert loop_head_address(before) % LOOP_HEAD_ALIGN == 0
+    }
+}
+
+struct ColdJoinLayout {
+    head_address: Int,
+    join_from_head: Int,
+}
+
+fn cold_join_layout(asm_before_loop: Int, cold_after_loop: Bool) -> ColdJoinLayout {
+    let mut asm = new_asm()
+    for _ in range(0, asm_before_loop) {
+        emit(mut asm, add_imm(0, 0, 1))
+    }
+    let cold = new_label(mut asm)
+    let next = new_label(mut asm)
+    let head = here(mut asm)
+    cbz(mut asm, 1, cold)
+    let join = here(mut asm)
+    emit(mut asm, add_imm(1, 1, 1))
+    if cold_after_loop {
+        cbnz(mut asm, 1, head)
+        b(mut asm, next)
+    } else {
+        b(mut asm, next)
+    }
+    bind(mut asm, cold)
+    emit(mut asm, add_imm(2, 2, 1))
+    b(mut asm, join)
+    bind(mut asm, next)
+    if !cold_after_loop {
+        cbnz(mut asm, 1, head)
+    }
+    emit(mut asm, add_imm(0, 0, 1))
+    match translate(mut asm, 0) {
+        Ok(translated) => ColdJoinLayout {
+            head_address: text_offset() + translated.offsets[asm.labels[head]],
+            join_from_head: translated.offsets[asm.labels[join]] - translated.offsets[asm.labels[head]],
+        },
+        Err(message) => unreachable(message),
+    }
+}
+
+fn cold_join_is_unpadded_and_head_aligned(cold_after_loop: Bool) -> Bool {
+    let first = cold_join_layout(0, cold_after_loop)
+    let mut all = first.join_from_head < LOOP_HEAD_ALIGN
+    for before in range(0, 12) {
+        let layout = cold_join_layout(before, cold_after_loop)
+        all = all && layout.head_address % LOOP_HEAD_ALIGN == 0 && layout.join_from_head == first.join_from_head
+    }
+    all
+}
+
+test "a cold path after the loop jumping back into its body aligns the head and pads nothing inside" {
+    assert cold_join_is_unpadded_and_head_aligned(true)
+}
+
+test "a cold path inside the loop jumping back into its body aligns the head and pads nothing inside" {
+    assert cold_join_is_unpadded_and_head_aligned(false)
+}
+
 fn exclusive_increment_code() -> List[Int] {
     let mut asm = new_asm()
     let again = here(mut asm)
@@ -2285,6 +2447,36 @@ fn occurrences(code: List[Int], pattern: List[Int]) -> Int {
         }
     }
     count
+}
+
+fn shift_then_mask_count(code: List[Int], lsb: Int, mask: Int) -> Int {
+    let mut count = 0
+    for r in range(0, 16) {
+        let mut expected = new_x64()
+        if lsb != 0 {
+            shift_imm(mut expected, SHR, Reg(r), lsb)
+        }
+        alu_imm(mut expected, AND, Reg(r), mask)
+        count += occurrences(code, expected.bytes)
+    }
+    count
+}
+
+fn wide_mask_loads(code: List[Int], mask: Int) -> Int {
+    let mut count = 0
+    for r in range(0, 16) {
+        let mut expected = new_x64()
+        mov_imm(mut expected, r, mask)
+        count += occurrences(code, expected.bytes)
+    }
+    count
+}
+
+test "an unsigned bit-field extract shifts its field down and masks it to its width" {
+    assert shift_then_mask_count(translated_code(ubfx(1, 2, 56, 3)), 56, 7) == 1
+    assert shift_then_mask_count(translated_code(ubfx(1, 2, 58, 3)), 58, 7) == 1
+    assert shift_then_mask_count(translated_code(ubfx(1, 2, 0, 8)), 0, 255) == 1
+    assert wide_mask_loads(translated_code(ubfx(1, 2, 0, 63)), 9_223_372_036_854_775_807) == 1
 }
 
 test "an exclusive store compares with the loaded value even after its register changed" {

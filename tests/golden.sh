@@ -1,5 +1,6 @@
 #!/bin/sh
 set -u
+export ZONTAN_SAFE_IR=strict
 
 self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -8,6 +9,7 @@ export ZONTAN_TLS_VECTORS="$vectors_cache"
 export ZONTAN_TLS_CERTS="$root/tests/tls/certs"
 export ZONTAN_TLS_LIMBO="$vectors_cache/limbo.txt"
 zontan=${ZONTAN:-"$root/bin/zontan"}
+run_flags=
 
 expected_text() {
     if [ -f "$1" ]; then cat "$1"; fi
@@ -76,20 +78,20 @@ case_in() {
     name=$2
     input=$3
     shift 3
-    (cd "$dir" && $zontan run "$name.zt" "$@" < "$input" > "$work/stdout" 2> "$work/stderr")
+    (cd "$dir" && $zontan run $run_flags "$name.zt" "$@" < "$input" > "$work/stdout" 2> "$work/stderr")
     settle "$dir/expected" "$name" $?
     if [ "$bless" = 0 ] && [ "$run_target" != wasm ] && [ "$(cat "$status")" = pass ] && grep -qE '\.(map|filter|sum|sort|sort_by)\(' "$dir/$name.zt"; then
-        (cd "$dir" && $zontan run --parallel-always "$name.zt" "$@" < "$input" > "$work/stdout" 2> "$work/stderr")
+        (cd "$dir" && $zontan run $run_flags --parallel-always "$name.zt" "$@" < "$input" > "$work/stdout" 2> "$work/stderr")
         compare "$dir/expected" "$name" $? || true
         if [ "$(cat "$status")" = fail ]; then echo "  (--parallel-always build)"; fi
     fi
     if [ "$bless" = 0 ] && [ "$run_target" != wasm ] && [ "$(cat "$status")" = pass ] && grep -qE 'sleep_millis\(|[^_]wait\(|accept\(' "$dir/$name.zt"; then
-        (cd "$dir" && $zontan run --trim-always "$name.zt" "$@" < "$input" > "$work/stdout" 2> "$work/stderr")
+        (cd "$dir" && $zontan run $run_flags --trim-always "$name.zt" "$@" < "$input" > "$work/stdout" 2> "$work/stderr")
         compare "$dir/expected" "$name" $? || true
         if [ "$(cat "$status")" = fail ]; then echo "  (--trim-always build)"; fi
     fi
     if guard_heap_applies; then
-        (cd "$dir" && $zontan run --guard-heap "$name.zt" "$@" < "$input" > "$work/stdout" 2> "$work/stderr")
+        (cd "$dir" && $zontan run $run_flags --guard-heap "$name.zt" "$@" < "$input" > "$work/stdout" 2> "$work/stderr")
         code=$?
         if guard_heap_was_full "$name"; then return; fi
         compare "$dir/expected" "$name" $code || true
@@ -203,7 +205,7 @@ capabilities_golden() {
         (cd "$dir" && $zontan $(echo "$line" | sed "s|{work}|$work|g; s|{shell}|$$|g") < "$shared/empty.in" >> "$work/stdout" 2>> "$work/stderr") || { code=$?; break; }
     done < "$dir/$name.cmd"
     for stream in stdout stderr; do
-        sed "s|$work|{work}|g" "$work/$stream" > "$work/unplaced" && mv "$work/unplaced" "$work/$stream"
+        sed "s|$work|{work}|g; s|denied 127\.0\.0\.1:[0-9]\{5\}:|denied 127.0.0.1:{port}:|" "$work/$stream" > "$work/unplaced" && mv "$work/unplaced" "$work/$stream"
     done
     settle "$dir/expected" "$name" $code
 }
@@ -314,7 +316,7 @@ extract_programs() {
 }
 
 native_only() {
-    grep -qE '^import std\.(net|task|process|crypto) |read_lines\(\)|read_all\(\)|read_chunks|Bytes|b"' "$1"
+    grep -qE '^import std\.(net|task|process|crypto|desktop) |read_lines\(\)|read_all\(\)|read_chunks|Bytes|b"' "$1"
 }
 
 doc_programs_pass() {
@@ -330,7 +332,9 @@ doc_programs_pass() {
         else
             command=check
         fi
-        if ! (cd "$work/doc" && $zontan $command "$name" > "$work/stdout" 2> "$work/stderr"); then
+        session=
+        if [ $command = test ] && grep -q '^import std\.desktop ' "$file"; then session=--session; fi
+        if ! (cd "$work/doc" && $zontan $command $session "$name" > "$work/stdout" 2> "$work/stderr"); then
             problems="$problems $name"
             head -n 10 "$work/stdout" "$work/stderr"
         fi
@@ -354,6 +358,10 @@ doc_cli_works() {
     $zontan doc > "$work/stdout" 2>&1 || problems="$problems (list)"
     $zontan doc nope > "$work/stdout" 2>&1
     [ $? = 2 ] || problems="$problems (unknown topic)"
+    $zontan doc parse_json > "$work/stdout" 2>&1 && grep -q '^| `parse_json(text: Str)' "$work/stdout" || problems="$problems (item)"
+    $zontan doc std.net --short > "$work/stdout" 2>&1 && [ "$(wc -c < "$work/stdout")" -lt "$(wc -c < "$root/lib/doc/std.net.md")" ] || problems="$problems (short)"
+    $zontan doc parse_jsno > "$work/stdout" 2>&1
+    [ $? = 2 ] && grep -q 'did you mean `parse_json`' "$work/stdout" || problems="$problems (unknown item)"
     if [ -z "$problems" ]; then
         passed
     else
@@ -416,6 +424,24 @@ safe_limit_checks_golden() {
     settle "$root/tests/native/expected" safe_limit_checks $code
 }
 
+parallel_units_golden() {
+    (cd "$root/tests/parallel" && $zontan ir nested_effects.zt --passes 2 --parallel-always > "$work/ir" 2> "$work/stderr")
+    code=$?
+    awk '/^fn / { name = $3; sub(/\(.*/, "", name) }
+        $3 == "parallel" { unit = $5; sub(/\(.*/, "", unit); print name, unit }' "$work/ir" > "$work/stdout"
+    settle "$root/tests/parallel/expected" nested_effects_units $code
+}
+
+regex_loop_checks_golden() {
+    (cd "$root/tests/native" && $zontan ir regex_loop_reads.zt --branches --target linux-arm64 > "$work/branches" 2> "$work/stderr")
+    code=$?
+    awk '/^fn / { name = $3; sub(/\(.*/, "", name); names[$2] = name }
+        $1 == "branch" && $4 == "byte_at_error" { count[names[$2]]++ }
+        END { print "forward_end", count["forward_end"] + 0; print "reverse_start", count["reverse_start"] + 0 }' "$work/branches" > "$work/stdout"
+    (cd "$root/tests/native" && ZONTAN_REGALLOC_DEGRADE=every $zontan ir regex_loop_reads.zt --branches --target linux-arm64 2>&1 > /dev/null | head -1) >> "$work/stdout"
+    settle "$root/tests/native/expected" regex_loop_checks $code
+}
+
 const_tables_golden() {
     (cd "$root/tests/native" && $zontan ir const_tables.zt --passes 30 > "$work/ir" 2> "$work/stderr")
     code=$?
@@ -429,6 +455,153 @@ const_tables_golden() {
     settle "$root/tests/native/expected" const_tables_ir $code
 }
 
+witness_forms_golden() {
+    (cd "$root/tests/native" && $zontan ir --witness witness_forms.zt > "$work/ir" 2> "$work/stderr" && $zontan ir --witness witness_forms.zt --parallel-always >> "$work/ir" 2>> "$work/stderr")
+    code=$?
+    awk '/^fn / { name = $3; sub(/\(.*/, "", name); show = name ~ /^(ordered_pair|covered_access|below_with_offset|three_items|known_through_call|doubled|evens|three_mapped|thirds_of_four|squares|map_each|filter_each|range_map)$/ } show' "$work/ir" > "$work/stdout"
+    settle "$root/tests/native/expected" witness_forms_ir $code
+}
+
+generator_imports_golden() {
+    found=$(grep -lE '^import (bounds|lengths) ' "$root/compiler/codegen.zt" "$root/compiler/wasm_codegen.zt")
+    if [ -z "$found" ]; then
+        passed
+    else
+        failed
+        echo "FAIL generator_imports: $found import bounds or lengths; the generators read the witness only"
+    fi
+}
+
+regalloc_imports_golden() {
+    file="$root/compiler/regalloc_check.zt"
+    shared_names='(Home|Allocation|Machine|Place|Move|MovePlan|NO_SLOT|arm64_machine)'
+    wide=$(grep -E '^import ' "$file" | grep -vE '^import (types|ir|std\.[a-z_.]+) \(' | grep -vE "^import regalloc \($shared_names(, $shared_names)*\)$")
+    literal=$(grep -nE '(HomeX|HomeD|PlaceX|PlaceD)\( *[0-9]' "$file")
+    if [ -z "$wide$literal" ]; then
+        passed
+    else
+        failed
+        echo "FAIL regalloc_imports: the validator reads more than types, ir, std and the record's names of regalloc, or names a register: $wide $literal"
+    fi
+}
+
+regalloc_user_spec_golden() {
+    strict_mutants=$(grep '"kind": "mutant"' "$root/tools/mutants/regalloc.jsonl")
+    user_mutants=$(grep '"kind": "mutant"' "$root/tools/mutants/regalloc_user.jsonl")
+    if [ "$strict_mutants" = "$user_mutants" ]; then
+        passed
+    else
+        failed
+        echo "FAIL regalloc_user_spec: tools/mutants/regalloc_user.jsonl must hold the mutants of regalloc.jsonl, line for line"
+    fi
+}
+
+arm64_vectors_table_golden() {
+    forms="$root/tools/arm64_vectors/forms.txt"
+    vectors="$root/compiler/arm64_vectors.zt"
+    grep -oE '^(pub )?fn [a-z_0-9]+' "$root/compiler/arm64.zt" | awk '{ print $NF }' | sort -u > "$work/functions"
+    { awk '$1 ~ /^(word|emit|fixup|exhaustive)$/ { print $2 }' "$forms"; grep '^helpers:' "$forms" | cut -d: -f2 | tr ' ' '\n' | grep -v '^$'; } | sort -u > "$work/named"
+    unnamed=$(comm -23 "$work/functions" "$work/named" | tr '\n' ' ')
+    unknown=$(comm -13 "$work/functions" "$work/named" | tr '\n' ' ')
+    untested=$(awk '$1 ~ /^(word|emit|fixup|exhaustive)$/ { print $2 " line " NR }' "$forms" | while read -r name; do
+        grep -qF "test \"$name\" {" "$vectors" || printf '%s; ' "$name"
+    done)
+    if ! (cd "$root" && $zontan test tools/arm64_vectors.zt) > "$work/stdout" 2>&1; then
+        cat "$work/stdout"
+        failed
+    elif [ -z "$unnamed$unknown$untested" ]; then
+        passed
+    else
+        failed
+        echo "FAIL arm64_vectors_table: functions of arm64.zt without a row or helpers entry in tools/arm64_vectors/forms.txt: $unnamed; names there that arm64.zt lacks: $unknown; rows without a test in compiler/arm64_vectors.zt: $untested"
+    fi
+}
+
+regalloc_degrade_golden() {
+    (export ZONTAN_REGALLOC_DEGRADE=all; native_case case_in "$1")
+    if [ "$(cat "$status")" = fail ]; then echo "  (every function in frame slots: ZONTAN_REGALLOC_DEGRADE=all)"; fi
+}
+
+constant_time_stop_golden() {
+    out="$work/constant_time_stop"
+    rm -rf "$out"
+    mkdir -p "$out"
+    checked=$(grep -o 'lib/std/tls_[a-z0-9_]*\.zt' "$root/tests/tls/constant_time.zt" | sed 's|lib/std/|std.|; s|\.zt$||' | sort -u | tr '\n' ' ')
+    listed=$(grep -A1 '^fn constant_time_modules()' "$root/compiler/zontan.zt" | grep -o 'std\.tls_[a-z0-9_]*' | sort -u | tr '\n' ' ')
+    seal="$root/tests/native/crypto_constant_time_seal.zt"
+    hash="$root/tests/native/crypto_constant_time_hash.zt"
+    (
+        if [ -n "$listed" ] && [ "$checked" = "$listed" ]; then echo "modules agree: $listed"; else echo "constant_time.zt reads $checked, zontan.zt lists $listed"; fi
+        export ZONTAN_SAFE_IR_REBUILD=all
+        for mode in user strict; do
+            if [ $mode = user ]; then unset ZONTAN_SAFE_IR; else export ZONTAN_SAFE_IR=strict; fi
+            $zontan build "$seal" -o "$out/seal_$mode" 2> "$out/stderr"
+            echo "$mode seal exit $? $(cat "$out/stderr")"
+            if [ -e "$out/seal_$mode" ]; then echo "$mode seal binary written"; fi
+            $zontan build "$hash" -o "$out/hash_$mode" && echo "$mode hash $("$out/hash_$mode")"
+            $zontan build --no-opt "$seal" -o "$out/plain_$mode" && echo "$mode seal --no-opt $("$out/plain_$mode")"
+        done
+    ) > "$work/stdout" 2> "$work/stderr"
+    settle "$root/tests/native/expected" constant_time_stop $?
+}
+
+safe_ir_rebuild_golden() {
+    source="$root/tests/native/rebuild_sum.zt"
+    page="$root/tests/web/todo.zt"
+    out="$work/rebuild"
+    rm -rf "$out"
+    mkdir -p "$out"
+    (
+        $zontan build "$source" -o "$out/native" &&
+        $zontan build --target wasm "$source" -o "$out/module.wasm" &&
+        $zontan build "$out/module.wasm" -o "$out/image" &&
+        $zontan build --target web "$page" -o "$out/page.html" &&
+        export ZONTAN_SAFE_IR_REBUILD=all &&
+        $zontan build "$source" -o "$out/native_rebuilt" &&
+        $zontan build --no-opt "$source" -o "$out/native_plain" &&
+        $zontan build --target wasm "$source" -o "$out/module_rebuilt.wasm" &&
+        $zontan build "$out/module.wasm" -o "$out/image_rebuilt" &&
+        $zontan build --target web "$page" -o "$out/page_rebuilt.html" &&
+        $zontan build --target web --no-opt "$page" -o "$out/page_plain.html" &&
+        echo "native $("$out/native_rebuilt")" &&
+        echo "engine $("$out/image_rebuilt")" &&
+        for pair in native:native_rebuilt module.wasm:module_rebuilt.wasm image:image_rebuilt page.html:page_rebuilt.html; do
+            if cmp -s "$out/${pair%%:*}" "$out/${pair#*:}"; then echo "${pair%%:*} not rebuilt"; else echo "${pair%%:*} rebuilt"; fi
+        done &&
+        for pair in native_rebuilt:native_plain page_rebuilt.html:page_plain.html; do
+            if cmp -s "$out/${pair%%:*}" "$out/${pair#*:}"; then echo "${pair%%:*} is the plain build"; else echo "${pair%%:*} differs from the plain build"; fi
+        done
+    ) > "$work/stdout" 2> "$work/stderr"
+    settle "$root/tests/native/expected" safe_ir_rebuild $?
+}
+
+builtin_rows_golden() {
+    other=$(grep -E '^import ' "$root/compiler/safe_builtins.zt" | grep -vE '^import (types|ir|std\.[a-z_]+) ')
+    if [ -n "$other" ]; then
+        failed
+        echo "FAIL builtin_rows: compiler/safe_builtins.zt imports $other; the table holds data and reads only types and ir"
+        return
+    fi
+    other=$(grep -E '^import ' "$root/compiler/safe_ir.zt" | grep -vE '^import (types|ir|safe_builtins|std\.[a-z_]+) ')
+    if [ -n "$other" ]; then
+        failed
+        echo "FAIL builtin_rows: compiler/safe_ir.zt imports $other; the checker reads only types, ir and safe_builtins"
+        return
+    fi
+    other=$(grep -E '^import ' "$root/compiler/ir_mutants.zt" | grep -vE '^import (types|ir|safe_builtins|std\.[a-z_]+) ')
+    if [ -n "$other" ]; then
+        failed
+        echo "FAIL builtin_rows: compiler/ir_mutants.zt imports $other; the mutator reads only types, ir and safe_builtins, never what the analyses or the checker think"
+        return
+    fi
+    if (cd "$root" && $zontan run --allow-read tools/builtin_rows.zt && $zontan test tools/builtin_rows.zt) > "$work/stdout" 2>&1; then
+        passed
+    else
+        cat "$work/stdout"
+        failed
+    fi
+}
+
 roots_golden() {
     (export SSL_CERT_FILE="$root/tests/tls/bundle/junk.pem"; all_tests_pass "$shared" std.tls_cert "std.tls_cert with SSL_CERT_FILE=tests/tls/bundle/junk.pem")
 }
@@ -439,12 +612,32 @@ third_party_golden() {
         passed
         return
     fi
-    if sh "$root/tools/third_party_check.sh" "$root" > "$work/stdout" 2>&1; then
-        passed
-    else
+    if ! sh "$root/tools/third_party_check.sh" "$root" > "$work/stdout" 2>&1; then
         cat "$work/stdout"
         failed
+        return
     fi
+    refused=$(planted_library_refusals)
+    if [ "$refused" = "docs/notes/unsourced.md port.zt vectors/case.txt " ]; then
+        passed
+    else
+        echo "third_party: a planted library was refused for \"$refused\", expected its vectors file, its port and its unsourced note"
+        failed
+    fi
+}
+
+planted_library_refusals() {
+    planted="$work/planted"
+    mkdir -p "$planted/docs/notes" "$planted/vectors"
+    git -C "$planted" init -q
+    cp "$root/LICENSE" "$planted/LICENSE"
+    head -1 "$root/LICENSE" > "$planted/README.md"
+    head -1 "$root/LICENSE" | sed 's/(c).*/(c) 2009 Another Party/' > "$planted/port.zt"
+    printf '# Note\n\n## 3. Speed and resources\n' > "$planted/docs/notes/unsourced.md"
+    printf '# Note\n\n## 2. Sources\n' > "$planted/docs/notes/sourced.md"
+    echo data > "$planted/vectors/case.txt"
+    git -C "$planted" add -A
+    sh "$root/tools/third_party_check.sh" "$planted" | sed -n 's/^FAIL third_party: \([^ ]*\) .*/\1/p' | tr '\n' ' '
 }
 
 embed_is_current() {
@@ -460,16 +653,48 @@ embed_is_current() {
     fi
 }
 
+passed_if_quiet_run() {
+    if "$@" > "$work/stdout" 2>&1; then
+        passed
+    else
+        cat "$work/stdout"
+        failed
+    fi
+}
+
+fieldgen_tool_checks() {
+    (cd "$root" && $zontan run tools/fieldgen.zt --check && $zontan test tools/fieldgen.zt)
+}
+
+fieldgen_std_module_tests() {
+    (cd "$root" && ZONTAN_STD_DIR="$root/lib/std" $zontan test "std.$1")
+}
+
 fieldgen_golden() {
     if [ ! -f "$root/tools/fieldgen.zt" ]; then
         echo "fieldgen: $root has no tools/fieldgen.zt; run tests/golden.sh in the checkout"
         passed
         return
     fi
-    if (cd "$root"&& $zontan run tools/fieldgen.zt --check && $zontan test tools/fieldgen.zt && ZONTAN_STD_DIR="$root/lib/std" $zontan test std.tls_ec_curves && ZONTAN_STD_DIR="$root/lib/std" $zontan test std.tls_f25519 && ZONTAN_STD_DIR="$root/lib/std" $zontan test std.tls_x25519 && ZONTAN_STD_DIR="$root/lib/std" $zontan test std.tls_ec && ZONTAN_STD_DIR="$root/lib/std" $zontan test std.tls_rsa) > "$work/stdout" 2>&1; then
+    if [ $# = 0 ]; then
+        passed_if_quiet_run fieldgen_tool_checks
+    else
+        passed_if_quiet_run fieldgen_std_module_tests "$1"
+    fi
+}
+
+op_matrix_golden() {
+    if [ "${GOLDEN_GUARD_HEAP:-1}" = 0 ]; then
+        echo "op_matrix: skipped in the pass without guard-heap reruns, the matrix runs its own legs"
+        passed
+        return
+    fi
+    if ZT_JOBS=${GOLDEN_MATRIX_JOBS:-4} sh "$root/tools/matrix/run.sh" "$zontan" "$work/matrix" > "$work/stdout" 2>&1; then
+        tail -n 1 "$work/stdout"
         passed
     else
-        cat "$work/stdout"
+        grep -E "^(MISMATCH|UNREACHED)" "$work/stdout"
+        tail -n 1 "$work/stdout"
         failed
     fi
 }
@@ -544,6 +769,15 @@ fs_rows() {
     fi
 }
 
+run_kill_rows() {
+    if ZONTAN="$zontan" sh "$root/tests/run/run.sh" > "$work/stdout" 2>&1; then
+        passed
+    else
+        failed
+        cat "$work/stdout"
+    fi
+}
+
 terminal_rows() {
     if ZONTAN="$zontan" sh "$root/tests/terminal/run.sh" > "$work/stdout" 2>&1; then
         passed
@@ -565,6 +799,9 @@ run_job() {
         net) case_in "$root/tests/net" "$1" "$shared/empty.in" ;;
         parallel) case_in "$root/tests/parallel" "$1" "$shared/empty.in" ;;
         web) case_in "$root/tests/web" "$1" "$root/tests/web/$1.script" ;;
+        desktop)
+            run_flags=--session
+            case_in "$root/tests/desktop" "$1" "$root/tests/desktop/$1.script" ;;
         web_browser) web_browser_golden "$1" ;;
         web_page) web_page_golden "$1" ;;
         capabilities) capabilities_golden "$root/tests/capabilities" "$1" ;;
@@ -581,6 +818,12 @@ run_job() {
             all_tests_pass "$work/task" "$(module_of "$root/$1/tests.zt").zt" "$root/$1" ;;
         compiler) all_tests_pass "$root/compiler" "$1" "$root/compiler/$1" ;;
         std) all_tests_pass "$shared" "std.$1" "std.$1" ;;
+        builders_std) (export ZONTAN_STD_DIR="$root/tests/builders/std"; all_tests_pass "$shared" std.builders std.builders) ;;
+        builders_syscalls_std) (export ZONTAN_STD_DIR="$root/tests/builders/std"; all_tests_pass "$shared" std.builders_syscalls std.builders_syscalls) ;;
+        builders_bytes_std) (export ZONTAN_STD_DIR="$root/tests/builders/std"; all_tests_pass "$shared" std.builders_bytes std.builders_bytes) ;;
+        builders_arguments_std) (export ZONTAN_STD_DIR="$root/tests/builders/std"; all_tests_pass "$shared" std.builders_arguments std.builders_arguments) ;;
+        builders_kernels_std) (export ZONTAN_STD_DIR="$root/tests/builders/std"; all_tests_pass "$shared" std.builders_kernels std.builders_kernels) ;;
+        builders) (export ZONTAN_STD_DIR="$root/tests/builders/std"; case_in "$root/tests/builders" "$1" "$shared/empty.in") ;;
         errors) errors_are_reported ;;
         constant_time) constant_time_golden "$1" ;;
         field_takes) case $1 in
@@ -589,14 +832,27 @@ run_job() {
         esac ;;
         safe_limit_checks) safe_limit_checks_golden ;;
         const_tables) const_tables_golden ;;
+        regex_loop_checks) regex_loop_checks_golden ;;
+        parallel_units) parallel_units_golden ;;
+        witness_forms) witness_forms_golden ;;
+        generator_imports) generator_imports_golden ;;
+        regalloc_imports) regalloc_imports_golden ;;
+        arm64_vectors_table) arm64_vectors_table_golden ;;
+        regalloc_user_spec) regalloc_user_spec_golden ;;
+        regalloc_degrade) regalloc_degrade_golden "$1" ;;
         roots) roots_golden ;;
+        builtin_rows) builtin_rows_golden ;;
+        safe_ir_rebuild) safe_ir_rebuild_golden ;;
+        constant_time_stop) constant_time_stop_golden ;;
         third_party) third_party_golden ;;
         embed) embed_is_current ;;
-        fieldgen) fieldgen_golden ;;
+        fieldgen) fieldgen_golden "$@" ;;
+        op_matrix) op_matrix_golden ;;
         stack_room) stack_room_golden ;;
         compress) compress_golden "$1" ;;
         tls) tls_interop ;;
         stdout) stdout_rows ;;
+        run_kill) run_kill_rows ;;
         terminal) terminal_rows ;;
         fs) fs_rows ;;
         matrix) verdict_matrix ;;
@@ -654,7 +910,7 @@ vectors_are_current || exit 1
 
 engine_skipped() {
     case $1 in
-        stream_* | bytes_* | file_* | crypto* | linux_*) return 0 ;;
+        stream_* | bytes_files | file_* | crypto_* | linux_*) return 0 ;;
     esac
     return 1
 }
@@ -665,7 +921,7 @@ engine_jobs() {
     echo "wasm_engine bench spectral_norm 100"
     for name in $(names "$root"/tests/ir/*.zt); do echo "wasm_engine ir $name"; done
     for name in $(names "$root"/tests/web/*.zt); do echo "wasm_engine web $name"; done
-    for name in values div_zero div_overflow rem_zero trunc_nan trunc_big unreachable deep_frame; do echo "wasm_engine case $name"; done
+    for name in values div_zero div_overflow rem_zero trunc_nan trunc_big unreachable deep_frame host_span_past host_span_edge host_put_far host_trace_past host_trace_far host_arg_past_count host_open_long host_exec_refused host_import_type host_module_str host_module_str_wrap; do echo "wasm_engine case $name"; done
     for name in $(names "$root"/tests/native/*.zt); do
         engine_skipped "$name" || echo "wasm_engine native $name"
     done
@@ -676,6 +932,18 @@ jobs() {
     echo "bench fannkuch 7"
     echo "bench spectral_norm 100"
     for name in $(names "$root"/tests/ir/*.zt); do echo "ir $name"; done
+    echo "builders_std"
+    [ "$run_target" = wasm ] || echo "builders_syscalls_std"
+    [ "$run_target" = wasm ] || echo "builders_bytes_std"
+    [ "$run_target" = wasm ] || echo "builders_arguments_std"
+    [ "$run_target" = wasm ] || echo "builders_kernels_std"
+    for name in $(names "$root"/tests/builders/*.zt); do
+        case $run_target:$name in
+            wasm:task_* | wasm:bytes_* | wasm:kernel_*) ;;
+            linux-x86-64:kernel_hash_* | linux-x86-64:kernel_gcm_*) ;;
+            *) echo "builders $name" ;;
+        esac
+    done
     for name in $(names "$root"/tests/native/*.zt); do
         case $run_target:$name in
             wasm:stream_* | wasm:bytes_* | wasm:file_* | wasm:crypto* | wasm:linux_* | macos-*:linux_*) ;;
@@ -687,6 +955,7 @@ jobs() {
             for name in $(names "$root"/tests/net/*.zt); do echo "net $name"; done
             for name in $(names "$root"/tests/parallel/*.zt); do echo "parallel $name"; done
             for name in $(names "$root"/tests/web/*.zt); do echo "web $name"; done
+            for name in $(names "$root"/tests/desktop/*.zt); do echo "desktop $name"; done
             if [ "${ZONTAN_WEB_BROWSER:-}" = 1 ]; then
                 for name in $(names "$root"/tests/web/*.zt); do echo "web_browser $name"; done
                 echo "web_page counter"
@@ -701,6 +970,7 @@ jobs() {
             done
             echo "stack_room"
             echo "stdout"
+            echo "run_kill"
             echo "terminal"
             echo "fs"
             echo "compress host"
@@ -726,7 +996,7 @@ jobs() {
         [ -f "$task/tests.zt" ] && echo "task bench/tasks/$(basename "$task")"
     done
     for file in $(grep -l '^test ' "$root"/compiler/*.zt); do echo "compiler $(basename "$file")"; done
-    for name in $(grep -o 'std_entry("[a-z_0-9]*"' "$root/tools/embed.zt" | sed 's/std_entry("\(.*\)"/\1/'); do
+    for name in $(sed -n '/^fn std_body_names/,/^}/p' "$root/tools/embed.zt" | grep -o '"[a-z_0-9]*"' | tr -d '"'); do
         case $run_target:$name in
             wasm:crypto | wasm:compress | wasm:archive | wasm:tls | wasm:tls_*) ;;
             *) echo "std $name" ;;
@@ -734,15 +1004,22 @@ jobs() {
     done
     case $run_target in
         wasm) ;;
-        *) echo "constant_time ec"; echo "constant_time x25519"; echo "constant_time x25519_x64"; echo "constant_time aead"; echo "constant_time aead_x64"; echo "constant_time rsa"; echo "constant_time rsa_x64"; echo "constant_time keys"; echo "constant_time bad"; echo "field_takes past_reads"; echo "field_takes map_values"; echo "safe_limit_checks"; echo "const_tables"; echo "roots"; echo "fieldgen"; echo "embed" ;;
+        *) echo "constant_time ec"; echo "constant_time x25519"; echo "constant_time x25519_x64"; echo "constant_time aead"; echo "constant_time aead_x64"; echo "constant_time rsa"; echo "constant_time rsa_x64"; echo "constant_time keys"; echo "constant_time bad"; echo "field_takes past_reads"; echo "field_takes map_values"; echo "safe_limit_checks"; echo "const_tables"; echo "regex_loop_checks"; echo "parallel_units"; echo "witness_forms"; echo "generator_imports"; echo "regalloc_imports"; echo "arm64_vectors_table"; echo "regalloc_user_spec"; for name in regalloc float_pairs step20 nesting_floor stack_parameters; do echo "regalloc_degrade $name"; done; echo "roots"; echo "builtin_rows"; echo "safe_ir_rebuild"; echo "constant_time_stop"; echo "fieldgen"; for name in tls_ec_curves tls_f25519 tls_x25519 tls_ec tls_rsa; do echo "fieldgen $name"; done; echo "op_matrix"; echo "embed" ;;
     esac
     echo "errors"
     echo "third_party"
 }
 
+longest_jobs='compiler zontan.zt|op_matrix|compiler safe_ir.zt|native nesting_floor|fieldgen tls_ec|stack_room|tls|regalloc_degrade nesting_floor|std tls_ec|roots'
+
 slowest_first() {
-    grep -E '^[0-9]+ (compiler|errors|matrix)( |$)' "$1"
-    grep -vE '^[0-9]+ (compiler|errors|matrix)( |$)' "$1"
+    awk -v longest="$longest_jobs" '
+        BEGIN { count = split(longest, names, "|"); for (i = 1; i <= count; i++) rank[names[i]] = i }
+        {
+            job = substr($0, length($1) + 2)
+            tier = job in rank ? rank[job] : $2 ~ /^(compiler|errors|matrix)$/ ? count + 1 : count + 2
+            print tier, $0
+        }' "$1" | sort -s -k1,1n | cut -d' ' -f2-
 }
 
 jobs | awk '{ printf "%04d %s\n", NR, $0 }' > "$shared/jobs"

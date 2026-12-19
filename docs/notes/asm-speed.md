@@ -258,3 +258,20 @@ first because D's own note orders it after B and C (§6) and B is the only lever
 4. **New candidate, not staged:** rc in json, http, http_server (19-41 ms each). It needs its own design (the rc
    passes, not codegen), so it is recorded here and on goal 4's gap list, not added to this plan.
 5. **E** and **F** unchanged.
+
+## Sources read and not opened
+
+Read: this repository (compiler passes, goals.md, direction §6 and §7, optimizations, memory-safety §5.3, x86_64,
+sources §7.3, port-limits). The review of 2026-11-28 disassembled Zontan's own programs and compiler (§2). The baselines
+of §10 (clang -O2 or -O3, rustc -O3, Go) were built and measured as black boxes with `perf record` and `perf annotate`,
+and the instructions sampled in their hot loops were classified (§3 step 2, §10 columns "rc" and "Vector"), so their
+generated machine code was looked at. Named with no record of what was read: Go's standard library, for which assembly
+it ships and for X25519 and UTF-8 decoding being compiled Go (Decisions, §2); Nimony's contract-based elimination,
+"gained only 1-6%" (§5); Apple's arm64 ABI (§2); AAPCS (commit 1752ec7e). §7 names the Arm Architecture Reference
+Manual, Arm's optimisation guides and papers as the sources for a future kernel, "never from another project's
+assembly". No record of any implementation code of another project opened.
+No record of what was not opened.
+Section added 2026-12-10 from the note's text and its commit messages; the sessions that wrote the note kept no reading
+list.
+Decided by the user 2026-12-10 ([sources](../sources.md) §4.2): no departure: which Go files are assembly is a fact, and
+the baselines' machine code is a black-box output.

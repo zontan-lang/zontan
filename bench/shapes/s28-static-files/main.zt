@@ -1,0 +1,57 @@
+module main
+
+import std.io (print)
+import std.fs (read_bytes)
+import std.net (listen, serve, close_listener, read_request_bytes, write_response_bytes, http_get_bytes, Conn)
+import std.path (join_under, extension)
+import std.url (decode_component, encode_component)
+import std.task (spawn, stop)
+
+const ROOT: Str = "fixtures/www"
+
+fn content_type(file: Str) -> Str {
+    match extension(file) {
+        ".html" => "text/html; charset=utf-8",
+        ".css" => "text/css",
+        ".txt" => "text/plain; charset=utf-8",
+        ".png" => "image/png",
+        _ => "application/octet-stream",
+    }
+}
+
+fn file_under_root(request_path: Str) -> Option[Str] {
+    let name = decode_component(request_path).unwrap_or("..")
+    join_under(ROOT, if name.ends_with("/") { "${name}index.html" } else { name })
+}
+
+fn answer(conn: Conn) -> Unit uses net, fs {
+    match read_request_bytes(conn) {
+        Ok(request) => {
+            let sent = match file_under_root(request.path) {
+                Some(file) => match read_bytes(file) {
+                    Ok(body) => write_response_bytes(conn, 200, ["Content-Type: ${content_type(file)}"], body),
+                    Err(_) => write_response_bytes(conn, 404, [], b""),
+                },
+                None => write_response_bytes(conn, 404, [], b""),
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io, net, fs, task {
+    let listener = listen("127.0.0.1", 0).map_err(fn(e) { "listen: ${e}" })?
+    let server = spawn(fn() {
+        serve(listener, 1, fn(conn) { answer(conn) })
+    })
+    close_listener(listener)
+    let base = "http://127.0.0.1:${listener.port}"
+    let requests = ["/", "/style.css", "/${encode_component("café notes.txt")}", "/dot.png", "/missing.html", "/../secret", "/%2e%2e/secret", "/a/%2e%2e/%2e%2e/secret", "/%00"]
+    for path in requests {
+        let response = http_get_bytes("${base}${path}").map_err(fn(e) { "GET ${path}: ${e}" })?
+        let kind = response.headers.get("content-type").unwrap_or("-")
+        print("${path} -> ${response.status} ${kind} ${response.body.len()} bytes")
+    }
+    stop(server)
+    Ok(())
+}

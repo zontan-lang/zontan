@@ -1,7 +1,8 @@
 module elements
 
+import diag (Span)
 import types (Ty, AdtDef, AdtKind, substitute, substitution)
-import ir (Site, Op, Inst, Func, IrProgram, term_uses, op_operands, with_operands, map_operands, map_term_uses)
+import ir (Site, Op, Edge, Term, Inst, IrBlock, Func, IrProgram, no_witness, term_uses, term_edges, op_operands, with_operands, map_operands, map_term_uses)
 import unroll (IntConstants, int_constants, constant_of)
 
 const TERM: Int = 9223372036854775807
@@ -69,11 +70,48 @@ struct Pending {
 pub fn forward_list_elements(program: mut IrProgram) -> Unit {
     for f in range(0, program.funcs.len()) {
         let mut func = program.funcs[f]
+        let unwritten = lists_with_unwritten_slots(func)
         for block in range(0, func.blocks.len()) {
-            func = forward_in_block(program.adts, func, block)
+            func = forward_in_block(program.adts, func, block, unwritten)
         }
         program.funcs[f] = func
     }
+}
+
+fn lists_with_unwritten_slots(func: Func) -> Map[Int, Bool] {
+    let mut unwritten: Map[Int, Bool] = empty_map()
+    let mut changed = true
+    while changed {
+        changed = false
+        let mut reached: List[Int] = []
+        for block in func.blocks {
+            for inst in block.insts {
+                let carries = match inst.op {
+                    OBuiltin { name, .. } if name == "unfilled_list" => true,
+                    OSetIndex { base, .. } => unwritten.has_key(base),
+                    _ => false,
+                }
+                if carries {
+                    reached = reached.push(inst.results[0])
+                }
+            }
+            for edge in term_edges(block.term) {
+                let params = func.blocks[edge.target].params
+                for at in range(0, edge.args.len()) {
+                    if unwritten.has_key(edge.args[at]) {
+                        reached = reached.push(params[at])
+                    }
+                }
+            }
+        }
+        for value in reached {
+            if !unwritten.has_key(value) {
+                unwritten = unwritten.insert(value, true)
+                changed = true
+            }
+        }
+    }
+    unwritten
 }
 
 pub fn is_scalar(ty: Ty) -> Bool {
@@ -164,7 +202,7 @@ fn is_set_index(op: Op) -> Bool {
     }
 }
 
-fn plan(adts: List[AdtDef], func: Func, block: Int, seen: Uses) -> Plan {
+fn plan(adts: List[AdtDef], func: Func, block: Int, seen: Uses, unwritten: Map[Int, Bool]) -> Plan {
     let insts = func.blocks[block].insts
     let mut constants = int_constants(func)
     let mut chain_of: Map[Int, Int] = empty_map()
@@ -189,6 +227,7 @@ fn plan(adts: List[AdtDef], func: Func, block: Int, seen: Uses) -> Plan {
         }
         let chain = match chain_of.get(base) {
             Some(found) => found,
+            None if unwritten.has_key(base) => continue,
             None => match element_shape(adts, func.value_types[base]) {
                 Some(shape) => {
                     chain_of = chain_of.insert(base, roots.len())
@@ -453,12 +492,12 @@ fn has_candidates(adts: List[AdtDef], func: Func, block: Int) -> Bool {
     })
 }
 
-fn forward_in_block(adts: List[AdtDef], start: Func, block: Int) -> Func {
+fn forward_in_block(adts: List[AdtDef], start: Func, block: Int, unwritten: Map[Int, Bool]) -> Func {
     if !has_candidates(adts, start, block) {
         return start
     }
     let seen = uses_of(start, block)
-    let planned = plan(adts, start, block, seen)
+    let planned = plan(adts, start, block, seen, unwritten)
     if planned.chain_of.len() == 0 {
         return start
     }
@@ -631,4 +670,64 @@ pub fn substitute_aliases(start: Func, alias: Map[Int, Int]) -> Func {
         func.blocks[b].term = map_term_uses(block.term, resolved)
     }
     func
+}
+
+fn test_site() -> Site {
+    Site { module_index: 0, at: Span { start: 0, end: 0 }, inlined_at: [] }
+}
+
+fn two_constant_stores(first: Int, base: Int) -> List[Inst] {
+    let site = test_site()
+    [
+        Inst { results: [first], op: OInt(0) },
+        Inst { results: [first + 1], op: OInt(1) },
+        Inst { results: [first + 2], op: OInt(7) },
+        Inst { results: [first + 3], op: OSetIndex { base: base, index: first, value: first + 2, site: site } },
+        Inst { results: [first + 4], op: OSetIndex { base: first + 3, index: first + 1, value: first + 2, site: site } },
+    ]
+}
+
+fn stores_into(list_maker: List[Inst], params: List[Int]) -> Func {
+    let list = list_maker[list_maker.len() - 1].results[0]
+    let insts = list_maker + two_constant_stores(list + 1, list)
+    let types = range(0, list + 6).map(fn(value) { if value == list || value >= list + 4 || params.contains(value) { TyList(TyInt) } else { TyInt } })
+    let entry = IrBlock { params: params, insts: insts, term: TReturn([list + 5]) }
+    Func { name: "stores", module_index: 0, results: [TyList(TyInt)], value_types: types, blocks: [entry], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
+}
+
+fn reads_back(func: Func, block: Int) -> Int {
+    forward_in_block([], func, block, lists_with_unwritten_slots(func)).blocks[block].insts.filter(fn(inst) {
+        match inst.op {
+            OIndex { .. } => true,
+            _ => false,
+        }
+    }).len()
+}
+
+test "constant stores into an unfilled_list stay in place, with no read of an unwritten slot" {
+    let count = Inst { results: [0], op: OInt(2) }
+    let made = Inst { results: [1], op: OBuiltin { name: "unfilled_list", args: [0], site: test_site() } }
+    let func = stores_into([count, made], [])
+    assert reads_back(func, 0) == 0
+    assert forward_in_block([], func, 0, lists_with_unwritten_slots(func)).blocks[0].insts == func.blocks[0].insts
+}
+
+test "constant stores into a written list are still forwarded" {
+    let func = stores_into([Inst { results: [1], op: OBuiltin { name: "new_list", args: [0], site: test_site() } }], [0])
+    assert reads_back(func, 0) == 2
+}
+
+test "an unfilled_list passed through a block parameter starts no chain" {
+    let site = test_site()
+    let made = [
+        Inst { results: [0], op: OInt(2) },
+        Inst { results: [1], op: OBuiltin { name: "unfilled_list", args: [0], site: site } },
+    ]
+    let entry = IrBlock { params: [], insts: made, term: TJump(Edge { target: 1, args: [1] }) }
+    let filled = IrBlock { params: [2], insts: two_constant_stores(3, 2), term: TReturn([7]) }
+    let types = [TyInt, TyList(TyInt), TyList(TyInt), TyInt, TyInt, TyInt, TyList(TyInt), TyList(TyInt)]
+    let func = Func { name: "passed", module_index: 0, results: [TyList(TyInt)], value_types: types, blocks: [entry, filled], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
+    assert reads_back(func, 1) == 0
+    let no_maker = Func { name: "passed", module_index: 0, results: [TyList(TyInt)], value_types: types, blocks: [IrBlock { params: [0], insts: [], term: TJump(Edge { target: 1, args: [1] }) }, filled], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
+    assert lists_with_unwritten_slots(no_maker).len() == 0
 }

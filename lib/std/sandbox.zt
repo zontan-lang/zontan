@@ -1,6 +1,6 @@
 module sandbox
 
-import std.native (str_from_bytes, raw_byte_at)
+import std.native (str_from_bytes)
 
 pub const LANDLOCK_EXECUTE: Int = 1
 pub const LANDLOCK_WRITE_FILE: Int = 2
@@ -175,6 +175,7 @@ pub struct SeatbeltRules {
     ports: List[SeatbeltPort],
     resolves: Bool,
     unix: List[Str],
+    smc: Bool,
 }
 
 pub fn seatbelt_system_paths() -> List[SeatbeltPath] {
@@ -199,7 +200,7 @@ const BACKSLASH: Int = 92
 pub fn sbpl_string(text: Str) -> Str {
     let mut bytes = [QUOTE]
     for i in range(0, byte_len(text)) {
-        let byte = raw_byte_at(text, i)
+        let byte = byte_at(text, i)
         if byte == QUOTE || byte == BACKSLASH {
             bytes = bytes.push(BACKSLASH)
         }
@@ -295,7 +296,26 @@ pub fn seatbelt_profile(rules: SeatbeltRules) -> Str {
     }
     profile = profile + allow_on("mach-lookup", service_filters(services(rules)))
     profile = profile + "(allow file-write* (literal \"/dev/null\")" + filters_of(rules.writable + unix_socket_files(rules.unix)) + ")\n"
-    profile + network_rules(rules)
+    profile + network_rules(rules) + smc_rule(rules)
+}
+
+const SMC_CLIENT_RULE: Str = "(allow iokit-open-user-client (iokit-user-client-class \"AppleSMCClient\"))\n"
+
+fn smc_rule(rules: SeatbeltRules) -> Str {
+    if rules.smc { SMC_CLIENT_RULE } else { "" }
+}
+
+const DESKTOP_READ_PATHS: List[Str] = ["/usr", "/System"]
+const DESKTOP_SERVICES: List[Str] = ["com.apple.windowserver.active", "com.apple.CARenderServer", "com.apple.windowmanager.server", "com.apple.controlcenter.statusitems", "com.apple.tccd.system"]
+const WEBKIT_XPC_SERVICES: List[Str] = ["com.apple.WebKit.GPU", "com.apple.WebKit.Networking", "com.apple.WebKit.WebContent"]
+
+pub fn seatbelt_desktop_profile(rules: SeatbeltRules) -> Str {
+    let read_paths = DESKTOP_READ_PATHS.map(fn(path) { SeatbeltPath { path: path, subpath: true } })
+    seatbelt_profile(rules) + allow_on("file-read*", filters_of(read_paths)) + allow_on("mach-lookup", service_filters(DESKTOP_SERVICES))
+}
+
+fn webkit_rules() -> Str {
+    allow_on("mach-lookup", WEBKIT_XPC_SERVICES.map(fn(name) { " (xpc-service-name " + sbpl_string(name) + ")" }).join("")) + allow_on("generic-issue-extension", " (extension-class " + sbpl_string(WEB_PROCESS_BOOTSTRAP_EXTENSION) + ")")
 }
 
 fn le_bytes(value: Int, width: Int) -> List[Int] {
@@ -462,6 +482,13 @@ fn range_verdicts(x86: Bool) -> List[Str] {
     found
 }
 
+const WEB_PROCESS_BOOTSTRAP_EXTENSION: Str = "com.apple.webkit.mach-bootstrap"
+const SURFACE_USER_CLIENT: Str = "IOSurfaceRootUserClient"
+
+pub fn seatbelt_window_profile(rules: SeatbeltRules) -> Str {
+    seatbelt_desktop_profile(rules) + webkit_rules() + allow_on("iokit-open-user-client", " (iokit-user-client-class " + sbpl_string(SURFACE_USER_CLIENT) + ")")
+}
+
 test "seccomp program decisions on arm64" {
     assert verdicts(false, true, false) == ["refuse", "allow", "refuse", "allow", "allow", "refuse", "refuse", "refuse", "refuse", "allow", "refuse", "refuse", "refuse", "allow", "refuse", "refuse", "refuse", "allow"]
     assert verdicts(false, false, false) == ["refuse", "allow", "refuse", "refuse", "refuse", "refuse", "refuse", "refuse", "refuse", "allow", "refuse", "refuse", "refuse", "allow", "refuse", "refuse", "refuse", "refuse"]
@@ -482,14 +509,14 @@ test "seccomp program bytes are classic BPF instructions" {
     let program = seccomp_program(false, true, false)
     let bytes = program_bytes(program)
     assert byte_len(bytes) == BPF_INSTRUCTION_BYTES * program.len()
-    assert raw_byte_at(bytes, 0) == BPF_LOAD_WORD
-    assert raw_byte_at(bytes, 4) == DATA_ARCH
-    assert raw_byte_at(bytes, 8) == BPF_JEQ
-    assert raw_byte_at(bytes, 10) == 1
-    assert raw_byte_at(bytes, 12) == 0xb7
-    assert raw_byte_at(bytes, 15) == 0xc0
-    assert raw_byte_at(bytes, byte_len(bytes) - 2) == 0xff
-    assert raw_byte_at(bytes, byte_len(bytes) - 1) == 0x7f
+    assert byte_at(bytes, 0) == BPF_LOAD_WORD
+    assert byte_at(bytes, 4) == DATA_ARCH
+    assert byte_at(bytes, 8) == BPF_JEQ
+    assert byte_at(bytes, 10) == 1
+    assert byte_at(bytes, 12) == 0xb7
+    assert byte_at(bytes, 15) == 0xc0
+    assert byte_at(bytes, byte_len(bytes) - 2) == 0xff
+    assert byte_at(bytes, byte_len(bytes) - 1) == 0x7f
 }
 
 test "landlock rights follow the kernel ABI" {
@@ -510,21 +537,21 @@ test "landlock ruleset sizes follow the kernel ABI" {
     assert byte_len(ruleset_attr(3, true)) == 8
     assert byte_len(ruleset_attr(4, true)) == 16
     assert byte_len(ruleset_attr(6, false)) == 24
-    assert raw_byte_at(ruleset_attr(4, true), 8) == NET_RIGHTS
-    assert raw_byte_at(ruleset_attr(4, false), 8) == 0
-    assert raw_byte_at(ruleset_attr(6, false), 16) == SCOPES
+    assert byte_at(ruleset_attr(4, true), 8) == NET_RIGHTS
+    assert byte_at(ruleset_attr(4, false), 8) == 0
+    assert byte_at(ruleset_attr(6, false), 16) == SCOPES
 }
 
 test "landlock rules are packed" {
     let rule = path_rule(13, 7)
     assert byte_len(rule) == PATH_RULE_BYTES
-    assert raw_byte_at(rule, 0) == 13
-    assert raw_byte_at(rule, 8) == 7
+    assert byte_at(rule, 0) == 13
+    assert byte_at(rule, 8) == 7
     let port = port_rule(8080)
     assert byte_len(port) == 16
-    assert raw_byte_at(port, 0) == NET_RIGHTS
-    assert raw_byte_at(port, 8) == 0x90
-    assert raw_byte_at(port, 9) == 0x1f
+    assert byte_at(port, 0) == NET_RIGHTS
+    assert byte_at(port, 8) == 0x90
+    assert byte_at(port, 9) == 0x1f
 }
 
 test "port rules apply only when every grant names a port" {
@@ -535,7 +562,7 @@ test "port rules apply only when every grant names a port" {
 }
 
 fn no_rules() -> SeatbeltRules {
-    SeatbeltRules { executable: [], readable: [], writable: [], run: false, net: false, net_all: false, ports: [], resolves: false, unix: [] }
+    SeatbeltRules { executable: [], readable: [], writable: [], run: false, net: false, net_all: false, ports: [], resolves: false, unix: [], smc: false }
 }
 
 fn profile_lines(rules: SeatbeltRules) -> List[Str] {
@@ -546,6 +573,14 @@ fn profile_lines(rules: SeatbeltRules) -> List[Str] {
 test "seatbelt profile starts from deny default" {
     let profile = seatbelt_profile(no_rules())
     assert profile == "(version 1)\n(deny default)\n(allow process-fork)\n(allow signal (target same-sandbox))\n(allow sysctl-read)\n(allow file-read-metadata)\n(allow file-ioctl (require-all (regex #\"^/dev/ttys[0-9]+$\") (ioctl-command TIOCSETA)))\n(allow file-write* (literal \"/dev/null\"))\n"
+}
+
+test "the SMC client rule is present only with smc set" {
+    let mut rules = no_rules()
+    assert !contains(seatbelt_profile(rules), "iokit")
+    rules.smc = true
+    assert profile_lines(rules) == ["(allow file-write* (literal \"/dev/null\"))", "(allow iokit-open-user-client (iokit-user-client-class \"AppleSMCClient\"))"]
+    assert contains(seatbelt_desktop_profile(rules), "(allow iokit-open-user-client (iokit-user-client-class \"AppleSMCClient\"))\n")
 }
 
 test "seatbelt read and write grants" {
@@ -600,4 +635,28 @@ test "seatbelt strings escape quote and backslash" {
     let mut rules = no_rules()
     rules.readable = [SeatbeltPath { path: "/x\"y", subpath: true }]
     assert profile_lines(rules)[0] == "(allow file-read* (subpath \"/x\\\"y\"))"
+}
+
+test "a desktop profile adds the window server and tccd services to the same deny-default profile" {
+    let base = seatbelt_profile(no_rules())
+    let profile = seatbelt_desktop_profile(no_rules())
+    assert profile == base + "(allow file-read* (subpath \"/usr\") (subpath \"/System\"))\n(allow mach-lookup (global-name \"com.apple.windowserver.active\") (global-name \"com.apple.CARenderServer\") (global-name \"com.apple.windowmanager.server\") (global-name \"com.apple.controlcenter.statusitems\") (global-name \"com.apple.tccd.system\"))\n"
+    assert !contains(profile, "WebKit")
+    assert !contains(profile, "mach-bootstrap")
+    assert !contains(profile, "generic-issue-extension")
+    assert !contains(profile, "nsurlsessiond")
+    assert !contains(profile, "network-outbound")
+    assert !contains(profile, "iokit")
+}
+
+test "only a window profile reaches WebKit's services and opens the surface client, and nothing else of IOKit" {
+    let desktop = seatbelt_desktop_profile(no_rules())
+    assert seatbelt_window_profile(no_rules()) == desktop + "(allow mach-lookup (xpc-service-name \"com.apple.WebKit.GPU\") (xpc-service-name \"com.apple.WebKit.Networking\") (xpc-service-name \"com.apple.WebKit.WebContent\"))\n(allow generic-issue-extension (extension-class \"com.apple.webkit.mach-bootstrap\"))\n(allow iokit-open-user-client (iokit-user-client-class \"IOSurfaceRootUserClient\"))\n"
+}
+
+test "a desktop profile keeps every grant of the program's own rules" {
+    let mut rules = no_rules()
+    rules.net = true
+    rules.ports = [SeatbeltPort { loopback: true, port: 8080 }]
+    assert starts_with(seatbelt_desktop_profile(rules), seatbelt_profile(rules))
 }

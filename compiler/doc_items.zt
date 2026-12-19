@@ -1,0 +1,517 @@
+module doc_items
+
+import suggest (closest, word_match, near_names)
+
+enum Kind {
+    Title,
+    ImportFence,
+    SignatureFence,
+    ExampleFence,
+    Row,
+    Bullet,
+    Paragraph,
+    Heading,
+    FirstLine,
+    Fence,
+}
+
+struct Block {
+    kind: Kind,
+    heading: Str,
+    lines: List[Str],
+    table: Int,
+    defines: Bool,
+}
+
+struct Piece {
+    kind: Kind,
+    text: Str,
+    table: Int,
+}
+
+struct Definition {
+    name: Str,
+    import_name: Str,
+}
+
+pub fn is_item_topic(name: Str) -> Bool {
+    name.starts_with("std.") || name == "prelude" || name == "bytes"
+}
+
+pub fn item_text(topic: Str, text: Str, item: Str) -> Option[Str] {
+    let all = blocks(text)
+    let found = all.map(definitions).fold([], joined_definitions).filter(fn(definition) { definition.name == item })
+    if found.len() == 0 {
+        return None
+    }
+    let rows = all.filter(fn(block) { block.kind == Row })
+    let defining_rows = rows.filter(fn(block) { defines_item(block, item) })
+    let mention_rows = rows.filter(fn(block) { !defines_item(block, item) && mentions(block, item) })
+    let signatures = all.filter(fn(block) { block.kind == SignatureFence }).map(fn(block) { block.lines }).fold([], joined_names)
+    let defining_lines = signatures.filter(fn(line) { signature_names(line).contains(item) })
+    let first = Piece { kind: FirstLine, text: import_line(topic, found[0].import_name), table: -1 }
+    let mut pieces = [first].concat(defining_rows.map(piece_of)).concat(mention_rows.map(piece_of))
+    if defining_lines.len() > 0 {
+        pieces = pieces.push(Piece { kind: Fence, text: fenced(defining_lines), table: -1 })
+    }
+    let prose = all.filter(fn(block) { (block.kind == Bullet || block.kind == Paragraph) && mentions(block, item) })
+    Some(rendered(pieces.concat(under_headings(prose.map(piece_of), prose.map(fn(block) { block.heading })))))
+}
+
+pub fn short_text(text: Str) -> Str {
+    let mut kept: List[Piece] = []
+    let mut headings: List[Str] = []
+    for block in blocks(text) {
+        let signatures = block.lines.filter(is_signature_line)
+        if block.kind == Title || block.kind == Row {
+            kept = kept.push(piece_of(block))
+        } else if block.kind == ImportFence {
+            kept = kept.push(Piece { kind: Fence, text: fenced(block.lines), table: -1 })
+        } else if block.kind == SignatureFence && signatures.len() > 0 {
+            kept = kept.push(Piece { kind: Fence, text: fenced(signatures), table: -1 })
+        } else {
+            continue
+        }
+        headings = headings.push(block.heading)
+    }
+    rendered(under_headings(kept, headings))
+}
+
+pub fn item_names(text: Str) -> List[Str] {
+    let mut names: List[Str] = []
+    for block in blocks(text) {
+        for definition in definitions(block) {
+            if !names.contains(definition.name) {
+                names = names.push(definition.name)
+            }
+        }
+    }
+    names
+}
+
+pub fn unknown_item_hint(item: Str, names: List[Str]) -> Str {
+    match closest(item, names) {
+        Some(close) => return "; did you mean `${close}`?",
+        None => {}
+    }
+    match word_match(item, names) {
+        Some(found) => return "; did you mean `${found}`?",
+        None => {}
+    }
+    let near = near_names(item, names).map(fn(found) { "`${found}`" })
+    if near.len() == 0 { "" } else { "; near names: ${near.join(", ")}" }
+}
+
+fn blocks(text: Str) -> List[Block] {
+    let lines = text.split("\n")
+    let mut found: List[Block] = []
+    let mut heading = ""
+    let mut table = -1
+    let mut table_defines = false
+    let mut i = 0
+    while i < lines.len() {
+        let line = lines[i]
+        if line.starts_with(FENCE) {
+            let mut end = i + 1
+            while end < lines.len() && !lines[end].starts_with(FENCE) {
+                end = end + 1
+            }
+            let inside = lines.drop(i + 1).take(end - i - 1)
+            found = found.push(block(fence_kind(inside), heading, inside))
+            i = end + 1
+        } else if line.starts_with("# ") {
+            found = found.push(block(Title, "", [line]))
+            i = i + 1
+        } else if line.starts_with("#") {
+            heading = line
+            i = i + 1
+        } else if line.starts_with("|") {
+            let starts_table = i == 0 || !lines[i - 1].starts_with("|")
+            if starts_table {
+                table = i
+                table_defines = is_item_table(line)
+            }
+            let row = Block { kind: Row, heading: heading, lines: [line], table: table, defines: table_defines && !starts_table && !line.starts_with("|-") }
+            found = found.push(row)
+            i = i + 1
+        } else if line.starts_with("- ") {
+            let mut end = i + 1
+            while end < lines.len() && lines[end].starts_with("  ") {
+                end = end + 1
+            }
+            found = found.push(block(Bullet, heading, lines.drop(i).take(end - i)))
+            i = end
+        } else if line.trim() == "" {
+            i = i + 1
+        } else {
+            let mut end = i + 1
+            while end < lines.len() && is_paragraph_line(lines[end]) {
+                end = end + 1
+            }
+            found = found.push(block(Paragraph, heading, lines.drop(i).take(end - i)))
+            i = end
+        }
+    }
+    found
+}
+
+fn block(kind: Kind, heading: Str, lines: List[Str]) -> Block {
+    Block { kind: kind, heading: heading, lines: lines, table: -1, defines: false }
+}
+
+fn is_item_table(header: Str) -> Bool {
+    let cells = cells_of(header)
+    let first = if cells.len() > 0 { cells[0] } else { "" }
+    (first == "Item" || first == "Function") && !cells.contains("Module")
+}
+
+fn cells_of(row: Str) -> List[Str] {
+    let parts = row.split("|")
+    parts.drop(1).take(parts.len() - 2).map(fn(cell) { cell.trim() })
+}
+
+fn is_paragraph_line(line: Str) -> Bool {
+    line.trim() != "" && !line.starts_with(FENCE) && !line.starts_with("#") && !line.starts_with("|") && !line.starts_with("- ")
+}
+
+fn fence_kind(inside: List[Str]) -> Kind {
+    if inside.any(fn(line) { line.starts_with("module ") }) {
+        ExampleFence
+    } else if inside.len() > 0 && inside.all(fn(line) { line.starts_with("import ") || line.trim() == "" }) {
+        ImportFence
+    } else {
+        SignatureFence
+    }
+}
+
+fn piece_of(block: Block) -> Piece {
+    Piece { kind: block.kind, text: block.lines.join("\n"), table: block.table }
+}
+
+fn fenced(lines: List[Str]) -> Str {
+    "${FENCE}\n${lines.join("\n")}\n${FENCE}"
+}
+
+fn under_headings(pieces: List[Piece], headings: List[Str]) -> List[Piece] {
+    let mut out: List[Piece] = []
+    let mut current = ""
+    for entry in pieces.enumerate() {
+        let heading = headings[entry.index]
+        if heading != current && heading != "" {
+            out = out.push(Piece { kind: Heading, text: heading, table: -1 })
+        }
+        current = heading
+        out = out.push(entry.item)
+    }
+    out
+}
+
+fn rendered(pieces: List[Piece]) -> Str {
+    let mut text = ""
+    for entry in pieces.enumerate() {
+        if entry.index > 0 {
+            let joined = same_list(pieces[entry.index - 1], entry.item)
+            text = text + if joined { "\n" } else { "\n\n" }
+        }
+        text = text + entry.item.text
+    }
+    text
+}
+
+fn same_list(before: Piece, after: Piece) -> Bool {
+    (before.kind == Row && after.kind == Row && before.table == after.table) || (before.kind == Bullet && after.kind == Bullet)
+}
+
+fn import_line(topic: Str, import_name: Str) -> Str {
+    if topic.starts_with("std.") { "${topic}: import ${topic} (${import_name})" } else { "${topic}: no import needed" }
+}
+
+fn joined_definitions(a: List[Definition], b: List[Definition]) -> List[Definition] {
+    a.concat(b)
+}
+
+fn joined_names(a: List[Str], b: List[Str]) -> List[Str] {
+    a.concat(b)
+}
+
+fn definitions(block: Block) -> List[Definition] {
+    match block.kind {
+        Row => row_definitions(block),
+        SignatureFence => block.lines.filter(is_signature_line).map(span_definitions).fold([], joined_definitions),
+        ImportFence => block.lines.map(imported_names).fold([], joined_names).map(fn(name) { Definition { name: name, import_name: name } }),
+        Bullet => prose_definitions(block),
+        Paragraph => prose_definitions(block),
+        _ => [],
+    }
+}
+
+fn defines_item(block: Block, item: Str) -> Bool {
+    row_definitions(block).any(fn(definition) { definition.name == item })
+}
+
+fn row_definitions(block: Block) -> List[Definition] {
+    if !block.defines {
+        return []
+    }
+    let cells = cells_of(block.lines[0])
+    let spans = code_spans(cells[0])
+    if spans.len() == 1 && is_bare_enum(spans[0]) && cells.len() > 1 {
+        let owner = leading_name(spans[0])
+        let listed = code_spans(cells[1]).map(leading_name).filter(fn(name) { name != "" })
+        return [Definition { name: owner, import_name: owner }].concat(listed.map(fn(name) { Definition { name: name, import_name: owner } }))
+    }
+    let meaning = if cells.len() > 1 { cells[1] } else { "" }
+    let named = leading_spans(cells[0]).map(span_definitions).fold([], joined_definitions)
+    let owner = if named.len() > 0 { named[0].name } else { "" }
+    named.concat(meaning_definitions(meaning, owner))
+}
+
+fn leading_spans(cell: Str) -> List[Str] {
+    let parts = cell.split("`")
+    let mut spans: List[Str] = []
+    for entry in parts.enumerate() {
+        if entry.index % 2 == 1 {
+            spans = spans.push(entry.item)
+        } else if !is_span_separator(entry.item.trim()) {
+            return spans
+        }
+    }
+    spans
+}
+
+fn is_span_separator(text: Str) -> Bool {
+    text == "" || text == ","
+}
+
+fn meaning_definitions(meaning: Str, owner: Str) -> List[Definition] {
+    let enums = code_spans(meaning).filter(fn(span) { span.starts_with("enum ") && span.contains("{") }).map(span_definitions).fold([], joined_definitions)
+    let also = match meaning.index_of(ALSO) {
+        Some(at) => code_spans(meaning.slice(at, meaning.len())).map(leading_name).filter(fn(name) { name != "" }),
+        None => [],
+    }
+    enums.concat(also.map(fn(name) { Definition { name: name, import_name: name } }))
+}
+
+const ALSO: Str = "Also "
+
+fn is_bare_enum(span: Str) -> Bool {
+    without_prefix(span, "pub ").starts_with("enum ") && !span.contains("{") && leading_name(span) != ""
+}
+
+fn prose_definitions(block: Block) -> List[Definition] {
+    let spans = code_spans(block.lines.join("\n")).filter(fn(span) { span.starts_with("enum ") && span.contains("{") })
+    spans.map(span_definitions).fold([], joined_definitions)
+}
+
+fn imported_names(line: Str) -> List[Str] {
+    let open = match line.index_of("(") {
+        Some(at) => at,
+        None => return [],
+    }
+    let close = match line.index_of(")") {
+        Some(at) => at,
+        None => return [],
+    }
+    line.slice(open + 1, close).split(",").map(fn(name) { name.trim() }).filter(fn(name) { name != "" })
+}
+
+fn code_spans(text: Str) -> List[Str] {
+    text.split("`").enumerate().filter(fn(part) { part.index % 2 == 1 }).map(fn(part) { part.item })
+}
+
+fn span_definitions(span: Str) -> List[Definition] {
+    let name = leading_name(span)
+    if name == "" {
+        return []
+    }
+    [Definition { name: name, import_name: name }].concat(variants(span).map(fn(variant) { Definition { name: variant, import_name: name } }))
+}
+
+fn signature_names(line: Str) -> List[Str] {
+    if is_signature_line(line) { span_definitions(line).map(fn(definition) { definition.name }) } else { [] }
+}
+
+fn is_signature_line(line: Str) -> Bool {
+    let bare = without_prefix(line, "pub ")
+    if line.ends_with("{") || leading_name(bare) == "" {
+        return false
+    }
+    declaring_words().any(fn(word) { bare.starts_with(word) }) || (line.contains(" -> ") && is_call_shaped(bare))
+}
+
+fn is_call_shaped(code: Str) -> Bool {
+    let after = leading_identifier_end(code)
+    after < code.byte_len() && (code.byte_at(after) == OPEN_PAREN || code.byte_at(after) == OPEN_BRACKET)
+}
+
+fn declaring_words() -> List[Str] {
+    ["fn ", "struct ", "enum ", "const "]
+}
+
+fn without_prefix(text: Str, prefix: Str) -> Str {
+    if text.starts_with(prefix) { text.byte_slice(prefix.byte_len(), text.byte_len()) } else { text }
+}
+
+fn without_declaring_word(code: Str) -> Str {
+    let bare = without_prefix(code, "pub ")
+    match declaring_words().find(fn(word) { bare.starts_with(word) }) {
+        Some(word) => without_prefix(bare, word),
+        None => bare,
+    }
+}
+
+fn leading_name(code: Str) -> Str {
+    let bare = without_declaring_word(code)
+    let end = leading_identifier_end(bare)
+    let rest = bare.byte_slice(end, bare.byte_len())
+    let ends_name = rest == "" || rest.starts_with("[") || rest.starts_with("(") || rest.starts_with(":") || rest.starts_with(" {")
+    if end == 0 || is_digit_byte(bare.byte_at(0)) || !ends_name { "" } else { bare.byte_slice(0, end) }
+}
+
+fn leading_identifier_end(code: Str) -> Int {
+    let mut end = 0
+    while end < code.byte_len() && is_identifier_byte(code.byte_at(end)) {
+        end = end + 1
+    }
+    end
+}
+
+fn is_digit_byte(byte: Int) -> Bool {
+    byte >= 48 && byte <= 57
+}
+
+fn variants(code: Str) -> List[Str] {
+    if !without_prefix(code, "pub ").starts_with("enum ") {
+        return []
+    }
+    let open = match code.index_of("{") {
+        Some(at) => at,
+        None => return [],
+    }
+    let inside = code.slice(open + 1, code.len())
+    top_level_parts(inside).map(fn(part) { leading_name(part.trim()) }).filter(fn(name) { name != "" })
+}
+
+fn top_level_parts(text: Str) -> List[Str] {
+    let mut parts: List[Str] = []
+    let mut depth = 0
+    let mut start = 0
+    for i in range(0, text.byte_len()) {
+        let byte = text.byte_at(i)
+        if byte == OPEN_PAREN || byte == OPEN_BRACKET || byte == OPEN_BRACE {
+            depth = depth + 1
+        } else if byte == CLOSE_PAREN || byte == CLOSE_BRACKET || byte == CLOSE_BRACE {
+            depth = depth - 1
+        }
+        if depth < 0 || (depth == 0 && byte == COMMA) {
+            parts = parts.push(text.byte_slice(start, i))
+            start = i + 1
+        }
+        if depth < 0 {
+            return parts
+        }
+    }
+    parts.push(text.byte_slice(start, text.byte_len()))
+}
+
+const OPEN_PAREN: Int = 40
+const CLOSE_PAREN: Int = 41
+const OPEN_BRACKET: Int = 91
+const CLOSE_BRACKET: Int = 93
+const OPEN_BRACE: Int = 123
+const CLOSE_BRACE: Int = 125
+const COMMA: Int = 44
+
+fn is_identifier_byte(byte: Int) -> Bool {
+    is_digit_byte(byte) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95
+}
+
+fn mentions(block: Block, item: Str) -> Bool {
+    code_spans(block.lines.join("\n")).any(fn(span) { identifiers(span).contains(item) })
+}
+
+fn identifiers(code: Str) -> List[Str] {
+    let mut found: List[Str] = []
+    let mut start = -1
+    for i in range(0, code.byte_len() + 1) {
+        let inside = i < code.byte_len() && is_identifier_byte(code.byte_at(i))
+        if inside && start < 0 {
+            start = i
+        } else if !inside && start >= 0 {
+            found = found.push(code.byte_slice(start, i))
+            start = -1
+        }
+    }
+    found
+}
+
+const FENCE: Str = "```"
+
+const DEMO: Str = "# std.demo\n\n```\nimport std.demo (Shape, area, read)\n```\n\nThe module is pure.\n\n| Item | Meaning |\n|---|---|\n| `enum Shape { Circle(Map[Str, Float]), Square(Float) }` | A shape |\n| `area(shape: Shape) -> Float` | The area; see `read` |\n| `read(conn: Conn) -> Str` | Reads text |\n| `read(file: File) -> Str` | Reads a file |\n| `a,b,c` | Three fields |\n\n```\nread_bytes(conn: Conn) -> Bytes\nread(conn)?\n```\n\n```\nimport std.net (Conn)\n\nfn helper() -> Int {\n    1\n}\n```\n\n- `area` of a `Circle` uses `PI`.\n  A second line about `area`.\n- Nothing here; read the docs.\n\n## Example\n\n```\nmodule demo\n\nfn main() { area(x) }\n```\n"
+
+const PRELUDE: Str = "# Prelude\n\nAlways in scope.\n\n## Signatures\n\n```\nenum Option[T] { Some(T), None }\nfn unwrap_or[T](o: Option[T], default: T) -> T\n\nfn unwrap_or[T, E](r: Result[T, E], default: T) -> T\nfn is_ok[T, E](r: Result[T, E]) -> Bool\n```\n\n## Semantics\n\n- `is_ok(r)` is true for `Ok`.\n- `unwrap_or(o, d)` gives `d` for `None`.\n\nA paragraph about `unwrap_or`\non two lines.\n"
+
+const TABLES: Str = "# std.tables\n\n```\nimport std.tables (Key, File, run)\n```\n\n| Item | Meaning |\n|---|---|\n| `enum Key` | `Char(Str)`, `Up` |\n| `run(cmd: Command) -> Output` | Runs it |\n| `b + c` | Joins |\n| `stop(x: Int)` -> `Result[Unit, Str]` | Stops. Also `halt` |\n| `Day` | `enum Day { Mon, Tue }` |\n\n| `Command` field | Meaning |\n|---|---|\n| `args` | The arguments of `run` |\n\n| Function | Module | Meaning |\n|---|---|---|\n| `read_bytes(path)` | `std.fs` | Bytes |\n\n| Line | Effect |\n|---|---|\n| `key <text>` | Types it |\n\n`enum Event { Exited(Int) }` is what `run` reports.\n"
+
+test "only item tables define: a bare enum lists its variants in the next cell, field and syntax tables define nothing" {
+    assert item_names(TABLES) == ["Key", "File", "run", "Char", "Up", "stop", "halt", "Day", "Mon", "Tue", "Event", "Exited"]
+    assert item_text("std.tables", TABLES, "Result") == None
+    assert item_text("std.tables", TABLES, "halt") == Some("std.tables: import std.tables (halt)\n\n| `stop(x: Int)` -> `Result[Unit, Str]` | Stops. Also `halt` |")
+    assert item_text("std.tables", TABLES, "Tue") == Some("std.tables: import std.tables (Day)\n\n| `Day` | `enum Day { Mon, Tue }` |")
+    assert item_text("std.tables", TABLES, "Up") == Some("std.tables: import std.tables (Key)\n\n| `enum Key` | `Char(Str)`, `Up` |")
+    assert item_text("std.tables", TABLES, "args") == None
+    assert item_text("std.tables", TABLES, "read_bytes") == None
+}
+
+test "a name of the import block or of an enum in prose is an item, and rows of two tables stay apart" {
+    assert item_text("std.tables", TABLES, "File") == Some("std.tables: import std.tables (File)")
+    assert item_text("std.tables", TABLES, "Exited") == Some("std.tables: import std.tables (Event)\n\n`enum Event { Exited(Int) }` is what `run` reports.")
+    assert item_text("std.tables", TABLES, "run") == Some("std.tables: import std.tables (run)\n\n| `run(cmd: Command) -> Output` | Runs it |\n\n| `args` | The arguments of `run` |\n\n`enum Event { Exited(Int) }` is what `run` reports.")
+}
+
+test "an item prints its import, its row, then the rows and prose that name it in code, never an example" {
+    assert item_text("std.demo", DEMO, "area") == Some("std.demo: import std.demo (area)\n\n| `area(shape: Shape) -> Float` | The area; see `read` |\n\n- `area` of a `Circle` uses `PI`.\n  A second line about `area`.")
+    assert item_text("std.demo", DEMO, "read") == Some("std.demo: import std.demo (read)\n\n| `read(conn: Conn) -> Str` | Reads text |\n| `read(file: File) -> Str` | Reads a file |\n| `area(shape: Shape) -> Float` | The area; see `read` |")
+}
+
+test "a variant is imported through its enum, and a name that is only mentioned is not an item" {
+    assert item_text("std.demo", DEMO, "Circle") == Some("std.demo: import std.demo (Shape)\n\n| `enum Shape { Circle(Map[Str, Float]), Square(Float) }` | A shape |\n\n- `area` of a `Circle` uses `PI`.\n  A second line about `area`.")
+    assert item_text("std.demo", DEMO, "PI") == None
+    assert item_text("std.demo", DEMO, "Float") == None
+    assert item_text("std.demo", DEMO, "main") == None
+}
+
+test "a fence line is a signature only when it declares or has an arrow and no body; a row of syntax defines nothing" {
+    assert item_text("std.demo", DEMO, "read_bytes") == Some("std.demo: import std.demo (read_bytes)\n\n```\nread_bytes(conn: Conn) -> Bytes\n```")
+    assert item_text("std.demo", DEMO, "helper") == None
+    assert item_text("std.demo", DEMO, "a") == None
+}
+
+test "a signature fence item prints its lines in a fence and the prose under its heading" {
+    assert item_text("prelude", PRELUDE, "unwrap_or") == Some("prelude: no import needed\n\n```\nfn unwrap_or[T](o: Option[T], default: T) -> T\nfn unwrap_or[T, E](r: Result[T, E], default: T) -> T\n```\n\n## Semantics\n\n- `unwrap_or(o, d)` gives `d` for `None`.\n\nA paragraph about `unwrap_or`\non two lines.")
+    assert item_text("prelude", PRELUDE, "None") == Some("prelude: no import needed\n\n```\nenum Option[T] { Some(T), None }\n```\n\n## Semantics\n\n- `unwrap_or(o, d)` gives `d` for `None`.")
+}
+
+test "the short view keeps the title, the import, the tables and the signatures under their headings" {
+    assert short_text(DEMO) == "# std.demo\n\n```\nimport std.demo (Shape, area, read)\n```\n\n| Item | Meaning |\n|---|---|\n| `enum Shape { Circle(Map[Str, Float]), Square(Float) }` | A shape |\n| `area(shape: Shape) -> Float` | The area; see `read` |\n| `read(conn: Conn) -> Str` | Reads text |\n| `read(file: File) -> Str` | Reads a file |\n| `a,b,c` | Three fields |\n\n```\nread_bytes(conn: Conn) -> Bytes\n```"
+    assert short_text(PRELUDE) == "# Prelude\n\n## Signatures\n\n```\nenum Option[T] { Some(T), None }\nfn unwrap_or[T](o: Option[T], default: T) -> T\nfn unwrap_or[T, E](r: Result[T, E], default: T) -> T\nfn is_ok[T, E](r: Result[T, E]) -> Bool\n```"
+}
+
+test "the item names of a topic, each once" {
+    assert item_names(DEMO) == ["Shape", "area", "read", "Circle", "Square", "read_bytes"]
+    assert item_names(PRELUDE) == ["Option", "Some", "None", "unwrap_or", "is_ok"]
+}
+
+test "item topics are the std modules, prelude and bytes" {
+    assert is_item_topic("std.json")
+    assert is_item_topic("prelude")
+    assert is_item_topic("bytes")
+    assert !is_item_topic("spec")
+}
+
+test "an unknown item gets the closest name, a word match or the near names" {
+    assert unknown_item_hint("areas", ["area", "read"]) == "; did you mean `area`?"
+    assert unknown_item_hint("json_parse", ["parse_json", "json_text"]) == "; did you mean `parse_json`?"
+    assert unknown_item_hint("read_text", ["read_file", "read_lines", "write_file"]) == "; near names: `read_file`, `read_lines`"
+    assert unknown_item_hint("frobnicate", ["area"]) == ""
+}

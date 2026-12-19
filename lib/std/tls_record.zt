@@ -1,6 +1,6 @@
 module tls_record
 
-import std.native (new_str, put_range, put_be64, set_byte_len, ascii_char, fail, sys_socket, sys_connect, archive_write, sys_close, sys_setsockopt, str_from_bytes)
+import std.native (zeroed_str, str_with_room, append_text, shorten, put_range, put_be64, ascii_char, fail, sys_socket, sys_connect, archive_write, sys_close, sys_setsockopt, str_from_bytes)
 import std.io (print)
 import std.time (monotonic_nanos)
 import std.tls_cipher (aes_gcm_seal_into, aes_gcm_seal_in_place, aes_gcm_open_range, chacha20_poly1305_seal_into, chacha20_poly1305_open_range, aes_gcm_seal_raw, chacha20_poly1305_seal_raw)
@@ -109,7 +109,7 @@ pub fn plaintext() -> Protection {
 }
 
 pub fn protection(cipher: Cipher, tls13: Bool, keys: TrafficKeys) -> Protection {
-    Protection { cipher: cipher, tls13: tls13, key: keys.key, iv: keys.iv, seq: 0, nonce: to_bytes(new_str(NONCE_SIZE)), aad: to_bytes(new_str(TLS12_AAD_SIZE)) }
+    Protection { cipher: cipher, tls13: tls13, key: keys.key, iv: keys.iv, seq: 0, nonce: to_bytes(zeroed_str(NONCE_SIZE)), aad: to_bytes(zeroed_str(TLS12_AAD_SIZE)) }
 }
 
 pub fn is_protected(p: Protection) -> Bool {
@@ -223,7 +223,7 @@ pub fn sealed_batch(p: mut Protection, kind: Int, data: Bytes, at: Int, len: Int
     if is_protected(p) && p.seq > MAX_SEQUENCE - record_count(len) {
         return None
     }
-    let mut out = to_bytes(new_str(sealed_size(p, len)))
+    let mut out = to_bytes(zeroed_str(sealed_size(p, len)))
     let mut from = at
     let mut to = 0
     while from < at + len {
@@ -244,23 +244,25 @@ pub fn buffered(r: Receiver) -> Int {
 
 pub fn read_room(r: mut Receiver) -> Int {
     if r.rx.len() == 0 {
-        r.rx = to_bytes(new_str(RX_CAPACITY))
+        r.rx = to_bytes(str_with_room(RX_CAPACITY))
     }
     let held = r.end - r.start
     if held == 0 {
+        shorten(r.rx, 0)
         r.start = 0
         r.end = 0
-    } else if r.rx.len() - r.start < LARGEST_RECORD {
+    } else if RX_CAPACITY - r.start < LARGEST_RECORD {
         put_range(r.rx, 0, r.rx, r.start, held)
+        shorten(r.rx, held)
         r.start = 0
         r.end = held
     }
-    min(RX_CHUNK, r.rx.len() - r.end)
+    min(RX_CHUNK, RX_CAPACITY - r.end)
 }
 
 pub fn received(r: mut Receiver, n: Int) -> Unit {
-    if n < 0 || n > r.rx.len() - r.end {
-        return fail("received: ${n} bytes do not fit after ${r.end} of ${r.rx.len()}")
+    if n < 0 || r.end + n != r.rx.len() {
+        return fail("received: ${n} bytes after ${r.end}, but the buffer holds ${r.rx.len()}")
     }
     r.end += n
 }
@@ -340,7 +342,7 @@ fn shortened(data: Bytes, n: Int) -> Bytes {
     if n <= INLINE_BYTES || data.len() <= INLINE_BYTES {
         return data.slice(0, n)
     }
-    set_byte_len(data, n)
+    shorten(data, n)
     data
 }
 
@@ -554,7 +556,7 @@ fn vector_keys(values: Map[Str, Bytes], step: Str) -> TrafficKeys {
 }
 
 fn filler(n: Int, seed: Int) -> Bytes {
-    let mut out = to_bytes(new_str(n))
+    let mut out = to_bytes(zeroed_str(n))
     let mut state = seed
     for i in range(0, n) {
         state = band(state * 1103515245 + 12345, 0x7fff_ffff)
@@ -593,7 +595,7 @@ fn fed(r: mut Receiver, data: Bytes) -> Unit {
             return fail("fed: the receive buffer is full")
         }
         let n = min(room, data.len() - at)
-        put_range(r.rx, r.end, data, at, n)
+        append_text(r.rx, data.slice(at, at + n))
         received(mut r, n)
         at += n
     }
@@ -653,7 +655,7 @@ fn streamed(data: Bytes, chunk: Int, p: Protection) -> List[Record] {
     while at < data.len() {
         let room = read_room(mut r)
         let n = min(min(room, chunk), data.len() - at)
-        put_range(r.rx, r.end, data, at, n)
+        append_text(r.rx, data.slice(at, at + n))
         received(mut r, n)
         at += n
         let mut more = true
@@ -1195,10 +1197,10 @@ test "the receive buffer is allocated on demand, keeps a partial record, and is 
     release_when_drained(mut r)
     assert r.rx.len() == 0
     fed(mut r, record(HANDSHAKE, TLS12_VERSION, b"abc") + b"\x16\x03\x03\x00")
-    assert r.rx.len() == RX_CAPACITY
+    assert r.rx.len() == r.end && r.end == 12
     assert got(mut r, mut p).data == b"abc"
     release_when_drained(mut r)
-    assert r.rx.len() == RX_CAPACITY && buffered(r) == 4
+    assert r.rx.len() == 12 && buffered(r) == 4
     fed(mut r, b"\x02xy")
     assert got(mut r, mut p).data == b"xy"
     release_when_drained(mut r)
@@ -1305,21 +1307,25 @@ test "erase_protection zeroes key, iv and nonce" {
 
 test "read room: the largest record still fits after start, one byte less moves the partial record to the front; room is the space after end, at most 32 KiB; received may fill it exactly" {
     let mut r = receiver()
-    assert read_room(mut r) == RX_CHUNK
-    r.start = r.rx.len() - 18437
-    r.end = r.start + 1
-    assert read_room(mut r) == 18436 && r.start == r.rx.len() - 18437
-    r.start = r.rx.len() - 18436
-    r.rx[r.start] = 7
-    r.end = r.start + 1
-    assert read_room(mut r) == RX_CHUNK && r.start == 0 && r.end == 1 && r.rx[0] == 7
+    assert read_room(mut r) == RX_CHUNK && r.rx.len() == 0
+    let far = RX_CAPACITY - 18437
+    append_text(r.rx, zeros(far + 1))
+    r.start = far
+    r.end = far + 1
+    assert read_room(mut r) == 18436 && r.start == far && r.rx.len() == far + 1
+    append_text(r.rx, b"\x07")
+    r.start = far + 1
+    r.end = far + 2
+    assert read_room(mut r) == RX_CHUNK && r.start == 0 && r.end == 1 && r.rx.len() == 1 && r.rx[0] == 7
+    append_text(r.rx, zeros(RX_CAPACITY - 101))
     r.start = 0
-    r.end = r.rx.len() - 100
+    r.end = RX_CAPACITY - 100
     assert read_room(mut r) == 100
     received(mut r, 0)
-    assert r.end == r.rx.len() - 100
+    assert r.end == RX_CAPACITY - 100
+    append_text(r.rx, zeros(100))
     received(mut r, 100)
-    assert r.end == r.rx.len() && read_room(mut r) == 0
+    assert r.end == RX_CAPACITY && r.rx.len() == RX_CAPACITY && read_room(mut r) == 0
 }
 
 fn probe_socket(port: Int) -> Int {
@@ -1328,8 +1334,8 @@ fn probe_socket(port: Int) -> Int {
     let address = str_from_bytes(head + [shr(port, 8), band(port, 255), 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0], 0, 16)
     let fd = sys_socket(2, 1)
     assert fd >= 0
-    assert sys_connect(fd, address, 16) == 0
-    assert sys_setsockopt(fd, 6, 1, str_from_bytes([1, 0, 0, 0], 0, 4), 4) == 0
+    assert sys_connect(fd, address) == 0
+    assert sys_setsockopt(fd, 6, 1, str_from_bytes([1, 0, 0, 0], 0, 4)) == 0
     fd
 }
 

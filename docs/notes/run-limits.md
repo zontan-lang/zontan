@@ -410,3 +410,18 @@ Approved 2026-12-03, all six as written; for point 6 the user chose stages 1 to 
   code 1 for both: harnesses will match on them.
 - "The task aborts, not the process" at the memory limit.
 - What is counted (§4): a program tuned to pass under a limit depends on the 64 KB steps and the per-task charge (66 KB measured, 128 KB when approved) and the 6 KB per level of stack depth.
+
+## Sources read and not opened
+
+Read: the setrlimit(2) manual page for `RLIMIT_RSS` (§1 table: "no effect on current kernels (setrlimit(2); not run)").
+The operating-system mechanisms of §1 (`RLIMIT_AS`, `RLIMIT_DATA`, `RLIMIT_CPU`, cgroup v2 `memory.max` through
+`systemd-run`) were run as probes on macOS 26.7.3 and Ubuntu 26.04, and the macOS peak-counter effect of §4.4 was probed
+with an interposer on `mmap`, `munmap` and `madvise` and with a plain C program: black-box measurements. Named in §3
+with no record of what was read of each: Docker (a size without a unit is read as bytes; `--cpus`), Node (a size without
+a unit is read as megabytes), systemd (`CPUQuota`). Named in §7 as stopped at start by `RLIMIT_AS`, with no record of a
+measurement or a reading: Go and the JVM. The other references are to notes of this repository (d1-threads,
+burst-memory, capabilities, sandbox, concurrency, optimizations). No record of any implementation code of another
+project opened.
+No record of what was not opened.
+Section added 2026-12-10 from the note's text and its commit messages; the sessions that wrote the note kept no reading
+list.

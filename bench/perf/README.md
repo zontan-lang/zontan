@@ -3505,6 +3505,36 @@ self-build: 7.49s, 498 MB peak, binary 16029 KB
 | zt | 0.279 | 0.085 | 0.086 | 0.149 | 0.134 | 0.078 | 40 | 226 | 257 | 1 |
 | go | 0.287 | 0.078 | 0.079 | 0.142 | 0.122 | 0.079 | 100 | 274 | 519 | 8 |
 
+#### path: 1,000,000 calls of each std.path function against Go's path and path/filepath (base, dir and ext of a cleaned path; under is IsLocal and Join), ns per call measured inside the program (best run)
+
+Linux arm64 container (Colima, 2026-12-11, 3 runs of the harness, clean_messy 0.99x to 1.02x between runs; allocations are not reported: Zontan has no allocation counter):
+
+| language | clean | clean_messy | join | base | dir | ext | relative | under | cpu s |
+|---|---|---|---|---|---|---|---|---|---|
+| zt | 18 | 64 | 37 | 30 | 30 | 25 | 73 | 102 | 0.387 |
+| go | 28 | 63 | 52 | 33 | 50 | 29 | 89 | 150 | 0.535 |
+| zt/go | 0.64x | 1.02x | 0.71x | 0.91x | 0.60x | 0.86x | 0.82x | 0.68x | 0.72x |
+
+Linux x86-64 container on the Ubuntu host (2026-12-11, 5 runs): bar missed on three rows.
+
+| language | clean | clean_messy | join | base | dir | ext | relative | under | cpu s |
+|---|---|---|---|---|---|---|---|---|---|
+| zt | 27 | 107 | 60 | 51 | 51 | 39 | 151 | 178 | 0.671 |
+| go | 43 | 92 | 71 | 44 | 66 | 39 | 116 | 218 | 0.744 |
+| zt/go | 0.63x | 1.16x | 0.85x | 1.16x | 0.77x | 1.00x | 1.30x | 0.82x | 0.90x |
+
+#### url: 1,000,000 calls of each std.url function against Go's net/url (parse of an 88-byte and of a 19-byte URL, resolve, encode and decode against PathEscape and PathUnescape, pairs and value against ParseQuery and Get, text against Values.Encode), ns per call measured inside the program (best run)
+
+Linux arm64 container (Colima, 2026-12-17, 5 runs, load average 2-6, main and branch `url-parse-perf` in one sitting). Bar missed on one row: encode (cause: one word write per byte). Before the branch the same sitting gave parse 290 (1.72x), parse_short 131 (1.44x), resolve 433 (1.24x). What moved them: `read` checks for control and escape bytes, a plain host and the authority's backslash, space and `@` eight bytes at a time and walks byte by byte only when one is there; `split_url` finds its delimiters eight at a time; `Reading` records where the parts are, so an unchanged URL is not sliced; `without_dots` copies the path up to its first dot segment once. A/B in two rounds: dropping the authority pass costs parse_short about 5 ns, dropping the spans costs resolve 12-20 ns. Allocations are not reported.
+
+| language | parse | parse_short | resolve | encode | decode | pairs | value | text | cpu s |
+|---|---|---|---|---|---|---|---|---|---|
+| zt | 124 | 76 | 210 | 203 | 177 | 149 | 71 | 96 | 1.134 |
+| go | 166 | 92 | 342 | 137 | 197 | 202 | 206 | 192 | 1.663 |
+| zt/go | 0.75x | 0.83x | 0.61x | 1.48x | 0.90x | 0.74x | 0.34x | 0.50x | 0.68x |
+
+`resources.zt` reads its work directory from `ZT_RESOURCES_DIR` when set (default `~/.cache/zontan-native/resources`), so a symlinked cache that the Colima VM cannot mount can be bypassed.
+
 #### tls: AEADs over 256 MB (ms measured inside the program, fresh outputs), X25519 us per call
 
 | language | aes-128-gcm seal | aes-128-gcm open | aes-128-gcm open in place | chacha20-poly1305 seal | chacha20-poly1305 open | x25519 us | peak MB |

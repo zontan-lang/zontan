@@ -300,3 +300,16 @@ within 1.05x.
 2. **`made_here` joins `std.task`.** Expensive to reverse once SPEC §9 names it: from then on only additions
    (shared-state §11 item 1). The compiler split of §4.2 is invisible and can change after measurement.
 3. **The name `made_here`**: cheap to change until stage 2 writes it into SPEC.
+
+## Sources read and not opened
+
+Read: this repository for the design (its compiler, runtime, std.postgres and the notes std-boundary, shared-state,
+d2-parallel, concurrency, direction §6.4; the site list of §4.2 was read on 7075db92). Outside material named:
+PostgreSQL servers 14.25 and 19.0, run as the oracle of the stage 2 result (§8) and measured through
+`bench/perf/postgres` (§5), which is a black-box use; the SQLSTATE code 08003 appears in the library's refusal text
+(§4.3) with no record that a document was read for it. The closure-mutation idiom of Python and JavaScript is named in
+§3 item 2 as the pattern a cell would repeat, with no record of what was read. The note is dated "Proposed 2026-12-05".
+No record of any implementation code of another project opened.
+No record of what was not opened.
+Section added 2026-12-10 from the note's text and its commit messages; the sessions that wrote the note kept no reading
+list.

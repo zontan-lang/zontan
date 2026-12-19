@@ -1,14 +1,16 @@
 module parallel
 
 import types (Ty, walkable, nests_lists_at_most)
-import ir (Op, Inst, Func, IrProgram, Target, func_params, static_constant_lists, inline_words, inline_item_words)
+import program (Builtins)
+import ir (Op, Inst, IrBlock, Term, Edge, Func, IrProgram, Target, func_params, no_witness, static_constant_lists, inline_words, inline_item_words)
 import rc (is_heap, REGION_ADOPT)
 import sort_keys (closure_sort_keys)
-import words (word_builtins)
-import legalize (no_site, deep_comparisons)
+import legalize (no_site)
+import safe_builtins (BuiltinRow, RunsCode, TemplateWrite, builtin_table, ownership_row)
 
 pub const UNIT_STORE: Str = "unit_store"
 pub const UNIT_RECORD: Str = "unit_record"
+pub const REGION_START: Str = "region_start"
 pub const REGION_END: Str = "region_end"
 pub const REGION_TOTAL: Str = "region_total"
 pub const REGION_LOW: Str = "region_low"
@@ -28,7 +30,8 @@ pub fn region_records() -> List[Str] {
 }
 
 pub fn pure_funcs(program: IrProgram) -> List[Bool] {
-    let mut pure = program.funcs.map(fn(func) { func.effects == 0 && !calls_through_values(func) })
+    let table = program.builtin_table
+    let mut pure = program.funcs.map(fn(func) { func.effects == 0 && !calls_through_values(func) && !holds_function_values_from_outside(func) && builtins_pure(table, func) })
     let callees = program.funcs.map(direct_callees)
     let mut changed = true
     while changed {
@@ -43,11 +46,46 @@ pub fn pure_funcs(program: IrProgram) -> List[Bool] {
     pure
 }
 
+fn builtins_pure(table: Map[Str, List[BuiltinRow]], func: Func) -> Bool {
+    func.blocks.all(fn(block) { block.insts.all(fn(inst) { match inst.op {
+        OBuiltin { name, args, .. } => builtin_pure(ownership_row(table, name, args.len()), func, args),
+        _ => true,
+    } }) })
+}
+
+fn builtin_pure(row: BuiltinRow, func: Func, args: List[Int]) -> Bool {
+    let runs_other = match row.runs {
+        RunsOther => true,
+        _ => false,
+    }
+    let alias_into_heap_items = row.writes.any(fn(write) { match write.kind {
+        TemplateAlias => write.position < args.len() && match func.value_types[args[write.position]] {
+            TyList(item) => is_heap(item),
+            _ => false,
+        },
+        _ => false,
+    } })
+    (row.pure || row.level_a) && !runs_other && !alias_into_heap_items
+}
+
 fn calls_through_values(func: Func) -> Bool {
     func.blocks.any(fn(block) { block.insts.any(fn(inst) {
         match inst.op {
             OCallClosure { .. } => true,
             _ => false,
+        }
+    }) })
+}
+
+fn holds_function_values_from_outside(func: Func) -> Bool {
+    let is_function = fn(value: Int) { match func.value_types[value] {
+        TyFn(_, _) => true,
+        _ => false,
+    } }
+    func_params(func).any(is_function) || func.blocks.any(fn(block) { block.insts.any(fn(inst) {
+        match inst.op {
+            OClosure { .. } => false,
+            _ => inst.results.any(is_function),
         }
     }) })
 }
@@ -58,6 +96,8 @@ fn direct_callees(func: Func) -> List[Int] {
         for inst in block.insts {
             match inst.op {
                 OCall { func: callee, .. } => found = found.push(callee),
+                OClosure { target: TargetFunc(callee), .. } => found = found.push(callee),
+                OParallel { unit, .. } => found = found.push(unit),
                 _ => {}
             }
         }
@@ -175,7 +215,8 @@ fn borrows_every_heap_param(func: Func) -> Bool {
 }
 
 fn level_a_funcs(program: IrProgram) -> List[Bool] {
-    let mut level_a = program.funcs.map(level_a_body)
+    let table = program.builtin_table
+    let mut level_a = program.funcs.map(fn(func) { level_a_body(table, func) })
     let callees = program.funcs.map(direct_callees)
     let mut changed = true
     while changed {
@@ -190,21 +231,21 @@ fn level_a_funcs(program: IrProgram) -> List[Bool] {
     level_a
 }
 
-fn level_a_body(func: Func) -> Bool {
+fn level_a_body(table: Map[Str, List[BuiltinRow]], func: Func) -> Bool {
     let static_lists = static_constant_lists(func)
-    func.blocks.all(fn(block) { block.insts.all(fn(inst) { level_a_inst(inst, static_lists) }) })
+    func.blocks.all(fn(block) { block.insts.all(fn(inst) { level_a_inst(table, inst, static_lists) }) })
 }
 
-fn level_a_inst(inst: Inst, static_lists: Map[Int, Bool]) -> Bool {
+fn level_a_inst(table: Map[Str, List[BuiltinRow]], inst: Inst, static_lists: Map[Int, Bool]) -> Bool {
     match inst.op {
         OConstList { .. } => static_lists.has_key(inst.results[0]),
         ODup(value) => static_lists.has_key(value),
         ODrop(value) => static_lists.has_key(value),
-        other => level_a_op(other),
+        other => level_a_op(table, other),
     }
 }
 
-fn level_a_op(op: Op) -> Bool {
+fn level_a_op(table: Map[Str, List[BuiltinRow]], op: Op) -> Bool {
     match op {
         OInt(_) => true,
         OFloat(_) => true,
@@ -227,25 +268,59 @@ fn level_a_op(op: Op) -> Bool {
         OPairSum(_) => true,
         OSelect { .. } => true,
         OAddOverflows { .. } => true,
-        OBuiltin { name, .. } => level_a_builtins().contains(name) || word_builtins().contains(name),
+        OBuiltin { name, args, .. } => ownership_row(table, name, args.len()).level_a,
         _ => false,
     }
 }
 
-fn level_a_builtins() -> List[Str] {
-    [UNIT_STORE, UNIT_RECORD, "len", "byte_len", "to_float", "max", "min", "is_some", "is_none", "is_ok", "is_err", "sqrt", "floor", "ceil", "float_bits",
-        "wrapping_add", "wrapping_sub", "wrapping_mul", "band", "bor", "bxor", "bnot", "shl", "shr", "ushr", "mul_high", "crc32_word", "crc32_byte"] + deep_comparisons()
+test "level A units neither allocate nor count" {
+    let table = builtin_table()
+    assert level_a_op(table, OBuiltin { name: "wrapping_add", args: [0, 1], site: no_site() })
+    assert level_a_op(table, OBuiltin { name: UNIT_STORE, args: [0, 1, 2], site: no_site() })
+    assert level_a_op(table, OBuiltin { name: UNIT_RECORD, args: [0, 1, 2, 3, 4], site: no_site() })
+    assert !level_a_op(table, OBuiltin { name: REGION_ADOPT, args: [0, 1], site: no_site() })
+    assert !level_a_op(table, OBuiltin { name: "push", args: [0, 1], site: no_site() })
+    assert !level_a_op(table, OList([]))
+    assert !level_a_op(table, ODup(0))
+    assert !level_a_op(table, ODrop(0))
+    assert !level_a_op(table, OConcat { lhs: 0, rhs: 1 })
+    assert !level_a_op(table, OCallClosure { callee: 0, args: [], site: no_site() })
 }
 
-test "level A units neither allocate nor count" {
-    assert level_a_op(OBuiltin { name: "wrapping_add", args: [], site: no_site() })
-    assert level_a_op(OBuiltin { name: UNIT_STORE, args: [], site: no_site() })
-    assert level_a_op(OBuiltin { name: UNIT_RECORD, args: [], site: no_site() })
-    assert !level_a_op(OBuiltin { name: REGION_ADOPT, args: [], site: no_site() })
-    assert !level_a_op(OBuiltin { name: "push", args: [], site: no_site() })
-    assert !level_a_op(OList([]))
-    assert !level_a_op(ODup(0))
-    assert !level_a_op(ODrop(0))
-    assert !level_a_op(OConcat { lhs: 0, rhs: 1 })
-    assert !level_a_op(OCallClosure { callee: 0, args: [], site: no_site() })
+fn func_doing(name: Str, effects: Int, op: Op) -> Func {
+    Func { name: name, module_index: 0, results: [TyInt], value_types: [TyInt], blocks: [IrBlock { params: [], insts: [Inst { results: [0], op: op }], term: TReturn([0]) }], transparent: false, borrowed_params: [], effects: effects, witness: no_witness() }
+}
+
+fn program_of(funcs: List[Func]) -> IrProgram {
+    let builtins = Builtins { option: 0, result: 0, entry: 0, lines: 0, chunks: 0, file: 0, conn: 0, listener: 0, task: 0, shared: 0, child: 0, udp: 0, web: [] }
+    IrProgram { funcs: funcs, adts: [], builtins: builtins, files: [], main: None, tests: [], test_names: [], hooks: [], called_from_outside: [], threads: false, crossing: false, shares: false, waits: false, parallel: PARALLEL_ALWAYS, web_entries: [], guard_heap: false, trim_always: false, level_b_units: [], all_shared: false, check_text: false, report_charged: false, x64_pad: 0, strict_checks: false, degrade_all: false, unmade_variants: [], builtin_table: builtin_table() }
+}
+
+test "a function that reaches an effect only through a closure or a parallel unit is not pure" {
+    let printing = func_doing("printing", 1, OInt(0))
+    let calls_printing = func_doing("calls_printing", 0, OCall { func: 0, args: [], site: no_site() })
+    let closes_over_caller = func_doing("closes_over_caller", 0, OClosure { target: TargetFunc(1), captures: [] })
+    let runs_caller_in_parallel = func_doing("runs_caller_in_parallel", 0, OParallel { unit: 1, args: [], site: no_site() })
+    let quiet = func_doing("quiet", 0, OInt(0))
+    let closes_over_quiet = func_doing("closes_over_quiet", 0, OClosure { target: TargetFunc(4), captures: [] })
+    let runs_quiet_in_parallel = func_doing("runs_quiet_in_parallel", 0, OParallel { unit: 4, args: [], site: no_site() })
+    let pure = pure_funcs(program_of([printing, calls_printing, closes_over_caller, runs_caller_in_parallel, quiet, closes_over_quiet, runs_quiet_in_parallel]))
+    assert pure == [false, false, false, false, true, true, true]
+}
+
+test "a function holding a function value it did not make is not pure" {
+    let quiet = func_doing("quiet", 0, OInt(0))
+    let mut takes_one = func_doing("takes_one", 0, OInt(0))
+    takes_one.value_types = [TyInt, TyFn([TyInt], TyInt)]
+    takes_one.blocks[0].params = [1]
+    let mut makes_one = func_doing("makes_one", 0, OClosure { target: TargetFunc(0), captures: [] })
+    makes_one.value_types = [TyFn([TyInt], TyInt)]
+    let mut joins_one = makes_one
+    joins_one.name = "joins_one"
+    joins_one.value_types = [TyFn([TyInt], TyInt), TyFn([TyInt], TyInt)]
+    joins_one.blocks[0].term = TJump(Edge { target: 1, args: [0] })
+    joins_one.blocks = joins_one.blocks.push(IrBlock { params: [1], insts: [], term: TReturn([1]) })
+    let mut loads_one = func_doing("loads_one", 0, OIndex { base: 0, index: 0, site: no_site() })
+    loads_one.value_types = [TyFn([TyInt], TyInt)]
+    assert pure_funcs(program_of([quiet, takes_one, makes_one, joins_one, loads_one])) == [true, false, true, true, false]
 }

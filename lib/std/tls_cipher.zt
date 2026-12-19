@@ -1,6 +1,6 @@
 module tls_cipher
 
-import std.native (new_str, put_le64, put_be64, put_range, equal_constant_time, fail, mul_high, crypto_kernels, set_dit, hex_encode, hex_decode, gcm_kernel_seal, gcm_kernel_open, gcm_kernel_check)
+import std.native (zeroed_str, str_with_room, append_text, put_le64, put_be64, put_range, equal_constant_time, fail, mul_high, crypto_kernels, set_dit, hex_encode, hex_decode, gcm_kernel_seal, gcm_kernel_open, gcm_kernel_seal_append, gcm_kernel_open_append, gcm_kernel_check)
 import std.env (getenv)
 import std.fs (read_file)
 import std.io (print)
@@ -198,7 +198,7 @@ fn chacha20_xor(dst: Bytes, dst_at: Int, src: Bytes, src_at: Int, len: Int, key:
     xor_blocks(dst, dst_at, src, src_at, whole, key, nonce, counter)
     let rest = len - whole * CHACHA_BLOCK_SIZE
     if rest > 0 {
-        let block = to_bytes(new_str(CHACHA_BLOCK_SIZE))
+        let block = to_bytes(zeroed_str(CHACHA_BLOCK_SIZE))
         put_range(block, 0, src, src_at + whole * CHACHA_BLOCK_SIZE, rest)
         xor_blocks(block, 0, block, 0, 1, key, nonce, counter + whole)
         put_range(dst, dst_at + whole * CHACHA_BLOCK_SIZE, block, 0, rest)
@@ -210,13 +210,13 @@ fn chacha20_stream(key: Bytes, nonce: Bytes, counter: Int, src: Bytes) -> Bytes 
     if key.len() != CHACHA_KEY_SIZE || nonce.len() != NONCE_SIZE || counter < 0 || counter + blocks > CHACHA_COUNTER_END {
         return fail("chacha20 needs a 32-byte key, a 12-byte nonce and counter + blocks <= 2^32, found ${key.len()}, ${nonce.len()} and ${counter} + ${blocks}")
     }
-    let out = to_bytes(new_str(src.len()))
+    let out = to_bytes(zeroed_str(src.len()))
     chacha20_xor(out, 0, src, 0, src.len(), key, nonce, counter)
     out
 }
 
 fn poly_key_block(key: Bytes, nonce: Bytes) -> Bytes {
-    let block = to_bytes(new_str(CHACHA_BLOCK_SIZE))
+    let block = to_bytes(zeroed_str(CHACHA_BLOCK_SIZE))
     put_le64(block, 0, 0)
     put_le64(block, 8, 0)
     put_le64(block, 16, 0)
@@ -347,7 +347,7 @@ fn aead_tag(scratch: Bytes, aad: Bytes, text: Bytes, text_at: Int, text_len: Int
 fn poly1305_sum(key: Bytes, message: Bytes) -> Bytes {
     let mut p = poly_start(key, 0)
     poly_message(mut p, message)
-    let tag = to_bytes(new_str(TAG_SIZE))
+    let tag = to_bytes(zeroed_str(TAG_SIZE))
     poly_finish(p, tag, 0)
     tag
 }
@@ -357,7 +357,7 @@ fn poly_message(p: mut Poly, message: Bytes) -> Unit {
     poly_blocks(mut p, message, 0, whole, 1)
     let rest = message.len() - whole * 16
     if rest > 0 {
-        let mut last = to_bytes(new_str(16))
+        let mut last = to_bytes(zeroed_str(16))
         put_le64(last, 0, 0)
         put_le64(last, 8, 0)
         put_range(last, 0, message, whole * 16, rest)
@@ -404,12 +404,12 @@ fn open_range(key: Bytes, nonce: Bytes, data: Bytes, at: Int, len: Int, aad: Byt
     let text_len = len - TAG_SIZE
     hold_dit()
     let scratch = poly_key_block(key, nonce)
-    let tag = to_bytes(new_str(TAG_SIZE))
+    let tag = to_bytes(zeroed_str(TAG_SIZE))
     aead_tag(scratch, aad, data, at, text_len, tag, 0)
     if !equal_constant_time(tag, data.slice(at + text_len, at + len)) {
         return None
     }
-    let out = to_bytes(new_str(text_len))
+    let out = to_bytes(zeroed_str(text_len))
     chacha20_xor(out, 0, data, at, text_len, key, nonce, 1)
     Some(out)
 }
@@ -418,7 +418,7 @@ pub fn chacha20_poly1305_seal_raw(key: Bytes, nonce: Bytes, plaintext: Bytes, aa
     checked_key(key)
     checked_nonce("chacha20_poly1305_seal_raw", nonce)
     checked_plaintext(plaintext.len())
-    let out = to_bytes(new_str(plaintext.len() + TAG_SIZE))
+    let out = to_bytes(zeroed_str(plaintext.len() + TAG_SIZE))
     seal_into(out, 0, key, nonce, plaintext, 0, plaintext.len(), aad)
     out
 }
@@ -450,7 +450,7 @@ pub fn chacha20_poly1305_seal_framed(caller: Str, key: Bytes, nonce: Bytes, plai
     checked_key(key)
     checked_nonce(caller, nonce)
     checked_plaintext(plaintext.len())
-    let out = to_bytes(new_str(NONCE_SIZE + plaintext.len() + TAG_SIZE))
+    let out = to_bytes(zeroed_str(NONCE_SIZE + plaintext.len() + TAG_SIZE))
     put_range(out, 0, nonce, 0, NONCE_SIZE)
     seal_into(out, NONCE_SIZE, key, nonce, plaintext, 0, plaintext.len(), aad)
     out
@@ -1095,7 +1095,7 @@ fn aes_ctr_xor(keys: List[Planes], nonce: Bytes, counter: Int, dst: Bytes, dst_a
     }
     let rest = len - whole * AES_GROUP_SIZE
     if rest > 0 {
-        let block = to_bytes(new_str(AES_GROUP_SIZE))
+        let block = to_bytes(zeroed_str(AES_GROUP_SIZE))
         put_range(block, 0, src, src_at + whole * AES_GROUP_SIZE, rest)
         xor_group(block, 0, block, 0, encrypt4(keys, counter_blocks(nonce_low, nonce_high, counter + 4 * whole)))
         put_range(dst, dst_at + whole * AES_GROUP_SIZE, block, 0, rest)
@@ -1202,7 +1202,7 @@ fn ghash_padded(g: mut Ghash, data: Bytes, at: Int, len: Int) -> Unit {
 }
 
 fn zeroed_block() -> Bytes {
-    let block = to_bytes(new_str(AES_BLOCK_SIZE))
+    let block = to_bytes(zeroed_str(AES_BLOCK_SIZE))
     put_le64(block, 0, 0)
     put_le64(block, 8, 0)
     block
@@ -1227,12 +1227,12 @@ fn reference_seal(key: Bytes, nonce: Bytes, src: Bytes, src_at: Int, len: Int, a
 
 fn reference_open(key: Bytes, nonce: Bytes, data: Bytes, at: Int, text_len: Int, aad: Bytes) -> Option[Bytes] {
     let keys = expanded_key(key)
-    let tag = to_bytes(new_str(TAG_SIZE))
+    let tag = to_bytes(zeroed_str(TAG_SIZE))
     reference_tag(keys, nonce, aad, data, at, text_len, tag, 0)
     if !equal_constant_time(tag, data.slice(at + text_len, at + text_len + TAG_SIZE)) {
         return None
     }
-    let out = to_bytes(new_str(text_len))
+    let out = to_bytes(zeroed_str(text_len))
     aes_ctr_xor(keys, nonce, AES_GCM_FIRST_DATA_COUNTER, out, 0, data, at, text_len)
     Some(out)
 }
@@ -1245,8 +1245,8 @@ fn default_aes_path() -> Int {
 }
 
 fn gcm_open(key: Bytes, nonce: Bytes, data: Bytes, at: Int, text_len: Int, aad: Bytes) -> Option[Bytes] {
-    let out = to_bytes(new_str(text_len))
-    if gcm_kernel_open(key, nonce, aad, data, at, text_len, out, 0) == 0 {
+    let out = to_bytes(str_with_room(text_len))
+    if gcm_kernel_open_append(key, nonce, aad, data, at, text_len, out) == 0 {
         return None
     }
     Some(out)
@@ -1259,6 +1259,21 @@ fn aes_gcm_seal_with(path: Int, key: Bytes, nonce: Bytes, src: Bytes, src_at: In
     } else {
         reference_seal(key, nonce, src, src_at, len, aad, out, out_at)
     }
+}
+
+fn aes_gcm_sealed_after(prefix: Bytes, key: Bytes, nonce: Bytes, plaintext: Bytes, aad: Bytes) -> Bytes {
+    let size = prefix.len() + plaintext.len() + TAG_SIZE
+    if default_aes_path() == AES_KERNELS {
+        hold_dit()
+        let out = to_bytes(str_with_room(size))
+        append_text(out, prefix)
+        gcm_kernel_seal_append(key, nonce, aad, plaintext, 0, plaintext.len(), out)
+        return out
+    }
+    let out = to_bytes(zeroed_str(size))
+    put_range(out, 0, prefix, 0, prefix.len())
+    aes_gcm_seal_with(AES_REFERENCE, key, nonce, plaintext, 0, plaintext.len(), aad, out, prefix.len())
+    out
 }
 
 fn aes_gcm_open_with(path: Int, key: Bytes, nonce: Bytes, data: Bytes, at: Int, len: Int, aad: Bytes) -> Option[Bytes] {
@@ -1298,9 +1313,7 @@ pub fn supports_aes_gcm() -> Bool {
 
 pub fn aes_gcm_seal_raw(key: Bytes, nonce: Bytes, plaintext: Bytes, aad: Bytes) -> Bytes {
     checked_aes_seal("aes_gcm_seal_raw", key, nonce, plaintext.len())
-    let out = to_bytes(new_str(plaintext.len() + TAG_SIZE))
-    aes_gcm_seal_with(default_aes_path(), key, nonce, plaintext, 0, plaintext.len(), aad, out, 0)
-    out
+    aes_gcm_sealed_after(b"", key, nonce, plaintext, aad)
 }
 
 pub fn aes_gcm_seal_in_place(key: Bytes, nonce: Bytes, record: Bytes, at: Int, len: Int, aad: Bytes) -> Unit {
@@ -1316,10 +1329,7 @@ pub fn aes_gcm_seal_into(key: Bytes, nonce: Bytes, src: Bytes, at: Int, len: Int
 
 pub fn aes_gcm_seal_framed(caller: Str, key: Bytes, nonce: Bytes, plaintext: Bytes, aad: Bytes) -> Bytes {
     checked_aes_seal(caller, key, nonce, plaintext.len())
-    let out = to_bytes(new_str(NONCE_SIZE + plaintext.len() + TAG_SIZE))
-    put_range(out, 0, nonce, 0, NONCE_SIZE)
-    aes_gcm_seal_with(default_aes_path(), key, nonce, plaintext, 0, plaintext.len(), aad, out, NONCE_SIZE)
-    out
+    aes_gcm_sealed_after(nonce, key, nonce, plaintext, aad)
 }
 
 pub fn aes_gcm_open_range(key: Bytes, nonce: Bytes, data: Bytes, at: Int, len: Int, aad: Bytes) -> Option[Bytes] {
@@ -1343,7 +1353,7 @@ fn unhex(text: Str) -> Bytes {
     if text == "-" {
         return b""
     }
-    let out = to_bytes(new_str(byte_len(text) / 2))
+    let out = to_bytes(zeroed_str(byte_len(text) / 2))
     if byte_len(text) % 2 != 0 || hex_decode(out, text) >= 0 {
         return fail("not hex: ${text}")
     }
@@ -1351,7 +1361,7 @@ fn unhex(text: Str) -> Bytes {
 }
 
 fn hex_of(data: Bytes) -> Str {
-    let out = new_str(2 * data.len())
+    let out = str_with_room(2 * data.len())
     hex_encode(out, data)
     out
 }
@@ -1564,7 +1574,7 @@ fn poly_from_state_hex(key: Str, message: Str, state: Str) -> Str {
         p.h0 = be64(words, 16)
     }
     poly_message(mut p, unhex(message))
-    let tag = to_bytes(new_str(TAG_SIZE))
+    let tag = to_bytes(zeroed_str(TAG_SIZE))
     poly_finish(p, tag, 0)
     hex_of(tag)
 }
@@ -1707,7 +1717,7 @@ test "the S-box circuit on all 256 inputs equals GF(2^8) inversion and the affin
 }
 
 fn blocks_bytes(b: Blocks4) -> Bytes {
-    let out = to_bytes(new_str(AES_GROUP_SIZE))
+    let out = to_bytes(zeroed_str(AES_GROUP_SIZE))
     put_le64(out, 0, b.lo0)
     put_le64(out, 8, b.hi0)
     put_le64(out, 16, b.lo1)
@@ -1804,7 +1814,7 @@ fn aes_paths() -> List[Int] {
 
 fn aes_seal_hex(path: Int, key: Str, nonce: Str, plaintext: Str, aad: Str) -> Str {
     let message = unhex(plaintext)
-    let out = to_bytes(new_str(message.len() + TAG_SIZE))
+    let out = to_bytes(zeroed_str(message.len() + TAG_SIZE))
     aes_gcm_seal_with(path, unhex(key), unhex(nonce), message, 0, message.len(), unhex(aad), out, 0)
     hex_of(out)
 }
@@ -1876,14 +1886,14 @@ test "reference and kernels agree on every length 0-300 with AAD 0-40, through e
         let key = if n % 2 == 0 { key16 } else { key32 }
         let message = sweep_bytes(42, n, n)
         let aad = sweep_bytes(43, n, n % 41)
-        let reference = to_bytes(new_str(n + TAG_SIZE))
+        let reference = to_bytes(zeroed_str(n + TAG_SIZE))
         aes_gcm_seal_with(AES_REFERENCE, key, nonce, message, 0, n, aad, reference, 0)
         assert aes_gcm_open_with(AES_REFERENCE, key, nonce, reference, 0, n + TAG_SIZE, aad) == Some(message)
         assert aes_gcm_seal_raw(key, nonce, message, aad) == reference
         assert aes_gcm_open_raw(key, nonce, reference, aad) == Some(message)
         let framed = aes_gcm_seal_framed("test", key, nonce, message, aad)
         assert framed == nonce + reference && aes_gcm_open_framed(key, framed, aad) == Some(message)
-        let record = to_bytes(new_str(5 + n + TAG_SIZE))
+        let record = to_bytes(zeroed_str(5 + n + TAG_SIZE))
         put_range(record, 5, message, 0, n)
         aes_gcm_seal_in_place(key, nonce, record, 5, n, aad)
         assert record.slice(5, 5 + n + TAG_SIZE) == reference
@@ -1897,7 +1907,7 @@ test "AES-GCM: any flipped bit of ciphertext, tag, nonce, aad or key, and any in
             let nonce = sweep_bytes(44, 2, 12)
             let aad = sweep_bytes(44, 3, 21)
             let message = sweep_bytes(44, 4, 70)
-            let sealed = to_bytes(new_str(message.len() + TAG_SIZE))
+            let sealed = to_bytes(zeroed_str(message.len() + TAG_SIZE))
             aes_gcm_seal_with(kernels, key, nonce, message, 0, message.len(), aad, sealed, 0)
             let opens = fn(k: Bytes, n: Bytes, data: Bytes, a: Bytes) { aes_gcm_open_with(kernels, k, n, data, 0, data.len(), a) }
             assert opens(key, nonce, sealed, aad) == Some(message)
@@ -1931,7 +1941,7 @@ fn aes_gcm_sweep_case(c: Int) -> Bytes {
     let aad = sweep_bytes(106, salt + 2, sweep_length(sweep_word(106, salt + 3)) % 80)
     let key = sweep_bytes(106, salt + 4, 16 + 16 * (c % 2))
     let nonce = sweep_bytes(106, salt + 5, 12)
-    let out = to_bytes(new_str(plaintext.len() + TAG_SIZE))
+    let out = to_bytes(zeroed_str(plaintext.len() + TAG_SIZE))
     aes_gcm_seal_with(AES_REFERENCE, key, nonce, plaintext, 0, plaintext.len(), aad, out, 0)
     assert aes_gcm_seal_raw(key, nonce, plaintext, aad) == out
     out
@@ -2150,13 +2160,13 @@ test "gcm_kernel_check: inline and heap arguments each get their own box slot, a
             let a = sweep_bytes(56, sizes[0], sizes[0])
             let b = sweep_bytes(57, sizes[1], sizes[1])
             let count = sizes[0] + sizes[1]
-            let out = to_bytes(new_str(count + 1))
+            let out = to_bytes(zeroed_str(count + 1))
             put_range(out, 0, to_bytes(range(0, count + 1).map(fn(_) { 0xa5 })), 0, count + 1)
             assert gcm_kernel_check(CHECK_LENGTHS, key, a, b, out) == sizes[0] * 256 + sizes[1]
             assert out.slice(0, count) == a + b
             assert out.slice(count, count + 1) == to_bytes([0xa5])
         }
-        let out = to_bytes(new_str(8))
+        let out = to_bytes(zeroed_str(8))
         assert gcm_kernel_check(CHECK_LENGTHS, key, b"abc", b"defgh", out) == 3 * 256 + 5
         assert out == b"abcdefgh"
     }
@@ -2166,7 +2176,7 @@ test "bench: the rows of bench/perf/aead and the S4 probes' Go program (ZONTAN_T
     if getenv("ZONTAN_TLS_BENCH") == None {
         return
     }
-    let mut data = to_bytes(new_str(16777216 + 64))
+    let mut data = to_bytes(zeroed_str(16777216 + 64))
     for i in range(0, data.len()) {
         data[i] = band(i * 7, 255)
     }
@@ -2176,10 +2186,10 @@ test "bench: the rows of bench/perf/aead and the S4 probes' Go program (ZONTAN_T
     }
     let nonce = zeros(12)
     let aad = to_bytes("bench")
-    let buffer = to_bytes(new_str(16777216))
+    let buffer = to_bytes(zeroed_str(16777216))
     let stream = bench_best(3, 16, fn() { chacha_bench_pass(buffer, data, key, nonce) })
     print("chacha20 16777216 xor ${stream} ns (${16777216 * 1000 / stream} MB/s)")
-    let tag = to_bytes(new_str(16))
+    let tag = to_bytes(zeroed_str(16))
     let sum = bench_best(3, 16, fn() { poly_sum_blocks(key, data, 1048576, tag) })
     print("poly1305 16777216 sum ${sum} ns (${16777216 * 1000 / sum} MB/s)")
     let message64 = data.slice(0, 64)
@@ -2221,7 +2231,7 @@ test "bench: the rows of bench/perf/aead and the S4 probes' Go program (ZONTAN_T
             for size in [64, 1024, 16384, 65536, 16777216] {
                 let plain = data.slice(0, size)
                 let calls = min(268435456 / size, 2000000) / if kernels != AES_REFERENCE { 1 } else { 8 }
-                let out = to_bytes(new_str(size + TAG_SIZE))
+                let out = to_bytes(zeroed_str(size + TAG_SIZE))
                 aes_gcm_seal_with(kernels, aes_key, nonce, plain, 0, size, aad, out, 0)
                 let sealed = out.slice(0, size + TAG_SIZE)
                 let seal = bench_best(3, max(calls, 2), fn() {
@@ -2241,13 +2251,13 @@ test "bench: the rows of bench/perf/aead and the S4 probes' Go program (ZONTAN_T
 }
 
 fn filled(size: Int, value: Int) -> Bytes {
-    let out = to_bytes(new_str(size))
+    let out = to_bytes(zeroed_str(size))
     put_range(out, 0, to_bytes(range(0, size).map(fn(_) { value })), 0, size)
     out
 }
 
 fn reference_sealed(key: Bytes, nonce: Bytes, message: Bytes, aad: Bytes) -> Bytes {
-    let out = to_bytes(new_str(message.len() + TAG_SIZE))
+    let out = to_bytes(zeroed_str(message.len() + TAG_SIZE))
     aes_gcm_seal_with(AES_REFERENCE, key, nonce, message, 0, message.len(), aad, out, 0)
     out
 }
@@ -2255,7 +2265,7 @@ fn reference_sealed(key: Bytes, nonce: Bytes, message: Bytes, aad: Bytes) -> Byt
 fn gcm_kernels_agree(key: Bytes, nonce: Bytes, message: Bytes, aad: Bytes) -> Bool {
     let n = message.len()
     let reference = reference_sealed(key, nonce, message, aad)
-    let sealed = to_bytes(new_str(n + TAG_SIZE))
+    let sealed = to_bytes(zeroed_str(n + TAG_SIZE))
     aes_gcm_seal_with(AES_KERNELS, key, nonce, message, 0, n, aad, sealed, 0)
     sealed == reference && aes_gcm_open_with(AES_KERNELS, key, nonce, reference, 0, n + TAG_SIZE, aad) == Some(message)
 }
@@ -2341,7 +2351,7 @@ test "gcm_kernel_seal, gcm_kernel_open and gcm_kernel_check keep the callee-save
             let aad = sweep_bytes(93, 0, 13)
             let message = sweep_bytes(94, 0, 200)
             let sealed = reference_sealed(key, nonce, message, aad)
-            let out = to_bytes(new_str(sealed.len()))
+            let out = to_bytes(zeroed_str(sealed.len()))
             let expected = float_sum_across(key_size, fn() { 1 })
             assert float_sum_across(key_size, fn() {
                 gcm_kernel_seal(key, nonce, aad, message, 0, message.len(), out, 0)
@@ -2351,7 +2361,7 @@ test "gcm_kernel_seal, gcm_kernel_open and gcm_kernel_check keep the callee-save
             assert float_sum_across(key_size, fn() { gcm_kernel_open(key, nonce, aad, sealed, 0, message.len(), out, 0) }) == expected
             let block = sweep_bytes(95, 0, 16)
             for op in [CHECK_EXPAND, CHECK_ENCRYPT, CHECK_GCM_PRODUCT, CHECK_NATURAL_PRODUCT, CHECK_RBIT] {
-                let scratch = to_bytes(new_str(256))
+                let scratch = to_bytes(zeroed_str(256))
                 assert float_sum_across(key_size, fn() { 1 + gcm_kernel_check(op, key, block, block, scratch) }) == expected
             }
         }
@@ -2365,7 +2375,7 @@ test "gcm_kernel_seal boxes an inline src and aad (byte literals of up to 7 byte
             let key = sweep_bytes(97, key_size, key_size)
             assert gcm_kernels_agree(key, nonce, b"abcdefg", b"xyz")
             assert gcm_kernels_agree(key, nonce, b"a", b"")
-            let out = to_bytes(new_str(7 + TAG_SIZE))
+            let out = to_bytes(zeroed_str(7 + TAG_SIZE))
             gcm_kernel_seal(key, nonce, b"xyz", b"abcdefg", 0, 7, out, 0)
             assert out == reference_sealed(key, nonce, to_bytes("abcdefg"), to_bytes("xyz"))
         }
@@ -2380,7 +2390,7 @@ test "gcm_kernel_open returns 0 for a flipped bit in ciphertext, tag, aad, nonce
                 let nonce = sweep_bytes(82, n, 12)
                 let aad = sweep_bytes(83, n, 13)
                 let sealed = reference_sealed(key, nonce, sweep_bytes(84, n, n), aad)
-                let out = to_bytes(new_str(n + 1))
+                let out = to_bytes(zeroed_str(n + 1))
                 let verdict = fn(k: Bytes, v: Bytes, a: Bytes, data: Bytes) { gcm_kernel_open(k, v, a, data, 0, n, out, 0) }
                 assert verdict(key, nonce, aad, sealed) == 1
                 for at in range(0, sealed.len()) {
@@ -2415,12 +2425,12 @@ test "seal-into from a source range equals seal-raw at any destination offset, a
         let source = sweep_bytes(47, n, n + 9)
         let message = source.slice(7, 7 + n)
         for key in keys {
-            let record = to_bytes(new_str(5 + n + TAG_SIZE + 3))
+            let record = to_bytes(zeroed_str(5 + n + TAG_SIZE + 3))
             aes_gcm_seal_into(key, nonce, source, 7, n, aad, record, 5)
             assert record.slice(5, 5 + n + TAG_SIZE) == aes_gcm_seal_raw(key, nonce, message, aad)
             assert aes_gcm_open_range(key, nonce, record, 5, n + TAG_SIZE, aad) == Some(message)
         }
-        let record = to_bytes(new_str(5 + n + TAG_SIZE + 3))
+        let record = to_bytes(zeroed_str(5 + n + TAG_SIZE + 3))
         chacha20_poly1305_seal_into(chacha_key, nonce, source, 7, n, aad, record, 5)
         assert record.slice(5, 5 + n + TAG_SIZE) == chacha20_poly1305_seal_raw(chacha_key, nonce, message, aad)
         assert chacha20_poly1305_open_range(chacha_key, nonce, record, 5, n + TAG_SIZE, aad) == Some(message)

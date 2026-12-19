@@ -364,10 +364,11 @@ and the runtime reads the system bundle when nothing was embedded (§1 has the o
   parsing at startup; a handshake scans it for subjects.
 - **Size**, macOS 26 `/etc/ssl/cert.pem` (2026-11-23): 123 blocks, 122 roots (one has a negative serial number, which
   RFC 5280 §4.1.2.2 forbids), 58,287 bytes from a 322,786-byte bundle, about 2 ms to reduce. The walk uses `Str`
-  and `List[Int]`, not `Bytes`, because the compiler also builds for wasm, whose backend has no `Bytes` yet.
+  and `List[Int]`, not `Bytes`: it was written when wasm had no `Bytes`. It is a copy of `std.tls_store`'s
+  `parse_bundle_roots` and gives way to it once the seeds carry that module ([direction](direction.md) §9, decision 6).
 - **Bundle mode**: system bundles, the build-host bundle and `SSL_CERT_FILE` skip what cannot be a root;
   `set_ca_certs` stays strict and names the first bad certificate. The run-time parse (`parse_bundle_roots` in
-  `std.tls_cert`) and the build-time walk give the same store: a golden job checks it on the build host's bundle and
+  `std.tls_store`) and the build-time walk give the same store: a golden job checks it on the build host's bundle and
   on `tests/tls/bundle/junk.pem`. The one known difference: the walk does not check that an EC point is on its curve,
   so such a root is embedded and fails later as an anchor.
 - **Custom roots** from `set_ca_certs`, `SSL_CERT_FILE` or the system bundle are parsed once into the same format and
@@ -407,6 +408,9 @@ in the stage that writes them:
 `Unreachable` keep meaning "the network, maybe retry". The std.net topic says so in one line.
 
 ## 5. Secrets and timing
+
+Decision of 2026-12-11 ([direction](direction.md) §9): TLS is not described as production-ready until the statistical
+timing test for secret-dependent code passes and an outside review is done.
 
 The crypto §4 rules hold. For TLS in particular:
 
@@ -505,7 +509,8 @@ client's key schedule and hide symmetric bugs; `openssl s_server` is not in the 
 | `tls_keys.zt`, `tls_record.zt`, `tls_client.zt` ([S9 note](notes/s9-tls-client.md)) | HKDF and the key schedule; the record layer; the TLS 1.3 and TLS 1.2 client state machine, the session and the hooks' bodies. They replace `tls_crypto.zt` (deleted in S9, HKDF moved to `tls_keys`) and the ported handshake | `zontan test std.tls_keys`, `std.tls_record`, `std.tls_client` |
 | `tls_rsa.zt` (sources S6) | RSA PKCS#1 v1.5 and PSS verification on its own Montgomery arithmetic ([note](notes/s6-rsa-bigint.md)) | `zontan test std.tls_rsa` |
 | `tls_ec.zt`, `tls_ec_curves.zt` (sources S2) | ECDSA verification on P-256, P-384, P-521 (generated field code and verify core, [note](notes/ecdsa-verify.md)) | `zontan test std.tls_ec`, `std.tls_ec_curves` |
-| `tls_cert.zt` ([S8 note](notes/s8-x509.md)) | DER reader, PEM, certificate parsing, chain building, name checks, store format and its reader | `zontan test std.tls_cert` |
+| `tls_cert.zt` ([S8 note](notes/s8-x509.md)) | certificate parsing, chain building, name checks, the store's reader | `zontan test std.tls_cert` |
+| `tls_store.zt` | the DER reader, PEM blocks, the subject key check and the store format: `parse_bundle_roots`, the bundle path of the store, which `compiler/ca_bundle.zt` will use after the next seed refresh; the store's reader and the strict `parse_ca_certs` stay in `std.tls_cert` | `zontan test std.tls_store`, `std.tls_cert` |
 | `tls_wire.zt` | the cursor over TLS's presentation language and the mutation helpers of §9 | `zontan test std.tls_wire` |
 | `std.tls_roots` | the store, synthesized by the loader from the build host's bundle (`compiler/ca_bundle.zt`); no file | through `std.tls` and the `std.tls_cert` tests |
 | `tls.zt` | the seven `hook_*` entries over `std.tls_client` (about 120 lines; S9 deleted the ported 4,591-line file) | `zontan test std.tls` |
@@ -556,6 +561,8 @@ Settled in T5 (the shape below replaces the first design's two hidden fields, fi
   `Conn`, pointing to `conn.peer`; the literal already is E0247 ([capabilities](capabilities.md) H3). A hook takes the session with a new intrinsic `take_object` (the kept
   reference moves to the hook, so the session is updated in place) and stores it back with `keep_object`; a test reads
   the list after a hook in the same runtime function, so no optimization may assume it unchanged across the call.
+  Since memory-safety stage 3 (notes/memory-safety.md §5.1.1) the word is an index plus one into a per-task cell list
+  of sessions, taken and put back with `swap_item`; `keep_object` and `take_object` are gone.
 - `std.native` declares six hooks the runtime calls. Their parameters and results are `Int`, `Str` and `List[Int]`
   only, so std.native needs no TLS types; the std.tls entries take `Bytes` where a hook says `Str` (same layout, as
   `write_bytes` reaches `net_write_result` today):

@@ -1,0 +1,58 @@
+module follow_denied
+
+import std.io (print)
+import std.net (listen, serve, read_request, write_response, close_listener, http_follow, http_follow_bytes, http_get, Conn, HttpRequest, NetError)
+import std.task (spawn, stop, share, change, Shared, Change)
+import std.url (query_value, encode_component)
+
+fn shown[R](result: Result[R, NetError], port: Int) -> Str {
+    let text = match result {
+        Ok(_) => "answered",
+        Err(NetOther(reason)) => "NetOther: ${reason}",
+        Err(error) => "${error}",
+    }
+    text.replace(":${port}", ":PORT")
+}
+
+fn answer(conn: Conn, request: HttpRequest) -> Result[Unit, NetError] uses net {
+    match query_value(request.query, "to") {
+        Some(target) => write_response(conn, 302, ["Location: ${target}"], ""),
+        None => write_response(conn, 200, [], "page"),
+    }
+}
+
+fn record(seen: Shared[List[Str]], path: Str) -> Unit uses task {
+    change(seen, fn(paths) { Change { state: paths.push(path), reply: () } })
+}
+
+fn show(seen: Shared[List[Str]], label: Str, outcome: Str) -> Unit uses io, task {
+    let paths = change(seen, fn(paths) { Change { state: [], reply: paths } })
+    print("${label}: ${outcome}; the server saw ${paths}")
+}
+
+fn main() -> Result[Unit, Str] uses io, net, task {
+    let listener = listen("0.0.0.0", 0).map_err(fn(e) { "listen: ${e}" })?
+    let port = listener.port
+    let seen: Shared[List[Str]] = share([])
+    let server = spawn(fn() {
+        serve(listener, 1, fn(conn) {
+            match read_request(conn) {
+                Ok(request) => {
+                    record(seen, request.path)
+                    let sent = answer(conn, request)
+                }
+                Err(_) => {}
+            }
+        })
+    })
+    close_listener(listener)
+    let start = "http://0.0.0.0:${port}/start?to="
+    let same_server_denied_name = "http://127.0.0.1:${port}/secret"
+    show(seen, "direct to the denied name", shown(http_get(same_server_denied_name), port))
+    show(seen, "redirect to the denied name", shown(http_follow("${start}${encode_component(same_server_denied_name)}"), port))
+    show(seen, "redirect to the denied name, bytes", shown(http_follow_bytes("${start}${encode_component(same_server_denied_name)}"), port))
+    show(seen, "redirect to a denied name that does not exist", shown(http_follow("${start}http%3A%2F%2Fx.invalid%2F"), port))
+    show(seen, "redirect on the granted host", shown(http_follow("${start}%2Fpage"), port))
+    stop(server)
+    Ok(())
+}

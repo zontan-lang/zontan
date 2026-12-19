@@ -4,7 +4,7 @@ import std.io (print)
 import std.env (args)
 import std.fs (write_executable)
 import wasm_load (load_module)
-import wasm_encode (I32, I64, F64, END, ELSE, DROP, SELECT, UNREACHABLE, I32_EQZ, I32_AND, I64_EQ, I64_NE, I64_LT_S, I64_LT_U, I64_ADD, I64_SUB, I64_MUL, I64_DIV_S, I64_REM_S, I64_SHL, I64_SHR_S, I64_SHR_U, I64_ROTL, I64_TRUNC_F64_S, I64_EXTEND_I32_U, I32_WRAP_I64, I64_EQZ, F64_ADD, F64_MUL, F64_DIV, F64_CONVERT_I64_S, WasmModule, Body, FuncType, FuncName, func_type, new_module, import_func, reserve, define, export_func, export_memory, new_body, new_local, emit, finish, local_get, local_set, local_tee, call, i32_const, i64_const, f64_const, load, store, load8, store8, memory_copy, memory_fill, begin_block, begin_loop, begin_if, br, br_if)
+import wasm_encode (I32, I64, F64, END, ELSE, DROP, SELECT, UNREACHABLE, I32_EQZ, I32_AND, I64_EQ, I64_NE, I64_LT_S, I64_LT_U, I64_ADD, I64_SUB, I64_MUL, I64_DIV_S, I64_REM_S, I64_SHL, I64_SHR_S, I64_SHR_U, I64_ROTL, I64_TRUNC_F64_S, I64_EXTEND_I32_U, I32_WRAP_I64, I64_EQZ, I32_ADD, F64_ADD, F64_MUL, F64_DIV, F64_CONVERT_I64_S, WasmModule, Body, FuncType, FuncName, func_type, new_module, import_func, reserve, define, export_func, export_memory, new_body, new_local, emit, finish, local_get, local_set, local_tee, call, i32_const, i64_const, f64_const, load, store, load8, store8, memory_copy, memory_fill, begin_block, begin_loop, begin_if, br, br_if)
 
 const MIN_INT: Int = -9_223_372_036_854_775_807 - 1
 const MANY: Int = 10
@@ -14,8 +14,21 @@ const REGISTER_PARAMS: Int = 8
 const ROTATED_FLOAT: Int = 9
 const HIGH_GARBAGE: Int = -4_294_967_296
 const FAR_OFFSET: Int = 40_000
+const WRAPPED_EXTEND_OFFSET: Int = 3200
+const WRAPPED_LOAD_OFFSET: Int = 3500
 const NARROW_FAR_OFFSET: Int = 5_000
 const BIG_FRAME_LOCALS: Int = 30_000
+const PAGE_BYTES: Int = 65_536
+const LONG_PATH: Int = 5_000
+const HUGE_LENGTH_WORD: Int = 1_099_511_627_776
+const WRAPPING_LENGTH_WORD: Int = -15
+const STDOUT: Int = 1
+const EINVAL: Int = 22
+const DEV_ZER: Int = 8_243_129_037_239_968_815
+const LETTER_O: Int = 111
+const LETTER_A: Int = 65
+const DEV_ZERO_BYTES: Int = 9
+const LAST_WORD: Int = 748_550_131_824_984_064
 
 struct Cases {
     m: WasmModule,
@@ -187,6 +200,29 @@ fn wrapped_store_value(c: mut Cases) -> Int {
     add_func(mut c, "wrapped_store_value", func_type([I64], [I64]), b)
 }
 
+fn wrapped_tee_address(c: mut Cases) -> Int {
+    let mut b = new_body([I64])
+    let address = new_local(mut b, I32)
+    emit(mut b, local_get(0) + [I32_WRAP_I64] + local_tee(address) + i64_const(5) + store(0))
+    emit(mut b, local_get(address) + load(0))
+    add_func(mut c, "wrapped_tee_address", func_type([I64], [I64]), b)
+}
+
+fn wrapped_extend_address(c: mut Cases) -> Int {
+    let mut b = new_body([I64])
+    emit(mut b, local_get(0) + [I32_WRAP_I64, I64_EXTEND_I32_U] + i64_const(32) + [I64_SHR_U, I32_WRAP_I64] + i64_const(9) + store(WRAPPED_EXTEND_OFFSET))
+    emit(mut b, i32_const(WRAPPED_EXTEND_OFFSET) + load(0))
+    add_func(mut c, "wrapped_extend_address", func_type([I64], [I64]), b)
+}
+
+fn wrapped_load_address(c: mut Cases) -> Int {
+    let mut b = new_body([I64])
+    let copy = new_local(mut b, I64)
+    emit(mut b, local_get(0) + [I32_WRAP_I64] + local_get(0) + local_set(copy) + load(0) + [I32_WRAP_I64] + i64_const(7) + store(WRAPPED_LOAD_OFFSET))
+    emit(mut b, i32_const(WRAPPED_LOAD_OFFSET) + load(0))
+    add_func(mut c, "wrapped_load_address", func_type([I64], [I64]), b)
+}
+
 fn pair(c: mut Cases) -> Int {
     let mut b = new_body([I64])
     emit(mut b, local_get(0) + i64_const(1) + [I64_ADD] + local_get(0) + i64_const(2) + [I64_ADD])
@@ -283,6 +319,9 @@ fn values_module() -> List[Int] {
     let selected = select_spilled(mut c, id)
     let far = far_offsets(mut c)
     let bumped = wrapped_store_value(mut c)
+    let teed = wrapped_tee_address(mut c)
+    let extended = wrapped_extend_address(mut c)
+    let loaded = wrapped_load_address(mut c)
     let two = pair(mut c)
     let paired = pair_into_locals(mut c, two)
     let shared = shared_home(mut c)
@@ -349,6 +388,10 @@ fn values_module() -> List[Int] {
     code = code + expect(c, 68, i64_const(4) + call(shared), 21)
     code = code + expect(c, 69, i64_const(10) + i64_const(4) + call(through), 42)
     code = code + expect(c, 70, i64_const(2) + call(across), -153)
+    code = code + expect(c, 71, i64_const(HIGH_GARBAGE + 3100) + call(teed), 5)
+    code = code + expect(c, 72, i64_const(HIGH_GARBAGE + 3000) + call(extended), 9)
+    code = code + i32_const(3400) + i64_const(0) + store(0)
+    code = code + expect(c, 73, i64_const(HIGH_GARBAGE + 3400) + call(loaded), 7)
     code = code + copy_checks(c)
     emit(mut b, code)
     let start = add_func(mut c, "start", func_type([], []), b)
@@ -398,6 +441,101 @@ fn deep_frame_module() -> List[Int] {
     finish(c.m)
 }
 
+struct HostCall {
+    field: Str,
+    ty: FuncType,
+}
+
+fn host_module(hosts: List[HostCall], body: fn(Int, List[Int]) -> List[Int]) -> List[Int] {
+    let mut c = new_cases()
+    let mut funcs: List[Int] = []
+    for host in hosts {
+        funcs = funcs.push(import_func(mut c.m, "env", host.field, host.ty))
+    }
+    let mut b = new_body([])
+    emit(mut b, body(c.exit, funcs))
+    let start = add_func(mut c, "start", func_type([], []), b)
+    export_func(mut c.m, "start", start)
+    export_memory(mut c.m, "memory")
+    c.m.names = c.names
+    finish(c.m)
+}
+
+fn write_host() -> HostCall {
+    HostCall { field: "write", ty: func_type([I32, I32, I32], []) }
+}
+
+fn write_span_module(at: Int, count: Int) -> List[Int] {
+    host_module([write_host()], fn(exit, f) { i32_const(STDOUT) + i32_const(at) + i32_const(count) + call(f[0]) + i32_const(0) + call(exit) })
+}
+
+fn write_last_bytes_module() -> List[Int] {
+    host_module([write_host()], fn(exit, f) {
+        i32_const(PAGE_BYTES - 8) + i64_const(LAST_WORD) + store(0) + i32_const(STDOUT) + i32_const(PAGE_BYTES - 4) + i32_const(4) + call(f[0]) + i32_const(0) + call(exit)
+    })
+}
+
+fn refused(result: List[Int]) -> List[Int] {
+    result + i32_const(EINVAL) + [I32_ADD, I32_EQZ]
+}
+
+fn read_zero_far_module() -> List[Int] {
+    let open = HostCall { field: "open", ty: func_type([I32, I32, I32], [I32]) }
+    let read_fd = HostCall { field: "read_fd", ty: func_type([I32, I32, I32], [I32]) }
+    host_module([open, read_fd], fn(exit, f) {
+        let path = i32_const(0) + i64_const(DEV_ZER) + store(0) + i32_const(8) + i64_const(LETTER_O) + store(0)
+        path + i32_const(0) + i32_const(DEV_ZERO_BYTES) + i32_const(0) + call(f[0]) + i32_const(PAGE_BYTES - 1) + i32_const(4) + call(f[1]) + call(exit)
+    })
+}
+
+fn trace_module(at: Int, words: Int) -> List[Int] {
+    let trace = HostCall { field: "trace", ty: func_type([I32, I32], [I32]) }
+    host_module([trace], fn(exit, f) { i32_const(at) + i32_const(words) + call(f[0]) + call(exit) })
+}
+
+fn arg_past_count_module() -> List[Int] {
+    let arg_len = HostCall { field: "arg_len", ty: func_type([I32], [I32]) }
+    host_module([arg_len], fn(exit, f) { i32_const(1_000_000) + call(f[0]) + i32_const(-1) + call(f[0]) + [I32_ADD] + i32_const(0) + call(f[0]) + [I32_ADD] + call(exit) })
+}
+
+fn open_long_module() -> List[Int] {
+    let open = HostCall { field: "open", ty: func_type([I32, I32, I32], [I32]) }
+    host_module([open], fn(exit, f) { refused(i32_const(0) + i32_const(LONG_PATH) + i32_const(0) + call(f[0])) + call(exit) })
+}
+
+fn exec_refused_module() -> List[Int] {
+    let exec = HostCall { field: "exec", ty: func_type([I32, I32, I32, I32, I32], [I32]) }
+    host_module([exec], fn(exit, f) {
+        let negative = refused(i32_const(0) + i32_const(0) + i32_const(0) + i32_const(2) + i32_const(-1) + call(f[0]))
+        let too_many = refused(i32_const(0) + i32_const(0) + i32_const(0) + i32_const(2) + i32_const(3) + call(f[0]))
+        let unended = i32_const(PAGE_BYTES - 1) + i64_const(LETTER_A) + store8(0) + refused(i32_const(0) + i32_const(0) + i32_const(PAGE_BYTES - 2) + i32_const(2) + i32_const(1) + call(f[0]))
+        negative + too_many + [I32_ADD] + unended + [I32_ADD] + call(exit)
+    })
+}
+
+fn wide_exit_module() -> List[Int] {
+    let mut m = new_module()
+    let exit = import_func(mut m, "env", "exit", func_type([I64], []))
+    let mut b = new_body([])
+    emit(mut b, i64_const(0) + call(exit))
+    let start = define_start(mut m, b)
+    export_func(mut m, "start", start)
+    export_memory(mut m, "memory")
+    finish(m)
+}
+
+fn define_start(m: mut WasmModule, b: Body) -> Int {
+    let start = reserve(mut m)
+    define(mut m, start, func_type([], []), b)
+    start
+}
+
+fn module_str_module(length_word: Int) -> List[Int] {
+    let apply = HostCall { field: "web_apply", ty: func_type([I32], []) }
+    let title = HostCall { field: "web_title", ty: func_type([I32], []) }
+    host_module([apply, title], fn(exit, f) { i32_const(8) + i64_const(length_word) + store(0) + i32_const(0) + call(f[1]) + i32_const(0) + call(exit) })
+}
+
 pub fn engine_case(name: Str) -> Option[List[Int]] {
     if name == "values" {
         Some(values_module())
@@ -415,13 +553,39 @@ pub fn engine_case(name: Str) -> Option[List[Int]] {
         Some(trap_module([UNREACHABLE]))
     } else if name == "deep_frame" {
         Some(deep_frame_module())
+    } else if name == "host_span_past" {
+        Some(write_span_module(PAGE_BYTES - 2, 4))
+    } else if name == "host_span_edge" {
+        Some(write_last_bytes_module())
+    } else if name == "host_put_far" {
+        Some(read_zero_far_module())
+    } else if name == "host_trace_past" {
+        Some(trace_module(PAGE_BYTES - 8, 2))
+    } else if name == "host_trace_far" {
+        Some(trace_module(2 * PAGE_BYTES, 1))
+    } else if name == "host_arg_past_count" {
+        Some(arg_past_count_module())
+    } else if name == "host_open_long" {
+        Some(open_long_module())
+    } else if name == "host_exec_refused" {
+        Some(exec_refused_module())
+    } else if name == "host_import_type" {
+        Some(wide_exit_module())
+    } else if name == "host_module_str" {
+        Some(module_str_module(HUGE_LENGTH_WORD))
+    } else if name == "host_module_str_wrap" {
+        Some(module_str_module(WRAPPING_LENGTH_WORD))
     } else {
         None
     }
 }
 
 pub fn engine_case_names() -> List[Str] {
-    ["values", "div_zero", "div_overflow", "rem_zero", "trunc_nan", "trunc_big", "unreachable", "deep_frame"]
+    ["values", "div_zero", "div_overflow", "rem_zero", "trunc_nan", "trunc_big", "unreachable", "deep_frame"] + host_case_names()
+}
+
+pub fn host_case_names() -> List[Str] {
+    ["host_span_past", "host_span_edge", "host_put_far", "host_trace_past", "host_trace_far", "host_arg_past_count", "host_open_long", "host_exec_refused", "host_import_type", "host_module_str", "host_module_str_wrap"]
 }
 
 fn main() -> Result[Unit, Str] uses io, env, fs {

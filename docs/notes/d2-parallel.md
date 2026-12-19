@@ -531,8 +531,11 @@ Builds with D2 off (`--no-opt`, wasm, the default `ir`) keep the old IR exactly.
   instead of the resume index. Keyed regions cap units at 960 (`KEYED_UNITS`), so `--parallel-always` chunks are one
   element only up to 960 elements.
 - **Builtins** (all level A): `unit_record`, `region_end` / `region_total` / `region_low` / `region_high` (0 when no
-  pool ran), `region_gather` (moves a chunk's kept words down, consumes its list), `region_adopt` (adds one count per
-  kept heap item and sets the length). bounds.zt gives `region_end` the range [0, LENGTHS_HI].
+  pool ran), `region_start` (the end of the record before, 0 for slot 0), `region_gather` (moves a chunk's kept words
+  down, consumes its list), `region_adopt` (adds one count per kept heap item and sets the length). The last two and
+  `region_filled` test their counts against the list's capacity and die of a trap on a bad one
+  ([safe-ir-ownership](safe-ir-ownership.md) §16.4). bounds.zt gives `region_start` and `region_end` the range
+  [0, LENGTHS_HI].
 - **Chains** (compiler/pipelines.zt): `plain_sum` turns `xs.sum()` on `List[Int]` into a zero-stage chain;
   `ranged_chain` lets `range(a, b)` feed a fused chain without building the list; `chain_in_parallel` accepts chains
   ending in `len` or Int `sum` whose stage callbacks are all pure. A sum unit records its relative total with its
@@ -1220,3 +1223,15 @@ sides); it touches the claim hot path and is not built.
 Verification of both fixes (on 6feb1bf): verify.sh (Docker) golden 833 native + 833 `--no-opt` + 379 wasm, fuzz
 5 seeds x 200, 0 mismatched: ok; verify.sh `--mac` golden 842 native + 833 `--no-opt` + 379 wasm: ok; x86-64 golden
 (`zt-x64-golden`, with the `always` mode): 1242 pass, 0 fail.
+
+## Sources read and not opened
+
+Read: this repository (SPEC, direction §6.4, d1-threads, prelude.md, its compiler and runtime code) and measurements
+made here (§8, §13-§17). No specification, paper or manual is named as read; the cycle counters (`cntvct_el0`, `rdtsc`,
+§4) and the Linux and macOS thread and futex calls (§5) are used with no record of the document read. Named as prior art
+with no record of what was read of each: work-stealing deques of Rayon and TBB (§12, rejected), and Go 1.25's use of the
+cgroup v2 `cpu.max` quota to size its processor count (§5.2, "as Go 1.25 does"; the note does not say whether this came
+from documentation, release notes or code). C, Rust and Go programs are measured as baselines (§9, §13.4, §14.5) and Go
+goroutines are planned as a reported comparison (§9, stage 5); neither is a reading of their sources. No record of what
+was not opened. Section added 2026-12-10 from the note's text and its commit messages; the sessions that wrote the note
+kept no reading list.

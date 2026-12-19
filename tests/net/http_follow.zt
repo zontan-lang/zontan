@@ -1,0 +1,166 @@
+module http_follow
+
+import std.io (print)
+import std.net (listen, serve, close_listener, read_request_bytes, write_response_bytes, Conn, HttpRequestBytes, HttpResponse, HttpResponseBytes, NetError)
+import std.net (http_get_bytes, http_follow, http_follow_bytes, Followed)
+import std.task (spawn, stop, share, change, Shared, Change)
+import std.url (encode_component, query_value, resolve_url)
+
+struct Ports {
+    home: Int,
+    away: Int,
+    requests: Shared[List[Str]],
+}
+
+fn masked(text: Str, ports: Ports) -> Str {
+    text.replace("${ports.home}", "HOME").replace("${ports.away}", "AWAY")
+}
+
+fn show(ports: Ports, label: Str, outcome: Str) -> Unit uses io, task {
+    print(masked("${label}: ${outcome}", ports))
+    for request in change(ports.requests, fn(seen) { Change { state: [], reply: seen } }) {
+        print(masked("  ${request}", ports))
+    }
+}
+
+fn sent_headers(request: HttpRequestBytes) -> Str {
+    ["authorization", "cookie", "x-api-key", "host"].map(fn(name) { request.headers.get(name).unwrap_or("-") }).join(" | ")
+}
+
+fn redirect(conn: Conn, status: Int, target: Str) -> Result[Unit, NetError] uses net {
+    write_response_bytes(conn, status, ["Location: ${target}", "Set-Cookie: hop=1"], b"moved \xff")
+}
+
+fn countdown(conn: Conn, left: Int) -> Result[Unit, NetError] uses net {
+    if left == 0 { write_response_bytes(conn, 200, [], b"counted") } else { redirect(conn, 302, "/count/${left - 1}") }
+}
+
+fn answer(conn: Conn, request: HttpRequestBytes) -> Result[Unit, NetError] uses net {
+    let query = request.query
+    match request.path {
+        "/go" => redirect(conn, query_value(query, "status").and_then(to_int).unwrap_or(302), query_value(query, "to").unwrap_or("")),
+        "/twice" => write_response_bytes(conn, 302, ["Location: /first", "Location: /second"], b""),
+        "/nowhere" => write_response_bytes(conn, 302, [], b"no location"),
+        "/binary" => write_response_bytes(conn, 200, [], b"\xff\x00"),
+        "/missing" => write_response_bytes(conn, 404, ["Location: /end"], b"missing"),
+        path if path.starts_with("/count/") => countdown(conn, path.split("/")[2].to_int().unwrap_or(0)),
+        _ => write_response_bytes(conn, 200, [], b"end \xe2\x9c\x93"),
+    }
+}
+
+fn record(name: Str, ports: Ports, request: HttpRequestBytes) -> Unit uses task {
+    let query = if request.query == "" { "" } else { "?${request.query}" }
+    let line = "${name} ${request.method} ${request.path}${query} [${sent_headers(request)}]"
+    change(ports.requests, fn(seen) { Change { state: seen.push(line), reply: () } })
+}
+
+fn summary(result: Result[Followed[HttpResponse], NetError]) -> Str {
+    match result {
+        Ok(page) => "${page.response.status} \"${page.response.body}\" from ${page.url}",
+        Err(error) => "${error}",
+    }
+}
+
+fn summary_bytes(result: Result[Followed[HttpResponseBytes], NetError]) -> Str {
+    match result {
+        Ok(page) => "${page.response.status} ${page.response.body} from ${page.url}",
+        Err(error) => "${error}",
+    }
+}
+
+fn go(port: Int, target: Str) -> Str {
+    "http://127.0.0.1:${port}/go?to=${encode_component(target)}"
+}
+
+fn statuses(ports: Ports) -> Unit uses io, net, task {
+    let home = "http://127.0.0.1:${ports.home}"
+    for status in [301, 302, 303, 307, 308, 300, 305] {
+        let url = "${home}/go?status=${status}&to=%2Fend"
+        show(ports, "status ${status}", summary_bytes(http_follow_bytes(url)))
+    }
+    show(ports, "no location", summary(http_follow("${home}/nowhere")))
+    show(ports, "404 with a location", summary(http_follow("${home}/missing")))
+    show(ports, "http_get_bytes does not follow", match http_get_bytes("${home}/go?to=%2Fend") {
+        Ok(response) => "${response.status}",
+        Err(error) => "${error}",
+    })
+}
+
+fn targets(ports: Ports) -> Unit uses io, net, task {
+    for target in ["end", "./deep/../end?x=1", "/end#part", "?to=%2Fend", "//127.0.0.1:${ports.away}/end", "/a b\u{e9}", "HTTP://LOCALHOST:${ports.home}/end"] {
+        show(ports, "location ${target}", summary(http_follow(go(ports.home, target))))
+    }
+    show(ports, "two locations", summary(http_follow("http://127.0.0.1:${ports.home}/twice")))
+    let fragment = http_follow("http://127.0.0.1:${ports.home}/end?q#here")
+    show(ports, "fragment of the first URL", summary(fragment))
+    match fragment {
+        Ok(page) => show(ports, "link on that page", "${resolve_url(page.url, "other")}"),
+        Err(_) => {}
+    }
+}
+
+fn refusals(ports: Ports) -> Unit uses io, net, task {
+    for target in ["http://[::1", "ftp://127.0.0.1/", "http:g", "http:///p", "mailto:a@b", "http://me:pw@127.0.0.1:${ports.home}/", "http://@127.0.0.1:${ports.home}/", "http://127.0.0.1:99999/", "http://b\u{e9}.example/"] {
+        show(ports, "location ${target}", summary(http_follow(go(ports.home, target))))
+    }
+    for url in ["127.0.0.1/x", "ftp://127.0.0.1/", "http://me:pw@127.0.0.1:${ports.home}/end", "http://127.0.0.1:${ports.home}/a\nb"] {
+        show(ports, "first URL", summary(http_follow(url)))
+    }
+    show(ports, "bad header", summary(http_follow("http://127.0.0.1:${ports.home}/end", ["no colon"])))
+}
+
+fn limits(ports: Ports) -> Unit uses io, net, task {
+    let home = "http://127.0.0.1:${ports.home}"
+    show(ports, "10 redirects", summary(http_follow("${home}/count/10")))
+    show(ports, "11 redirects", summary(http_follow("${home}/count/11")))
+    show(ports, "a loop", summary(http_follow("${home}/go?to=")))
+}
+
+fn bodies(ports: Ports) -> Unit uses io, net, task {
+    show(ports, "binary end, text", summary(http_follow(go(ports.home, "/binary"))))
+    show(ports, "binary end, bytes", summary_bytes(http_follow_bytes(go(ports.home, "/binary"))))
+}
+
+fn headers(ports: Ports) -> Unit uses io, net, task {
+    let secrets = ["Authorization: Bearer t", "Cookie: s=1", "X-Api-Key: k"]
+    let home = ports.home
+    let away = ports.away
+    let home_url = "http://127.0.0.1:${home}/end"
+    show(ports, "same host and port", summary(http_follow(go(home, home_url), secrets)))
+    show(ports, "another port", summary(http_follow(go(home, "http://127.0.0.1:${away}/end"), secrets)))
+    show(ports, "another host name", summary(http_follow(go(home, "http://localhost:${home}/end"), secrets)))
+    show(ports, "away and back", summary(http_follow(go(home, go(away, go(home, "/end"))), secrets)))
+    show(ports, "away and back, bytes", summary_bytes(http_follow_bytes(go(home, go(away, home_url)), secrets)))
+    show(ports, "a Host header stays home", summary(http_follow(go(home, go(home, go(away, "/end"))), ["Host: virtual.example"])))
+}
+
+fn serve_as(name: Str, ports: Ports, conn: Conn) -> Unit uses net, task {
+    match read_request_bytes(conn) {
+        Ok(request) => {
+            record(name, ports, request)
+            let sent = answer(conn, request)
+        }
+        Err(_) => {}
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io, net, task {
+    let home = listen("127.0.0.1", 0).map_err(fn(e) { "listen: ${e}" })?
+    let away = listen("127.0.0.1", 0).map_err(fn(e) { "listen: ${e}" })?
+    let ports = Ports { home: home.port, away: away.port, requests: share([]) }
+    let home_server = spawn(fn() { serve(home, 1, fn(conn) { serve_as("home", ports, conn) }) })
+    let away_server = spawn(fn() { serve(away, 1, fn(conn) { serve_as("away", ports, conn) }) })
+    close_listener(home)
+    close_listener(away)
+    statuses(ports)
+    targets(ports)
+    refusals(ports)
+    limits(ports)
+    bodies(ports)
+    headers(ports)
+    stop(home_server)
+    stop(away_server)
+    let closed = http_follow("http://127.0.0.1:${ports.home}/end")
+    show(ports, "closed port", summary(closed))
+    Ok(())
+}

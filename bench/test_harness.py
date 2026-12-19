@@ -1,12 +1,15 @@
 import io
 import json
 import shutil
+import subprocess
+import sys
 
 import pytest
 
 import blackbox
 import check_tool
 import harness
+import understand
 
 ZERO_USAGE = {name: 0 for name in harness.USAGE_FIELDS}
 
@@ -40,6 +43,8 @@ def project_agent(task, language, version, workdir, replies):
 def test_every_reference_passes_on_the_first_attempt(tmp_path):
     harness.build_lang()
     for task in harness.select_tasks([]):
+        if harness.is_understand(task):
+            continue
         if harness.is_program(task) and blackbox.missing_requirements(task):
             continue
         for language in harness.LANGUAGES.values():
@@ -230,7 +235,7 @@ def test_tool_uses_keep_tool_names_and_file_names():
                   {"type": "tool_use", "name": "mcp__checker__check", "input": {}}]}},
               {"type": "result", "result": "Done."}]
     assert harness.tool_uses(events) == [{"tool": "Read", "target": "nodes.zt"},
-                                         {"tool": "Grep", "target": "Unary {"},
+                                         {"tool": "Grep", "target": "Unary {", "pattern": "Unary {"},
                                          {"tool": "mcp__checker__check", "target": ""}]
     assert harness.stream_events('{"a": 1}\nnot json\n') == [{"a": 1}]
 
@@ -373,3 +378,241 @@ def test_agent_command_and_model_ids_come_from_the_environment(monkeypatch):
     monkeypatch.delenv("ZT_AGENT")
     with pytest.raises(SystemExit):
         harness.agent_command()
+
+
+def git(*arguments):
+    return subprocess.run(["git", "-C", str(harness.ROOT), *arguments], capture_output=True, text=True,
+                          check=True).stdout.strip()
+
+
+def understand_task(directory, files=None):
+    task = directory / "tasks" / "900-understand"
+    task.mkdir(parents=True)
+    harness.write_files(task, {"task.md": "# Symptom\n", "base": f"{git('rev-parse', 'HEAD')} "
+                               f"{git('rev-parse', 'HEAD^{tree}')}\n", **(files or {})})
+    return task
+
+
+def workspace(directory, task):
+    language = harness.language_for(harness.LANGUAGES["zontan"], task)
+    project = directory / "project"
+    language.write_starter(project)
+    return language, project
+
+
+def edit_file(path, old, new):
+    text = path.read_text()
+    assert old in text
+    path.write_text(text.replace(old, new, 1))
+
+
+def test_understand_starter_is_the_base_without_history_tests_or_bench(tmp_path):
+    task = understand_task(tmp_path)
+    language, project = workspace(tmp_path, task)
+    assert sorted(path.name for path in project.iterdir()) == ["SPEC.md", "compiler", "lib"]
+    assert harness.changed_files(language, language.base.tree, project) == {}
+    (project / "compiler" / "added.zt").write_text("module added\n")
+    assert list(harness.changed_files(language, language.base.tree, project)) == ["compiler/added.zt"]
+
+
+def test_understand_task_refuses_a_base_whose_tree_changed(tmp_path):
+    task = understand_task(tmp_path)
+    (task / "base").write_text(f"{git('rev-parse', 'HEAD')} {'0' * 40}")
+    with pytest.raises(RuntimeError, match="records"):
+        harness.language_for(harness.LANGUAGES["zontan"], task)
+
+
+def test_understand_check_reports_every_broken_caller_across_modules(tmp_path):
+    task = understand_task(tmp_path)
+    language, project = workspace(tmp_path, task)
+    assert language.check_workspace(project) == (True, "No problems found.")
+    edit_file(project / "compiler" / "diag.zt", "pub fn make_error(code: Str,", "pub fn make_error(extra: Int, code: Str,")
+    clean, report = language.check_workspace(project)
+    summary = understand.diagnostic_summary(report)
+    broken = [json.loads(line)["file"] for line in report.splitlines()]
+    calls = sum(path.read_text().count("make_error(") for path in (project / "compiler").glob("*.zt")
+                if path.name != "stdlib.zt") - 1
+    assert not clean and "E0207" not in report
+    assert len(broken) >= 5 and sum(summary["codes"].values()) >= calls
+
+
+def test_understand_check_adds_what_the_seed_refuses_in_changed_modules(tmp_path, monkeypatch):
+    task = understand_task(tmp_path)
+    language, project = workspace(tmp_path, task)
+    seed = tmp_path / "seed"
+    seed.write_text('#!/bin/sh\necho \'{"file":"\'$2\'","ok":false,"diagnostics":[{"code":"E0100","fix":{}}]}\'\n'
+                    'exit 1\n')
+    seed.chmod(0o755)
+    monkeypatch.setattr(understand.Base, "seed", property(lambda base: seed))
+    assert language.check_workspace(project)[0]
+    (project / "compiler" / "diag.zt").write_text((project / "compiler" / "diag.zt").read_text() + "\n")
+    clean, report = language.check_workspace(project)
+    assert not clean and report.startswith('seed: {"file": "diag.zt"')
+    assert understand.diagnostic_summary(report) == {"codes": {"E0100": 1}, "with_fix": 1}
+
+
+def test_case_runner_compares_the_three_outputs_and_times_out(tmp_path):
+    harness.build_lang()
+    language = harness.language_for(harness.LANGUAGES["zontan"], understand_task(tmp_path))
+    program = ('module {name}\n\nimport std.io (print)\n\nfn main() -> Result[Unit, Str] uses io {{\n'
+               '    {body}\n}}\n')
+    cases = tmp_path / "native"
+    (cases / "expected").mkdir(parents=True)
+    harness.write_files(cases, {
+        "good.zt": program.format(name="good", body='print("hi")\n    Err("no")'),
+        "expected/good.stdout": "hi\n", "expected/good.stderr": "error: no\n", "expected/good.exit": "1\n",
+        "wrong.zt": program.format(name="wrong", body='print("hi")\n    Ok(())'),
+        "hangs.zt": program.format(name="hangs", body="while true {}\n    Ok(())"),
+    })
+    result = harness.run_in(tmp_path, [harness.ZONTAN_BIN, "run", harness.BENCH / "run_cases.zt",
+                                       language.base.compiler, tmp_path / "cache", 5, cases / "good.zt",
+                                       cases / "wrong.zt", cases / "hangs.zt"], 120)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "good.zt" not in result.stdout and "wrong.zt: stdout differs" in result.stdout
+    assert "hangs.zt: timeout" in result.stdout and "1 passed, 2 failed" in result.stdout
+
+
+def test_understand_grading_builds_the_changes_and_runs_hidden_cases(tmp_path):
+    harness.build_lang()
+    hello = 'module hello\n\nimport std.io (print)\n\nfn main() -> Result[Unit, Str] uses io {\n    print("hi")\n    Ok(())\n}\n'
+    task = understand_task(tmp_path)
+    (task / "cases" / "ir" / "expected").mkdir(parents=True)
+    harness.write_files(task / "cases" / "ir", {"hello.zt": hello, "expected/hello.stdout": "hi\n"})
+    (task / "regression").write_text("tests/native/depth_equal.zt\n")
+    language, project = workspace(tmp_path, task)
+    grade = language.grade_reply(task, project, "Done.")
+    assert grade.passed, grade.feedback
+    (task / "cases" / "ir" / "expected" / "hello.stdout").write_text("bye\n")
+    grade = language.grade_reply(task, project, "Done.")
+    assert grade.stage == "tests" and "hello.zt: stdout differs" in grade.feedback
+    edit_file(project / "compiler" / "diag.zt", "pub fn make_error(", "pub fn make_error_renamed(")
+    grade = language.grade_reply(task, project, "Done.")
+    assert grade.stage == "build" and "make_error" in grade.feedback
+
+
+def test_graded_changes_leave_out_generated_and_grading_files():
+    files = {"compiler/diag.zt": "a", "compiler/stdlib.zt": "b", "compiler/error_fixtures.zt": "c",
+             "lib/std/io.zt": "d", "SPEC.md": "e"}
+    assert understand.graded_changes(files) == {"compiler/diag.zt": "a"}
+
+
+def test_answer_tasks_allow_two_answers(tmp_path):
+    task = understand_task(tmp_path, {"answers": "diag.make_error\n"})
+    language, project = workspace(tmp_path, task)
+    for replies, stages in ((["It is here.\nanswer: diag.with_fix", "answer: `diag.make_error`"],
+                             ["answer", "passed"]),
+                            (["answer: a.b", "answer: c.d", "answer: diag.make_error"], ["answer", "answer"])):
+        agent = scripted_agent(replies)
+        agent.project = project
+        record = harness.run_episode(agent, language, task, 5)
+        assert record["stages"] == stages
+        assert record["attempts"][0]["feedback"] == "wrong function"
+
+
+def test_understand_prompt_names_directories_entry_and_the_generated_module(tmp_path):
+    task = understand_task(tmp_path)
+    language = harness.language_for(harness.LANGUAGES["zontan"], task)
+    prompt = harness.first_prompt(language, task, check_tool=True, draft_first=True)
+    for expected in ("`compiler/` (", "`lib/` (", "`compiler/zontan.zt`", "do not read or edit", "`seed:`"):
+        assert expected in prompt
+    assert "diag.zt" not in prompt and "<file.zt>" not in prompt
+    assert language.base.tree.joinpath("SPEC.md").read_text() in language.system_prompt()
+
+
+def test_understand_doc_tool_takes_files_only_in_the_tool_on_arm(tmp_path):
+    task = understand_task(tmp_path)
+    language, project = workspace(tmp_path, task)
+    assert language.doc_command(["modules"], project) == [language.base.compiler, "doc", "modules"]
+    with pytest.raises(ValueError, match="not a file"):
+        language.doc_command(["compiler/diag.zt"], project)
+    tool_on = harness.language_for(harness.LANGUAGES["zontan"], task, doc_files=True)
+    assert tool_on.doc_command(["compiler/diag.zt", "make_error"], project) == [
+        harness.ZONTAN_BIN, "doc", "compiler/diag.zt", "make_error"]
+    for refused in (["../secret.zt"], ["compiler/diag.zt", "--json"], ["--short", "/elsewhere/check.zt"]):
+        with pytest.raises(ValueError):
+            tool_on.doc_command(refused, project)
+
+
+def test_tool_calls_record_inputs_and_result_sizes(tmp_path):
+    read = {"type": "tool_use", "id": "1", "name": "Read",
+            "input": {"file_path": f"{tmp_path}/compiler/diag.zt", "offset": 10, "limit": 2}}
+    events = [{"type": "assistant", "message": {"id": "m", "content": [read], "usage": {"output_tokens": 1}}},
+              {"type": "assistant", "message": {"id": "m", "content": [], "usage": {"output_tokens": 7}}},
+              {"type": "user", "message": {"content": [
+                  {"type": "tool_result", "tool_use_id": "1", "content": [{"type": "text", "text": "a\nbc"}]}]}}]
+    calls = harness.tool_uses(events, tmp_path)
+    assert calls == [{"tool": "Read", "target": "compiler/diag.zt", "offset": 10, "limit": 2, "result_bytes": 4,
+                      "result_lines": 2}]
+    assert harness.reading_totals(calls) == {"files_read": 1, "lines_read": 2}
+    assert [turn["output_tokens"] for turn in harness.turn_usage(events)] == [7]
+
+
+def fake_cli(directory, monkeypatch, result):
+    script = directory / "agent.py"
+    arguments = directory / "arguments.txt"
+    script.write_text(f"import sys\nopen({str(arguments)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+                      f"print({json.dumps(result)!r})\n")
+    monkeypatch.setenv("ZT_AGENT", f"{sys.executable} {script}")
+    return arguments
+
+
+def test_understand_run_caps_turns_and_stops_at_the_approved_cost(tmp_path, monkeypatch):
+    task = understand_task(tmp_path)
+    arguments = fake_cli(tmp_path, monkeypatch, {
+        "type": "result", "subtype": "error_max_turns", "is_error": True, "session_id": "s", "usage": {},
+        "num_turns": 150, "total_cost_usd": 2.0})
+    monkeypatch.setattr(harness, "TASKS", task.parent)
+    out = tmp_path / "results.jsonl"
+    flags = ["--languages", "zontan", "--runs", "3", "--jobs", "1", "--out", str(out)]
+    with pytest.raises(SystemExit, match="--max-cost"):
+        harness.main(flags)
+    harness.main([*flags, "--max-cost", "3"])
+    records = [json.loads(line) for line in out.read_text().splitlines()]
+    assert len(records) == 2 and "--max-turns 150" in arguments.read_text()
+    assert records[0]["stages"] == ["capped"] and records[0]["capped"] and not records[0]["passed"]
+    assert records[0]["cost_usd"] == 2.0 and records[0]["files_read"] == 0
+    harness.main([*flags, "--max-cost", "3"])
+    assert len(out.read_text().splitlines()) == 2
+
+
+def test_cost_of_a_resumed_session_is_not_counted_twice(tmp_path, monkeypatch):
+    reply = {"type": "result", "session_id": "s", "usage": {}, "result": ""}
+    agent = harness.CliAgent("mid", "low")
+    for session_total in (2.0, 3.0):
+        fake_cli(tmp_path, monkeypatch, {**reply, "total_cost_usd": session_total})
+        agent("system", [{"role": "user", "content": "go"}])
+    assert agent.cost_usd == 3.0 and agent.invocation_costs == [2.0, 1.0]
+
+
+def test_project_files_skip_what_the_python_check_writes(tmp_path):
+    (tmp_path / "main.py").write_text("x = 1\n")
+    assert harness.check_project(harness.LANGUAGES["python"], tmp_path)[0]
+    assert list(harness.project_files(tmp_path)) == ["main.py"]
+
+
+@pytest.mark.parametrize("reply", ["answer: diag.make_error.", "**answer: diag.make_error**",
+                                   "Found.\nanswer: `diag.make_error`."])
+def test_answers_ignore_markdown_and_a_final_period(reply):
+    assert understand.answer_in(reply) == "diag.make_error"
+
+
+def test_cases_that_golden_runs_another_way_are_refused(tmp_path):
+    understand.refuse_cases_the_runner_cannot_grade(tmp_path, [tmp_path / "tests" / "ir" / "a.zt"])
+    for case in ("tests/modules/a/app.zt", "tests/test/a.zt", "tests/desktop/a.zt"):
+        with pytest.raises(RuntimeError, match="only cases"):
+            understand.refuse_cases_the_runner_cannot_grade(tmp_path, [tmp_path / case])
+
+
+def test_a_read_outside_the_working_copy_keeps_its_full_path(tmp_path):
+    assert harness.shown_path("/elsewhere/compiler/diag.zt", tmp_path) == "/elsewhere/compiler/diag.zt"
+
+
+def test_every_understand_task_has_a_base_its_tag_and_a_way_to_grade():
+    tasks = [task for task in harness.select_tasks([]) if harness.is_understand(task)]
+    assert len(tasks) == 8
+    for task in tasks:
+        commit = understand.base_commit(task)
+        assert git("rev-parse", f"understand/{task.name}-base") == commit
+        assert (task / "task.md").is_file()
+        assert (task / "reference").is_file() != (task / "reference.patch").is_file()
+        assert (task / "answers").is_file() or (task / "cases").is_dir() or (task / "test_modules").is_dir()

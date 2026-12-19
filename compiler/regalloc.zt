@@ -3,6 +3,7 @@ module regalloc
 import types (Ty)
 import ast (BinaryOp)
 import ir (Func, Inst, Op, Term, op_operands, term_edges, term_uses)
+import unroll (predecessors)
 
 pub enum Home {
     HomeSlot,
@@ -10,27 +11,48 @@ pub enum Home {
     HomeD(Int),
 }
 
-const X_POOL_FIRST: Int = 19
-const X_POOL_LAST: Int = 27
-const X_SCRATCH_FIRST: Int = 0
-const X_SCRATCH_LAST: Int = 8
-const X_ARGUMENTS: Int = 8
-const EVERY_SCRATCH: Int = 511
-const D_CALLEE_SAVED_FIRST: Int = 8
-const D_CALLEE_SAVED_LAST: Int = 15
-const D_CALLER_SAVED_FIRST: Int = 16
-const D_CALLER_SAVED_LAST: Int = 31
-const D_ARGUMENTS_FIRST: Int = 3
-const D_ARGUMENTS_LAST: Int = 7
+pub struct Machine {
+    free_general: List[Int],
+    saved_general: List[Int],
+    free_float: List[Int],
+    argument_float: List[Int],
+    saved_float: List[Int],
+    passing_general: List[Int],
+    passing_float: List[Int],
+}
+
+pub fn arm64_machine() -> Machine {
+    Machine {
+        free_general: range(1, 9).push(0),
+        saved_general: range(19, 28),
+        free_float: range(16, 32),
+        argument_float: range(3, 8),
+        saved_float: range(8, 16),
+        passing_general: range(0, 8),
+        passing_float: range(0, 8),
+    }
+}
+
+fn scratch_mask(machine: Machine) -> Int {
+    machine.free_general.fold(0, fn(mask, reg) { bor(mask, shl(1, reg)) })
+}
+
 const LOOP_WEIGHT: Int = 8
 const MAX_LOOP_DEPTH: Int = 6
 const DENSITY_SCALE: Int = 65_536
 const D_RANK_BASE: Int = 1_000
 
-pub fn is_callee_saved(home: Home) -> Bool {
+pub fn is_scratch(machine: Machine, home: Home) -> Bool {
     match home {
-        HomeX(reg) => reg >= X_POOL_FIRST && reg <= X_POOL_LAST,
-        HomeD(reg) => reg >= D_CALLEE_SAVED_FIRST && reg <= D_CALLEE_SAVED_LAST,
+        HomeX(reg) => machine.free_general.contains(reg),
+        _ => false,
+    }
+}
+
+pub fn is_callee_saved(machine: Machine, home: Home) -> Bool {
+    match home {
+        HomeX(reg) => machine.saved_general.contains(reg),
+        HomeD(reg) => machine.saved_float.contains(reg),
         HomeSlot => false,
     }
 }
@@ -97,11 +119,60 @@ pub struct Allocation {
     slot_words: Int,
 }
 
+pub enum Place {
+    PlaceX(Int),
+    PlaceD(Int),
+    PlaceSlot(Int),
+}
+
+pub struct Move {
+    dst: Place,
+    src: Place,
+}
+
+pub struct MovePlan {
+    entry: List[Move],
+    edges: List[List[List[Move]]],
+    returns: List[List[Move]],
+}
+
+pub const CYCLE_TEMP: Int = 9
+
+fn ready_move(moves: List[Move]) -> Option[Int] {
+    for at in range(0, moves.len()) {
+        let dst = moves[at].dst
+        if moves.all(fn(other) { other.src != dst }) {
+            return Some(at)
+        }
+    }
+    None
+}
+
+pub fn sequence_moves(start: List[Move]) -> List[Move] {
+    let mut moves = start.filter(fn(entry) { entry.dst != entry.src })
+    let mut sequenced: List[Move] = []
+    while moves.len() > 0 {
+        match ready_move(moves) {
+            Some(at) => {
+                sequenced = sequenced.push(moves[at])
+                moves = moves.take(at) + moves.drop(at + 1)
+            }
+            None => {
+                let blocked = moves[0].dst
+                let temp = PlaceX(CYCLE_TEMP)
+                sequenced = sequenced.push(Move { dst: temp, src: blocked })
+                moves = moves.map(fn(entry) { if entry.src == blocked { Move { dst: entry.dst, src: temp } } else { entry } })
+            }
+        }
+    }
+    sequenced
+}
+
 pub const NO_SLOT: Int = -1
 const ALIGNED_PAIR_WORDS: Int = 3
 const NO_POINT: Int = -1
 
-pub fn allocate(func: Func, calls_code: fn(Inst) -> Bool, writes_result_last: fn(Int, Inst) -> Bool, needs_home: fn(Int) -> Bool, keeps_scratch: fn(Inst) -> Bool, jump_keeps_scratch: fn(Int) -> Bool) -> Allocation {
+pub fn allocate(machine: Machine, func: Func, calls_code: fn(Inst) -> Bool, writes_result_last: fn(Int, Inst) -> Bool, needs_home: fn(Int) -> Bool, keeps_scratch: fn(Inst) -> Bool, jump_keeps_scratch: fn(Int) -> Bool) -> Allocation {
     let starts = block_starts(func)
     let live = liveness(func)
     let mut found = spans(func, starts, live.live_in, live.live_out)
@@ -130,9 +201,27 @@ pub fn allocate(func: Func, calls_code: fn(Inst) -> Bool, writes_result_last: fn
         }
     }
     moves = moves.push(0)
-    let boundaries = Boundaries { calls: call_points, moves: moves, clobbers: scratch_clobbers(func, starts, keeps_scratch, jump_keeps_scratch) }
-    let homes = scan(func, found, boundaries, hints_of(func, writes_result_last), spill_weights(func))
+    let boundaries = Boundaries { calls: call_points, moves: moves, clobbers: scratch_clobbers(scratch_mask(machine), func, starts, keeps_scratch, jump_keeps_scratch) }
+    let homes = scan(machine, func, found, boundaries, hints_of(machine, func, writes_result_last), spill_weights(func))
     stack_slots(func.value_types, first_points, last_points, homes)
+}
+
+pub fn frame_slots_only(func: Func) -> Allocation {
+    let live = liveness(func)
+    let found = spans(func, block_starts(func), live.live_in, live.live_out)
+    own_slots(func.value_types, first_points_of(found))
+}
+
+fn own_slots(types: List[Ty], first_points: List[Int]) -> Allocation {
+    let mut slots: List[Int] = first_points.map(fn(_) { NO_SLOT })
+    let mut words = 0
+    for value in range(0, first_points.len()) {
+        if first_points[value] != NO_POINT {
+            slots[value] = words
+            words += slot_width(types[value])
+        }
+    }
+    Allocation { homes: first_points.map(fn(_) { HomeSlot }), slots: slots, slot_words: words }
 }
 
 fn first_points_of(spans: List[Option[Span]]) -> List[Int] {
@@ -177,31 +266,31 @@ fn stack_slots(types: List[Ty], first_points: List[Int], last_points: List[Int],
     Allocation { homes: homes, slots: slots, slot_words: busy_until.len() }
 }
 
-fn scratch_clobbers(func: Func, starts: List[Int], keeps_scratch: fn(Inst) -> Bool, jump_keeps_scratch: fn(Int) -> Bool) -> List[Int] {
+fn scratch_clobbers(every_scratch: Int, func: Func, starts: List[Int], keeps_scratch: fn(Inst) -> Bool, jump_keeps_scratch: fn(Int) -> Bool) -> List[Int] {
     let point_count = func.blocks.fold(0, fn(total, block) { total + block.insts.len() + 2 })
     let mut clobbers: List[Int] = range(0, point_count).map(fn(_) { 0 })
     for index in range(0, func.blocks.len()) {
         let block = func.blocks[index]
         for at in range(0, block.insts.len()) {
             if !keeps_scratch(block.insts[at]) {
-                clobbers[starts[index] + 1 + at] = EVERY_SCRATCH
+                clobbers[starts[index] + 1 + at] = every_scratch
             }
         }
         if !jump_keeps_scratch(index) {
-            clobbers[starts[index] + 1 + block.insts.len()] = EVERY_SCRATCH
+            clobbers[starts[index] + 1 + block.insts.len()] = every_scratch
         }
     }
     clobbers
 }
 
-fn scratch_kept(boundaries: Boundaries, span: Span) -> List[Home] {
+fn scratch_kept(machine: Machine, boundaries: Boundaries, span: Span) -> List[Home] {
     let mut clobbered = 0
     for interval in span.ranges {
         for at in range(interval.start, interval.end + 1) {
             clobbered = bor(clobbered, boundaries.clobbers[at])
         }
     }
-    x_homes(X_SCRATCH_FIRST + 1, X_SCRATCH_LAST).push(HomeX(X_SCRATCH_FIRST)).filter(fn(home) {
+    x_homes(machine.free_general).filter(fn(home) {
         match home {
             HomeX(reg) => band(shr(clobbered, reg), 1) == 0,
             _ => false,
@@ -308,19 +397,19 @@ fn spill_weights(func: Func) -> List[Int] {
     weights
 }
 
-fn argument_registers(func: Func) -> List[Option[Int]] {
+fn argument_registers(machine: Machine, func: Func) -> List[Option[Int]] {
     let mut registers: List[Option[Int]] = func.value_types.map(fn(_) { None })
     let params = func.blocks[0].params
-    for index in range(0, min(params.len(), X_ARGUMENTS)) {
+    for index in range(0, min(params.len(), machine.passing_general.len())) {
         let ty = func.value_types[params[index]]
         if ty != TyFloat && ty != TyFloat2 {
-            registers[params[index]] = Some(index)
+            registers[params[index]] = Some(machine.passing_general[index])
         }
     }
     registers
 }
 
-fn hints_of(func: Func, writes_result_last: fn(Int, Inst) -> Bool) -> Hints {
+fn hints_of(machine: Machine, func: Func, writes_result_last: fn(Int, Inst) -> Bool) -> Hints {
     let mut updated_base: List[Option[Int]] = func.value_types.map(fn(_) { None })
     let mut reusable_operands: List[List[Int]] = func.value_types.map(fn(_) { [] })
     let mut edge_partners: List[List[Int]] = func.value_types.map(fn(_) { [] })
@@ -347,7 +436,7 @@ fn hints_of(func: Func, writes_result_last: fn(Int, Inst) -> Bool) -> Hints {
             }
         }
     }
-    Hints { argument_register: argument_registers(func), updated_base: updated_base, reusable_operands: reusable_operands, edge_partners: edge_partners }
+    Hints { argument_register: argument_registers(machine, func), updated_base: updated_base, reusable_operands: reusable_operands, edge_partners: edge_partners }
 }
 
 fn block_starts(func: Func) -> List[Int] {
@@ -383,17 +472,29 @@ pub fn liveness(func: Func) -> Liveness {
     }
     let mut live_in = upward
     let mut live_out: List[Map[Int, Bool]] = range(0, count).map(fn(_) { empty_map() })
+    let preds = predecessors(func)
+    let mut queued = range(0, count).map(fn(_) { true })
     let mut changed = true
     while changed {
         changed = false
         let mut index = count - 1
         while index >= 0 {
+            if !queued[index] {
+                index -= 1
+                continue
+            }
+            queued[index] = false
             let mut out: Map[Int, Bool] = empty_map()
             for edge in term_edges(func.blocks[index].term) {
                 out = union_into(out, live_in[edge.target].keys())
             }
             let defined = defs[index]
             let inside = union_into(upward[index], out.keys().filter(fn(value) { !defined.has_key(value) }))
+            if inside != live_in[index] {
+                for pred in preds[index] {
+                    queued[pred] = true
+                }
+            }
             if inside != live_in[index] || out != live_out[index] {
                 live_in[index] = inside
                 live_out[index] = out
@@ -489,18 +590,18 @@ fn spans(func: Func, starts: List[Int], live_in: List[Map[Int, Bool]], live_out:
     found
 }
 
-fn x_homes(first: Int, last: Int) -> List[Home] {
-    range(first, last + 1).map(fn(reg) { HomeX(reg) })
+fn x_homes(regs: List[Int]) -> List[Home] {
+    regs.map(fn(reg) { HomeX(reg) })
 }
 
-fn d_homes(first: Int, last: Int) -> List[Home] {
-    range(first, last + 1).map(fn(reg) { HomeD(reg) })
+fn d_homes(regs: List[Int]) -> List[Home] {
+    regs.map(fn(reg) { HomeD(reg) })
 }
 
-fn candidates(ty: Ty, crosses_call: Bool, touches_moves: Bool, scratch: List[Home]) -> List[Home] {
-    let callee_saved = d_homes(D_CALLEE_SAVED_FIRST, D_CALLEE_SAVED_LAST)
-    let arguments = if touches_moves { [] } else { d_homes(D_ARGUMENTS_FIRST, D_ARGUMENTS_LAST) }
-    let caller_saved = d_homes(D_CALLER_SAVED_FIRST, D_CALLER_SAVED_LAST) + arguments
+fn candidates(machine: Machine, ty: Ty, crosses_call: Bool, touches_moves: Bool, scratch: List[Home]) -> List[Home] {
+    let callee_saved = d_homes(machine.saved_float)
+    let arguments = if touches_moves { [] } else { d_homes(machine.argument_float) }
+    let caller_saved = d_homes(machine.free_float) + arguments
     if ty == TyFloat2 && crosses_call {
         return []
     }
@@ -510,7 +611,7 @@ fn candidates(ty: Ty, crosses_call: Bool, touches_moves: Bool, scratch: List[Hom
     if ty == TyFloat || ty == TyFloat2 {
         return caller_saved + callee_saved
     }
-    scratch + x_homes(X_POOL_FIRST, X_POOL_LAST)
+    scratch + x_homes(machine.saved_general)
 }
 
 fn keep_priority(weights: List[Int], value: Int, span: Span) -> Priority {
@@ -620,7 +721,7 @@ fn swap_remove(active: List[Active], at: Int) -> List[Active] {
     kept.take(last)
 }
 
-fn scan(func: Func, spans: List[Option[Span]], boundaries: Boundaries, hints: Hints, weights: List[Int]) -> List[Home] {
+fn scan(machine: Machine, func: Func, spans: List[Option[Span]], boundaries: Boundaries, hints: Hints, weights: List[Int]) -> List[Home] {
     let mut homes: List[Home] = spans.map(fn(_) { HomeSlot })
     let mut order: List[Active] = []
     for value in range(0, spans.len()) {
@@ -638,7 +739,7 @@ fn scan(func: Func, spans: List[Option[Span]], boundaries: Boundaries, hints: Hi
         active = active.filter(fn(other) { span_end(other.span) >= start })
         let crosses_call = boundaries.calls.any(fn(at) { crosses(span, at) })
         let touches_moves = boundaries.moves.any(fn(at) { touches(span, at) })
-        let pool = candidates(func.value_types[value], crosses_call, touches_moves, scratch_kept(boundaries, span))
+        let pool = candidates(machine, func.value_types[value], crosses_call, touches_moves, scratch_kept(machine, boundaries, span))
         match free_home(homes, active, spans, hints, value, span, pool) {
             Some(home) => {
                 homes[value] = home
@@ -701,9 +802,94 @@ test "a stack slot stays taken from the first to the last point of its value, ho
     assert plan.slots == [0, 1, 0]
 }
 
+test "the degrade gives every value with a first point frame slot words of its own, a float pair three" {
+    let plan = own_slots([TyInt, TyFloat2, TyInt, TyFloat], [0, 1, NO_POINT, 1])
+    assert plan.homes == [HomeSlot, HomeSlot, HomeSlot, HomeSlot]
+    assert plan.slots == [0, 1, NO_SLOT, 4]
+    assert plan.slot_words == 5
+}
+
 test "homes order slot, then x registers, then d registers" {
     assert home_less(HomeSlot, HomeX(1))
     assert home_less(HomeX(27), HomeD(3))
     assert home_less(HomeD(8), HomeD(15))
-    assert is_callee_saved(HomeX(19)) && !is_callee_saved(HomeX(8)) && is_callee_saved(HomeD(15)) && !is_callee_saved(HomeD(16))
+    let machine = arm64_machine()
+    assert is_callee_saved(machine, HomeX(19)) && !is_callee_saved(machine, HomeX(8)) && is_callee_saved(machine, HomeD(15)) && !is_callee_saved(machine, HomeD(16))
+}
+
+fn general_homes(machine: Machine) -> List[List[Home]] {
+    [x_homes(machine.free_general), x_homes(machine.saved_general)]
+}
+
+fn float_homes(machine: Machine) -> List[List[Home]] {
+    [d_homes(machine.free_float), d_homes(machine.argument_float), d_homes(machine.saved_float)]
+}
+
+fn shares_a_home(a: List[Home], b: List[Home]) -> Bool {
+    a.any(fn(home) { b.contains(home) })
+}
+
+test "the arm64 record keeps the five allocatable lists pairwise disjoint" {
+    let lists = general_homes(arm64_machine()) + float_homes(arm64_machine())
+    for i in range(0, lists.len()) {
+        for j in range(i + 1, lists.len()) {
+            assert !shares_a_home(lists[i], lists[j])
+        }
+    }
+}
+
+test "the arm64 record saves only AAPCS64 callee-saved registers" {
+    let machine = arm64_machine()
+    let callee_saved_general = [19, 20, 21, 22, 23, 24, 25, 26, 27, 28]
+    let callee_saved_float = [8, 9, 10, 11, 12, 13, 14, 15]
+    assert machine.saved_general.all(fn(reg) { callee_saved_general.contains(reg) })
+    assert machine.saved_float.all(fn(reg) { callee_saved_float.contains(reg) })
+    assert !machine.free_general.any(fn(reg) { callee_saved_general.contains(reg) })
+    assert !machine.free_float.any(fn(reg) { callee_saved_float.contains(reg) })
+    assert !machine.argument_float.any(fn(reg) { callee_saved_float.contains(reg) })
+}
+
+test "the arm64 record holds no platform, frame, link or stack register" {
+    let machine = arm64_machine()
+    let reserved = [16, 17, 18, 28, 29, 30, 31]
+    for regs in [machine.free_general, machine.saved_general, machine.passing_general] {
+        assert !regs.any(fn(reg) { reserved.contains(reg) })
+        assert regs.all(fn(reg) { reg >= 0 })
+    }
+    for regs in [machine.free_float, machine.argument_float, machine.saved_float, machine.passing_float] {
+        assert regs.all(fn(reg) { reg >= 0 && reg <= 31 })
+    }
+}
+
+test "the arm64 record keeps codegen's template temporaries x9-x17 and d0-d2 out of every home list" {
+    let machine = arm64_machine()
+    let temporaries_general = range(9, 18)
+    let temporaries_float = [0, 1, 2]
+    for regs in [machine.free_general, machine.saved_general] {
+        assert !regs.any(fn(reg) { temporaries_general.contains(reg) })
+    }
+    for regs in [machine.free_float, machine.argument_float, machine.saved_float] {
+        assert !regs.any(fn(reg) { temporaries_float.contains(reg) })
+    }
+}
+
+test "the arm64 record passes in exactly x0-x7 and d0-d7" {
+    let machine = arm64_machine()
+    assert machine.passing_general == [0, 1, 2, 3, 4, 5, 6, 7]
+    assert machine.passing_float == [0, 1, 2, 3, 4, 5, 6, 7]
+}
+
+test "the scratch mask covers exactly the free general registers" {
+    assert scratch_mask(arm64_machine()) == 511
+    assert is_scratch(arm64_machine(), HomeX(0)) && is_scratch(arm64_machine(), HomeX(8)) && !is_scratch(arm64_machine(), HomeX(9)) && !is_scratch(arm64_machine(), HomeD(0))
+}
+
+test "a move cycle goes through the cycle temp and a move to itself is dropped" {
+    let swap = [Move { dst: PlaceX(1), src: PlaceX(2) }, Move { dst: PlaceX(2), src: PlaceX(1) }, Move { dst: PlaceD(3), src: PlaceD(3) }]
+    assert sequence_moves(swap) == [Move { dst: PlaceX(CYCLE_TEMP), src: PlaceX(1) }, Move { dst: PlaceX(1), src: PlaceX(2) }, Move { dst: PlaceX(2), src: PlaceX(CYCLE_TEMP) }]
+}
+
+test "a move chain reads each place before it is overwritten" {
+    let chain = [Move { dst: PlaceX(2), src: PlaceX(1) }, Move { dst: PlaceSlot(4), src: PlaceX(2) }, Move { dst: PlaceD(16), src: PlaceSlot(0) }]
+    assert sequence_moves(chain) == [Move { dst: PlaceSlot(4), src: PlaceX(2) }, Move { dst: PlaceX(2), src: PlaceX(1) }, Move { dst: PlaceD(16), src: PlaceSlot(0) }]
 }

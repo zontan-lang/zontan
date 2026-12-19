@@ -5,6 +5,7 @@ import lexer (Keyword, StrPart, Tok, Token, lex)
 import ast (Ident, Ast, Module, Import, Item, ItemKind, FnDecl, Param, ContractKind, Contract, StructDecl, FieldDecl, EnumDecl, Variant, VariantPayload, ConstDecl, TestDecl, TypeExprKind, ExprKind, StrSegment, FieldInit, UnaryOp, BinaryOp, Lambda, LambdaParam, MatchArm, Block, Stmt, StmtKind, Place, PlaceStep, AssignOp, PatternKind, FieldPattern, ListRest, QualifiedVariant, EQUALITY_PRECEDENCE, empty_ast, add_expr, add_pattern, add_type, type_text, precedence, is_comparison, binary_symbol)
 
 const SYNTAX: Str = "E0100"
+pub const NO_MODULE_LINE: Str = "a file must start with `module <name>`"
 const PATH_SEPARATOR: Str = "E0101"
 const ANGLE_GENERICS: Str = "E0102"
 const RUST_TYPE: Str = "E0103"
@@ -437,7 +438,7 @@ fn parse_module(p: mut Parser) -> Module {
 
 fn module_header(p: mut Parser) -> Option[Ident] {
     if !at_keyword(p, KwModule) {
-        report(mut p, SYNTAX, "a file must start with `module <name>`", peek_span(p))
+        report(mut p, SYNTAX, NO_MODULE_LINE, peek_span(p))
         return None
     }
     let from = p.pos
@@ -469,12 +470,43 @@ fn parse_import(p: mut Parser) -> Result[Import, Unit] {
     }
     expect_tok(mut p, TkLParen, "`(` and the imported names")?
     let mut names: List[Ident] = []
+    let mut local_names: List[Ident] = []
     while list_item_follows(mut p, TkRParen) {
-        names = names.push(parse_any_name(mut p, "an imported name")?)
+        let name = parse_any_name(mut p, "an imported name")?
+        names = names.push(name)
+        local_names = local_names.push(parse_import_alias(mut p, name)?)
         list_separator(mut p, TkRParen, "`)`")?
     }
     skip_token(mut p)
-    Ok(Import { path: path, names: names, span: span_from(p, from) })
+    Ok(Import { path: path, names: names, local_names: local_names, span: span_from(p, from) })
+}
+
+fn parse_import_alias(p: mut Parser, name: Ident) -> Result[Ident, Unit] {
+    if !at_name_text(p, "as") {
+        return Ok(name)
+    }
+    let as_span = bump(mut p)
+    let alias = parse_any_name(mut p, "the local name after `as`")?
+    if alias.text == name.text {
+        report_fix(mut p, SYNTAX, "`as ${alias.text}` repeats the imported name; delete it", as_span, new_span(name.span.end, alias.span.end), "")
+    } else if name_style(alias.text) != name_style(name.text) {
+        report(mut p, SYNTAX, "the local name `${alias.text}` must have the same case as `${name.text}`: ${name_style(name.text)} (§2)", alias.span)
+    }
+    Ok(alias)
+}
+
+fn name_style(text: Str) -> Str {
+    let first = text.byte_at(0)
+    if first < 65 || first > 90 {
+        return "snake_case"
+    }
+    for i in range(1, text.len()) {
+        let b = text.byte_at(i)
+        if b >= 97 && b <= 122 {
+            return "PascalCase"
+        }
+    }
+    "SCREAMING_SNAKE"
 }
 
 fn parse_item(p: mut Parser, items: mut List[Item]) -> Result[Unit, Unit] {

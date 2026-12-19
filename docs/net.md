@@ -47,7 +47,8 @@ pub fn close_listener(listener: Listener) -> Unit uses net
 - `Closed` covers reset, broken pipe and abort; writing to a closed peer never kills the process (MSG_NOSIGNAL on
   Linux, SO_NOSIGPIPE on macOS).
 - Every socket is close-on-exec on Linux and has TCP_NODELAY, so request/response protocols do not stall on Nagle.
-- wasm has no sockets: compiling a program that calls `std.net` for wasm is a build error.
+- wasm has no sockets: compiling for wasm a program that reaches a `std.net` call (also as a function value) is E0304 at
+  that place; an import alone is fine.
 
 ## Name resolution (step 2)
 
@@ -98,8 +99,8 @@ pub fn read_response(conn: Conn, method: Str) -> Result[HttpResponse, NetError] 
 - `NetError` gained `BadRequest(Str)` (the program asked for something malformed: the URL, the method or a header)
   and `BadResponse(Str)` (the server broke HTTP/1.1, or the body is not UTF-8). One error type keeps `?` working
   across `connect`, `read` and `http_get` in the same function.
-- A status that is not 2xx is an `Ok` response: the program decides what 404 means. Redirects are not followed;
-  the 3xx response with its `location` header comes back as is.
+- A status that is not 2xx is an `Ok` response: the program decides what 404 means. These functions do not
+  follow redirects: the 3xx response with its `location` header comes back as is. `http_follow` follows them (below).
 - URL: `http://host[:port][/path][?query][#fragment]`, scheme case-insensitive, IPv6 hosts in brackets. `https://`
   URLs default to port 443 and connect with TLS 1.3 ([tls](tls.md) §1); user info
   (`me:pw@`) is `BadRequest` that points to an `Authorization` header. The fragment is dropped; spaces and non-ASCII
@@ -124,6 +125,22 @@ pub fn read_response(conn: Conn, method: Str) -> Result[HttpResponse, NetError] 
   splits a character was checked against a Python server by hand, since a `Str` cannot hold half a character.
 - The runtime builds the headers `Map`, so `prepare_runtime` now runs `lower_maps` on the runtime too (a no-op for
   every other runtime function).
+
+## Redirects (2026-12-17)
+
+`http_follow(url)`, `http_follow(url, headers)` and their `_bytes` twins are a GET that follows redirects and returns
+`Followed[R] { url, response }`. Design and reasons: [path-url](notes/path-url.md) §5. They are new names because a
+program that reads a 3xx from `http_get` must keep its meaning ([direction](direction.md) §6.4).
+
+- The follower is plain Zontan, `lib/std/net_follow.zt`, published under `std.net` as `calendar.zt` is under
+  `std.time`. It imports only `std.net` and `std.url` (a test in `compiler/check.zt` pins that), so it can send only
+  through the checked one-hop functions: every hop passes the run policy. A program that does not name it does not
+  load it and builds to the same bytes.
+- Rules: 301, 302, 303, 307 and 308; at most 10 redirects; no hop from `https` to `http`; the program's headers only
+  to the first host and port, and never again after a hop elsewhere; intermediate bodies are read and dropped.
+- Tests: `tests/net/http_follow.zt` (each rule, with the headers every hop received), `tests/tls/https_follow.zt`
+  (the downgrade and a hop's certificate), `tests/capabilities/follow_denied.zt` (a granted host that redirects to a
+  denied one), `tools/mutants/redirects.jsonl` (15 mutants, all killed).
 
 ## HTTP/1.1 server (step 4)
 
@@ -207,7 +224,7 @@ text functions keep their behavior and their `BadResponse` text.
 ## Later steps
 
 - TLS (https): designed in [tls](tls.md).
-- Redirects, percent-decoding helpers, pipelining, when an agent task needs them.
+- Pipelining, when an agent task needs it.
 - Bodies larger than memory (open): every body, text or `Bytes`, request or response, is held in memory. A streaming
   form (`Chunks` out of a response, or `download(url, path)`) is a later item.
 - Concurrency (servers): designed in docs/concurrency.md (`serve(listener, workers, handle)` with pre-forked worker

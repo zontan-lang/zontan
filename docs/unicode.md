@@ -66,7 +66,8 @@ computes it from the first byte, before decoding.
 
 ## 3. Implementation
 
-`decode` reads the lead byte and the continuation bytes with `raw_byte_at` after one bounds check, masks and shifts;
+`decode` reads the lead byte and the continuation bytes with `byte_at` (each read checked unless the bounds analysis
+proves it), masks and shifts;
 `encode` is std.json's `utf8_text` with `ascii_char` for ASCII. A Zontan `Str` is valid UTF-8, so the decoder checks
 widths, not continuation bytes. `fail` aborts with the message as written; the wasm backend gained `fail` for this
 (it shares the abort path of `unreachable` without the `unreachable:` prefix).
@@ -105,7 +106,7 @@ First numbers (4f36ebe): 1.75, 2.43 and 4.36 ms. What closed part of the gap:
 - `code_point_at` decodes in one compare chain on the lead byte, and its error messages live in small private
   helpers, so the body stays small and each non-ASCII character costs one call.
 - The caller takes the ASCII case without a call: fast paths pass through up to four guards and admit `byte_len` and
-  `raw_byte_at` (`compiler/fast_paths.zt`).
+  `byte_at` (`compiler/fast_paths.zt`).
 - A small function that always ends in `fail` is not inlined: it is the cold side and only bloats the hot caller.
 - CSE reuses `byte_len` across blocks in a function with no in-place string writes, and folds an Int comparison that
   a dominating branch already decides (`at >= n` inside `while at < n`).

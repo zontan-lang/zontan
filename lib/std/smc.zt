@@ -1,0 +1,233 @@
+module smc
+
+import std.native (smc_call, zeroed_str)
+
+pub enum SmcError {
+    SmcUnavailable,
+    NoSuchKey,
+    BadKey,
+    WrongSize(Int),
+    TooLarge(Int),
+    NotGranted,
+    NeedsRoot,
+    SmcRefused(Int),
+    SystemRefused(Int),
+}
+
+const RECORD_BYTES: Int = 80
+const KEY_BYTES: Int = 4
+const SIZE_AT: Int = 28
+const RESULT_AT: Int = 40
+const COMMAND_AT: Int = 42
+const DATA_AT: Int = 48
+const DATA_BYTES: Int = 32
+const KEY_INFO_COMMAND: Int = 9
+const READ_COMMAND: Int = 5
+const WRITE_COMMAND: Int = 6
+const CALL_WENT_THROUGH: Int = 0
+const NO_SMC_SERVICE: Int = -1
+const KEY_NOT_GRANTED: Int = -2
+const NOT_PRIVILEGED: Int = 3_758_097_089
+const SMC_SUCCESS: Int = 0
+const SMC_NO_SUCH_KEY: Int = 132
+const LOWEST_KEY_BYTE: Int = 32
+const HIGHEST_KEY_BYTE: Int = 126
+
+pub fn read_smc_key(key: Str) -> Result[Bytes, SmcError] uses smc {
+    let size = key_size(key)?
+    let reply = exchange(read_record(key, size), READ_COMMAND)?
+    Ok(reply_data(reply, size))
+}
+
+pub fn write_smc_key(key: Str, data: Bytes) -> Result[Unit, SmcError] uses smc {
+    let size = key_size(key)?
+    if data.len() != size {
+        return Err(WrongSize(size))
+    }
+    let written = exchange(write_record(key, data), WRITE_COMMAND)?
+    Ok(())
+}
+
+fn key_size(key: Str) -> Result[Int, SmcError] uses smc {
+    if !is_smc_key(key) {
+        return Err(BadKey)
+    }
+    size_of_info(exchange(key_info_record(key), KEY_INFO_COMMAND)?)
+}
+
+fn exchange(record: Bytes, command: Int) -> Result[Bytes, SmcError] uses smc {
+    let reply = to_bytes(zeroed_str(RECORD_BYTES))
+    let code = smc_call(record, reply)
+    match call_problem(code, command) {
+        Some(problem) => Err(problem),
+        None => checked_reply(reply),
+    }
+}
+
+fn is_smc_key(key: Str) -> Bool {
+    let bytes = to_bytes(key)
+    bytes.len() == KEY_BYTES && range(0, KEY_BYTES).all(fn(at) { bytes[at] >= LOWEST_KEY_BYTE && bytes[at] <= HIGHEST_KEY_BYTE })
+}
+
+fn record_for(key: Str, command: Int, size: Int) -> Bytes {
+    let mut record = to_bytes(zeroed_str(RECORD_BYTES))
+    let key_bytes = to_bytes(key)
+    for at in range(0, KEY_BYTES) {
+        record[at] = key_bytes[KEY_BYTES - 1 - at]
+    }
+    let size_bytes = le32(size)
+    for at in range(0, 4) {
+        record[SIZE_AT + at] = size_bytes[at]
+    }
+    record[COMMAND_AT] = command
+    record
+}
+
+fn key_info_record(key: Str) -> Bytes {
+    record_for(key, KEY_INFO_COMMAND, 0)
+}
+
+fn read_record(key: Str, size: Int) -> Bytes {
+    record_for(key, READ_COMMAND, size)
+}
+
+fn write_record(key: Str, data: Bytes) -> Bytes {
+    let mut record = record_for(key, WRITE_COMMAND, data.len())
+    for at in range(0, data.len()) {
+        record[DATA_AT + at] = data[at]
+    }
+    record
+}
+
+fn call_problem(code: Int, command: Int) -> Option[SmcError] {
+    if code == CALL_WENT_THROUGH {
+        None
+    } else if code == NO_SMC_SERVICE {
+        Some(SmcUnavailable)
+    } else if code == KEY_NOT_GRANTED {
+        Some(NotGranted)
+    } else if code == NOT_PRIVILEGED && command == WRITE_COMMAND {
+        Some(NeedsRoot)
+    } else {
+        Some(SystemRefused(code))
+    }
+}
+
+fn checked_reply(reply: Bytes) -> Result[Bytes, SmcError] {
+    let result = reply[RESULT_AT]
+    if result == SMC_SUCCESS {
+        Ok(reply)
+    } else if result == SMC_NO_SUCH_KEY {
+        Err(NoSuchKey)
+    } else {
+        Err(SmcRefused(result))
+    }
+}
+
+fn size_of_info(reply: Bytes) -> Result[Int, SmcError] {
+    let size = le32(reply, SIZE_AT)
+    if size > DATA_BYTES { Err(TooLarge(size)) } else { Ok(size) }
+}
+
+fn reply_data(reply: Bytes, size: Int) -> Bytes {
+    reply.slice(DATA_AT, DATA_AT + size)
+}
+
+fn reply_with(size: Int, result: Int, data: List[Int]) -> Bytes {
+    let mut reply = to_bytes(zeroed_str(RECORD_BYTES))
+    let size_bytes = le32(size)
+    for at in range(0, 4) {
+        reply[SIZE_AT + at] = size_bytes[at]
+    }
+    reply[RESULT_AT] = result
+    for at in range(0, data.len()) {
+        reply[DATA_AT + at] = data[at]
+    }
+    reply
+}
+
+fn zero_bytes(n: Int) -> Bytes {
+    to_bytes(zeroed_str(n))
+}
+
+test "a key is four printable ASCII bytes" {
+    assert is_smc_key("bfD0")
+    assert is_smc_key("ui8 ")
+    assert is_smc_key("#KEY")
+    assert !is_smc_key("bfD")
+    assert !is_smc_key("bfD00")
+    assert !is_smc_key("")
+    assert !is_smc_key("bf\tD")
+    assert !is_smc_key("bfé")
+}
+
+test "a key-info record holds the key with its first character in the high byte and command 9" {
+    let record = key_info_record("bfD0")
+    assert record.len() == 80
+    assert record.slice(0, 4) == b"0Dfb"
+    assert be32(record, 0) == be32(b"0Dfb", 0)
+    assert le32(record, 0) == be32(b"bfD0", 0)
+    assert le32(record, 28) == 0
+    assert record[42] == 9
+    assert record.slice(48, 80) == zero_bytes(32)
+}
+
+test "a read record carries the size key info gave and command 5" {
+    let record = read_record("bfF0", 1)
+    assert le32(record, 0) == be32(b"bfF0", 0)
+    assert le32(record, 28) == 1
+    assert record[42] == 5
+    assert record.slice(48, 80) == zero_bytes(32)
+    assert le32(read_record("bfD0", 4), 28) == 4
+    assert le32(read_record("bfD0", 32), 28) == 32
+}
+
+test "a write record carries the data at 48, its size at 28 and command 6" {
+    let record = write_record("bfD0", b"\x50\x00\x00\x00")
+    assert le32(record, 28) == 4
+    assert record[42] == 6
+    assert record.slice(48, 52) == b"\x50\x00\x00\x00"
+    assert record.slice(52, 80) == zero_bytes(28)
+    let one = write_record("bfF0", b"\x02")
+    assert le32(one, 28) == 1
+    assert one[48] == 2
+    let full = to_bytes(range(0, 32).map(fn(at) { at + 1 }))
+    let widest = write_record("ABCD", full)
+    assert le32(widest, 28) == 32
+    assert widest.slice(48, 80) == full
+}
+
+test "key info gives the size, and a size above 32 is TooLarge" {
+    assert size_of_info(reply_with(1, 0, [])) == Ok(1)
+    assert size_of_info(reply_with(4, 0, [])) == Ok(4)
+    assert size_of_info(reply_with(32, 0, [])) == Ok(32)
+    assert size_of_info(reply_with(33, 0, [])) == Err(TooLarge(33))
+}
+
+test "a read reply gives exactly the key's size of data" {
+    let reply = reply_with(4, 0, [80, 0, 0, 0, 9, 9])
+    assert reply_data(reply, 4) == b"\x50\x00\x00\x00"
+    assert reply_data(reply_with(1, 0, [2]), 1) == b"\x02"
+    assert reply_data(reply, 0) == b""
+}
+
+test "the result byte: 0 passes, 132 is NoSuchKey, any other is SmcRefused" {
+    assert checked_reply(reply_with(4, 0, [1])).is_ok()
+    assert checked_reply(reply_with(0, 132, [])) == Err(NoSuchKey)
+    assert checked_reply(reply_with(0, 135, [])) == Err(SmcRefused(135))
+}
+
+test "the call's code: no service, not granted, root needed only on a write, any other refusal" {
+    assert call_problem(0, READ_COMMAND) == None
+    assert call_problem(-1, KEY_INFO_COMMAND) == Some(SmcUnavailable)
+    assert call_problem(-2, READ_COMMAND) == Some(NotGranted)
+    assert call_problem(3_758_097_089, WRITE_COMMAND) == Some(NeedsRoot)
+    assert call_problem(3_758_097_089, KEY_INFO_COMMAND) == Some(SystemRefused(3_758_097_089))
+    assert call_problem(3_758_097_089, READ_COMMAND) == Some(SystemRefused(3_758_097_089))
+    assert call_problem(3_758_097_122, KEY_INFO_COMMAND) == Some(SystemRefused(3_758_097_122))
+}
+
+test "a bad key is refused before any call" uses smc {
+    assert key_size("bfD") == Err(BadKey)
+    assert key_size("bfD\n") == Err(BadKey)
+}

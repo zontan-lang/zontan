@@ -1,0 +1,377 @@
+module path
+
+import std.native (str_with_room, append_text, shorten, scan_byte)
+
+const SLASH: Int = 47
+const DOT: Int = 46
+const NUL: Int = 0
+
+pub fn clean_path(path: Str) -> Str {
+    if is_clean(path) {
+        return path
+    }
+    rebuilt(path)
+}
+
+pub fn join_path(base: Str, part: Str) -> Str {
+    if byte_len(base) == 0 {
+        return clean_path(part)
+    }
+    clean_path("${base}/${part}")
+}
+
+pub fn base_name(path: Str) -> Str {
+    let clean = clean_path(path)
+    let n = byte_len(clean)
+    if n == 1 {
+        return clean
+    }
+    let slash = last_slash(clean)
+    if slash < 0 {
+        return clean
+    }
+    byte_slice(clean, slash + 1, n)
+}
+
+pub fn dir_name(path: Str) -> Str {
+    let clean = clean_path(path)
+    let slash = last_slash(clean)
+    if slash < 0 {
+        return "."
+    }
+    if slash == 0 {
+        return "/"
+    }
+    byte_slice(clean, 0, slash)
+}
+
+pub fn extension(path: Str) -> Str {
+    let clean = clean_path(path)
+    let n = byte_len(clean)
+    let mut at = n - 1
+    while at > 0 {
+        let byte = byte_at(clean, at)
+        if byte == SLASH {
+            return ""
+        }
+        if byte == DOT {
+            let before = byte_at(clean, at - 1)
+            if before == SLASH || at == n - 1 && before == DOT && (at == 1 || byte_at(clean, at - 2) == SLASH) {
+                return ""
+            }
+            return byte_slice(clean, at, n)
+        }
+        at -= 1
+    }
+    ""
+}
+
+pub fn relative_path(from: Str, to: Str) -> Option[Str] {
+    let start = clean_path(from)
+    let target = clean_path(to)
+    if is_absolute(start) != is_absolute(target) {
+        return None
+    }
+    let start_end = byte_len(start)
+    let target_end = byte_len(target)
+    let mut i = first_component(start)
+    let mut j = first_component(target)
+    while i < start_end && j < target_end {
+        let i_end = scan_byte(start, SLASH, i, start_end)
+        let j_end = scan_byte(target, SLASH, j, target_end)
+        if !same_bytes(start, i, i_end, target, j, j_end) {
+            break
+        }
+        i = i_end + 1
+        j = j_end + 1
+    }
+    let mut climbs = 0
+    while i < start_end {
+        let i_end = scan_byte(start, SLASH, i, start_end)
+        if is_dot_dot(start, i, i_end) {
+            return None
+        }
+        climbs += 1
+        i = i_end + 1
+    }
+    let rest = min(j, target_end)
+    if climbs == 0 {
+        if rest == target_end {
+            return Some(".")
+        }
+        return Some(if rest == 0 { target } else { byte_slice(target, rest, target_end) })
+    }
+    let out = str_with_room(3 * climbs + target_end - rest)
+    for _ in range(0, climbs - 1) {
+        append_text(out, "../")
+    }
+    append_text(out, "..")
+    if rest < target_end {
+        append_text(out, "/")
+        append_text(out, byte_slice(target, rest, target_end))
+    }
+    Some(out)
+}
+
+pub fn is_absolute(path: Str) -> Bool {
+    byte_len(path) > 0 && byte_at(path, 0) == SLASH
+}
+
+pub fn join_under(root: Str, untrusted: Str) -> Option[Str] {
+    let n = byte_len(untrusted)
+    if scan_byte(untrusted, NUL, 0, n) < n {
+        return None
+    }
+    let mut first = 0
+    while first < n && byte_at(untrusted, first) == SLASH {
+        first += 1
+    }
+    let name = clean_path(byte_slice(untrusted, first, n))
+    if climbs_out(name) {
+        return None
+    }
+    Some(join_path(root, name))
+}
+
+fn climbs_out(clean_relative: Str) -> Bool {
+    let n = byte_len(clean_relative)
+    n >= 2 && byte_at(clean_relative, 0) == DOT && byte_at(clean_relative, 1) == DOT && (n == 2 || byte_at(clean_relative, 2) == SLASH)
+}
+
+fn first_component(clean: Str) -> Int {
+    if clean == "." {
+        return 1
+    }
+    if is_absolute(clean) { 1 } else { 0 }
+}
+
+fn same_bytes(a: Str, a_start: Int, a_end: Int, b: Str, b_start: Int, b_end: Int) -> Bool {
+    if a_end - a_start != b_end - b_start {
+        return false
+    }
+    for k in range(0, a_end - a_start) {
+        if byte_at(a, a_start + k) != byte_at(b, b_start + k) {
+            return false
+        }
+    }
+    true
+}
+
+fn last_slash(text: Str) -> Int {
+    let mut at = byte_len(text) - 1
+    while at >= 0 && byte_at(text, at) != SLASH {
+        at -= 1
+    }
+    at
+}
+
+fn is_dot_dot(path: Str, start: Int, end: Int) -> Bool {
+    end - start == 2 && byte_at(path, start) == DOT && byte_at(path, start + 1) == DOT
+}
+
+fn is_clean(path: Str) -> Bool {
+    let n = byte_len(path)
+    if n <= 1 {
+        return n == 1
+    }
+    if byte_at(path, n - 1) == SLASH {
+        return false
+    }
+    let rooted = byte_at(path, 0) == SLASH
+    let mut only_dot_dots = !rooted
+    let mut start = if rooted { 1 } else { 0 }
+    while start <= n {
+        let end = scan_byte(path, SLASH, start, n)
+        let size = end - start
+        if size == 0 {
+            return false
+        }
+        if size == 1 && byte_at(path, start) == DOT {
+            return false
+        }
+        if is_dot_dot(path, start, end) {
+            if !only_dot_dots {
+                return false
+            }
+        } else {
+            only_dot_dots = false
+        }
+        start = end + 1
+    }
+    true
+}
+
+fn rebuilt(path: Str) -> Str {
+    let n = byte_len(path)
+    let out = str_with_room(n + 1)
+    let rooted = n > 0 && byte_at(path, 0) == SLASH
+    let mut floor = 0
+    let mut start = 0
+    if rooted {
+        append_text(out, "/")
+        floor = 1
+        start = 1
+    }
+    while start < n {
+        let end = scan_byte(path, SLASH, start, n)
+        let size = end - start
+        if size == 0 || size == 1 && byte_at(path, start) == DOT {
+            start = end + 1
+            continue
+        }
+        let written = byte_len(out)
+        if is_dot_dot(path, start, end) {
+            if written > floor {
+                shorten(out, previous_slash(out, written, floor))
+            } else if !rooted {
+                if written > 0 {
+                    append_text(out, "/")
+                }
+                append_text(out, "..")
+                floor = byte_len(out)
+            }
+        } else {
+            if written > if rooted { 1 } else { 0 } {
+                append_text(out, "/")
+            }
+            append_text(out, byte_slice(path, start, end))
+        }
+        start = end + 1
+    }
+    if byte_len(out) == 0 {
+        append_text(out, ".")
+    }
+    out
+}
+
+fn previous_slash(out: Str, written: Int, floor: Int) -> Int {
+    let mut at = written - 1
+    while at > floor && byte_at(out, at) != SLASH {
+        at -= 1
+    }
+    at
+}
+
+test "clean_path keeps a clean path and shortens the rest" {
+    for pair in [
+        ["", "."], [".", "."], ["/", "/"], ["a", "a"], ["/a/b", "/a/b"], ["../../a", "../../a"],
+        ["//", "/"], ["a//b", "a/b"], ["a/./b", "a/b"], ["a/b/", "a/b"], ["/../a", "/a"], ["/..", "/"],
+        ["a/..", "."], ["a/../..", ".."], ["../a/../b", "../b"], ["./", "."], ["a/b/../../../c", "../c"],
+        ["/srv//www/./static/../static/css/site.min.css/", "/srv/www/static/css/site.min.css"], ["..foo/.", "..foo"],
+        ["a\\..\\b", "a\\..\\b"], ["../..", "../.."], ["/a/../..", "/"],
+    ] {
+        assert clean_path(pair[0]) == pair[1]
+    }
+}
+
+test "clean_path is a fixed point" {
+    for text in ["", "a/b/../c", "//x//", "../..//./a/", ".a/..b/..."] {
+        assert clean_path(clean_path(text)) == clean_path(text)
+    }
+}
+
+test "join_path never lets the part replace the base" {
+    assert join_path("a", "/b") == "a/b"
+    assert join_path("", "") == "."
+    assert join_path("", "b") == "b"
+    assert join_path("", "/b") == "/b"
+    assert join_path("a", "") == "a"
+    assert join_path("/srv/www", "static/css/site.min.css") == "/srv/www/static/css/site.min.css"
+    assert join_path("/", "..") == "/"
+    assert join_path("a", "../..") == ".."
+}
+
+test "base_name and dir_name read the clean path" {
+    assert base_name("a/b/") == "b"
+    assert dir_name("a/b/") == "a"
+    assert base_name("a/b/..") == "a"
+    assert dir_name("a/b/..") == "."
+    assert base_name("/") == "/"
+    assert dir_name("/") == "/"
+    assert base_name("") == "."
+    assert dir_name("") == "."
+    assert base_name("..") == ".."
+    assert dir_name("../..") == ".."
+    assert dir_name("/a") == "/"
+}
+
+test "dir_name joined to base_name is the clean path" {
+    for text in ["", ".", "..", "/", "a", "/a", "a/b/", "../../a", "/x/y/../z", "..a/b", "a/.b"] {
+        assert join_path(dir_name(text), base_name(text)) == clean_path(text)
+    }
+}
+
+test "extension keeps the dot and skips dot files" {
+    assert extension("a.tar.gz") == ".gz"
+    assert extension("a.") == "."
+    assert extension(".bashrc") == ""
+    assert extension("..") == ""
+    assert extension(".") == ""
+    assert extension("a/b.txt/") == ".txt"
+    assert extension("a.d/b") == ""
+    assert extension("/") == ""
+    assert extension(".a.b") == ".b"
+    assert extension("x/.bashrc") == ""
+}
+
+test "relative_path walks by text" {
+    assert relative_path("a/b", "a/c") == Some("../c")
+    assert relative_path("a", "a") == Some(".")
+    assert relative_path("/srv/www/static", "/srv/www/media/img/a.png") == Some("../media/img/a.png")
+    assert relative_path("/", "/a") == Some("a")
+    assert relative_path("a", "/a") == None
+    assert relative_path("/a", "a") == None
+    assert relative_path("..", "a") == None
+    assert relative_path("..", "../a") == Some("a")
+    assert relative_path("a", "..") == Some("../..")
+    assert relative_path(".", "a/b") == Some("a/b")
+    assert relative_path("../a", "../b") == Some("../b")
+}
+
+test "is_absolute looks for a root" {
+    assert is_absolute("/")
+    assert is_absolute("/a")
+    assert !is_absolute("")
+    assert !is_absolute("a/b")
+    assert !is_absolute("\\a")
+}
+
+test "join_under refuses a name that leaves the root" {
+    assert join_under("/srv/www", "/css/a.css") == Some("/srv/www/css/a.css")
+    assert join_under("/srv/www", "") == Some("/srv/www")
+    assert join_under("/srv/www", "a/../b") == Some("/srv/www/b")
+    assert join_under("/srv/www", "..foo") == Some("/srv/www/..foo")
+    assert join_under("/srv/www", "static/css/../css/site.css") == Some("/srv/www/static/css/site.css")
+    assert join_under("/srv/www", "..") == None
+    assert join_under("/srv/www", "a/../../b") == None
+    assert join_under("/srv/www", "../www/x") == None
+    assert join_under("/srv/www", "//../x") == None
+    assert join_under("..", "a") == Some("../a")
+    assert join_under("..", "..") == None
+    assert join_under("", "a") == Some("a")
+}
+
+test "join_under refuses a NUL byte" {
+    assert join_under("/srv", "a\u{0}b") == None
+    assert join_under("/srv", "\u{0}") == None
+}
+
+test "a backslash is an ordinary byte" {
+    assert join_under("/srv", "..\\x") == Some("/srv/..\\x")
+    assert base_name("a\\b") == "a\\b"
+}
+
+test "join_under results stay under the root" {
+    let names = ["", "a", ".", "..", "/", "a/..", "../a", "a/../..", "..a", "a/b/../..", "/a/./b", ".../x"]
+    for root in ["/srv/www", "srv", ".", "..", "/", ""] {
+        for name in names {
+            match join_under(root, name) {
+                Some(joined) => {
+                    let walk = relative_path(root, joined).unwrap_or("..")
+                    assert walk != ".." && !walk.starts_with("../")
+                },
+                None => {},
+            }
+        }
+    }
+}

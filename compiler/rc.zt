@@ -1,8 +1,9 @@
 module rc
 
 import types (Ty, AdtDef)
-import ir (Op, Target, Edge, Term, Inst, IrBlock, Func, IrProgram, is_entry_point, func_params, term_edges, with_edges, term_uses, op_operands, inline_item_words, map_operands, map_term_uses)
-import bytes (BYTES_SET)
+import diag (new_span)
+import ir (Site, Op, Target, Edge, Term, Inst, IrBlock, Func, IrProgram, is_entry_point, func_params, term_edges, with_edges, term_uses, op_operands, inline_item_words, map_operands, map_term_uses, no_witness)
+import safe_builtins (BuiltinRow, ResultKind, builtin_table, ownership_row, result_aliases)
 import inline_items (rewrite_inline_stores, split_inline_items, copy_dup_items, check_views)
 import unroll (predecessors)
 import dominance (Dominators, dominators_of, strict_dominators)
@@ -25,6 +26,11 @@ struct ModeUse {
 struct UseCounts {
     consumed: Int,
     borrowed: Int,
+}
+
+struct Lookup {
+    table: Map[Str, List[BuiltinRow]],
+    adts: List[AdtDef],
 }
 
 struct Borrowing {
@@ -66,11 +72,17 @@ pub fn insert_rc(program: mut IrProgram) -> Unit {
     borrow_comparator_args(mut program)
     let view_safe = split_inline_items(mut program, closure_targets(program))
     let borrows = call_borrows(program)
-    let adts = program.adts
+    let lookup = Lookup { table: program.builtin_table, adts: program.adts }
     let funcs = program.funcs
-    program.funcs = range(0, funcs.len()).map(fn(f) { insert_in_func(funcs[f], borrows, adts, view_safe[f]) })
+    program.funcs = range(0, funcs.len()).map(fn(f) { with_view_params(insert_in_func(funcs[f], borrows, lookup, view_safe[f]), view_safe[f]) })
     copy_dup_items(mut program)
     check_views(program, view_safe)
+}
+
+fn with_view_params(func: Func, view_params: List[Int]) -> Func {
+    let mut kept = func
+    kept.witness.view_params = view_params
+    kept
 }
 
 fn inline_lists(func: Func, adts: List[AdtDef]) -> List[Bool] {
@@ -136,8 +148,9 @@ pub fn infer_borrowed_params(program: mut IrProgram) -> Unit {
             if func.borrowed_params.len() == 0 || !inputs_changed {
                 continue
             }
-            let found = func_modes(func, borrows, program.adts)
-            let borrowing = borrowed_values(func, found.modes, found.heap, found.inline_list)
+            let lookup = Lookup { table: program.builtin_table, adts: program.adts }
+            let found = func_modes(func, borrows, lookup)
+            let borrowing = borrowed_values(lookup, func, found.modes, found.heap, found.inline_list)
             let kept = func.borrowed_params.filter(fn(param) { borrowing.borrowed[param] && (units.contains(f) || !borrowing.dirty[param]) })
             if kept.len() != func.borrowed_params.len() {
                 program.funcs[f].borrowed_params = kept
@@ -213,7 +226,7 @@ fn borrow_comparator_args(program: mut IrProgram) -> Unit {
     }
 }
 
-fn borrowed_values(func: Func, modes: List[List[List[ModeUse]]], heap: List[Bool], inline_list: List[Bool]) -> Borrowing {
+fn borrowed_values(lookup: Lookup, func: Func, modes: List[List[List[ModeUse]]], heap: List[Bool], inline_list: List[Bool]) -> Borrowing {
     let mut sources: Map[Int, List[Int]] = empty_map()
     for param in func.borrowed_params {
         if heap[param] {
@@ -253,6 +266,11 @@ fn borrowed_values(func: Func, modes: List[List[List[ModeUse]]], heap: List[Bool
         }
     }
     for block in func.blocks {
+        for inst in block.insts {
+            for value in kept_by_template(lookup, inst.op, func.value_types) {
+                consumed[value] = true
+            }
+        }
         match block.term {
             TReturn(values) => for value in values {
                 consumed[value] = true
@@ -317,20 +335,36 @@ fn borrowed_values(func: Func, modes: List[List[List[ModeUse]]], heap: List[Bool
     Borrowing { borrowed: borrowed, dirty: dirty }
 }
 
-fn builtin_consumes(name: Str, index: Int) -> Bool {
-    name == "push" || (name == "push_at" && (index == 0 || index == 2)) || (name == "reserve" && index == 0) || (name == "concat" && index == 0) || (name == "push_fields" && index == 0) || (name == BYTES_SET && index == 0) || ((name == "take" || name == "drop" || name == REGION_GATHER || name == REGION_ADOPT || name == REGION_FILLED) && index == 0) || (name == UNIT_MOVE && index == 2) || (name == SHARED_SET_ROOT && index == 1) || (name == SHARED_DISCARD && index == 2) || ((name == SHARED_WAIT_KEEP || name == SHARED_WAIT_REPLY) && index == 1)
+fn kept_by_template(lookup: Lookup, op: Op, types: List[Ty]) -> List[Int] {
+    match op {
+        OBuiltin { name, args, .. } => {
+            let stated = retained_past_regions(ownership_row(lookup.table, name, args.len()))
+            result_aliases(lookup.table, name, args.map(fn(arg) { types[arg] }), lookup.adts).concat(stated).map(fn(position) { args[position] })
+        }
+        _ => [],
+    }
+}
+
+fn retained_past_regions(row: BuiltinRow) -> List[Int] {
+    if row.level_a {
+        return []
+    }
+    match row.retains {
+        Some(positions) => positions,
+        None => [],
+    }
 }
 
 fn borrow_all(values: List[Int]) -> List[ModeUse] {
     values.map(fn(value) { ModeUse { value: value, mode: Borrow } })
 }
 
-fn inst_modes(inst: Inst, borrows: List[List[Int]], inline_list: List[Bool]) -> List[ModeUse] {
+fn inst_modes(table: Map[Str, List[BuiltinRow]], inst: Inst, borrows: List[List[Int]], inline_list: List[Bool]) -> List[ModeUse] {
     match inst.op {
         OList(values) if inline_list[inst.results[0]] => borrow_all(values),
         OBuiltin { name, args, .. } if name == "push" && inline_list[args[0]] => [ModeUse { value: args[0], mode: Consume }, ModeUse { value: args[1], mode: Borrow }],
         OSetIndex { base, index, value, .. } if inline_list[base] => [ModeUse { value: base, mode: Consume }] + borrow_all([index, value]),
-        _ => operand_modes(inst.op, borrows),
+        _ => operand_modes(table, inst.op, borrows),
     }
 }
 
@@ -338,7 +372,7 @@ fn consume_all(values: List[Int]) -> List[ModeUse] {
     values.map(fn(value) { ModeUse { value: value, mode: Consume } })
 }
 
-fn operand_modes(op: Op, borrows: List[List[Int]]) -> List[ModeUse] {
+fn operand_modes(table: Map[Str, List[BuiltinRow]], op: Op, borrows: List[List[Int]]) -> List[ModeUse] {
     match op {
         OMake { fields, .. } => consume_all(fields),
         OTuple(values) => consume_all(values),
@@ -353,21 +387,24 @@ fn operand_modes(op: Op, borrows: List[List[Int]]) -> List[ModeUse] {
         OSetIndex { base, index, value, .. } => [ModeUse { value: base, mode: Consume }, ModeUse { value: index, mode: Borrow }, ModeUse { value: value, mode: Consume }],
         OSetItemFields { base, index, values, .. } => [ModeUse { value: base, mode: Consume }] + borrow_all([index] + values),
         OConcat { lhs, rhs } => [ModeUse { value: lhs, mode: Consume }, ModeUse { value: rhs, mode: Borrow }],
-        OBuiltin { name, args, .. } => range(0, args.len()).map(fn(index) { ModeUse { value: args[index], mode: if builtin_consumes(name, index) { Consume } else { Borrow } } }),
+        OBuiltin { name, args, .. } => {
+            let consumed = ownership_row(table, name, args.len()).consume
+            range(0, args.len()).map(fn(index) { ModeUse { value: args[index], mode: if consumed.contains(index) { Consume } else { Borrow } } })
+        }
         other => op_operands(other).map(fn(value) { ModeUse { value: value, mode: Borrow } }),
     }
 }
 
-pub fn consumed_operands(op: Op) -> List[Int] {
-    operand_modes(op, []).filter(fn(found) { found.mode == Consume }).map(fn(found) { found.value })
+pub fn consumed_operands(table: Map[Str, List[BuiltinRow]], op: Op) -> List[Int] {
+    operand_modes(table, op, []).filter(fn(found) { found.mode == Consume }).map(fn(found) { found.value })
 }
 
-fn is_projection(op: Op, types: List[Ty]) -> Bool {
+fn is_projection(lookup: Lookup, op: Op, types: List[Ty]) -> Bool {
     match op {
         OField { .. } => true,
         OVariantField { .. } => true,
         OIndex { .. } => true,
-        OBuiltin { name, args, .. } => name == "unwrap_or" || (name == "to_str" && args.len() > 0 && types[args[0]] == TyStr),
+        OBuiltin { name, args, .. } => result_aliases(lookup.table, name, args.map(fn(arg) { types[arg] }), lookup.adts).len() > 0,
         _ => false,
     }
 }
@@ -566,17 +603,29 @@ fn liveness(func: Func, modes: List[List[List[ModeUse]]], heap: List[Bool]) -> L
     }
     let mut live_in = upward
     let mut live_out: List[Map[Int, Bool]] = range(0, count).map(fn(_) { empty_map() })
+    let preds = predecessors(func)
+    let mut queued = range(0, count).map(fn(_) { true })
     let mut changed = true
     while changed {
         changed = false
         let mut index = count - 1
         while index >= 0 {
+            if !queued[index] {
+                index -= 1
+                continue
+            }
+            queued[index] = false
             let mut out: Map[Int, Bool] = empty_map()
             for edge in term_edges(func.blocks[index].term) {
                 out = union_into(out, live_in[edge.target].keys())
             }
             let defined = defs[index]
             let inside = union_into(upward[index], out.keys().filter(fn(value) { !defined.has_key(value) }))
+            if inside != live_in[index] {
+                for pred in preds[index] {
+                    queued[pred] = true
+                }
+            }
             if inside != live_in[index] || out != live_out[index] {
                 live_in[index] = inside
                 live_out[index] = out
@@ -807,11 +856,11 @@ fn later_take(op: Op, result: Int, put_back_later: Bool) -> Option[Op] {
     }
 }
 
-fn consumed_anywhere(func: Func) -> List[Bool] {
+fn consumed_anywhere(table: Map[Str, List[BuiltinRow]], func: Func) -> List[Bool] {
     let mut consumed = func.value_types.map(fn(_) { false })
     for block in func.blocks {
         for inst in block.insts {
-            for value in consumed_operands(inst.op) {
+            for value in consumed_operands(table, inst.op) {
                 consumed[value] = true
             }
         }
@@ -844,8 +893,9 @@ struct EarlierRead {
     value: Int,
 }
 
-fn merge_repeated_field_reads(func: mut Func, adts: List[AdtDef]) -> Unit {
-    let consumed = consumed_anywhere(func)
+fn merge_repeated_field_reads(func: mut Func, lookup: Lookup) -> Unit {
+    let adts = lookup.adts
+    let consumed = consumed_anywhere(lookup.table, func)
     let in_blocks = merge_field_reads_in_blocks(func, consumed, inline_lists(func, adts))
     let replaced = merge_consumed_reads_across_blocks(func, consumed, in_blocks)
     if replaced.len() == 0 {
@@ -1152,16 +1202,16 @@ fn taken_next(insts: List[Inst], at: Int, result: Int) -> Bool {
     }
 }
 
-fn func_modes(func: Func, borrows: List[List[Int]], adts: List[AdtDef]) -> FuncModes {
+fn func_modes(func: Func, borrows: List[List[Int]], lookup: Lookup) -> FuncModes {
     let mut heap = func.value_types.map(is_heap)
-    let inline_list = inline_lists(func, adts)
-    let mut modes = func.blocks.map(fn(block) { block.insts.map(fn(inst) { inst_modes(inst, borrows, inline_list) }) })
+    let inline_list = inline_lists(func, lookup.adts)
+    let mut modes = func.blocks.map(fn(block) { block.insts.map(fn(inst) { inst_modes(lookup.table, inst, borrows, inline_list) }) })
     let roots = elide_borrowed_projections(func, mut modes, mut heap)
     elide_cross_block_views(func, mut modes, mut heap, inline_list, roots)
     for block in func.blocks {
         for inst in block.insts {
             match inst.op {
-                OBuiltin { name, .. } if name == "ascii_char" => heap[inst.results[0]] = false,
+                OBuiltin { name, args, .. } if ownership_row(lookup.table, name, args.len()).result_kind == ResultStatic => heap[inst.results[0]] = false,
                 _ => {}
             }
         }
@@ -1169,15 +1219,15 @@ fn func_modes(func: Func, borrows: List[List[Int]], adts: List[AdtDef]) -> FuncM
     FuncModes { modes: modes, heap: heap, inline_list: inline_list }
 }
 
-fn insert_in_func(start: Func, borrows: List[List[Int]], adts: List[AdtDef], view_safe: List[Int]) -> Func {
+fn insert_in_func(start: Func, borrows: List[List[Int]], lookup: Lookup, view_safe: List[Int]) -> Func {
     let mut func = start
-    merge_repeated_field_reads(mut func, adts)
+    merge_repeated_field_reads(mut func, lookup)
     sink_field_reads_to_first_use(mut func)
     cluster_field_reads(mut func)
-    let found = func_modes(func, borrows, adts)
+    let found = func_modes(func, borrows, lookup)
     let modes = found.modes
     let mut heap = found.heap
-    let borrowing = borrowed_values(func, modes, heap, found.inline_list)
+    let borrowing = borrowed_values(lookup, func, modes, heap, found.inline_list)
     let params = func_params(func)
     for position in view_safe {
         if !borrowing.borrowed[params[position]] {
@@ -1233,7 +1283,7 @@ fn insert_in_func(start: Func, borrows: List[List[Int]], adts: List[AdtDef], vie
         let mut at = insts.len() - 1
         while at >= 0 {
             let inst = insts[at]
-            let projection = is_projection(inst.op, func.value_types)
+            let projection = is_projection(lookup, inst.op, func.value_types)
             let mut after: List[Inst] = []
             let mut dead_results: List[Inst] = []
             for result in inst.results {
@@ -1285,7 +1335,20 @@ fn insert_in_func(start: Func, borrows: List[List[Int]], adts: List[AdtDef], vie
     }
     func.blocks = func.blocks + split_blocks
     func.blocks[0].insts = owned_on_entry + func.blocks[0].insts
+    func.witness.lent = lent_block_params(func, borrowing.borrowed)
     func
+}
+
+fn lent_block_params(func: Func, borrowed: List[Bool]) -> List[Int] {
+    let mut lent: List[Int] = []
+    for block in range(1, func.blocks.len()) {
+        for param in func.blocks[block].params {
+            if param < borrowed.len() && borrowed[param] {
+                lent = lent.push(param)
+            }
+        }
+    }
+    lent
 }
 
 test "a field whose parts move out in the same block is taken from its base, not borrowed with each part copied" {
@@ -1299,7 +1362,42 @@ test "a field whose parts move out in the same block is taken from its base, not
         Inst { results: [5], op: OSetField { base: 0, index: 1, value: 4 } },
     ]
     let entry = IrBlock { params: [0], insts: insts, term: TReturn([5]) }
-    let func = Func { name: "swap", module_index: 0, results: [holder], value_types: [holder, pair, TyList(TyStr), TyList(TyStr), pair, holder], blocks: [entry], transparent: false, borrowed_params: [], effects: 0 }
-    let ops = insert_in_func(func, [], [], []).blocks[0].insts.map(fn(inst) { inst.op })
+    let func = Func { name: "swap", module_index: 0, results: [holder], value_types: [holder, pair, TyList(TyStr), TyList(TyStr), pair, holder], blocks: [entry], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
+    let ops = insert_in_func(func, [], Lookup { table: builtin_table(), adts: [] }, []).blocks[0].insts.map(fn(inst) { inst.op })
     assert ops.any(fn(op) { match op { OTakeField { base, index, .. } => base == 0 && index == 1, _ => false } })
+}
+
+fn field_taken_before_join(other_path_joins: Bool) -> Bool {
+    let texts = TyList(TyStr)
+    let holder = TyTuple([TyInt, texts])
+    let other_exit = if other_path_joins { TJump(Edge { target: 3, args: [] }) } else { TReturn([]) }
+    let blocks = [
+        IrBlock { params: [0, 1, 2], insts: [], term: TBranch { cond: 1, then_edge: Edge { target: 1, args: [] }, else_edge: Edge { target: 2, args: [] } } },
+        IrBlock { params: [], insts: [Inst { results: [3], op: OField { base: 0, index: 1 } }, Inst { results: [5], op: OTuple([3]) }], term: TJump(Edge { target: 3, args: [] }) },
+        IrBlock { params: [], insts: [], term: other_exit },
+        IrBlock { params: [], insts: [Inst { results: [4], op: OSetField { base: 0, index: 1, value: 2 } }], term: TReturn([4]) },
+    ]
+    let func = Func { name: "join", module_index: 0, results: [holder], value_types: [holder, TyBool, texts, texts, holder, TyTuple([texts])], blocks: blocks, transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
+    let ops = insert_in_func(func, [], Lookup { table: builtin_table(), adts: [] }, []).blocks[1].insts.map(fn(inst) { inst.op })
+    ops.any(fn(op) { match op { OTakeField { base, index, .. } => base == 0 && index == 1, _ => false } })
+}
+
+test "a field read is taken when the put-back block is reached only through it, not when another path joins before the put-back" {
+    assert field_taken_before_join(false)
+    assert !field_taken_before_join(true)
+}
+
+fn borrowing_after_param_use(op: Op) -> Borrowing {
+    let texts = TyList(TyStr)
+    let entry = IrBlock { params: [0, 1, 2], insts: [Inst { results: [3], op: op }], term: TReturn([]) }
+    let func = Func { name: "unit", module_index: 0, results: [], value_types: [texts, TyList(texts), TyInt, TyUnit], blocks: [entry], transparent: false, borrowed_params: [0, 1], effects: 0, witness: no_witness() }
+    let lookup = Lookup { table: builtin_table(), adts: [] }
+    let found = func_modes(func, [], lookup)
+    borrowed_values(lookup, func, found.modes, found.heap, found.inline_list)
+}
+
+test "a level A row's retains leave its operand borrowed: unit_store keeps a root-lent word that region_adopt counts" {
+    let site = Site { module_index: 0, at: new_span(0, 0), inlined_at: [] }
+    assert borrowing_after_param_use(OBuiltin { name: "unit_store", args: [1, 2, 0], site: site }).borrowed[0]
+    assert !borrowing_after_param_use(OBuiltin { name: "keep_boxed", args: [0], site: site }).borrowed[0]
 }

@@ -1,0 +1,573 @@
+module mutants
+
+import std.io (print, eprint)
+import std.env (args, exit, getenv)
+import std.fs (read_file, write_file, append_file, make_dir, exists, symlink)
+import std.json (parse_json, field, as_str, as_int, as_list, Json)
+import std.process (run, command)
+import std.task (spawn, wait, Task)
+
+fn usage() -> Str {
+    [
+    "usage: zontan run tools/mutants.zt <spec.jsonl> [--zontan <path>] [--work <dir>] [--log <file>] [--jobs N] [--keep] [--list] [--only name...]  (from the repository root)",
+    "spec: one JSON object per line, four kinds",
+    "  {\"kind\":\"copy\",\"paths\":[\"compiler\",\"lib\"]}              repository paths copied into each scratch directory",
+    "  {\"kind\":\"link\",\"paths\":[\"bootstrap\"]}                   repository paths linked into each scratch directory",
+    "  {\"kind\":\"check\",\"name\":\"n\",\"argv\":[\"{zontan}\",\"test\",\"std.x\"],\"role\":\"build|test\",\"seconds\":120,\"runs\":1,\"dir\":\"\",\"env\":[\"K=V\"],\"compare\":[\"zc\"]}",
+    "  {\"kind\":\"mutant\",\"name\":\"n\",\"edits\":[{\"file\":\"lib/std/x.zt\",\"old\":\"a\",\"new\":\"b\",\"occurrence\":1}]}",
+    "checks run in spec order and stop at the first failure; {work} {repo} {zontan} are replaced in argv, dir and env",
+    "outcomes: killed (a test check fails or times out), stillborn (a build check fails), unchanged (the edited files equal the originals",
+    "ignoring blank lines, or every compare file of a build check equals the unmutated one), inapplicable (an edit's old text is not found",
+    "at its occurrence), survived; every check runs on the unmutated copy first and the run stops if one fails there",
+].join("\n")
+}
+
+const DEFAULT_SECONDS: Int = 120
+const DEFAULT_ZONTAN: Str = "bin/zontan"
+const BASE_NAME: Str = "base"
+const CACHE_ENV: Str = "ZONTAN_CACHE"
+const SETUP_MILLIS: Int = 600_000
+const SURVIVAL: Str = "survived"
+
+struct Edit {
+    file: Str,
+    old: Str,
+    new: Str,
+    occurrence: Int,
+}
+
+struct Mutant {
+    name: Str,
+    edits: List[Edit],
+}
+
+struct Check {
+    name: Str,
+    argv: List[Str],
+    dir: Str,
+    env: List[Str],
+    millis: Int,
+    build: Bool,
+    runs: Int,
+    compare: List[Str],
+}
+
+struct Spec {
+    copies: List[Str],
+    links: List[Str],
+    checks: List[Check],
+    mutants: List[Mutant],
+}
+
+struct Options {
+    spec: Str,
+    zontan: Str,
+    work: Str,
+    log: Str,
+    jobs: Int,
+    keep: Bool,
+    list_only: Bool,
+    only: List[Str],
+}
+
+struct Verdict {
+    outcome: Str,
+    detail: Str,
+}
+
+struct Place {
+    repo: Str,
+    zontan: Str,
+    root: Str,
+}
+
+fn strings_of(value: Option[Json]) -> List[Str] {
+    match value {
+        Some(json) => match as_list(json) {
+            Some(items) => items.map(fn(item) { as_str(item).unwrap_or("") }).filter(fn(text) { text != "" }),
+            None => [],
+        },
+        None => [],
+    }
+}
+
+fn text_of(record: Json, key: Str, fallback: Str) -> Str {
+    match field(record, key) {
+        Some(value) => as_str(value).unwrap_or(fallback),
+        None => fallback,
+    }
+}
+
+fn number_of(record: Json, key: Str, fallback: Int) -> Int {
+    match field(record, key) {
+        Some(value) => as_int(value).unwrap_or(fallback),
+        None => fallback,
+    }
+}
+
+fn edit_of(record: Json) -> Result[Edit, Str] {
+    let file = text_of(record, "file", "")
+    let old = text_of(record, "old", "")
+    if file == "" || old == "" {
+        return Err("an edit needs a file and a non-empty old text")
+    }
+    Ok(Edit { file: file, old: old, new: text_of(record, "new", ""), occurrence: number_of(record, "occurrence", 1) })
+}
+
+fn mutant_of(record: Json) -> Result[Mutant, Str] {
+    let name = text_of(record, "name", "")
+    if name == "" {
+        return Err("a mutant needs a name")
+    }
+    let listed = match field(record, "edits") {
+        Some(value) => as_list(value).unwrap_or([]),
+        None => [record],
+    }
+    let mut edits: List[Edit] = []
+    for entry in listed {
+        edits = edits.push(edit_of(entry).map_err(fn(e) { "mutant ${name}: ${e}" })?)
+    }
+    if edits.len() == 0 {
+        return Err("mutant ${name}: no edits")
+    }
+    Ok(Mutant { name: name, edits: edits })
+}
+
+fn check_of(record: Json) -> Result[Check, Str] {
+    let name = text_of(record, "name", "")
+    let argv = strings_of(field(record, "argv"))
+    if name == "" || argv.len() == 0 {
+        return Err("a check needs a name and an argv")
+    }
+    let role = text_of(record, "role", "test")
+    if role != "build" && role != "test" {
+        return Err("check ${name}: role is ${role}, not build or test")
+    }
+    Ok(Check {
+        name: name,
+        argv: argv,
+        dir: text_of(record, "dir", ""),
+        env: strings_of(field(record, "env")),
+        millis: number_of(record, "seconds", DEFAULT_SECONDS) * 1000,
+        build: role == "build",
+        runs: number_of(record, "runs", 1),
+        compare: strings_of(field(record, "compare")),
+    })
+}
+
+fn parse_spec(text: Str) -> Result[Spec, Str] {
+    let mut spec = Spec { copies: [], links: [], checks: [], mutants: [] }
+    let mut number = 0
+    for line in text.split("\n") {
+        number += 1
+        if line.trim() == "" {
+            continue
+        }
+        let record = parse_json(line).map_err(fn(e) { "spec line ${number}: ${e}" })?
+        let kind = text_of(record, "kind", "")
+        match kind {
+            "copy" => spec.copies = spec.copies + strings_of(field(record, "paths")),
+            "link" => spec.links = spec.links + strings_of(field(record, "paths")),
+            "check" => spec.checks = spec.checks.push(check_of(record).map_err(fn(e) { "spec line ${number}: ${e}" })?),
+            "mutant" => spec.mutants = spec.mutants.push(mutant_of(record).map_err(fn(e) { "spec line ${number}: ${e}" })?),
+            _ => return Err("spec line ${number}: kind is ${kind}, not copy, link, check or mutant"),
+        }
+    }
+    if spec.checks.len() == 0 {
+        return Err("the spec has no check")
+    }
+    Ok(spec)
+}
+
+fn occurrences(text: Str, part: Str) -> Int {
+    text.split(part).len() - 1
+}
+
+fn applied(source: Str, edit: Edit) -> Result[Str, Str] {
+    let parts = source.split(edit.old)
+    if edit.occurrence < 1 || parts.len() - 1 < edit.occurrence {
+        return Err("${edit.file}: the old text occurs ${parts.len() - 1} times, occurrence ${edit.occurrence} was asked")
+    }
+    let before = parts.slice(0, edit.occurrence).join(edit.old)
+    let after = parts.slice(edit.occurrence, parts.len()).join(edit.old)
+    Ok("${before}${edit.new}${after}")
+}
+
+fn without_blank_lines(text: Str) -> List[Str] {
+    text.split("\n").filter(fn(line) { line.trim() != "" })
+}
+
+fn same_ignoring_blank_lines(a: Str, b: Str) -> Bool {
+    without_blank_lines(a) == without_blank_lines(b)
+}
+
+fn failure_verdict(check: Check, why: Str) -> Verdict {
+    Verdict { outcome: if check.build { "stillborn" } else { "killed" }, detail: "${check.name}: ${why}" }
+}
+
+fn filled(text: Str, place: Place, scratch: Str) -> Str {
+    text.replace("{work}", scratch).replace("{repo}", place.repo).replace("{zontan}", place.zontan)
+}
+
+fn first_line(text: Str) -> Str {
+    let rows = text.split("\n").filter(fn(row) { row.trim() != "" })
+    if rows.len() == 0 {
+        return ""
+    }
+    let row = rows[0]
+    if row.len() > 160 { row.slice(0, 160) } else { row }
+}
+
+fn error_line(output: Str) -> Str {
+    let rows = output.split("\n").filter(fn(row) { row.contains("error[E") })
+    if rows.len() > 0 { first_line(rows[0]) } else { first_line(output.split("\n").reverse().join("\n")) }
+}
+
+fn quietly(program: Str, given: List[Str]) -> Bool uses process {
+    let mut cmd = command(program, given)
+    cmd.timeout_millis = SETUP_MILLIS
+    match run(cmd) {
+        Ok(out) => out.status == 0 && !out.timed_out,
+        Err(_) => false,
+    }
+}
+
+fn attempt(check: Check, place: Place, scratch: Str) -> Option[Str] uses process {
+    let argv = check.argv.map(fn(a) { filled(a, place, scratch) })
+    let mut cmd = command(argv[0], argv.slice(1, argv.len()))
+    cmd.dir = if check.dir == "" { scratch } else { "${scratch}/${check.dir}" }
+    cmd.env = [CACHE_ENV + "=${scratch}/.cache"] + check.env.map(fn(e) { filled(e, place, scratch) })
+    cmd.timeout_millis = check.millis
+    match run(cmd) {
+        Err(why) => Some(why),
+        Ok(out) => if out.timed_out { Some("timeout") } else if out.status != 0 { Some(error_line(out.stderr + "\n" + out.stdout)) } else { None },
+    }
+}
+
+fn attempts(check: Check, place: Place, scratch: Str) -> Option[Str] uses process {
+    for _ in range(0, check.runs) {
+        match attempt(check, place, scratch) {
+            Some(why) => return Some(why),
+            None => {},
+        }
+    }
+    None
+}
+
+fn same_files(check: Check, base: Str, scratch: Str) -> Bool uses process {
+    check.compare.len() > 0 && check.compare.all(fn(path) { quietly("cmp", ["-s", "${base}/${path}", "${scratch}/${path}"]) })
+}
+
+fn judged(spec: Spec, place: Place, base: Str, scratch: Str, compare_with_base: Bool) -> Verdict uses process {
+    for check in spec.checks {
+        match attempts(check, place, scratch) {
+            Some(why) => return failure_verdict(check, why),
+            None => {},
+        }
+        if compare_with_base && check.build && same_files(check, base, scratch) {
+            return Verdict { outcome: "unchanged", detail: check.name }
+        }
+    }
+    Verdict { outcome: SURVIVAL, detail: "" }
+}
+
+fn prepared(spec: Spec, place: Place, scratch: Str) -> Result[Unit, Str] uses fs, process {
+    make_dir(scratch).map_err(fn(_) { "cannot create ${scratch}" })?
+    for path in spec.copies {
+        let parent = path.split("/").reverse().drop(1).reverse().join("/")
+        if parent != "" && !quietly("mkdir", ["-p", "${scratch}/${parent}"]) {
+            return Err("cannot create ${scratch}/${parent}")
+        }
+        if !quietly("cp", ["-R", "${place.repo}/${path}", "${scratch}/${path}"]) {
+            return Err("cannot copy ${path} into ${scratch}")
+        }
+    }
+    for path in spec.links {
+        symlink("${place.repo}/${path}", "${scratch}/${path}").map_err(fn(_) { "cannot link ${path}" })?
+    }
+    Ok(())
+}
+
+fn mutated(scratch: Str, mutant: Mutant) -> Result[Bool, Str] uses fs {
+    let mut changed = false
+    for edit in mutant.edits {
+        let path = "${scratch}/${edit.file}"
+        let source = read_file(path).map_err(fn(_) { "cannot read ${edit.file}" })?
+        let text = applied(source, edit)?
+        if !same_ignoring_blank_lines(source, text) {
+            changed = true
+        }
+        write_file(path, text).map_err(fn(_) { "cannot write ${edit.file}" })?
+    }
+    Ok(changed)
+}
+
+fn verdict_of(spec: Spec, place: Place, base: Str, mutant: Mutant, keep: Bool) -> Verdict uses fs, process {
+    let scratch = "${place.root}/${mutant.name}"
+    let outcome = match prepared(spec, place, scratch) {
+        Err(why) => Verdict { outcome: "inapplicable", detail: why },
+        Ok(_) => match mutated(scratch, mutant) {
+            Err(why) => Verdict { outcome: "inapplicable", detail: why },
+            Ok(false) => Verdict { outcome: "unchanged", detail: "edited files equal the originals" },
+            Ok(true) => judged(spec, place, base, scratch, true),
+        },
+    }
+    if !keep {
+        let removed = quietly("rm", ["-rf", scratch])
+    }
+    outcome
+}
+
+fn log_row(mutant: Mutant, verdict: Verdict) -> Str {
+    "${mutant.name}\t${verdict.outcome}\t${verdict.detail.replace("\t", " ").replace("\n", " ")}\n"
+}
+
+fn logged_names(text: Str) -> List[Str] {
+    text.split("\n").filter(fn(row) { row.contains("\t") }).map(fn(row) { row.split("\t")[0] })
+}
+
+fn shard(items: List[Mutant], jobs: Int, index: Int) -> List[Mutant] {
+    let mut mine: List[Mutant] = []
+    let mut at = 0
+    for item in items {
+        if at % jobs == index {
+            mine = mine.push(item)
+        }
+        at += 1
+    }
+    mine
+}
+
+fn work_through(spec: Spec, place: Place, base: Str, options: Options, mine: List[Mutant]) -> List[Str] uses io, fs, process {
+    let mut rows: List[Str] = []
+    for mutant in mine {
+        let verdict = verdict_of(spec, place, base, mutant, options.keep)
+        let row = log_row(mutant, verdict)
+        let appended = append_file(options.log, row)
+        print("${verdict.outcome} ${mutant.name} ${verdict.detail}")
+        rows = rows.push(row)
+    }
+    rows
+}
+
+fn summary(rows: List[Str]) -> Int {
+    let outcomes = rows.map(fn(row) { row.split("\t")[1] })
+    let survivors = outcomes.filter(fn(o) { o == SURVIVAL || o == "unchanged" || o == "inapplicable" }).len()
+    print("${rows.len() - survivors} of ${rows.len()} mutants killed or stillborn; survived ${outcomes.filter(fn(o) { o == SURVIVAL }).len()}, unchanged ${outcomes.filter(fn(o) { o == "unchanged" }).len()}, inapplicable ${outcomes.filter(fn(o) { o == "inapplicable" }).len()}")
+    survivors
+}
+
+fn parse_options(given: List[Str]) -> Result[Options, Str] {
+    if given.len() == 0 {
+        return Err(usage())
+    }
+    let mut options = Options { spec: given[0], zontan: DEFAULT_ZONTAN, work: "", log: "", jobs: 1, keep: false, list_only: false, only: [] }
+    let mut at = 1
+    while at < given.len() {
+        let flag = given[at]
+        if flag == "--keep" {
+            options.keep = true
+        } else if flag == "--list" {
+            options.list_only = true
+        } else if flag == "--only" {
+            options.only = given.slice(at + 1, given.len())
+            at = given.len()
+        } else if at + 1 < given.len() && (flag == "--zontan" || flag == "--work" || flag == "--log" || flag == "--jobs") {
+            let value = given[at + 1]
+            if flag == "--zontan" {
+                options.zontan = value
+            } else if flag == "--work" {
+                options.work = value
+            } else if flag == "--log" {
+                options.log = value
+            } else {
+                options.jobs = value.to_int().unwrap_or(0)
+                if options.jobs < 1 {
+                    return Err("--jobs wants a number of at least 1")
+                }
+            }
+            at += 1
+        } else {
+            return Err("${flag}: unknown option or missing value\n${usage()}")
+        }
+        at += 1
+    }
+    Ok(options)
+}
+
+fn chosen(spec: Spec, only: List[Str]) -> Result[List[Mutant], Str] {
+    for name in only {
+        if !spec.mutants.any(fn(m) { m.name == name }) {
+            return Err("no mutant named ${name}")
+        }
+    }
+    Ok(if only.len() == 0 { spec.mutants } else { spec.mutants.filter(fn(m) { only.contains(m.name) }) })
+}
+
+fn absolute(path: Str, repo: Str) -> Str {
+    if path.starts_with("/") { path } else { "${repo}/${path}" }
+}
+
+fn mutation_run(given: List[Str]) -> Result[Bool, Str] uses io, env, fs, process, task {
+    let options = parse_options(given)?
+    let spec = parse_spec(read_file(options.spec).map_err(fn(_) { "cannot read ${options.spec}" })?)?
+    let all = chosen(spec, options.only)?
+    if options.list_only {
+        for m in all {
+            print(m.name)
+        }
+        return Ok(true)
+    }
+    let repo = match getenv("PWD") {
+        Some(dir) => dir,
+        None => return Err("cannot find the working directory")
+    }
+    let work = if options.work == "" { "${repo}/.mutants-work" } else { absolute(options.work, repo) }
+    let log = if options.log == "" { "${work}.tsv" } else { absolute(options.log, repo) }
+    let place = Place { repo: repo, zontan: absolute(options.zontan, repo), root: work }
+    if exists(work) {
+        return Err("${work} exists; give a new --work directory")
+    }
+    make_dir(work).map_err(fn(_) { "cannot create ${work}" })?
+    let done = if exists(log) { logged_names(read_file(log).unwrap_or("")) } else { [] }
+    let pending = all.filter(fn(m) { !done.contains(m.name) })
+    print("${pending.len()} mutants to run, ${all.len() - pending.len()} already in ${log}")
+    let base = "${work}/${BASE_NAME}"
+    prepared(spec, place, base)?
+    let baseline = judged(spec, place, base, base, false)
+    if baseline.outcome != SURVIVAL {
+        return Err("the unmutated copy fails: ${baseline.detail}")
+    }
+    let withlog = Options { spec: options.spec, zontan: options.zontan, work: work, log: log, jobs: options.jobs, keep: options.keep, list_only: false, only: options.only }
+    let mut tasks: List[Task[List[Str]]] = []
+    for index in range(0, withlog.jobs) {
+        let mine = shard(pending, withlog.jobs, index)
+        tasks = tasks.push(spawn(fn() { work_through(spec, place, base, withlog, mine) }))
+    }
+    let mut rows: List[Str] = []
+    for task in tasks {
+        rows = rows + wait(task).map_err(fn(e) { "a worker task failed: ${e}" })?
+    }
+    let removed = quietly("rm", ["-rf", work])
+    Ok(summary(rows) == 0)
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs, process, task {
+    match mutation_run(args()) {
+        Ok(true) => Ok(()),
+        Ok(false) => exit(1),
+        Err(message) => {
+            eprint(message)
+            exit(2)
+        },
+    }
+}
+
+fn sample_spec() -> Str {
+    [
+        "{\"kind\":\"copy\",\"paths\":[\"lib\",\"tools/x\"]}",
+        "{\"kind\":\"link\",\"paths\":[\"bootstrap\"]}",
+        "{\"kind\":\"check\",\"name\":\"build\",\"argv\":[\"{zontan}\",\"build\"],\"role\":\"build\",\"compare\":[\"zc\"]}",
+        "{\"kind\":\"check\",\"name\":\"t\",\"argv\":[\"{zontan}\",\"test\"],\"seconds\":5,\"runs\":3}",
+        "",
+        "{\"kind\":\"mutant\",\"name\":\"one\",\"file\":\"a.zt\",\"old\":\"x\",\"new\":\"y\"}",
+        "{\"kind\":\"mutant\",\"name\":\"two\",\"edits\":[{\"file\":\"a.zt\",\"old\":\"x\",\"new\":\"\",\"occurrence\":2},{\"file\":\"b.zt\",\"old\":\"q\"}]}",
+    ].join("\n")
+}
+
+test "a spec reads its copies, links, checks and mutants" {
+    let spec = parse_spec(sample_spec()).unwrap_or(empty_spec())
+    assert spec.copies == ["lib", "tools/x"]
+    assert spec.links == ["bootstrap"]
+    assert spec.checks.len() == 2
+    assert spec.checks[0].build && !spec.checks[1].build
+    assert spec.checks[1].millis == 5000 && spec.checks[1].runs == 3 && spec.checks[0].runs == 1
+    assert spec.checks[0].compare == ["zc"]
+    assert spec.mutants.len() == 2
+    assert spec.mutants[0].edits[0].occurrence == 1 && spec.mutants[0].edits[0].new == "y"
+    assert spec.mutants[1].edits.len() == 2 && spec.mutants[1].edits[0].occurrence == 2 && spec.mutants[1].edits[1].new == ""
+}
+
+test "a spec with a bad line names the line" {
+    assert parse_spec("{\"kind\":\"oops\"}").is_err()
+    assert parse_spec("{\"kind\":\"mutant\",\"name\":\"m\"}").is_err()
+    assert parse_spec("{\"kind\":\"check\",\"name\":\"c\",\"argv\":[\"x\"],\"role\":\"fast\"}").is_err()
+    assert parse_spec("{\"kind\":\"copy\",\"paths\":[]}").is_err()
+    match parse_spec("{\"kind\":\"copy\"\n") {
+        Err(message) => assert message.starts_with("spec line 1"),
+        Ok(_) => assert false,
+    }
+}
+
+test "an edit lands on the asked occurrence only" {
+    let source = "a x b x c x"
+    assert applied(source, Edit { file: "f", old: "x", new: "Y", occurrence: 1 }).unwrap_or("ERR") == "a Y b x c x"
+    assert applied(source, Edit { file: "f", old: "x", new: "Y", occurrence: 2 }).unwrap_or("ERR") == "a x b Y c x"
+    assert applied(source, Edit { file: "f", old: "x", new: "", occurrence: 3 }).unwrap_or("ERR") == "a x b x c "
+}
+
+test "an edit whose old text is missing is refused" {
+    assert applied("a x", Edit { file: "f", old: "x", new: "Y", occurrence: 2 }).is_err()
+    assert applied("a x", Edit { file: "f", old: "z", new: "Y", occurrence: 1 }).is_err()
+    assert applied("a x", Edit { file: "f", old: "x", new: "Y", occurrence: 0 }).is_err()
+}
+
+test "blank lines do not make a change" {
+    assert same_ignoring_blank_lines("a\n\n  b\n", "a\n  b\n\n")
+    assert !same_ignoring_blank_lines("a\nb", "a\nc")
+}
+
+test "a failed build check is stillborn, a failed test check is killed" {
+    let build = Check { name: "b", argv: ["x"], dir: "", env: [], millis: 1, build: true, runs: 1, compare: [] }
+    let test_check = Check { name: "t", argv: ["x"], dir: "", env: [], millis: 1, build: false, runs: 1, compare: [] }
+    assert failure_verdict(build, "boom").outcome == "stillborn"
+    assert failure_verdict(test_check, "timeout").outcome == "killed"
+    assert failure_verdict(test_check, "timeout").detail == "t: timeout"
+}
+
+test "the first compile error line is the detail" {
+    assert error_line("noise\nerror[E0100]: bad thing\nmore") == "error[E0100]: bad thing"
+    assert error_line("") == ""
+}
+
+test "paths and placeholders are filled" {
+    let place = Place { repo: "/r", zontan: "/r/bin/zontan", root: "/w" }
+    assert filled("{zontan} {work}/a {repo}", place, "/w/m") == "/r/bin/zontan /w/m/a /r"
+}
+
+test "a log names the mutants a rerun skips" {
+    assert logged_names("a\tkilled\tx\nb\tsurvived\t\n\nnoise") == ["a", "b"]
+    let row = log_row(Mutant { name: "m", edits: [] }, Verdict { outcome: "killed", detail: "t:\tbad\nline" })
+    assert row == "m\tkilled\tt: bad line\n"
+}
+
+test "workers split the mutants without overlap" {
+    let items = range(0, 7).map(fn(i) { Mutant { name: "m${i}", edits: [] } })
+    let first = shard(items, 3, 0).map(fn(m) { m.name })
+    let second = shard(items, 3, 1).map(fn(m) { m.name })
+    let third = shard(items, 3, 2).map(fn(m) { m.name })
+    assert first == ["m0", "m3", "m6"] && second == ["m1", "m4"] && third == ["m2", "m5"]
+}
+
+test "options read flags and refuse the rest" {
+    let options = parse_options(["s.jsonl", "--jobs", "2", "--keep", "--only", "a", "b"]).unwrap_or(empty_options())
+    assert options.jobs == 2 && options.keep && options.only == ["a", "b"] && options.zontan == DEFAULT_ZONTAN
+    assert parse_options(["s.jsonl", "--jobs", "0"]).is_err()
+    assert parse_options(["s.jsonl", "--bogus"]).is_err()
+    assert parse_options([]).is_err()
+}
+
+test "choosing an unknown mutant is refused" {
+    let spec = parse_spec(sample_spec()).unwrap_or(empty_spec())
+    assert chosen(spec, ["one"]).unwrap_or([]).len() == 1
+    assert chosen(spec, []).unwrap_or([]).len() == 2
+    assert chosen(spec, ["nope"]).is_err()
+}
+
+fn empty_spec() -> Spec {
+    Spec { copies: [], links: [], checks: [], mutants: [] }
+}
+
+fn empty_options() -> Options {
+    Options { spec: "", zontan: "", work: "", log: "", jobs: 0, keep: false, list_only: false, only: [] }
+}

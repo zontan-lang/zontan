@@ -1,6 +1,6 @@
 module tls_client
 
-import std.native (new_str, put_range, fail, sys_read, sys_send, sys_poll, object_at, object_address, str_from_bytes, sys_socket, sys_connect, sys_close, sys_sigpipe)
+import std.native (str_with_room, append_text, shorten, fail, sys_read_more, sys_read_more_bytes, sys_send_bytes, sys_poll, str_from_bytes, sys_socket, sys_connect, sys_close, sys_sigpipe)
 import std.env (getenv, target)
 import std.fs (read_file)
 import std.time (monotonic_nanos, now_nanos)
@@ -551,13 +551,12 @@ fn readable_before(fd: Int, deadline: Int) -> Result[Unit, Fault] uses time {
     Ok(())
 }
 
-fn socket_read(fd: Int, deadline: Int, buffer: Bytes, at: Int, max: Int) -> Result[Int, Fault] uses time {
+fn socket_read(fd: Int, deadline: Int, buffer: Bytes, max: Int) -> Result[Int, Fault] uses time {
     while true {
         if deadline > 0 {
             readable_before(fd, deadline)?
         }
-        let text: Str = object_at(object_address(buffer))
-        let n = sys_read(fd, text, at, max)
+        let n = sys_read_more_bytes(fd, buffer, max)
         if n >= 0 {
             return Ok(n)
         }
@@ -579,12 +578,12 @@ fn read_fault(errno: Int, handshaking: Bool) -> Fault {
     errno_fault(errno)
 }
 
-fn wire_read(w: mut Wire, buffer: Bytes, at: Int, max: Int) -> Result[Int, Fault] uses time {
+fn wire_read(w: mut Wire, buffer: Bytes, max: Int) -> Result[Int, Fault] uses time {
     match w {
-        Socket { fd, deadline } => socket_read(fd, deadline, buffer, at, max),
+        Socket { fd, deadline } => socket_read(fd, deadline, buffer, max),
         Script { input, at: from, output, chunk } => {
             let n = min(min(max, chunk), input.len() - from)
-            put_range(buffer, at, input, from, n)
+            append_text(buffer, input.slice(from, from + n))
             w = Script { input: input, at: from + n, output: output, chunk: chunk }
             Ok(n)
         },
@@ -598,10 +597,9 @@ fn send_flags() -> Int {
 fn wire_send(w: mut Wire, data: Bytes) -> Result[Unit, Fault] {
     match w {
         Socket { fd, .. } => {
-            let text: Str = object_at(object_address(data))
             let mut at = 0
             while at < data.len() {
-                let n = sys_send(fd, text, at, data.len() - at, send_flags())
+                let n = sys_send_bytes(fd, data, at, data.len() - at, send_flags())
                 if n > 0 {
                     at += n
                 } else if n != 0 - EINTR {
@@ -697,7 +695,7 @@ fn alert_fault(s: Session, data: Bytes) -> Option[Fault] {
 fn filled(s: mut Session) -> Result[Bool, Fault] uses time {
     let room = read_room(mut s.rx)
     let buffer = s.rx.rx
-    let n = wire_read(mut s.wire, buffer, s.rx.end, room)?
+    let n = wire_read(mut s.wire, buffer, room)?
     if n == 0 {
         return Ok(false)
     }
@@ -1885,7 +1883,13 @@ pub fn write_data(s: mut Session, data: Bytes) -> Str {
         let len = min(BATCH_BYTES, data.len() - at)
         match sent_batch(mut s, data, at, len) {
             Ok(_) => {},
-            Err(fault) => return if fault.code == TIMEOUT { fault.code } else { failed(mut s, fault) },
+            Err(fault) => {
+                if fault.code != TIMEOUT {
+                    return failed(mut s, fault)
+                }
+                s.transient = fault.code
+                return fault.code
+            },
         }
         at += len
     }
@@ -2024,7 +2028,7 @@ fn bogo_connected(run: BogoRun) -> Int {
     let family = if !run.ipv6 { 2 } else if target() == MACOS { 30 } else { 10 }
     let address = bogo_address(run)
     let fd = sys_socket(family, 1)
-    if fd < 0 || sys_connect(fd, address, byte_len(address)) != 0 {
+    if fd < 0 || sys_connect(fd, address) != 0 {
         fail("bogo: cannot connect to the runner on port ${run.port}")
     }
     fd
@@ -2057,14 +2061,17 @@ fn flipped(data: Bytes) -> Bytes {
 
 fn drained_before(fd: Int, deadline: Int, buffer: Str) -> Bool uses time {
     match readable_before(fd, deadline) {
-        Ok(_) => sys_read(fd, buffer, 0, 4096) <= 0,
+        Ok(_) => {
+            shorten(buffer, 0)
+            sys_read_more(fd, buffer, 4096) <= 0
+        },
         Err(_) => true,
     }
 }
 
 fn bogo_failed(fd: Int, code: Str) -> Str uses time {
     let deadline = monotonic_nanos() + BOGO_DRAIN_NANOS
-    let buffer = new_str(4096)
+    let buffer = str_with_room(4096)
     while !drained_before(fd, deadline, buffer) {}
     let closed = sys_close(fd)
     code

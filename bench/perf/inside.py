@@ -3,7 +3,11 @@ glibc dynamic) and Go on resources: time, CPU time and memory per program, plus 
 Writes /w/results.json. Started by resources.zt, not by hand.
 
 Usage: python3 /w/src/bench/inside.py [program ... | none] [--runs N] [--size program=N ...] [--scenarios a,b,c]
-       [--langs zt,rs,gnu,go] [--skip-selfbuild]
+       [--langs zt,rs,gnu,go] [--skip-selfbuild] [--pads K]
+
+--pads K (default 8 on x86-64, 1 elsewhere): each Zontan program is also built with ZONTAN_X64_PAD = 64*k/K dead
+bytes before its code, k = 1..K-1, and its time and CPU are the mean over the K layouts (x86-64 single-binary
+timings swing 15-30% with code placement mod 64 bytes; docs/notes/x64-layout.md).
 
 On macOS (host mode, no cgroups: CPU and peak come from wait4) only the TLS network scenarios run, from the repo:
        python3 bench/perf/inside.py none --scenarios tls_handshake,https,tls_conns --langs zt,go
@@ -21,8 +25,12 @@ import threading
 import time
 from pathlib import Path
 
+os.environ["ZONTAN_SAFE_IR"] = "strict"
+
 HOST = sys.platform == "darwin"
-MUSL_TARGET = "x86_64-unknown-linux-musl" if platform.machine() in ("x86_64", "AMD64") else "aarch64-unknown-linux-musl"
+X64_HOST = platform.machine() in ("x86_64", "AMD64")
+MUSL_TARGET = "x86_64-unknown-linux-musl" if X64_HOST else "aarch64-unknown-linux-musl"
+LAYOUT_PERIOD = 64
 CGROUP = Path("/sys/fs/cgroup")
 REPO = Path(__file__).resolve().parent.parent.parent
 BENCH = REPO / "bench" / "perf" if HOST else Path("/w/src/bench")
@@ -44,7 +52,7 @@ STARTUP_LOOPS = 1000
 RUN_TIMEOUT = 900
 SCENARIOS = ["fanout", "server", "kv_server", "hub", "parallel", "wordcount", "copy", "burst", "burst_mid", "spawn_heap", "run_loop", "run_capture",
              "encode", "hash", "tls", "tls_handshake", "https", "tls_conns", "stat_rename",
-             "time_format", "download"]
+             "time_format", "path", "url", "download"]
 GROUP_MEMORY_MAX = "4G"
 BACKEND_PORT = 18080
 SERVER_PORT = 18081
@@ -68,6 +76,10 @@ STAT_RENAME_CALLS = 1000000
 STAT_RENAME_OPERATIONS = ["stat", "lstat", "rename"]
 TIME_FORMAT_CALLS = 1000000
 TIME_FORMAT_OPERATIONS = ["format", "parse", "utc"]
+PATH_CALLS = 1000000
+PATH_OPERATIONS = ["clean", "clean_messy", "join", "base", "dir", "ext", "relative", "under"]
+URL_CALLS = 1000000
+URL_OPERATIONS = ["parse", "parse_short", "resolve", "encode", "decode", "pairs", "value", "text"]
 DOWNLOAD_PORT = 18082
 DOWNLOAD_SIZE = 64 * 1024 * 1024
 DOWNLOAD_CASES = [("sized", 10), ("chunked", 10), ("sized", 1), ("chunked", 1)]
@@ -261,13 +273,13 @@ def build_command(lang, source, target):
     return ["go", "build", "-o", target, source]
 
 
-def build(name, lang, target=None):
+def build(name, lang, target=None, env=None):
     target = target or OUT / lang / name
     target.parent.mkdir(parents=True, exist_ok=True)
     source = source_of(name, lang)
     if source is None:
         return {"ok": False, "failure": "no source"}
-    result = measure(build_command(lang, source, target))
+    result = measure(build_command(lang, source, target), env=env)
     if not result["ok"]:
         return {"ok": False, "failure": "build failed: %s" % result["stderr"][-400:]}
     stripped = Path(str(target) + ".stripped")
@@ -294,25 +306,70 @@ def pinned_argv(name, binary):
     return ["taskset", "-c", PINNED_CPUS[name], binary]
 
 
-def measure_program(name, size, runs, langs):
+def layout_binaries(name, lang, pads):
+    binaries = [OUT / lang / name]
+    if lang != "zt":
+        return binaries, None
+    for k in range(1, pads):
+        pad = k * LAYOUT_PERIOD // pads
+        target = OUT / lang / ("%s.pad%d" % (name, pad))
+        built = build(name, lang, target, dict(os.environ, ZONTAN_X64_PAD=str(pad)))
+        if not built["ok"]:
+            return None, "pad %d: %s" % (pad, built["failure"])
+        binaries.append(target)
+    return binaries, None
+
+
+def last_stdout(samples):
+    passed = [sample for sample in samples if sample["ok"]]
+    return passed[-1]["stdout"] if passed else None
+
+
+def layout_mean(name, binaries, size, runs, env):
+    import run
+    per_layout, stdouts = [], []
+    for binary in binaries:
+        samples = program_samples(pinned_argv(name, binary), size, runs, env)
+        per_layout.append(aggregate(samples))
+        stdouts.append(last_stdout(samples))
+    if len(per_layout) == 1:
+        return per_layout[0], stdouts[0]
+    failed = [summary for summary in per_layout if not summary["ok"]]
+    if failed:
+        return failed[0], None
+    if not all(run.same_output(stdouts[0], stdout) for stdout in stdouts[1:]):
+        return {"ok": False, "failure": "output differs between code layouts"}, None
+    mean = lambda key: sum(summary[key] for summary in per_layout) / len(per_layout)
+    return {"ok": True, "wall": mean("wall"), "cpu": mean("cpu"),
+            "maxrss": max(summary["maxrss"] for summary in per_layout),
+            "peak": max(summary["peak"] for summary in per_layout),
+            "runs": sum(summary["runs"] for summary in per_layout),
+            "layout_walls": [summary["wall"] for summary in per_layout]}, stdouts[0]
+
+
+def measure_program(name, size, runs, langs, pads):
     sys.path.insert(0, str(BENCH))
     import run
     entry, outputs = {}, {}
 
-    def record(column, samples):
-        entry.setdefault(column, {}).update(aggregate(samples))
-        if samples[-1]["ok"]:
-            outputs[column] = samples[-1]["stdout"]
+    def record(column, measured):
+        summary, stdout = measured
+        entry.setdefault(column, {}).update(summary)
+        if stdout is not None:
+            outputs[column] = stdout
 
     for lang in langs:
         built = build(name, lang)
         entry[lang] = {"build": built}
         if not built["ok"]:
             continue
-        argv = pinned_argv(name, OUT / lang / name)
-        record(lang, program_samples(argv, size, runs, PROGRAM_ENV.get(lang)))
+        binaries, failure = layout_binaries(name, lang, pads)
+        if failure:
+            entry[lang].update(ok=False, failure=failure)
+            continue
+        record(lang, layout_mean(name, binaries, size, runs, PROGRAM_ENV.get(lang)))
         if lang in PROGRAM_ENV:
-            record(ALL_CORES, program_samples(argv, size, runs))
+            record(ALL_CORES, layout_mean(name, binaries, size, runs, None))
     reference = reference_output(outputs)
     for lang, output in outputs.items():
         entry[lang]["same_output"] = run.same_output(reference, output)
@@ -823,6 +880,30 @@ def run_time_format(runs, langs):
     return results
 
 
+def run_path(runs, langs):
+    results = {}
+    for lang in [lang for lang in scenario_langs(langs, "path") if lang in ENCODE_LANGS]:
+        ok, failure = build_scenario("path", lang)
+        if not ok:
+            results[lang] = {"ok": False, "failure": failure}
+            continue
+        samples = [measure([OUT / lang / "path", PATH_CALLS], env=PROGRAM_ENV.get(lang)) for _ in range(runs)]
+        results[lang] = per_call_result(samples, PATH_OPERATIONS)
+    return results
+
+
+def run_url(runs, langs):
+    results = {}
+    for lang in [lang for lang in scenario_langs(langs, "url") if lang in ENCODE_LANGS]:
+        ok, failure = build_scenario("url", lang)
+        if not ok:
+            results[lang] = {"ok": False, "failure": failure}
+            continue
+        samples = [measure([OUT / lang / "url", URL_CALLS], env=PROGRAM_ENV.get(lang)) for _ in range(runs)]
+        results[lang] = per_call_result(samples, URL_OPERATIONS)
+    return results
+
+
 def run_download(runs, langs):
     results = {}
     ready = built_scenario_langs("download", sorted(set(langs) | {"go"}), results)
@@ -1004,7 +1085,7 @@ SCENARIO_RUNNERS = {"fanout": run_fanout, "server": run_server, "kv_server": run
                     "wordcount": run_wordcount, "copy": run_copy, "burst": run_burst, "burst_mid": run_burst_mid, "spawn_heap": run_spawn_heap,
                     "run_loop": run_run_loop, "run_capture": run_run_capture, "encode": run_encode, "hash": run_hash,
                     "tls": run_tls, "tls_handshake": run_tls_handshake, "https": run_https, "tls_conns": run_tls_conns,
-                    "stat_rename": run_stat_rename, "time_format": run_time_format, "download": run_download}
+                    "stat_rename": run_stat_rename, "time_format": run_time_format, "path": run_path, "url": run_url, "download": run_download}
 
 
 def parse_args():
@@ -1015,6 +1096,8 @@ def parse_args():
     parser.add_argument("--scenarios", default=",".join(SCENARIOS))
     parser.add_argument("--langs", default=",".join(LANGS))
     parser.add_argument("--skip-selfbuild", action="store_true")
+    parser.add_argument("--pads", type=int, default=8 if X64_HOST else 1, choices=range(1, LAYOUT_PERIOD + 1),
+                        metavar="K")
     return parser.parse_args()
 
 
@@ -1040,7 +1123,7 @@ def main():
         save()
     for name in programs:
         print("program", name, flush=True)
-        results["programs"][name] = measure_program(name, sizes[name], args.runs, langs)
+        results["programs"][name] = measure_program(name, sizes[name], args.runs, langs, args.pads)
         save()
     if programs:
         results["startup"] = measure_startup(langs)

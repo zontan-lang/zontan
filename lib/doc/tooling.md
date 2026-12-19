@@ -6,16 +6,18 @@
 | `zontan test [<policy>] [<limits>] <file> [--json] [--no-opt]` | Run `test` blocks; `zontan test std.crypto` runs a standard module's own tests |
 | `zontan run [<policy>] [<limits>] [--no-opt] <file> [args...]` | Run `main`; `args()` returns `args` |
 | `zontan effects <file\|binary> [--json]` | Print `main`'s `uses` and the union of the tests' `uses`; for a built executable, its `uses`, the policy it enforces (`policy none` without one) and its limits (a `limits` line only when set) |
-| `zontan doc [<topic>]` | Lists the documentation topics, prints one, or `all` of them in order |
+| `zontan doc [<topic> [<name>\|--short]\|<name>\|all]` | Lists the documentation topics, prints one, or `all` of them in order; `<name>` prints one function, type or variant: its import, its rows or signatures and the rules that name it, from every module that has it (`zontan doc parse_json`; one topic: `zontan doc std.net read`, `zontan doc net.read`); `--short` prints only a topic's import, tables and signatures |
 | `zontan --version` | Prints the compiler version (`zontan version` is the same) |
 | `zontan build [<policy>] [<limits>] <file> [-o <out>] [--target web\|wasm\|linux-arm64\|linux-x86-64\|macos-arm64] [--no-opt] [--test]` | Compile `main` to a native executable (`linux-*`: static ELF, `macos-arm64`: Mach-O calling libSystem; `linux` and `macos` name the arm64 targets; default: the host, `linux-arm64` on wasm), or to `<out>.wasm`, run with `zontan run <out>.wasm`; `--target web` builds a page whose `main` calls `start` (std.web): `-o <name>.html` (the default, `<stem>.html`) writes one self-contained file that opens in a browser, `-o <name>.js` writes the module and `<name>.wasm` beside it, and `zontan run <name>.wasm < script` plays the page like `zontan run`; `-o *.html` and `-o *.js` need `--target web`; `--test` compiles the `test` blocks instead, into an image run as `<out> <file> [--json]` with the output of `zontan test` |
 
 A `<policy>` confines the program and `<limits>` bound its memory and CPU time (both below); `build` embeds them in the executable.
 
+`--session` (run, build, test; before the file) runs a `std.desktop` program against the reference session of `zontan doc std.desktop`; without it such a program is E0305, except a program (not its tests) for `macos-arm64`, which runs for real.
+
 `--no-opt` (run, build, test) skips every optional IR pass. Output, aborts and exit codes are the same with and without it; only speed
 and memory differ.
 
-`zontan doc <topic>` with an unknown topic exits with `2`.
+`zontan doc` with an unknown topic or name exits with `2` and names the closest topic or item. A name that is also a topic (`regex`, `text`) prints the topic and, on stderr, the `<topic>.<name>` spelling of the item.
 
 Exit codes: `0` ok, `1` diagnostics, test failures, an abort or `main` returning `Err`, `2` usage or internal error.
 A program that calls `exit(code)` exits with `code`.
@@ -80,7 +82,7 @@ flag to add, and prints one `zontan: denied ...` line to stderr; `exists` and `i
 `None`, `exec` aborts. `main` (or a test) declaring `fs`, `net` or `process` with no grant of that kind is E0302.
 Policy flags with `--target wasm` or `--target web` are a usage error; a web page instead may not declare `fs`, `env`,
 `task` or `process` on `main` (E0303) nor call a function that blocks (std.net waits, `sleep_millis`, stdin reads:
-E0304).
+E0304), and a wasm program may not reach a `std.net` socket call (E0304). A function passed as a value counts as a call.
 
 | Flag | Allows |
 |---|---|
@@ -90,6 +92,7 @@ E0304).
 | `--allow-net[=<hosts>]` | `connect`, `listen`, `http_get`, `http_post`, `http_request` to each `host` or `host:port` |
 | `--allow-env[=<names>]` | `getenv` of each name |
 | `--allow-run[=<programs>]` | `run` of each program name (looked up in `PATH` once at start) or path |
+| `--allow-desktop`, `--allow-keys` | `std.desktop`: the menu bar item and the window; the keys of every application. No list |
 
 Items are comma-separated, a flag without `=` allows every item of its kind, and flags repeat. A path grants a
 directory and everything beneath it, or one file; a relative path starts at the directory the program starts in; a

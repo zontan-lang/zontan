@@ -337,3 +337,16 @@ ZONTAN=$R/bin/zontan PYTHON=$P sh oracle.sh 100000 1                   # about 8
 $R/bin/zontan build bench_toml.zt -o /tmp/bench_toml && $P bench/run.py /tmp/bench_toml <work dir> 5
 (cd oracle && $P -m unittest)                                          # the generator's own tests
 ```
+
+## Sources read and not opened
+
+Read: this repository (its std.csv, SPEC, docs and notes: direction §6.4 and §8, optimizations, memory-safety,
+byte-search, outside-speed). Used as test material and measured as black boxes: the toml-test suite v2.2.0 with its TOML
+1.0 list (§10, §11; fetched by sha256 pin, never committed), Python 3.13 `tomllib` as the oracle and the speed baseline
+of the toml pilot (§10 to §12), and Go as the csv oracle and baseline (§2, §3). RFC 3339 is cited in §10 for year 0000,
+and the TOML 1.0 format is the subject of the second pilot; the note does not list a specification document among its
+sources. std.json is named in §9 as the module the value enum was made to coexist with in one file. No record of any
+implementation code of another project opened.
+No record of what was not opened.
+Section added 2026-12-10 from the note's text and its commit messages; the sessions that wrote the note kept no reading
+list.

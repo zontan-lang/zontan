@@ -178,6 +178,28 @@ pub fn aliases() -> List[Rename] {
         Rename { from: "unlock_file", to: "unlock" },
         Rename { from: "open_file", to: "open" },
         Rename { from: "fopen", to: "open" },
+        Rename { from: "basename", to: "base_name" },
+        Rename { from: "dirname", to: "dir_name" },
+        Rename { from: "normpath", to: "clean_path" },
+        Rename { from: "relpath", to: "relative_path" },
+        Rename { from: "splitext", to: "extension" },
+        Rename { from: "path_join", to: "join_path" },
+        Rename { from: "safe_join", to: "join_under" },
+        Rename { from: "secure_join", to: "join_under" },
+        Rename { from: "urljoin", to: "resolve_url" },
+        Rename { from: "urlparse", to: "parse_url" },
+        Rename { from: "quote", to: "encode_component" },
+        Rename { from: "unquote", to: "decode_component" },
+        Rename { from: "url_encode", to: "encode_component" },
+        Rename { from: "url_decode", to: "decode_component" },
+        Rename { from: "urlencode", to: "query_text" },
+        Rename { from: "urldecode", to: "decode_component" },
+        Rename { from: "encode_uri_component", to: "encode_component" },
+        Rename { from: "decode_uri_component", to: "decode_component" },
+        Rename { from: "query_escape", to: "encode_component" },
+        Rename { from: "path_escape", to: "encode_component" },
+        Rename { from: "parse_qs", to: "query_pairs" },
+        Rename { from: "parse_query", to: "query_pairs" },
     ]
 }
 
@@ -228,13 +250,40 @@ pub fn closest(name: Str, candidates: List[Str]) -> Option[Str] {
     best
 }
 
+const SHORTEST_TELLING_WORD: Int = 3
+const MOST_NEAR_NAMES: Int = 8
+
+pub fn word_match(name: Str, candidates: List[Str]) -> Option[Str] {
+    let words = name.split("_")
+    if !words.any(fn(word) { word.chars().len() >= SHORTEST_TELLING_WORD }) {
+        return None
+    }
+    let mut holding: Map[Str, Bool] = empty_map()
+    for candidate in candidates {
+        if holds_every_word(name, candidate) {
+            holding = holding.insert(candidate, true)
+        }
+    }
+    if holding.len() == 1 { holding.keys().get(0) } else { None }
+}
+
+pub fn holds_every_word(name: Str, candidate: Str) -> Bool {
+    candidate != name && name.split("_").all(fn(word) { candidate.split("_").contains(word) })
+}
+
+pub fn near_names(name: Str, candidates: List[Str]) -> List[Str] {
+    let words = name.split("_").filter(fn(word) { word.chars().len() >= SHORTEST_TELLING_WORD })
+    let sharing = candidates.filter(fn(candidate) { candidate != name && candidate.split("_").any(fn(word) { words.contains(word) }) })
+    sharing.sort().take(MOST_NEAR_NAMES)
+}
+
 pub fn import_fix(tree: Module, std_path: Str, name: Str) -> Edit {
     let mut i = tree.imports.len() - 1
     while i >= 0 {
         let found = tree.imports[i]
         if found.path.map(fn(part) { part.text }).join(".") == std_path {
-            if found.names.len() > 0 {
-                let at = found.names[found.names.len() - 1].span.end
+            if found.local_names.len() > 0 {
+                let at = found.local_names[found.local_names.len() - 1].span.end
                 return Edit { at: new_span(at, at), replacement: ", ${name}" }
             }
             break
@@ -245,11 +294,10 @@ pub fn import_fix(tree: Module, std_path: Str, name: Str) -> Edit {
         let at = tree.imports[tree.imports.len() - 1].span.end
         return Edit { at: new_span(at, at), replacement: "\nimport ${std_path} (${name})" }
     }
-    let at = match tree.name {
-        Some(header) => header.span.end,
-        None => 0,
+    match tree.name {
+        Some(header) => Edit { at: new_span(header.span.end, header.span.end), replacement: "\n\nimport ${std_path} (${name})" },
+        None => Edit { at: new_span(0, 0), replacement: "import ${std_path} (${name})\n\n" },
     }
-    Edit { at: new_span(at, at), replacement: "\n\nimport ${std_path} (${name})" }
 }
 
 test "distance counts single edits" {
@@ -264,4 +312,29 @@ test "closest respects the length limit" {
     assert closest("ab", ["xyz"]) == None
     assert closest("startwith", ["starts_with", "ends_with"]) == Some("starts_with")
     assert closest("ab", ["ac", "aa"]) == Some("aa")
+}
+
+test "a word match is the one candidate that holds every word of the name" {
+    assert word_match("json_parse", ["parse_json", "json_text"]) == Some("parse_json")
+    assert word_match("parse", ["parse_json", "json_text"]) == Some("parse_json")
+    assert word_match("sha1_hmac", ["hmac_sha1", "hmac_sha1", "hmac_sha256"]) == Some("hmac_sha1")
+    assert word_match("read", ["read_file", "read_lines"]) == None
+    assert word_match("fetch", ["parse_json"]) == None
+}
+
+test "a word match needs a word of three letters or more" {
+    assert word_match("x", ["max_x"]) == None
+    assert word_match("id", ["user_id"]) == None
+    assert word_match("x_max", ["max_x"]) == Some("max_x")
+}
+
+test "closest stays within the edit limit and never matches by words" {
+    assert closest("parse", ["parse_json"]) == None
+    assert closest("x", ["max_x"]) == None
+}
+
+test "near names share a word of three letters or more, in order, at most eight" {
+    assert near_names("read_text", ["write_file", "read_lines", "read_file", "to_text"]) == ["read_file", "read_lines", "to_text"]
+    assert near_names("to_int", ["to_str", "as_int"]) == ["as_int"]
+    assert near_names("fetch", ["read_file"]) == []
 }

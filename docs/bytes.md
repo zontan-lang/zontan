@@ -35,7 +35,7 @@ says what to write instead.
 | Writing files piece by piece | `create(path)`, `write(file, text)`, `write_bytes(file, data)`, `close(file)`; `append_file(path, text)` |
 | Same verb, several sources | overloads by first argument extend from the prelude to all standard modules (`read_bytes(path)`, `read_bytes(conn)`) |
 | Effects | unchanged: `fs`, `io`, `net` |
-| wasm | frozen: every new type and function is a build error there, like `std.net` |
+| wasm | `Bytes` and its builtins since 2026-12-11; `Chunks`, `File` and `std.net` stay build errors there |
 | Order | 1 line streams, 2 `Bytes`, 3 bit operations and binary integers, 4 file writers |
 
 ## 1. Streaming input
@@ -453,11 +453,10 @@ Shared by all stages:
 - **Dispatch.** Std builtins reach codegen as `OBuiltin { name }` and are mapped by name (`net_runtime`, and
   `fs_env_routine` in `ir.zt`, keyed by name only). Overloaded std names are mapped by name plus argument count or
   first argument type, the way `runtime_routine` already tests `first == TyStr`.
-- **wasm stays frozen.** Every new type and function (`Lines`, `Chunks`, `Bytes`, `File` and whatever makes or takes
-  them) is a build error on wasm, reported the way `wasm_codegen.zt` reports `std.net` names today. Nothing runs
-  programs built with `--target wasm`, so support there would be untested code. The
-  compiler uses none of them; the later step that moves the compiler's byte buffers to `Bytes` must add wasm support
-  with a run test, because the wasm seed compiles the compiler. `read_line` on wasm stays as it is.
+- **wasm.** Planned frozen: every new type and function a build error there. Since 2026-12-11 wasm has `Bytes` and
+  the byte builtins, run by the golden engine cases (`tests/native/bytes_*`), because the wasm seed compiles the
+  compiler and the compiler now uses `std.crypto`; `Chunks`, `File` and the std.crypto text kernels stay build errors,
+  refused by name in `wasm_binary`. `read_line` on wasm stays as it is.
 - **x86-64 and macOS** come from the arm64 code as usual; new system calls (`lseek`: Linux arm64 62, x86-64 8,
   libSystem `lseek`) join the translator table and the Darwin shim list. `lib/runtime.zt` is shared with the wasm
   seed, so the new `sys_lseek` intrinsic needs a wasm answer: an error (`-29`, ESPIPE), which sends `read_raw` down
@@ -512,8 +511,8 @@ Bit operations (stage 3):
 Each stage is its own branch from `main` in a worktree, verified (`tools/verify.sh`, x86-64 only through `zt-x64-golden`, one
 heavy suite at a time under `nice -n 10`) and merged before the next. None of them needs new bootstrap seeds: the
 seeds are refreshed only when `compiler/*.zt` starts using a new feature (bootstrap/README.md), and no stage does.
-Using hex literals or `Bytes` inside the compiler (`sha256.zt`, `elf.zt`, the byte emitters) is a later, optional step
-with its own seed refresh.
+Using hex literals or `Bytes` inside the compiler (`elf.zt`, the byte emitters) is a later, optional step; since
+2026-12-11 wasm has `Bytes` and `compiler/sha256.zt` is gone (Mach-O signing calls `std.crypto`).
 
 ### Stage 1: line streams (unblocks streaming files)
 

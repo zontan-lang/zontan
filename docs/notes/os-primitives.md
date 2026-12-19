@@ -411,7 +411,7 @@ converts `sockaddr_in`. wasm: build error.
    read back after `bind`), and `getsockname` returns the path, so `Listener` gains no field.
 3. **Landlock, re-checked**: a right for `connect` on a pathname socket exists upstream
    (`LANDLOCK_ACCESS_FS_RESOLVE_UNIX`, patch series of 2026, ABI 8 or 9: the revisions disagree, unverified). No
-   verify host runs a kernel that has it (ubuntu-cty 22.04, the Colima VM), so stage 3 keeps the "unavailable" rule
+   verify host runs a kernel that has it (Ubuntu 22.04, the Colima VM), so stage 3 keeps the "unavailable" rule
    of §3.3 for a unix grant with `--allow-run`. Trigger to use it: a verify host whose `landlock_create_ruleset`
    version reports it.
 4. **Landlock rights of a unix grant**: `LANDLOCK_ACCESS_FS_MAKE_SOCK` (512) on the grant's parent directory, so
@@ -1073,3 +1073,25 @@ the core) also reach code that exists. Proposed as a second track, one branch at
 
 This lifts, for core code only, the freeze on speed threads of the focus order of 2026-11-28. Step 3 (the parity
 check) is how the same demand reaches libraries: they get speed from the compiler alone.
+
+## Sources read and not opened
+
+Read: no outside document is recorded as read. Named, with no record of what was read: the system-call numbers, flags
+and kernel behaviour the note gives for Linux (arm64, x86-64) and macOS (§1.3, §3.4, §4.3, §5.3); Landlock (§3.3 says
+"to re-check against the kernel documents when stage 3 starts", §3.5 item 3 cites an upstream "patch series of 2026"
+whose "revisions disagree, unverified"); the xterm and VT key sequences (§4.2 item 4, no document named); SQLite's
+byte-range lock protocol (§5.2 item 6). The note cites xnu kernel source and header files in §5.4 item 1: the macOS 11
+kernel "(xnu-7195.81.3, `bsd/kern/kern_descrip.c`)", its internal names `fp_glob` and `F_OFD_LOCK`, and "the kernel's
+header since xnu-4570". No reader session (docs/sources.md §4) is recorded for it. §5.5 also names the Linux kernel
+function `do_sys_ftruncate` with no recorded origin.
+Black box: Go's `os/exec` and `net`, C programs and the `sqlite3` program as oracles (§5.5, §6); C, Rust and Go programs
+as measured baselines (§7); a C probe of poll, kqueue and Seatbelt on macOS 26 (§2.3, §4.4). Named as prior art with no
+record of what was read of each: Go (§1.2 item 1, §1.3 SIGURG, §3.2 item 5, §4.2 items 2 and 3, §5.2 item 4), Python
+(§4.2 item 2), Deno (§3.3), libc++'s atomic wait (§1.3), StatsD (§3.2 item 1), SQLite (§5.2 items 5 and 6).
+No record of what was not opened.
+Section added 2026-12-10 from the note's text and its commit messages; the sessions that wrote the note kept no reading
+list.
+Decided by the user 2026-12-10 ([sources](../sources.md) §4.2): recorded as kernel code read outside the reader session.
+The floor fact of §5.4 item 1 (macOS 11 has the locks) was read, not run. Runs that exist: `tests/fs` against a C oracle
+(macOS 26, Linux), `tests/native/file_at.zt` (a lock is dropped at close) and `tests/capabilities/file_open_grants` (a
+lock on a read-only file is refused).

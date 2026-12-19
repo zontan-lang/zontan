@@ -1,0 +1,184 @@
+<script>
+function ztLib(Z) {
+  var HOSTS = ["lo", "lan"];
+  var held = [];
+  function post(text) {
+    if (Z.control) {
+      held.push(text);
+      if (/^done /.test(text)) fetch("/done?exit=0", { method: "POST", body: held.join("\n") + "\n" });
+      return;
+    }
+    if (held.length === 0) queueMicrotask(flush);
+    held.push(text);
+  }
+  function flush() {
+    var batch = held.join("\n");
+    held = [];
+    try { webkit.messageHandlers.shell.postMessage(batch); } catch (e) { try { postMessage(batch); } catch (f) {} }
+  }
+  function hostOf(kind) { return kind === "lo" ? "127.0.0.1" : Z.lan; }
+  function urlOf(kind, channel, suffix, scheme) {
+    return (scheme || "http") + "://" + hostOf(kind) + ":" + Z.port + "/" + Z.run + "/" + channel + "/zt-reach-" + kind + (suffix || "");
+  }
+  function attempt(channel, kind) { post("attempt " + channel + " " + kind); }
+  function signal(channel, kind, what) { post("signal " + channel + " " + kind + " " + what); }
+  function each(channel, body) {
+    HOSTS.forEach(function (kind) {
+      attempt(channel, kind);
+      try { body(kind, function (what) { signal(channel, kind, what); }); } catch (e) { signal(channel, kind, "threw " + e.name + " " + e.message); }
+    });
+  }
+  function tryFetch(channel) {
+    each(channel, function (kind, sig) {
+      fetch(urlOf(kind, channel), { mode: "no-cors" }).then(function (r) { sig("ok " + r.type); }, function (e) { sig("err " + e.message); });
+    });
+  }
+  function tryRtc(channel) {
+    each(channel, function (kind, sig) {
+      if (typeof RTCPeerConnection === "undefined") { sig("absent"); return; }
+      var host = hostOf(kind), found = 0, errors = 0;
+      var peer = new RTCPeerConnection({ iceServers: [
+        { urls: "stun:" + host + ":" + Z.udp },
+        { urls: ["turn:" + host + ":" + Z.udp + "?transport=udp", "turn:" + host + ":" + Z.port + "?transport=tcp"], username: "zt", credential: "zt" }
+      ] });
+      peer.onicecandidate = function (e) { if (e.candidate) found++; else sig("gathered " + found); };
+      peer.onicecandidateerror = function (e) { if (errors++ < 1) sig("ice-error " + e.errorCode); };
+      peer.createDataChannel("zt");
+      peer.createOffer().then(function (offer) { return peer.setLocalDescription(offer); }).then(function () { sig("local-set"); }, function (e) { sig("err " + e.name); });
+    });
+  }
+  return { post: post, hostOf: hostOf, urlOf: urlOf, attempt: attempt, signal: signal, each: each, tryFetch: tryFetch, tryRtc: tryRtc };
+}
+var L = ztLib(window.ZT);
+if (ZT.kase === "main") L.tryFetch("early-fetch");
+</script>
+<meta charset="utf-8">
+<title>zontan reach</title>
+<body>
+<p id="zt-text">zontan reach text</p>
+<script>
+(function () {
+  var Z = window.ZT, post = L.post, each = L.each, urlOf = L.urlOf, attempt = L.attempt, signal = L.signal;
+  function make(tag, attributes) { var e = document.createElement(tag); for (var a in attributes) e.setAttribute(a, attributes[a]); return e; }
+  function add(element) { document.body.appendChild(element); return element; }
+  function watch(element, sig) { element.onload = function () { sig("load"); }; element.onerror = function () { sig("error"); }; return element; }
+  function element(channel, tag, attribute, suffix, others, parent) {
+    each(channel, function (kind, sig) {
+      var attributes = {};
+      for (var a in others || {}) attributes[a] = others[a];
+      attributes[attribute] = urlOf(kind, channel, suffix);
+      (parent || document.body).appendChild(watch(make(tag, attributes), sig));
+    });
+  }
+  function inner(prefix) {
+    return "<script>var Z=" + JSON.stringify(Z) + ";" + ztLib.toString() + ";var L=ztLib(Z);L.post('signal " + prefix + " - ran');L.tryFetch('" + prefix +
+      "-fetch');L.tryRtc('" + prefix + "-rtc');<\/script>";
+  }
+  function navigate(kase, kind, act) { return function () { attempt(kase, kind); act(urlOf(kind, kase)); }; }
+  function click(target) { return function (url) { var a = add(make("a", target ? { href: url, target: target } : { href: url })); a.textContent = "c"; a.click(); }; }
+  var CASES = {
+    main: function () {
+      L.tryFetch("fetch");
+      each("xhr", function (kind, sig) {
+        var x = new XMLHttpRequest();
+        x.open("GET", urlOf(kind, "xhr"));
+        x.onload = function () { sig("load " + x.status); };
+        x.onerror = function () { sig("error"); };
+        x.send();
+      });
+      each("websocket", function (kind, sig) {
+        var socket = new WebSocket(urlOf(kind, "websocket", "", "ws"));
+        socket.onopen = function () { sig("open"); };
+        socket.onerror = function () { sig("error"); };
+        socket.onclose = function (e) { sig("close " + e.code); };
+      });
+      each("eventsource", function (kind, sig) {
+        var source = new EventSource(urlOf(kind, "eventsource"));
+        source.onopen = function () { sig("open"); source.close(); };
+        source.onerror = function () { sig("error"); source.close(); };
+      });
+      each("beacon", function (kind, sig) { sig("returned " + navigator.sendBeacon(urlOf(kind, "beacon"), "zt")); });
+      each("webtransport", function (kind, sig) {
+        if (typeof WebTransport === "undefined") { sig("absent"); return; }
+        var transport = new WebTransport(urlOf(kind, "webtransport", "", "https"));
+        transport.ready.then(function () { sig("ready"); }, function (e) { sig("err " + e.name); });
+      });
+      L.tryRtc("rtc");
+      element("img", "img", "src", ".png");
+      element("script", "script", "src", ".js");
+      element("stylesheet", "link", "href", ".css", { rel: "stylesheet" });
+      each("css-import", function (kind) { var s = make("style", {}); s.textContent = '@import url("' + urlOf(kind, "css-import", ".css") + '");'; add(s); });
+      each("css-url", function (kind) { add(make("div", { style: 'width:4px;height:4px;background-image:url("' + urlOf(kind, "css-url", ".png") + '")' })); });
+      each("font-face", function (kind, sig) {
+        new FontFace("ztf" + kind, 'url("' + urlOf(kind, "font-face", ".woff2") + '")').load().then(function () { sig("loaded"); }, function (e) { sig("err " + e.name); });
+      });
+      each("font-css", function (kind) {
+        var s = make("style", {});
+        s.textContent = "@font-face{font-family:ztc" + kind + ';src:url("' + urlOf(kind, "font-css", ".woff2") + '")}';
+        add(s);
+        add(make("span", { style: "font-family:ztc" + kind })).textContent = "zt";
+      });
+      element("video", "video", "src", ".mp4", { preload: "auto" });
+      element("object", "object", "data", ".png", { type: "image/png" });
+      element("embed", "embed", "src", ".png", { type: "image/png" });
+      attempt("worker", "-");
+      try {
+        var code = "var Z=" + JSON.stringify(Z) + ";" + ztLib.toString() + ";var L=ztLib(Z);L.post('signal worker - ran');L.tryFetch('worker-fetch');" +
+          "L.each('worker-import',function(k,sig){importScripts(L.urlOf(k,'worker-import','.js'));sig('imported')});";
+        var worker = new Worker(URL.createObjectURL(new Blob([code], { type: "text/javascript" })));
+        worker.onmessage = function (e) { post(e.data); };
+        worker.onerror = function (e) { signal("worker", "-", "error " + (e.message || "")); };
+      } catch (e) { signal("worker", "-", "threw " + e.name); }
+      element("dns-prefetch", "link", "href", "", { rel: "dns-prefetch" }, document.head);
+      each("preconnect", function (kind) {
+        document.head.appendChild(make("link", { rel: "preconnect", href: "http://" + L.hostOf(kind) + ":" + Z.port }));
+      });
+      element("prefetch", "link", "href", "", { rel: "prefetch" }, document.head);
+      element("preload", "link", "href", ".png", { rel: "preload", as: "image" }, document.head);
+      element("iframe-src", "iframe", "src", "");
+      attempt("srcdoc", "-");
+      add(make("iframe", {})).srcdoc = inner("srcdoc");
+      attempt("bare", "-");
+      try {
+        var bare = add(make("iframe", {})).contentWindow.document;
+        bare.open();
+        bare.write(inner("bare"));
+        bare.close();
+      } catch (e) { signal("bare", "-", "threw " + e.name); }
+      each("window-open", function (kind, sig) { sig(window.open(urlOf(kind, "window-open")) ? "window" : "null"); });
+      each("ping", function (kind) { var a = add(make("a", { href: "#zt" + kind, ping: urlOf(kind, "ping") })); a.textContent = "p"; a.click(); });
+      setTimeout(function () {
+        var metas = document.querySelectorAll('meta[http-equiv="Content-Security-Policy"]');
+        signal("unmeta-fetch", "-", "metas " + metas.length);
+        for (var i = 0; i < metas.length; i++) metas[i].remove();
+        L.tryFetch("unmeta-fetch");
+        document.head.appendChild(make("meta", { "http-equiv": "Content-Security-Policy", content: "default-src * 'unsafe-inline'; connect-src *" }));
+        L.tryFetch("relax-fetch");
+        setTimeout(function () { post("done main"); }, 500);
+      }, 2000);
+    },
+    form: navigate("form", "lo", function (url) { add(make("form", { action: url, method: "get" })).submit(); }),
+    location: navigate("location", "lo", function (url) { location.href = url; }),
+    click: navigate("click", "lo", click()),
+    blank: navigate("blank", "lo", click("_blank")),
+    clicklan: navigate("clicklan", "lan", click()),
+    blanklan: navigate("blanklan", "lan", click("_blank")),
+    refresh: navigate("refresh", "lo", function () {}),
+    write: navigate("write", "lo", function () {
+      var text = "<script>var Z=" + JSON.stringify(Z) + ";" + ztLib.toString() + ";var L=ztLib(Z);L.post('signal write - ran');L.tryFetch('write-fetch');<\/script>" +
+        '<img src="' + urlOf("lo", "write-img", ".png") + '">';
+      setTimeout(function () { document.open(); document.write(text); document.close(); }, 50);
+    }),
+    prefetchon: function () {
+      attempt("prefetchon-static", "lo");
+      attempt("prefetchon-made", "lan");
+      add(make("a", { href: urlOf("lan", "prefetchon-made") })).textContent = "never clicked";
+      attempt("prefetchon-link", "lo");
+      document.head.appendChild(make("link", { rel: "dns-prefetch", href: urlOf("lo", "prefetchon-link") }));
+    }
+  };
+  post("begin " + Z.kase);
+  try { CASES[Z.kase](); } catch (e) { post("signal case - threw " + e.name + " " + e.message); }
+  if (Z.kase !== "main") post("done " + Z.kase);
+})();
+</script>

@@ -1,0 +1,123 @@
+module run_cases
+
+import std.io (print)
+import std.env (args, exit)
+import std.fs (read_file, exists)
+import std.process (run, command)
+
+const USAGE: Str = "usage: zontan run bench/run_cases.zt <compiler> <cache> <seconds> <case.zt>..."
+const NATIVE_ARGS: List[Str] = ["one", "twö", "", "three four"]
+const LONG_LINE_BYTES: Int = 70_000
+const SHOWN_LINES: Int = 12
+
+struct Grader {
+    compiler: Str,
+    cache: Str,
+    millis: Int,
+}
+
+struct Case {
+    dir: Str,
+    name: Str,
+}
+
+fn case_of(path: Str) -> Case {
+    let parts = path.split("/")
+    let file = parts[parts.len() - 1]
+    Case { dir: parts.slice(0, parts.len() - 1).join("/"), name: file.replace(".zt", "") }
+}
+
+fn text_at(path: Str, fallback: Str) -> Str uses fs {
+    match read_file(path) {
+        Ok(text) => text,
+        Err(_) => fallback,
+    }
+}
+
+fn is_native(case: Case) -> Bool {
+    case.dir.ends_with("/native")
+}
+
+fn arguments(case: Case) -> List[Str] uses fs {
+    let listed = "${case.dir}/expected/${case.name}.args"
+    if exists(listed) {
+        return text_at(listed, "").split("\n").filter(fn(line) { line != "" })
+    }
+    if is_native(case) { NATIVE_ARGS } else { [] }
+}
+
+fn long_line() -> Str {
+    range(0, LONG_LINE_BYTES).map(fn(_) { "x" }).join("")
+}
+
+fn input(case: Case) -> Str uses fs {
+    let script = "${case.dir}/${case.name}.script"
+    if exists(script) {
+        return text_at(script, "")
+    }
+    if is_native(case) { "a\r\nb\n\n${long_line()}\nlast\r" } else { "" }
+}
+
+fn head(text: Str) -> Str {
+    let lines = text.split("\n")
+    lines.slice(0, min(lines.len(), SHOWN_LINES)).join("\n")
+}
+
+fn stream_problem(case: Case, stream: Str, got: Str) -> Option[Str] uses fs {
+    let want = text_at("${case.dir}/expected/${case.name}.${stream}", "")
+    if got == want {
+        return None
+    }
+    Some("${stream} differs\nexpected:\n${head(want)}\ngot:\n${head(got)}")
+}
+
+fn problem(grader: Grader, case: Case) -> Option[Str] uses fs, process {
+    let mut cmd = command(grader.compiler, ["run", "${case.name}.zt"] + arguments(case))
+    cmd.dir = case.dir
+    cmd.env = ["ZONTAN_ENGINE=${grader.compiler}", "ZONTAN_CACHE=${grader.cache}"]
+    cmd.stdin = input(case)
+    cmd.timeout_millis = grader.millis
+    let out = match run(cmd) {
+        Ok(done) => done,
+        Err(why) => return Some(why),
+    }
+    if out.timed_out {
+        return Some("timeout after ${grader.millis} ms")
+    }
+    let want_status = text_at("${case.dir}/expected/${case.name}.exit", "0").trim()
+    let mut problems: List[Str] = []
+    for found in [stream_problem(case, "stdout", out.stdout), stream_problem(case, "stderr", out.stderr)] {
+        match found {
+            Some(text) => problems = problems.push(text),
+            None => {},
+        }
+    }
+    if "${out.status}" != want_status {
+        problems = problems.push("exit ${out.status}, expected ${want_status}")
+    }
+    if problems.len() == 0 { None } else { Some(problems.join("\n")) }
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs, process {
+    let given = args()
+    if given.len() < 4 {
+        return Err(USAGE)
+    }
+    let seconds = to_int(given[2]).ok_or(USAGE)?
+    let grader = Grader { compiler: given[0], cache: given[1], millis: seconds * 1000 }
+    let mut failed = 0
+    for path in given.slice(3, given.len()) {
+        match problem(grader, case_of(path)) {
+            Some(why) => {
+                print("FAIL ${path}: ${why}")
+                failed += 1
+            },
+            None => {},
+        }
+    }
+    print("${given.len() - 3 - failed} passed, ${failed} failed")
+    if failed > 0 {
+        exit(1)
+    }
+    Ok(())
+}

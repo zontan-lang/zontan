@@ -218,3 +218,14 @@ Where the build differs from §2 and §5, or settles what they left open:
 - `tests/stdout/run.sh` runs the rows on a third set on arm64 hosts: every program the wasm backend takes, wrapped
   in the engine (`many_lines`, `exit_three`, `aborts`, `eprint_only`; tasks, signals and `Bytes` are not in wasm).
 - The web target prints to the page and is unchanged.
+
+## Sources read and not opened
+
+Read: this repository (SPEC §9, `compiler/rt.zt`, `lib/runtime.zt`, `compiler/codegen.zt`, `compiler/wasm_codegen.zt`,
+`lib/wasm_host.zt`, the process note); the results of §1 and §8 are measurements made here on macOS arm64 and Linux
+x86-64. Named as prior art with no record of what was read of each: Rust (`println!` panics, `f64::min`), Python (an
+exception on a failed write), Go (raises the signal on itself for descriptors 1 and 2; NaN from `min` and `max`), Java
+and JavaScript (NaN if either operand is NaN), C `fmin` and `fmax`, `fmin`/`fmax` on arm64 and `f64.min` in wasm (§3,
+§8). Named by name only: the IEEE total order, `write`, `EINTR`, `EAGAIN`, `EPIPE`, `SIGPIPE`, `ppoll`. No record of
+any implementation code of another project opened. No record of what was not opened. Section added 2026-12-10 from the
+note's text and its commit messages; the sessions that wrote the note kept no reading list.

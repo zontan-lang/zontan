@@ -22,31 +22,29 @@ Families:
              group is judged by its own module's tests, then by the modules that build on it;
              docs/notes/s9-tls-client.md section 7 item 13 (not part of all; needs ZONTAN_TLS_CERTS too)
 
-Each mutant ends as one of: killed (a test of std.tls_ec_curves or std.tls_ec fails, or a run times out), refused (the
-generator stops: bounds proof, self-check, step check), stillborn (does not compile), unchanged (the generator's
-output is identical up to blank lines), survived. Results append to --log (TSV) and a rerun skips mutants already logged.
+--emit DIR writes one spec for tools/mutants.zt per judge (the checks of a spec apply to all its mutants): module,
+instances, rules, s4-module-cipher, s4-module-x25519, s4-instances, s4-rules, s5-emitters, s6-module, s9-<group>.
+A spec copies lib (and tools/fieldgen.zt for the rules specs, compiler for s5) and runs the judge's suites with
+ZONTAN_STD_DIR on the copy. A rules spec first runs the mutated generator: a generator that stops (bounds proof,
+self-check, step check) or does not compile makes the mutant stillborn, an output identical up to blank lines makes it
+unchanged. A suite is run as `zontan test <suite>`, so a mutant that does not compile counts as killed (building a
+std module with --test does not work: the module is not a program). Specs whose suites include the old sanity suite start with sanity:<family>, which must come out killed.
+Mutant names are family:group:line:number. ZONTAN_TLS_VECTORS (default ~/.cache/zontan-native/vectors) is written into
+the spec; unset ZONTAN_BOGO_FLAGS before an s9 run.
 
-Usage: python3 tools/ec_mutants.py [--family rules|module|instances|all|s4|s4-module|s4-instances|s4-rules|s5-emitters|s6-module|s9] [--count 1000] [--seed 1] [--list]
-       [--log FILE] [--group NAME] [--workers N] [--self-test]
-Needs ZONTAN_TLS_VECTORS (the vector cache) for std.tls_ec's tests. Each of --workers runs one mutant at a time; run the tool under nice -n 10.
+Usage: python3 tools/ec_mutants.py [--family rules|module|instances|all|s4|s4-module|s4-instances|s4-rules|s5-emitters|s6-module|s9]
+       [--group NAME] [--count 1000] [--seed 1] (--emit DIR | --list | --self-test)
+       nice -n 10 bin/zontan run tools/mutants.zt DIR/<judge>.jsonl [--jobs 2]
 """
 
 import argparse
-import concurrent.futures
+import json
 import os
-import pathlib
-import queue
-import threading
 import random
 import re
-import shutil
-import signal
-import subprocess
 import sys
-import tempfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ZONTAN = os.path.join(REPO, "bin", "zontan")
 FIELDGEN = os.path.join(REPO, "tools", "fieldgen.zt")
 CURVES = os.path.join(REPO, "lib", "std", "tls_ec_curves.zt")
 VERIFY = os.path.join(REPO, "lib", "std", "tls_ec.zt")
@@ -64,6 +62,7 @@ S6_GROUPS = [("arith", "module "), ("encoding", "fn hash_length(")]
 S6_END = "const ORACLE_DIGIT_BITS"
 S6_SANITY = ("    wrapping_sub(0, inverse)\n", "    inverse\n")
 TIMEOUT_SECONDS = 60
+VECTORS = os.environ.get("ZONTAN_TLS_VECTORS") or os.path.join(os.path.expanduser("~"), ".cache", "zontan-native", "vectors")
 STD = os.path.join(REPO, "lib", "std")
 S9_FAMILY = "s9"
 S9_RANGES = [("keys", "tls_keys.zt", "module ", "fn h(", ["std.tls_keys", "std.tls_record", "std.tls_client"]),
@@ -363,277 +362,52 @@ def read_lines(path):
         return handle.read().split("\n")
 
 
-def write_text(path, text):
+def occurrence_at(text, old, target):
+    position = 0
+    parts = text.split(old)
+    for number, part in enumerate(parts[:-1], 1):
+        position += len(part)
+        if position == target:
+            return number
+        position += len(old)
+    return None
+
+
+def line_edit(relative, lines, index, new):
+    text = "\n".join(lines)
+    starts = [0]
+    for line in lines:
+        starts.append(starts[-1] + len(line) + 1)
+    for first in range(index, -1, -1):
+        old = "\n".join(lines[first:index + 1])
+        if not old.strip():
+            continue
+        number = occurrence_at(text, old, starts[first])
+        if number:
+            return {"file": relative, "old": old, "new": "\n".join(lines[first:index] + [new]), "occurrence": number}
+    raise ValueError("%s:%d has no unique anchor" % (relative, index + 1))
+
+
+def edited_like_the_runner(text, edit):
+    parts = text.split(edit["old"])
+    at = edit["occurrence"]
+    return edit["old"].join(parts[:at]) + edit["new"] + edit["old"].join(parts[at:])
+
+
+def write_spec(path, records):
     with open(path, "w") as handle:
-        handle.write(text)
+        for record in records:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    print("%s: %d mutants" % (path, sum(1 for record in records if record["kind"] == "mutant")), file=sys.stderr)
 
 
 def key_of(mutant):
     return "%s:%s:%d:%d" % (mutant["family"], mutant["group"], mutant["line"], mutant["number"])
 
 
-class Runner:
-    def __init__(self, work):
-        self.work = work
-        self.std = os.path.join(work, "lib", "std")
-        os.makedirs(self.std)
-        with open(CURVES) as handle:
-            self.curves = handle.read()
-
-    def run(self, command, cwd, extra_env):
-        env = dict(os.environ, ZONTAN_STD_DIR=self.std, **extra_env)
-        process = subprocess.Popen(["nice", "-n", "10"] + command, cwd=cwd, env=env, stdout=subprocess.PIPE,
-                                   stderr=subprocess.STDOUT, text=True, errors="replace",
-                                   start_new_session=True)
-        try:
-            output, _ = process.communicate(timeout=TIMEOUT_SECONDS)
-            return process.returncode, output
-        except subprocess.TimeoutExpired:
-            return None, "timeout"
-        finally:
-            kill_group(process)
-
-    def tests(self, suites):
-        for suite in suites:
-            code, output = self.run([ZONTAN, "test", suite], REPO, {})
-            if code is None:
-                return "killed", "timeout in " + suite
-            if "error[E" in output:
-                return "stillborn", first_error(output)
-            if code != 0:
-                return "killed", suite
-        return "survived", ""
-
-    def stage(self, curves_text, verify_text):
-        write_text(os.path.join(self.std, "tls_ec_curves.zt"), curves_text)
-        write_text(os.path.join(self.std, "tls_ec.zt"), verify_text)
-        pathlib.Path(self.std, "tls.zt").unlink(missing_ok=True)
-
-    def stage_s4(self, changed_path, text):
-        for path in (CIPHER, F25519, X25519):
-            write_text(os.path.join(self.std, os.path.basename(path)), text if path == changed_path else read_text(path))
-
-    def generated(self, mutated, output_name, original):
-        write_text(os.path.join(self.work, "fieldgen.zt"), mutated)
-        output_path = os.path.join(self.std, output_name)
-        for name in ("tls_ec_curves.zt", "tls_f25519.zt"):
-            pathlib.Path(self.std, name).unlink(missing_ok=True)
-        code, output = self.run([ZONTAN, "run", "fieldgen.zt"], self.work, {})
-        if code is None:
-            return ("killed", "generator timeout"), None
-        if "error[E" in output:
-            return ("stillborn", first_error(output)), None
-        if code != 0 or not os.path.exists(output_path):
-            return ("refused", output.strip().split("\n")[-1][:160]), None
-        text = read_text(output_path)
-        if without_blank_lines(text) == without_blank_lines(original):
-            return ("unchanged", ""), None
-        return None, text
-
-    def rules(self, mutated):
-        verdict, generated = self.generated(mutated, "tls_ec_curves.zt", self.curves)
-        if verdict:
-            return verdict
-        self.stage(generated, read_text(VERIFY))
-        return self.tests(["std.tls_ec_curves", "std.tls_ec"])
-
-    def s4_rules(self, mutated):
-        verdict, generated = self.generated(mutated, "tls_f25519.zt", read_text(F25519))
-        pathlib.Path(self.std, "tls_ec_curves.zt").unlink(missing_ok=True)
-        if verdict:
-            return verdict
-        self.stage_s4(F25519, generated)
-        return self.tests(["std.tls_f25519", "std.tls_x25519"])
-
-    def s4_outcome(self, mutant, mutated):
-        family = mutant["family"]
-        if family == "s4-rules":
-            return self.s4_rules(mutated)
-        if family == "s4-instances":
-            self.stage_s4(F25519, mutated)
-            return self.tests(["std.tls_f25519", "std.tls_x25519"])
-        if mutant["group"] == "x25519":
-            self.stage_s4(X25519, mutated)
-            return self.tests(["std.tls_x25519"])
-        self.stage_s4(CIPHER, mutated)
-        return self.tests(["std.tls_cipher"])
-
-    def s6_outcome(self, mutated):
-        write_text(os.path.join(self.std, "tls_rsa.zt"), mutated)
-        return self.tests(["std.tls_rsa"])
-
-    def s5_outcome(self, mutated):
-        compiler = os.path.join(self.work, "compiler")
-        if not os.path.isdir(compiler):
-            shutil.copytree(COMPILER, compiler)
-        write_text(os.path.join(compiler, "gcm_kernels.zt"), mutated)
-        built = os.path.join(self.work, "zontan")
-        pathlib.Path(built).unlink(missing_ok=True)
-        code, output = self.run([ZONTAN, "build", os.path.join(compiler, "zontan.zt"), "-o", built], REPO, {})
-        if code is None:
-            return "killed", "compiler build timeout"
-        if "error[E" in output:
-            return "stillborn", first_error(output)
-        if code != 0:
-            return "killed", "compiler build failed"
-        code, output = self.run([built, "test", "std.tls_cipher"], REPO, {})
-        if code is None:
-            return "killed", "timeout in std.tls_cipher"
-        if code != 0:
-            return "killed", "std.tls_cipher"
-        return "survived", ""
-
-    def s9_outcome(self, name, text, suites):
-        if not getattr(self, "s9_staged", False):
-            for entry in os.listdir(STD):
-                if entry.endswith(".zt"):
-                    shutil.copy(os.path.join(STD, entry), os.path.join(self.std, entry))
-            self.s9_staged = True
-        try:
-            write_text(os.path.join(self.std, name), text)
-            return self.tests(suites)
-        finally:
-            shutil.copy(os.path.join(STD, name), os.path.join(self.std, name))
-
-    def outcome(self, mutant):
-        family = mutant["family"]
-        if family == S9_FAMILY:
-            name, suites = s9_file_and_suites(mutant["group"])
-            lines = read_lines(os.path.join(STD, name))
-            lines[mutant["line"] - 1] = mutant["new"]
-            return self.s9_outcome(name, "\n".join(lines), suites)
-        if family == S5_FAMILY:
-            lines = read_lines(GCM_KERNELS)
-            lines[mutant["line"] - 1] = mutant["new"]
-            return self.s5_outcome("\n".join(lines))
-        if family == S6_FAMILY:
-            lines = read_lines(RSA)
-            lines[mutant["line"] - 1] = mutant["new"]
-            return self.s6_outcome("\n".join(lines))
-        path = {"rules": FIELDGEN, "module": VERIFY, "instances": CURVES, "s4-rules": FIELDGEN,
-                "s4-instances": F25519, "s4-module": X25519 if mutant["group"] == "x25519" else CIPHER}[family]
-        lines = read_lines(path)
-        lines[mutant["line"] - 1] = mutant["new"]
-        mutated = "\n".join(lines)
-        if family in S4_FAMILIES:
-            return self.s4_outcome(mutant, mutated)
-        if family == "rules":
-            return self.rules(mutated)
-        if family == "module":
-            self.stage(self.curves, mutated)
-            return self.tests(["std.tls_ec"])
-        self.stage(mutated, read_text(VERIFY))
-        return self.tests(["std.tls_ec_curves", "std.tls_ec"])
-
-
-def kill_group(process):
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    process.wait()
-
-
-def without_blank_lines(text):
-    return [line for line in text.split("\n") if line.strip()]
-
-
 def read_text(path):
     with open(path) as handle:
         return handle.read()
-
-
-def first_error(output):
-    return next(line for line in output.split("\n") if "error[E" in line)[:160]
-
-
-def logged_keys(path):
-    if not os.path.exists(path):
-        return {}
-    done = {}
-    for line in read_lines(path):
-        fields = line.split("\t")
-        if len(fields) >= 3:
-            done[fields[0]] = fields
-    return done
-
-
-def sanity(runner):
-    runner.stage(runner.curves, read_text(VERIFY))
-    status, detail = runner.tests(["std.tls_ec_curves", "std.tls_ec"])
-    if status != "survived":
-        sys.exit("ec_mutants: the unmutated modules do not pass (%s %s)" % (status, detail))
-    broken = runner.curves.replace("    let v11 = add64(a.l1, b.l1, v9.carry)", "    let v11 = add64(a.l1, b.l1, 0)", 1)
-    if broken == runner.curves:
-        sys.exit("ec_mutants: the sanity mutant's line is gone from tls_ec_curves.zt")
-    runner.stage(broken, read_text(VERIFY))
-    if runner.tests(["std.tls_ec_curves"])[0] != "killed":
-        sys.exit("ec_mutants: a dropped carry in p256_fe_add survives: ZONTAN_STD_DIR is not in effect")
-
-
-def s4_sanity(runner):
-    for path in (CIPHER, F25519, X25519):
-        runner.stage_s4(path, read_text(path))
-    status, detail = runner.tests(["std.tls_cipher", "std.tls_f25519", "std.tls_x25519"])
-    if status != "survived":
-        sys.exit("ec_mutants: the unmutated s4 modules do not pass (%s %s)" % (status, detail))
-    text = read_text(F25519)
-    broken = text.replace("wrapping_mul(b.l1, 19)", "wrapping_mul(b.l1, 18)", 1)
-    if broken == text:
-        sys.exit("ec_mutants: the s4 sanity mutant's text is gone from tls_f25519.zt")
-    runner.stage_s4(F25519, broken)
-    if runner.tests(["std.tls_f25519"])[0] != "killed":
-        sys.exit("ec_mutants: a wrong 19 in f25519_mul survives: ZONTAN_STD_DIR is not in effect")
-
-
-def s5_sanity(runner):
-    text = read_text(GCM_KERNELS)
-    status, detail = runner.s5_outcome(text)
-    if status != "survived":
-        sys.exit("ec_mutants: the unmutated gcm_kernels.zt does not pass (%s %s)" % (status, detail))
-    broken = text.replace(S5_SANITY[0], S5_SANITY[1], 1)
-    if broken == text:
-        sys.exit("ec_mutants: the s5 sanity mutant's text is gone from gcm_kernels.zt")
-    if runner.s5_outcome(broken)[0] != "killed":
-        sys.exit("ec_mutants: a wrong GHASH fold constant survives: the built compiler is not the one tested")
-
-
-def s9_sanity(runner):
-    name, original, broken_line = S9_SANITY
-    text = read_text(os.path.join(STD, name))
-    status, detail = runner.s9_outcome(name, text, ["std.tls_keys", "std.tls_record", "std.tls_client",
-                                                    "std.tls_wire", "std.tls_cipher"])
-    if status != "survived":
-        sys.exit("ec_mutants: the unmutated s9 modules do not pass (%s %s)" % (status, detail))
-    broken = text.replace(original, broken_line, 1)
-    if broken == text:
-        sys.exit("ec_mutants: the s9 sanity mutant's text is gone from %s" % name)
-    if runner.s9_outcome(name, broken, ["std.tls_keys"])[0] != "killed":
-        sys.exit("ec_mutants: a wrong TLS 1.3 label prefix survives: ZONTAN_STD_DIR is not in effect")
-def s6_sanity(runner):
-    text = read_text(RSA)
-    status, detail = runner.s6_outcome(text)
-    if status != "survived":
-        sys.exit("ec_mutants: the unmutated tls_rsa.zt does not pass (%s %s)" % (status, detail))
-    broken = text.replace(S6_SANITY[0], S6_SANITY[1], 1)
-    if broken == text:
-        sys.exit("ec_mutants: the s6 sanity mutant's text is gone from tls_rsa.zt")
-    if runner.s6_outcome(broken)[0] != "killed":
-        sys.exit("ec_mutants: an unnegated Montgomery inverse survives: ZONTAN_STD_DIR is not in effect")
-
-
-def summary(results):
-    by_group = {}
-    for fields in results:
-        by_group.setdefault((fields[1], fields[2]), {}).setdefault(fields[3], 0)
-        by_group[(fields[1], fields[2])][fields[3]] += 1
-    for (family, group), counts in sorted(by_group.items()):
-        shown = ", ".join("%s %d" % (status, counts[status]) for status in sorted(counts))
-        print("%-9s %-13s %s" % (family, group, shown))
-    survivors = [fields for fields in results if fields[3] == "survived"]
-    print("survivors: %d" % len(survivors))
-    for fields in survivors:
-        print("  %s %s line %s %s: %s" % (fields[1], fields[2], fields[4], fields[5], fields[7]))
 
 
 def selected(args):
@@ -707,7 +481,112 @@ def self_test():
     assert S9_SANITY[1] in read_lines(os.path.join(STD, S9_SANITY[0]))
     assert set(m["group"] for m in s6_module_mutants("")) == set(group for group, _ in S6_GROUPS)
     assert S6_SANITY[0] in read_text(RSA)
+    repeated = ["a", "}", "b", "}", "", "}", "x}"]
+    for index, line in enumerate(repeated):
+        if line.strip():
+            edit = line_edit("f", repeated, index, "NEW")
+            expected = "\n".join(repeated[:index] + ["NEW"] + repeated[index + 1:])
+            assert edited_like_the_runner("\n".join(repeated), edit) == expected, (index, edit)
+    runtime = read_lines(os.path.join(REPO, "lib", "runtime.zt"))
+    for index in range(0, len(runtime), 97):
+        if runtime[index].strip():
+            edit = line_edit("lib/runtime.zt", runtime, index, "MUTATED")
+            assert edited_like_the_runner("\n".join(runtime), edit).split("\n")[index] == "MUTATED", index
     print("ec_mutants self-test ok")
+
+
+SANITY = {
+    "ec": ("lib/std/tls_ec_curves.zt", "    let v11 = add64(a.l1, b.l1, v9.carry)", "    let v11 = add64(a.l1, b.l1, 0)",
+           "std.tls_ec_curves"),
+    "s4": ("lib/std/tls_f25519.zt", "wrapping_mul(b.l1, 19)", "wrapping_mul(b.l1, 18)", "std.tls_f25519"),
+    S5_FAMILY: ("compiler/gcm_kernels.zt", S5_SANITY[0], S5_SANITY[1], "std.tls_cipher"),
+    S6_FAMILY: ("lib/std/tls_rsa.zt", S6_SANITY[0], S6_SANITY[1], "std.tls_rsa"),
+    S9_FAMILY: ("lib/std/" + S9_SANITY[0], S9_SANITY[1], S9_SANITY[2], "std.tls_keys"),
+}
+
+
+def judge_of(mutant):
+    family, group = mutant["family"], mutant["group"]
+    if family == "rules":
+        return "rules", "tools/fieldgen.zt", ["std.tls_ec_curves", "std.tls_ec"], "tls_ec_curves.zt", "ec"
+    if family == "module":
+        return "module", "lib/std/tls_ec.zt", ["std.tls_ec"], None, "ec"
+    if family == "instances":
+        return "instances", "lib/std/tls_ec_curves.zt", ["std.tls_ec_curves", "std.tls_ec"], None, "ec"
+    if family == "s4-module" and group == "x25519":
+        return "s4-module-x25519", "lib/std/tls_x25519.zt", ["std.tls_x25519"], None, "s4"
+    if family == "s4-module":
+        return "s4-module-cipher", "lib/std/tls_cipher.zt", ["std.tls_cipher"], None, "s4"
+    if family == "s4-instances":
+        return "s4-instances", "lib/std/tls_f25519.zt", ["std.tls_f25519", "std.tls_x25519"], None, "s4"
+    if family == "s4-rules":
+        return "s4-rules", "tools/fieldgen.zt", ["std.tls_f25519", "std.tls_x25519"], "tls_f25519.zt", "s4"
+    if family == S5_FAMILY:
+        return S5_FAMILY, "compiler/gcm_kernels.zt", ["std.tls_cipher"], None, S5_FAMILY
+    if family == S6_FAMILY:
+        return S6_FAMILY, "lib/std/tls_rsa.zt", ["std.tls_rsa"], None, S6_FAMILY
+    name, suites = s9_file_and_suites(group)
+    return "s9-" + group, "lib/std/" + name, suites, None, S9_FAMILY
+
+
+def std_env(family):
+    env = ["ZONTAN_STD_DIR={work}/lib/std", "ZONTAN_TLS_VECTORS=" + VECTORS]
+    if family == S9_FAMILY:
+        env.append("ZONTAN_TLS_CERTS={repo}/tests/tls/certs")
+    return env
+
+
+def suite_checks(suites, env):
+    checks = []
+    for suite in suites:
+        checks.append({"kind": "check", "name": suite, "argv": ["{zontan}", "test", suite], "env": env,
+                       "dir": "", "seconds": TIMEOUT_SECONDS})
+    return checks
+
+
+def generate_check(output, env):
+    script = 'cd "$1" && rm -f "lib/std/$2" && "$0" run tools/fieldgen.zt && grep -v "^[[:space:]]*$" "lib/std/$2" > gen.stripped'
+    return {"kind": "check", "name": "generate", "argv": ["sh", "-c", script, "{zontan}", "{work}", output], "env": env,
+            "role": "build", "seconds": TIMEOUT_SECONDS, "compare": ["gen.stripped"]}
+
+
+def checks_of(family, suites, generated):
+    warm = {"kind": "check", "name": "warm", "argv": ["{zontan}", "--version"], "role": "build"}
+    if family == S5_FAMILY:
+        return [{"kind": "copy", "paths": ["compiler"]},
+                {"kind": "check", "name": "compiler", "argv": ["{zontan}", "build", "{work}/compiler/zontan.zt", "-o",
+                                                               "{work}/zontan"], "role": "build", "seconds": 600},
+                {"kind": "check", "name": "std.tls_cipher", "argv": ["{work}/zontan", "test", "std.tls_cipher"],
+                 "env": ["ZONTAN_TLS_VECTORS=" + VECTORS], "seconds": TIMEOUT_SECONDS}]
+    env = std_env(family)
+    copies = ["lib"] + (["tools/fieldgen.zt"] if generated else [])
+    records = [{"kind": "copy", "paths": copies}, warm]
+    if generated:
+        records.append(generate_check(generated, env))
+    return records + suite_checks(suites, env)
+
+
+def sanity_mutant(family):
+    relative, old, new, _ = SANITY[family]
+    if old not in read_text(os.path.join(REPO, relative)):
+        sys.exit("ec_mutants: the %s sanity mutant's text is gone from %s" % (family, relative))
+    return {"kind": "mutant", "name": "sanity:" + family, "edits": [{"file": relative, "old": old, "new": new}]}
+
+
+def specs(mutants):
+    by_spec = {}
+    lines = {}
+    for mutant in mutants:
+        name, relative, suites, generated, family = judge_of(mutant)
+        if name not in by_spec:
+            records = checks_of(mutant["family"], suites, generated)
+            if not generated and SANITY[family][3] in suites:
+                records.append(sanity_mutant(family))
+            by_spec[name] = records
+        source = lines.setdefault(relative, read_lines(os.path.join(REPO, relative)))
+        edit = line_edit(relative, source, mutant["line"] - 1, mutant["new"])
+        by_spec[name].append({"kind": "mutant", "name": key_of(mutant), "edits": [edit]})
+    return by_spec
 
 
 def main():
@@ -716,9 +595,8 @@ def main():
     parser.add_argument("--group", default="")
     parser.add_argument("--count", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=1)
-    parser.add_argument("--log", default=os.path.join(tempfile.gettempdir(), "ec_mutants.tsv"))
-    parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--list", action="store_true")
+    parser.add_argument("--emit", metavar="DIR")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
     if args.self_test:
@@ -729,52 +607,11 @@ def main():
             print("%s\t%s\t%s" % (key_of(mutant), mutant["operator"], mutant["new"].strip()[:120]))
         print("%d mutants" % len(mutants), file=sys.stderr)
         return
-    if not os.environ.get("ZONTAN_TLS_VECTORS"):
-        sys.exit("ec_mutants: set ZONTAN_TLS_VECTORS to the vector cache")
-    done = logged_keys(args.log)
-    pending = [mutant for mutant in mutants if key_of(mutant) not in done]
-    works = [tempfile.mkdtemp(prefix="ec_mutants.") for _ in range(args.workers)]
-    runners = queue.Queue()
-    lock = threading.Lock()
-    try:
-        for work in works:
-            runners.put(Runner(work))
-        if any(mutant["family"] == S9_FAMILY for mutant in pending):
-            if not os.environ.get("ZONTAN_TLS_CERTS"):
-                sys.exit("ec_mutants: set ZONTAN_TLS_CERTS to tests/tls/certs for the s9 family")
-            os.environ.pop("ZONTAN_BOGO_FLAGS", None)
-            s9_sanity(runners.queue[0])
-        elif any(mutant["family"] == S5_FAMILY for mutant in pending):
-            s5_sanity(runners.queue[0])
-        elif any(mutant["family"] == S6_FAMILY for mutant in pending):
-            s6_sanity(runners.queue[0])
-        elif set(mutant["family"] for mutant in pending) & set(S4_FAMILIES):
-            s4_sanity(runners.queue[0])
-        else:
-            sanity(runners.queue[0])
-        with open(args.log, "a") as log:
-            def record(mutant):
-                runner = runners.get()
-                try:
-                    status, detail = runner.outcome(mutant)
-                finally:
-                    runners.put(runner)
-                key = key_of(mutant)
-                fields = [key, mutant["family"], mutant["group"], status, str(mutant["line"]), mutant["operator"],
-                          detail.replace("\t", " "), mutant["new"].strip()[:200]]
-                with lock:
-                    done[key] = fields
-                    log.write("\t".join(fields) + "\n")
-                    log.flush()
-                    if len(done) % 100 == 0:
-                        print("%d done, %d to run at start" % (len(done), len(pending)), flush=True)
-            with concurrent.futures.ThreadPoolExecutor(args.workers) as pool:
-                list(pool.map(record, pending))
-    finally:
-        for work in works:
-            shutil.rmtree(work)
-    wanted = set(key_of(mutant) for mutant in mutants)
-    summary([fields for key, fields in done.items() if key in wanted])
+    if not args.emit:
+        parser.error("give --emit DIR, --list or --self-test")
+    os.makedirs(args.emit, exist_ok=True)
+    for name, records in specs(mutants).items():
+        write_spec(os.path.join(args.emit, name + ".jsonl"), records)
 
 
 if __name__ == "__main__":

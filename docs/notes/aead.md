@@ -254,3 +254,20 @@ Stage 3:
   references all pass; a PBKDF2 count of 99,999 in the Python reference fails 17 cases. Agent runs wait for the user.
 - S17 `gap` -> `std`, goals row 11 done, meter 73.3% weighted, 30 of 44 shapes (the table in goals.md also picks up
   S02 and S24, which had not been counted there).
+
+## Sources read and not opened
+
+Read: RFC 8439 (§2.8.2 vector, §7, §9), the GCM specification with NIST SP 800-38D §8.3 for the 2^32 random-nonce limit
+(§2), and the Wycheproof AES-GCM and ChaCha20-Poly1305 vectors (§7, §9). Named in §2 as specifications not built from:
+RFC 8452 (AES-GCM-SIV) and the XChaCha20-Poly1305 draft, called expired. Go's `cipher.NewGCMWithRandomNonce` (Go 1.24)
+is named for its output layout (§2; the note does not say whether its documentation was read); Go and x/crypto's
+`chacha20poly1305` are a black-box oracle in both directions and the speed baseline, Go 1.26 (§7, §9); Python
+`cryptography` grades the eval task (§8, §9). Named with no record of what was read: Python's `AESGCM`, Java and
+WebCrypto recipes, TLS, Noise and age's stream (§2, §3), Go's constructors for other sizes (§5). By the note's own
+words, the AEAD code of §6 is ported third-party code: it "moves unchanged" into `std.tls_aead` and "joins
+`tools/third_party_files.txt` and the inventory of [sources](../sources.md) §10.3 until S4 replaces the ports" (§6; §8
+stage 1 adds it to the allowlist), so it is listed in the third-party inventory until sources stage S4 (with S5)
+replaces it. The note does not record what the fused setup kernel of §9 (stage 3) was derived from.
+No record of what was not opened.
+Section added 2026-12-10 from the note's text and its commit messages; the sessions that wrote the note kept no reading
+list.

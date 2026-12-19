@@ -5,7 +5,8 @@ a statement (`zontan doc spec`, §2). Expressions follow the precedence table of
 
 ```
 file        = "module" NAME NL { import NL } { item NL }
-import      = "import" NAME { "." NAME } "(" name_list ")"
+import      = "import" NAME { "." NAME } "(" imported { "," imported } [ "," ] ")"
+imported    = ( NAME [ "as" NAME ] | TYPE_NAME [ "as" TYPE_NAME ] )
 item        = [ "pub" ] ( fn_decl | struct_decl | enum_decl | const_decl ) | test_decl
 fn_decl     = "fn" NAME [ type_params ] "(" [ params ] ")" "->" type [ uses ] { contract } block
 type_params = "[" TYPE_NAME { "," TYPE_NAME } "]"

@@ -4,13 +4,14 @@ import diag (Span)
 import ast (BinaryOp)
 import types (Ty, AdtDef, AdtKind, payload_types)
 import program (Builtins)
-import ir (Site, InlineSite, Op, Edge, Term, Inst, IrBlock, Func, IrProgram, term_edges, with_edges, map_term_uses, map_operands)
+import ir (Site, InlineSite, Op, Edge, Term, Inst, IrBlock, Func, IrProgram, term_edges, with_edges, map_term_uses, map_operands, called_from, op_called_from, no_witness)
 import tasks (SHARED_ENTER, SHARED_PASS, SHARED_SLEEP)
 import rc (SHARED_DISCARD)
 import unroll (literal_text_reads_folded, predecessors)
 import merge (merge_func)
 import version (simple_loops)
 import hoist (TextFacts, invariant_work, loop_invariant_values, loop_writes_text, text_facts, has_cycle_edge)
+import safe_builtins (builtin_table)
 
 pub const MAX_INLINED_INSTS: Int = 32
 const CALL_COST: Int = 4
@@ -470,28 +471,10 @@ fn inline_call(program: mut IrProgram, caller: Int, found: CallAt) -> Unit {
     program.funcs[caller] = func
 }
 
-fn inlined_site(renumber: Renumber, site: Site) -> Site {
-    Site { module_index: site.module_index, at: site.at, inlined_at: site.inlined_at + renumber.callers }
-}
-
-fn with_inlined_site(renumber: Renumber, op: Op) -> Op {
-    match op {
-        OArith { op, lhs, rhs, site } => OArith { op: op, lhs: lhs, rhs: rhs, site: inlined_site(renumber, site) },
-        ONeg { value, site } => ONeg { value: value, site: inlined_site(renumber, site) },
-        OIndex { base, index, site } => OIndex { base: base, index: index, site: inlined_site(renumber, site) },
-        OSetIndex { base, index, value, site } => OSetIndex { base: base, index: index, value: value, site: inlined_site(renumber, site) },
-        OCall { func, args, site } => OCall { func: func, args: args, site: inlined_site(renumber, site) },
-        OCallClosure { callee, args, site } => OCallClosure { callee: callee, args: args, site: inlined_site(renumber, site) },
-        OBuiltin { name, args, site } => OBuiltin { name: name, args: args, site: inlined_site(renumber, site) },
-        OInlined(site) => OInlined(inlined_site(renumber, site)),
-        _ => op,
-    }
-}
-
 fn renumbered_block(renumber: Renumber, block: IrBlock) -> IrBlock {
     let shift = fn(value: Int) -> Int { value + renumber.value_base }
     let insts = block.insts.map(fn(inst) {
-        Inst { results: inst.results.map(shift), op: with_inlined_site(renumber, map_operands(inst.op, shift)) }
+        Inst { results: inst.results.map(shift), op: op_called_from(map_operands(inst.op, shift), renumber.callers) }
     })
     let returned = match block.term {
         TReturn(results) => TJump(Edge { target: renumber.continuation, args: results }),
@@ -502,7 +485,7 @@ fn renumbered_block(renumber: Renumber, block: IrBlock) -> IrBlock {
         if edge.target == renumber.continuation { edge } else { Edge { target: edge.target + renumber.block_base, args: edge.args } }
     }))
     let term = match retargeted {
-        TAbort { site, message } => TAbort { site: inlined_site(renumber, site), message: message },
+        TAbort { site, message } => TAbort { site: called_from(site, renumber.callers), message: message },
         other => other,
     }
     IrBlock { params: block.params.map(shift), insts: insts, term: term }
@@ -513,7 +496,7 @@ fn test_site() -> Site {
 }
 
 fn int_func(name: Str, value_count: Int, blocks: List[IrBlock]) -> Func {
-    Func { name: name, module_index: 0, results: [TyInt], value_types: range(0, value_count).map(fn(v) { if v == 1 { TyBool } else { TyInt } }), blocks: blocks, transparent: false, borrowed_params: [], effects: 0 }
+    Func { name: name, module_index: 0, results: [TyInt], value_types: range(0, value_count).map(fn(v) { if v == 1 { TyBool } else { TyInt } }), blocks: blocks, transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
 }
 
 fn call_of(callee: Int, arg: Int, result: Int) -> Inst {
@@ -537,7 +520,7 @@ fn wrapper_test_program() -> IrProgram {
     let forwarder = int_func("forwarder", 2, [IrBlock { params: [0], insts: [call_of(1, 0, 1)], term: TReturn([1]) }])
     let builtins = Builtins { option: 0, result: 0, entry: 0, lines: 0, chunks: 0, file: 0, conn: 0, listener: 0, task: 0, shared: 0, child: 0, udp: 0, web: [] }
     let funcs = [caller, looping, quick_return_or_tail_call("wrapper", 1), forwarder, quick_return_or_tail_call("chained", 2)]
-    IrProgram { funcs: funcs, adts: [], builtins: builtins, files: [], main: None, tests: [], test_names: [], hooks: [], called_from_outside: [], threads: false, crossing: false, shares: false, waits: false, parallel: 0, web_entries: [], guard_heap: false, trim_always: false, level_b_units: [], all_shared: false, check_text: false, report_charged: false }
+    IrProgram { funcs: funcs, adts: [], builtins: builtins, files: [], main: None, tests: [], test_names: [], hooks: [], called_from_outside: [], threads: false, crossing: false, shares: false, waits: false, parallel: 0, web_entries: [], guard_heap: false, trim_always: false, level_b_units: [], all_shared: false, check_text: false, report_charged: false, x64_pad: 0, strict_checks: false, degrade_all: false, unmade_variants: [], builtin_table: builtin_table() }
 }
 
 fn callees_of(func: Func) -> List[Int] {
@@ -597,7 +580,7 @@ fn one_byte_needle_or_long_arm() -> Func {
     let short = IrBlock { params: [], insts: [], term: TReturn([0]) }
     let long = IrBlock { params: [], insts: ints(5, 36), term: TReturn([0]) }
     let types = range(0, 41).map(fn(v) { if v == 1 { TyStr } else if v == 4 { TyBool } else { TyInt } })
-    Func { name: "needle", module_index: 0, results: [TyInt], value_types: types, blocks: [entry, short, long], transparent: false, borrowed_params: [], effects: 0 }
+    Func { name: "needle", module_index: 0, results: [TyInt], value_types: types, blocks: [entry, short, long], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
 }
 
 fn program_of(funcs: List[Func]) -> IrProgram {
@@ -669,7 +652,7 @@ fn masks_of_first(name: Str, hot: Int) -> Func {
     let mask = Inst { results: [2], op: OInt(255) }
     let steps = range(3, last + 1).map(fn(v) { Inst { results: [v], op: OBuiltin { name: "band", args: [if v == 3 { 0 } else { v - 1 }, 2], site: test_site() } } })
     let entry = IrBlock { params: [0, 1], insts: [mask] + steps, term: TReturn([last]) }
-    Func { name: name, module_index: 0, results: [TyInt], value_types: range(0, last + 1).map(fn(_) { TyInt }), blocks: [entry], transparent: false, borrowed_params: [], effects: 0 }
+    Func { name: name, module_index: 0, results: [TyInt], value_types: range(0, last + 1).map(fn(_) { TyInt }), blocks: [entry], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
 }
 
 fn loop_calling(callee: Int, args: List[Int]) -> Func {
@@ -682,7 +665,7 @@ fn loop_calling(callee: Int, args: List[Int]) -> Func {
     ], term: TJump(Edge { target: 1, args: [7] }) }
     let done = IrBlock { params: [], insts: [], term: TReturn([3]) }
     let types = range(0, 8).map(fn(v) { if v == 4 { TyBool } else { TyInt } })
-    Func { name: "looping_caller", module_index: 0, results: [TyInt], value_types: types, blocks: [entry, header, step, done], transparent: false, borrowed_params: [], effects: 0 }
+    Func { name: "looping_caller", module_index: 0, results: [TyInt], value_types: types, blocks: [entry, header, step, done], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
 }
 
 test "a call in a loop whose work depends only on a fixed argument is inlined, the same call on the counter stays a call" {

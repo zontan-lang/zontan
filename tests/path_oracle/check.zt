@@ -1,0 +1,128 @@
+module check
+
+import std.io (print, read_line)
+import std.path (join_path, clean_path, base_name, dir_name, extension, relative_path, is_absolute, join_under)
+
+struct Tally {
+    checked: Int,
+    failures: List[Str],
+    empty_join: Int,
+    dot_extension: Int,
+    leading_separator: Int,
+    empty_name: Int,
+    under_answers: Map[Str, Str],
+    empty_names: List[List[Str]],
+}
+
+fn shown(answer: Option[Str]) -> Str {
+    answer.unwrap_or("!")
+}
+
+fn fail_with(tally: mut Tally, problem: Str) -> Unit {
+    tally.failures = tally.failures.push(problem)
+}
+
+fn compare(tally: mut Tally, what: Str, go: Str, ours: Str) -> Unit {
+    if go != ours {
+        fail_with(mut tally, "${what}: go `${go}`, zontan `${ours}`")
+    }
+}
+
+fn extension_differs_by_rule(clean: Str, go: Str) -> Bool {
+    let name = base_name(clean)
+    name == "." || name == ".." || go == name && name.starts_with(".")
+}
+
+fn one_path(tally: mut Tally, fields: List[Str]) -> Unit {
+    let p = fields[1]
+    compare(mut tally, "clean_path(`${p}`)", fields[2], clean_path(p))
+    compare(mut tally, "base_name(`${p}`)", fields[3], base_name(p))
+    compare(mut tally, "dir_name(`${p}`)", fields[4], dir_name(p))
+    let ours = extension(p)
+    if fields[5] != ours && extension_differs_by_rule(fields[2], fields[5]) {
+        if ours != "" {
+            fail_with(mut tally, "extension(`${p}`): rule wants ``, zontan `${ours}`")
+        }
+        tally.dot_extension += 1
+    } else {
+        compare(mut tally, "extension(`${p}`)", fields[5], ours)
+    }
+    compare(mut tally, "is_absolute(`${p}`)", fields[6], to_str(is_absolute(p)))
+}
+
+fn without_leading_separators(name: Str) -> Str {
+    let mut first = 0
+    while first < byte_len(name) && byte_at(name, first) == 47 {
+        first += 1
+    }
+    byte_slice(name, first, byte_len(name))
+}
+
+fn pair(tally: mut Tally, fields: List[Str]) -> Unit {
+    let a = fields[1]
+    let b = fields[2]
+    let joined = join_path(a, b)
+    if a == "" && b == "" {
+        if fields[3] != "" || joined != "." {
+            fail_with(mut tally, "join_path(``, ``): rule wants go `` and zontan `.`, found go `${fields[3]}`, zontan `${joined}`")
+        }
+        tally.empty_join += 1
+    } else {
+        compare(mut tally, "join_path(`${a}`, `${b}`)", fields[3], joined)
+    }
+    compare(mut tally, "relative_path(`${a}`, `${b}`)", fields[4], shown(relative_path(a, b)))
+    tally.under_answers = tally.under_answers.insert("${a}\t${b}", fields[5])
+    let ours = shown(join_under(a, b))
+    let name = without_leading_separators(b)
+    if name == b && b != "" {
+        compare(mut tally, "join_under(`${a}`, `${b}`)", fields[5], ours)
+        return
+    }
+    if name == "" {
+        tally.empty_names = tally.empty_names.push([a, b, ours])
+        return
+    }
+    as_go_answers(mut tally, a, b, name, ours)
+    tally.leading_separator += 1
+}
+
+fn as_go_answers(tally: mut Tally, a: Str, b: Str, stand_in: Str, ours: Str) -> Unit {
+    match tally.under_answers.get("${a}\t${stand_in}") {
+        Some(go) => compare(mut tally, "join_under(`${a}`, `${b}`) as go's answer for `${stand_in}`", go, ours),
+        None => fail_with(mut tally, "join_under(`${a}`, `${b}`): no go answer for `${stand_in}`"),
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io {
+    let mut tally = Tally { checked: 0, failures: [], empty_join: 0, dot_extension: 0, leading_separator: 0, empty_name: 0, under_answers: empty_map(), empty_names: [] }
+    let mut next = read_line()
+    while next.is_some() {
+        let line = next.unwrap_or("")
+        next = read_line()
+        if line == "" {
+            continue
+        }
+        let fields = line.split("\t")
+        tally.checked += 1
+        if fields[0] == "o" && fields.len() == 7 {
+            one_path(mut tally, fields)
+        } else if fields[0] == "t" && fields.len() == 6 {
+            pair(mut tally, fields)
+        } else {
+            fail_with(mut tally, "unreadable line `${line}`")
+        }
+    }
+    for row in tally.empty_names {
+        as_go_answers(mut tally, row[0], row[1], ".", row[2])
+        tally.empty_name += 1
+    }
+    for problem in tally.failures.take(20) {
+        print(problem)
+    }
+    print("known differences: join_path of two empty paths ${tally.empty_join}, extension of a dot name ${tally.dot_extension}, join_under of a name with leading separators ${tally.leading_separator}, of an empty name ${tally.empty_name}")
+    print("path oracle: ${tally.checked} lines, ${tally.failures.len()} mismatches")
+    if tally.failures.len() > 0 || tally.checked == 0 {
+        return Err("mismatches")
+    }
+    Ok(())
+}

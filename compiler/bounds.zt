@@ -3,26 +3,17 @@ module bounds
 import diag (Span)
 import ast (BinaryOp)
 import types (Ty)
-import ir (Site, Op, Edge, Term, Inst, IrBlock, Func, func_params, term_edges)
+import ir (Site, Op, Edge, Term, Inst, IrBlock, Func, IntRange, Check, func_params, term_edges, int_constants, no_witness)
 import words (word_valued, carry_valued)
-import parallel (REGION_END)
+import parallel (REGION_START, REGION_END)
+import bytes (put_width)
+import order_facts (Bounds, Less, pair_key, pair_smaller, pair_larger, no_bounds, bounds_less, bounds_add, bounds_union, bounds_intersection, bounds_without, bounds_holds, bounds_upper_limits, bounds_lower_limits, transitive, across, step_order, learn_step)
 
 const INT_MIN: Int = -9223372036854775807 - 1
 const INT_MAX: Int = 9223372036854775807
 const LENGTHS_HI: Int = 281_474_976_710_655
-const PAIR_STRIDE: Int = 4_294_967_296
 const NO_ROOT: Int = -1
 const LANDMARK_ROUNDS: Int = 8
-const LEARNED_PAIRS_LIMIT: Int = 4096
-
-pub struct Bounds {
-    less: Map[Int, Bool],
-}
-
-pub struct Less {
-    smaller: Int,
-    larger: Int,
-}
 
 pub struct Offset {
     base: Int,
@@ -43,85 +34,6 @@ struct Learned {
 struct Successor {
     edge: Edge,
     learned: Bounds,
-}
-
-fn pair_key(smaller: Int, larger: Int) -> Int {
-    smaller * PAIR_STRIDE + larger
-}
-
-fn pair_smaller(key: Int) -> Int {
-    key / PAIR_STRIDE
-}
-
-fn pair_larger(key: Int) -> Int {
-    key % PAIR_STRIDE
-}
-
-pub fn no_bounds() -> Bounds {
-    Bounds { less: empty_map() }
-}
-
-fn bounds_less(smaller: Int, larger: Int) -> Bounds {
-    Bounds { less: no_bounds().less.insert(pair_key(smaller, larger), true) }
-}
-
-fn bounds_union(bounds: Bounds, other: Bounds) -> Bounds {
-    let mut less = bounds.less
-    for entry in other.less {
-        less = less.insert(entry.key, true)
-    }
-    Bounds { less: less }
-}
-
-fn bounds_intersection(bounds: Bounds, other: Bounds) -> Bounds {
-    let mut less: Map[Int, Bool] = empty_map()
-    for entry in bounds.less {
-        if other.less.has_key(entry.key) {
-            less = less.insert(entry.key, true)
-        }
-    }
-    Bounds { less: less }
-}
-
-pub fn bounds_holds(bounds: Bounds, smaller: Int, larger: Int) -> Bool {
-    bounds.less.has_key(pair_key(smaller, larger))
-}
-
-pub fn bounds_ordered(bounds: Bounds, a: Int, b: Int) -> Bool {
-    bounds_holds(bounds, a, b) || bounds_holds(bounds, b, a)
-}
-
-pub fn bounds_with(closed: Bounds, smaller: Int, larger: Int) -> Bounds {
-    let uppers = bounds_upper_limits(closed, larger).push(larger)
-    let mut less = closed.less
-    for lower in bounds_lower_limits(closed, smaller).push(smaller) {
-        for upper in uppers {
-            if lower != upper {
-                less = less.insert(pair_key(lower, upper), true)
-            }
-        }
-    }
-    Bounds { less: less }
-}
-
-pub fn bounds_upper_limits(bounds: Bounds, value: Int) -> List[Int] {
-    let mut found: List[Int] = []
-    for entry in bounds.less {
-        if pair_smaller(entry.key) == value {
-            found = found.push(pair_larger(entry.key))
-        }
-    }
-    found
-}
-
-pub fn bounds_lower_limits(bounds: Bounds, value: Int) -> List[Int] {
-    let mut found: List[Int] = []
-    for entry in bounds.less {
-        if pair_larger(entry.key) == value {
-            found = found.push(pair_smaller(entry.key))
-        }
-    }
-    found
 }
 
 fn int_comparisons(func: Func) -> Map[Int, Comparison] {
@@ -166,30 +78,32 @@ fn learned(mins: Map[Int, List[Int]], comparison: Comparison) -> Learned {
     }
 }
 
-fn successors(term: Term, comparisons: Map[Int, Comparison], mins: Map[Int, List[Int]]) -> List[Successor] {
+fn at_most_learned(comparison: Comparison) -> Learned {
+    let lhs = comparison.lhs
+    let rhs = comparison.rhs
+    let both = bounds_add(bounds_less(lhs, rhs), rhs, lhs)
+    match comparison.op {
+        OpLt => Learned { holds: bounds_less(lhs, rhs), fails: bounds_less(rhs, lhs) },
+        OpLtEq => Learned { holds: bounds_less(lhs, rhs), fails: bounds_less(rhs, lhs) },
+        OpGt => Learned { holds: bounds_less(rhs, lhs), fails: bounds_less(lhs, rhs) },
+        OpGtEq => Learned { holds: bounds_less(rhs, lhs), fails: bounds_less(lhs, rhs) },
+        OpEq => Learned { holds: both, fails: no_bounds() },
+        OpNotEq => Learned { holds: no_bounds(), fails: both },
+        _ => Learned { holds: no_bounds(), fails: no_bounds() },
+    }
+}
+
+fn successors(term: Term, comparisons: Map[Int, Comparison], learn: fn(Comparison) -> Learned) -> List[Successor] {
     match term {
         TBranch { cond, then_edge, else_edge } if then_edge.target != else_edge.target => {
             let found = match comparisons.get(cond) {
-                Some(comparison) => learned(mins, comparison),
+                Some(comparison) => learn(comparison),
                 None => Learned { holds: no_bounds(), fails: no_bounds() },
             }
             [Successor { edge: then_edge, learned: found.holds }, Successor { edge: else_edge, learned: found.fails }]
         }
         _ => term_edges(term).map(fn(edge) { Successor { edge: edge, learned: no_bounds() } }),
     }
-}
-
-pub fn int_constants(func: Func) -> Map[Int, Int] {
-    let mut found: Map[Int, Int] = empty_map()
-    for block in func.blocks {
-        for inst in block.insts {
-            match inst.op {
-                OInt(n) => found = found.insert(inst.results[0], n),
-                _ => {}
-            }
-        }
-    }
-    found
 }
 
 pub fn int_offsets(func: Func, constants: Map[Int, Int]) -> Map[Int, Offset] {
@@ -214,24 +128,6 @@ pub fn int_offsets(func: Func, constants: Map[Int, Int]) -> Map[Int, Offset] {
     found
 }
 
-pub fn step_order(op: Op, result: Int, constants: Map[Int, Int]) -> Option[Less] {
-    match op {
-        OArith { op, lhs, rhs, .. } => match constants.get(rhs) {
-            Some(step) => {
-                if (op == OpAdd && step > 0) || (op == OpSub && step < 0) {
-                    Some(Less { smaller: lhs, larger: result })
-                } else if (op == OpAdd && step < 0) || (op == OpSub && step > 0) {
-                    Some(Less { smaller: result, larger: lhs })
-                } else {
-                    None
-                }
-            }
-            None => None,
-        },
-        _ => None,
-    }
-}
-
 fn passed_steps(block: IrBlock, constants: Map[Int, Int]) -> Bounds {
     let mut passed: Map[Int, Bool] = empty_map()
     for edge in term_edges(block.term) {
@@ -239,70 +135,16 @@ fn passed_steps(block: IrBlock, constants: Map[Int, Int]) -> Bounds {
             passed = passed.insert(arg, true)
         }
     }
-    let mut less: Map[Int, Bool] = empty_map()
+    let mut steps = no_bounds()
     for inst in block.insts {
         if inst.results.len() == 1 && passed.has_key(inst.results[0]) {
             match step_order(inst.op, inst.results[0], constants) {
-                Some(order) => less = less.insert(pair_key(order.smaller, order.larger), true),
+                Some(order) => steps = bounds_add(steps, order.smaller, order.larger),
                 None => {}
             }
         }
     }
-    Bounds { less: less }
-}
-
-fn transitive(start: Bounds) -> Bounds {
-    let mut bounds = start
-    let mut growing = true
-    while growing {
-        let mut uppers: Map[Int, List[Int]] = empty_map()
-        for entry in bounds.less {
-            let smaller = pair_smaller(entry.key)
-            uppers = uppers.insert(smaller, uppers.get(smaller).unwrap_or([]).push(pair_larger(entry.key)))
-        }
-        let mut chained: List[Int] = []
-        for entry in bounds.less {
-            let a = pair_smaller(entry.key)
-            for c in uppers.get(pair_larger(entry.key)).unwrap_or([]) {
-                if a != c && !bounds.less.has_key(pair_key(a, c)) {
-                    chained = chained.push(pair_key(a, c))
-                }
-            }
-        }
-        growing = chained.len() > 0
-        for key in chained {
-            bounds.less = bounds.less.insert(key, true)
-        }
-    }
-    bounds
-}
-
-fn image(value: Int, edge: Edge, params: List[Int]) -> List[Int] {
-    let mut found: List[Int] = []
-    for position in range(0, min(edge.args.len(), params.len())) {
-        if edge.args[position] == value {
-            found = found.push(params[position])
-        }
-    }
-    if !params.contains(value) {
-        found = found.push(value)
-    }
-    found
-}
-
-fn across(bounds: Bounds, edge: Edge, params: List[Int]) -> Bounds {
-    let mut less: Map[Int, Bool] = empty_map()
-    for entry in bounds.less {
-        let larger_images = image(pair_larger(entry.key), edge, params)
-        for a in image(pair_smaller(entry.key), edge, params) {
-            for b in larger_images {
-                if b != a {
-                    less = less.insert(pair_key(a, b), true)
-                }
-            }
-        }
-    }
-    Bounds { less: less }
+    steps
 }
 
 pub fn strict_bounds(func: Func) -> List[Bounds] {
@@ -311,15 +153,21 @@ pub fn strict_bounds(func: Func) -> List[Bounds] {
     let mins = int_mins(func)
     let mut entry: List[Option[Bounds]] = func.blocks.map(fn(_) { None })
     entry[0] = Some(no_bounds())
+    let mut entry_changed = func.blocks.map(fn(_) { false })
+    entry_changed[0] = true
     let mut changed = true
     while changed {
         changed = false
         for block in range(0, func.blocks.len()) {
+            if !entry_changed[block] {
+                continue
+            }
+            entry_changed[block] = false
             let known = match entry[block] {
                 Some(found) => bounds_union(found, passed_steps(func.blocks[block], constants)),
                 None => continue,
             }
-            for successor in successors(func.blocks[block].term, comparisons, mins) {
+            for successor in successors(func.blocks[block].term, comparisons, fn(comparison) { learned(mins, comparison) }) {
                 let target = successor.edge.target
                 let out = across(transitive(bounds_union(known, successor.learned)), successor.edge, func.blocks[target].params)
                 let merged = match entry[target] {
@@ -328,12 +176,49 @@ pub fn strict_bounds(func: Func) -> List[Bounds] {
                 }
                 if entry[target] != Some(merged) {
                     entry[target] = Some(merged)
+                    entry_changed[target] = true
                     changed = true
                 }
             }
         }
     }
     entry.map(fn(found) { found.unwrap_or(no_bounds()) })
+}
+
+pub fn at_most_bounds(func: Func, strict: List[Bounds]) -> List[Bounds] {
+    let comparisons = int_comparisons(func)
+    let mut entry: List[Option[Bounds]] = func.blocks.map(fn(_) { None })
+    entry[0] = Some(no_bounds())
+    let mut entry_changed = func.blocks.map(fn(_) { false })
+    entry_changed[0] = true
+    let mut changed = true
+    while changed {
+        changed = false
+        for block in range(0, func.blocks.len()) {
+            if !entry_changed[block] {
+                continue
+            }
+            entry_changed[block] = false
+            let known = match entry[block] {
+                Some(found) => bounds_union(found, strict[block]),
+                None => continue,
+            }
+            for successor in successors(func.blocks[block].term, comparisons, at_most_learned) {
+                let target = successor.edge.target
+                let out = across(bounds_union(known, successor.learned), successor.edge, func.blocks[target].params)
+                let merged = match entry[target] {
+                    Some(old) => bounds_intersection(old, out),
+                    None => out,
+                }
+                if entry[target] != Some(merged) {
+                    entry[target] = Some(merged)
+                    entry_changed[target] = true
+                    changed = true
+                }
+            }
+        }
+    }
+    range(0, func.blocks.len()).map(fn(block) { bounds_without(entry[block].unwrap_or(no_bounds()), strict[block]) })
 }
 
 fn same_length_base(op: Op) -> Option[Int] {
@@ -391,11 +276,6 @@ pub fn length_roots(func: Func) -> List[Int] {
         }
     }
     range(0, roots.len()).map(fn(value) { if roots[value] == NO_ROOT { value } else { roots[value] } })
-}
-
-pub struct IntRange {
-    lo: Int,
-    hi: Int,
 }
 
 struct Wide {
@@ -811,6 +691,22 @@ struct RangeAnalysis {
     ranges: List[Option[IntRange]],
     unchecked: List[Bool],
     landmarks: List[Int],
+    edges_into: List[List[EdgeFrom]],
+}
+
+struct EdgeFrom {
+    source: Int,
+    args: List[Int],
+}
+
+fn edges_into(func: Func) -> List[List[EdgeFrom]] {
+    let mut found: List[List[EdgeFrom]] = func.blocks.map(fn(_) { [] })
+    for source in range(0, func.blocks.len()) {
+        for edge in term_edges(func.blocks[source].term) {
+            found[edge.target] = found[edge.target].push(EdgeFrom { source: source, args: edge.args })
+        }
+    }
+    found
 }
 
 struct Evaluated {
@@ -857,7 +753,7 @@ fn evaluated(range: Option[IntRange], unchecked: Bool) -> Evaluated {
 fn evaluate(analysis: RangeAnalysis, op: Op, block: Int) -> Evaluated {
     match op {
         OInt(n) => evaluated(Some(IntRange { lo: n, hi: n }), false),
-        OBuiltin { name, .. } if name == "len" || name == "byte_len" || name == REGION_END => evaluated(Some(IntRange { lo: 0, hi: LENGTHS_HI }), false),
+        OBuiltin { name, .. } if name == "len" || name == "byte_len" || name == REGION_START || name == REGION_END => evaluated(Some(IntRange { lo: 0, hi: LENGTHS_HI }), false),
         OParallel { args, .. } => evaluated(Some(resume_range(range_at(analysis, args[0], block))), false),
         OArith { op, lhs, rhs, .. } => match range_at(analysis, lhs, block) {
             Some(a) => match range_at(analysis, rhs, block) {
@@ -884,12 +780,8 @@ fn evaluate(analysis: RangeAnalysis, op: Op, block: Int) -> Evaluated {
 
 fn incoming(analysis: RangeAnalysis, target: Int, index: Int) -> Option[IntRange] {
     let mut merged: Option[IntRange] = None
-    for source in range(0, analysis.func.blocks.len()) {
-        for edge in term_edges(analysis.func.blocks[source].term) {
-            if edge.target == target {
-                merged = hull(merged, range_at(analysis, edge.args[index], source))
-            }
-        }
+    for edge in analysis.edges_into[target] {
+        merged = hull(merged, range_at(analysis, edge.args[index], edge.source))
     }
     merged
 }
@@ -930,7 +822,7 @@ fn analysis_pass(analysis: mut RangeAnalysis) -> Bool {
 
 pub fn int_ranges(func: Func, bounds: List[Bounds]) -> IntRanges {
     let values = func.value_types.len()
-    let mut analysis = RangeAnalysis { func: func, bounds: bounds, ranges: range(0, values).map(fn(_) { None }), unchecked: range(0, values).map(fn(_) { false }), landmarks: widening_landmarks(func) }
+    let mut analysis = RangeAnalysis { func: func, bounds: bounds, ranges: range(0, values).map(fn(_) { None }), unchecked: range(0, values).map(fn(_) { false }), landmarks: widening_landmarks(func), edges_into: edges_into(func) }
     for param in func_params(func) {
         analysis.ranges[param] = Some(full_range())
     }
@@ -967,7 +859,7 @@ fn measured_lengths(func: Func) -> Map[Int, List[Int]] {
             match inst.op {
                 OBuiltin { name, args, .. } if name == "len" && is_list(func.value_types[args[0]]) => found = with_length(found, inst.results[0], args[0]),
                 OBuiltin { name, args, .. } if name == "byte_len" => found = with_length(found, inst.results[0], args[0]),
-                OBuiltin { name, args, .. } if name == "new_list" || name == "unfilled_list" => found = with_length(found, args[0], inst.results[0]),
+                OBuiltin { name, args, .. } if name == "new_list" || name == "unfilled_list" || name == "zeroed_str" => found = with_length(found, args[0], inst.results[0]),
                 _ => {}
             }
         }
@@ -979,10 +871,9 @@ fn with_length(found: Map[Int, List[Int]], length: Int, list: Int) -> Map[Int, L
     found.insert(length, found.get(length).unwrap_or([]).push(list))
 }
 
-pub enum IndexCheck {
-    CheckProven,
-    CheckSingle,
-    CheckOrdered { later: Int, site: Site },
+pub struct Answer {
+    check: Check,
+    later_site: Option[Site],
 }
 
 struct LaterIndex {
@@ -1000,7 +891,14 @@ pub struct IndexChecks {
     constants: Map[Int, Int],
     offsets: Map[Int, Offset],
     known_lengths: Map[Int, Int],
-    checked: Map[Int, Bool],
+    checked: Map[Int, Int],
+    covered: Map[Int, Covered],
+}
+
+struct Covered {
+    low: Int,
+    end: Int,
+    by: Int,
 }
 
 pub fn new_index_checks(func: Func, known_lengths: Map[Int, Int]) -> IndexChecks {
@@ -1017,15 +915,20 @@ pub fn new_index_checks(func: Func, known_lengths: Map[Int, Int]) -> IndexChecks
         offsets: int_offsets(func, constants),
         known_lengths: with_constant_lists(func, known_lengths),
         checked: empty_map(),
+        covered: empty_map(),
     }
 }
 
 fn with_constant_lists(func: Func, known_lengths: Map[Int, Int]) -> Map[Int, Int] {
+    let constants = int_constants(func)
     let mut lengths = known_lengths
     for block in func.blocks {
         for inst in block.insts {
             match inst.op {
                 OConstList { words, .. } => lengths = lengths.insert(inst.results[0], words.len()),
+                OBuiltin { name, args, .. } if ["zeroed_str", "new_list", "unfilled_list"].contains(name) && constants.has_key(args[0]) => lengths = lengths.insert(inst.results[0], constants.get(args[0]).unwrap_or(0)),
+                OStr(text) => lengths = lengths.insert(inst.results[0], byte_len(text)),
+                OBytes(bytes) => lengths = lengths.insert(inst.results[0], bytes.len()),
                 _ => {}
             }
         }
@@ -1036,34 +939,197 @@ fn with_constant_lists(func: Func, known_lengths: Map[Int, Int]) -> Map[Int, Int
 pub fn index_checks_enter(checks: mut IndexChecks, block: Int) -> Unit {
     checks.facts = checks.entry[block]
     checks.checked = empty_map()
+    checks.covered = empty_map()
 }
 
 pub fn index_checks_learn(checks: mut IndexChecks, inst: Inst) -> Unit {
-    if inst.results.len() != 1 {
-        return
+    checks.facts = learn_step(checks.facts, inst, checks.constants)
+}
+
+pub fn index_checks_below(checks: IndexChecks, value: Int, limit: Int) -> Bool {
+    if ranges_within(checks.ranges, value, 0, limit - 1) {
+        return true
     }
-    if checks.facts.less.len() >= LEARNED_PAIRS_LIMIT {
-        return
+    if !ranges_at_least(checks.ranges, value, 0) {
+        return false
     }
-    match step_order(inst.op, inst.results[0], checks.constants) {
-        Some(order) => checks.facts = bounds_with(checks.facts, order.smaller, order.larger),
-        None => {}
+    bounds_upper_limits(checks.facts, value).any(fn(upper) { checks.constants.get(upper).unwrap_or(limit + 1) <= limit })
+}
+
+fn answer(check: Check) -> Answer {
+    Answer { check: check, later_site: None }
+}
+
+fn is_kept(check: Check) -> Bool {
+    match check {
+        CheckKept => true,
+        _ => false,
     }
 }
 
-pub fn index_checks_check(checks: mut IndexChecks, base: Int, index: Int, rest: List[Inst]) -> IndexCheck {
+fn mark_checked(checks: mut IndexChecks, key: Int, access: Int) -> Unit {
+    if !checks.checked.has_key(key) {
+        checks.checked = checks.checked.insert(key, access)
+    }
+}
+
+pub fn index_checks_check(checks: mut IndexChecks, access: Int, base: Int, index: Int, rest: List[Inst]) -> Answer {
     let root = checks.roots[base]
-    let first_check = !checks.checked.has_key(pair_key(root, index))
-    checks.checked = checks.checked.insert(pair_key(root, index), true)
-    if !first_check || proven_in_bounds(checks, base, index) || implied(checks, root, index) {
-        return CheckProven
+    let key = pair_key(root, index)
+    match checks.checked.get(key) {
+        Some(maker) => return answer(CheckCovered { by: maker }),
+        None => checks.checked = checks.checked.insert(key, access),
+    }
+    let proof = index_proof(checks, base, index)
+    if !is_kept(proof) {
+        return answer(proof)
+    }
+    match implying_check(checks, root, index) {
+        Some(maker) => return answer(CheckCovered { by: maker }),
+        None => {}
     }
     match later_index(checks, root, index, rest) {
         Some(found) => {
-            checks.checked = checks.checked.insert(pair_key(root, found.later), true)
-            CheckOrdered { later: found.later, site: found.site }
+            mark_checked(mut checks, pair_key(root, found.later), access)
+            Answer { check: CheckTestedAs { later: found.later }, later_site: Some(found.site) }
         }
-        None => CheckSingle,
+        None => answer(CheckKept),
+    }
+}
+
+struct LaterSpan {
+    later: Int,
+    site: Site,
+    end: Int,
+    position: Offset,
+}
+
+pub fn index_checks_check_span(checks: mut IndexChecks, access: Int, base: Int, at: Int, width: Int, rest: List[Inst]) -> Answer {
+    let root = checks.roots[base]
+    let start = offset_of(checks, at)
+    if width <= 0 || start.offset > INT_MAX - width {
+        return answer(CheckKept)
+    }
+    let key = pair_key(root, start.base)
+    let proof = span_proof(checks, base, at, width)
+    if !is_kept(proof) {
+        return answer(proof)
+    }
+    match covering_span(checks, key, start.offset, start.offset + width) {
+        Some(maker) => return answer(CheckCovered { by: maker }),
+        None => {}
+    }
+    match later_span(checks, root, at, width, rest) {
+        Some(found) => {
+            checks.covered = checks.covered.insert(key, Covered { low: start.offset, end: found.end, by: access })
+            if found.position.base != start.base {
+                checks.covered = checks.covered.insert(pair_key(root, found.position.base), Covered { low: found.position.offset, end: found.position.offset + width, by: access })
+            }
+            Answer { check: CheckTestedAs { later: found.later }, later_site: Some(found.site) }
+        }
+        None => {
+            checks.covered = checks.covered.insert(key, Covered { low: start.offset, end: start.offset + width, by: access })
+            answer(CheckKept)
+        }
+    }
+}
+
+fn known_if(holds: Bool) -> Check {
+    if holds { CheckKnown } else { CheckKept }
+}
+
+fn below_measured(checks: IndexChecks, length: Int, limits: List[Int], shift: Int) -> Check {
+    for limit in limits {
+        match measured_below(checks, length, limit, shift) {
+            Some(list) => return CheckBelow { limit: limit, of: list },
+            None => {}
+        }
+    }
+    CheckKept
+}
+
+fn below_constant(checks: IndexChecks, value: Int, most: Int) -> Bool {
+    bounds_upper_limits(checks.facts, value).any(fn(limit) { checks.constants.get(limit).unwrap_or(most + 1) <= most })
+}
+
+fn span_proof(checks: IndexChecks, base: Int, at: Int, width: Int) -> Check {
+    let reach = width - 1
+    match checks.known_lengths.get(base) {
+        Some(known) => {
+            match checks.constants.get(at) {
+                Some(position) => return known_if(position >= 0 && position <= known - width),
+                None => {}
+            }
+            if ranges_within(checks.ranges, at, 0, known - width) {
+                return CheckKnown
+            }
+            if non_negative_here(checks, at) && below_constant(checks, at, known - reach) {
+                return CheckKnown
+            }
+        }
+        None => {}
+    }
+    if !non_negative_here(checks, at) {
+        return CheckKept
+    }
+    let length = checks.roots[base]
+    let direct = below_measured(checks, length, bounds_upper_limits(checks.facts, at), reach)
+    if !is_kept(direct) {
+        return direct
+    }
+    let shifted = offset_of(checks, at)
+    if shifted.offset > INT_MAX - reach {
+        return CheckKept
+    }
+    below_measured(checks, length, bounds_upper_limits(checks.facts, shifted.base), shifted.offset + reach)
+}
+
+fn covering_span(checks: IndexChecks, key: Int, low: Int, end: Int) -> Option[Int] {
+    match checks.covered.get(key) {
+        Some(found) if found.low <= low && end <= found.end => Some(found.by),
+        _ => None,
+    }
+}
+
+fn later_span(checks: IndexChecks, root: Int, at: Int, width: Int, rest: List[Inst]) -> Option[LaterSpan] {
+    if !non_negative_here(checks, at) {
+        return None
+    }
+    let start = offset_of(checks, at)
+    let mut defined_since: Map[Int, Bool] = empty_map()
+    for inst in rest {
+        match inst.op {
+            OBuiltin { name, args, site } if put_width(name) == width && checks.roots[args[0]] == root => {
+                let position = offset_of(checks, args[1])
+                let later = if position.base == at && position.base != start.base && position.offset >= 0 && start.offset <= INT_MAX - width - position.offset { Offset { base: start.base, offset: start.offset + position.offset } } else { position }
+                if defined_since.has_key(args[1]) || later.base != start.base || later.offset < start.offset || later.offset > INT_MAX - width || position.offset > INT_MAX - width {
+                    return None
+                }
+                return Some(LaterSpan { later: args[1], site: site, end: later.offset + width, position: position })
+            }
+            _ => {
+                if !cannot_abort(checks, inst) && !is_bit_builtin(checks, inst.op) {
+                    return None
+                }
+                for result in inst.results {
+                    defined_since = defined_since.insert(result, true)
+                }
+            }
+        }
+    }
+    None
+}
+
+const LARGEST_SHIFT: Int = 63
+
+fn is_bit_builtin(checks: IndexChecks, op: Op) -> Bool {
+    match op {
+        OBuiltin { name, args, .. } if name == "shl" || name == "shr" || name == "ushr" => match checks.constants.get(args[1]) {
+            Some(amount) => amount >= 0 && amount <= LARGEST_SHIFT,
+            None => false,
+        },
+        OBuiltin { name, .. } => ["band", "bor", "bxor", "bnot", "wrapping_add", "wrapping_sub", "wrapping_mul", "mul_high", "count_ones", "leading_zeros", "trailing_zeros"].contains(name),
+        _ => false,
     }
 }
 
@@ -1079,8 +1145,13 @@ fn cannot_abort(checks: IndexChecks, inst: Inst) -> Bool {
         OArith { lhs, .. } => checks.func.value_types[lhs] == TyFloat || ranges_unchecked(checks.ranges, inst.results[0]),
         ONeg { value, .. } => checks.func.value_types[value] == TyFloat || ranges_unchecked(checks.ranges, inst.results[0]),
         OCompare { .. } => true,
+        OBuiltin { name, .. } if name == "byte_len" => true,
         _ => false,
     }
+}
+
+fn non_negative_here(checks: IndexChecks, value: Int) -> Bool {
+    ranges_non_negative(checks.ranges, value) || bounds_lower_limits(checks.facts, value).any(fn(limit) { ranges_at_least(checks.ranges, limit, -1) })
 }
 
 fn offset_of(checks: IndexChecks, value: Int) -> Offset {
@@ -1097,51 +1168,58 @@ fn slack_fits(extra: Int, shift: Int) -> Bool {
     extra + shift <= 0
 }
 
-fn below_length(checks: IndexChecks, length: Int, limit: Int, shift: Int) -> Bool {
+fn measured_below(checks: IndexChecks, length: Int, limit: Int, shift: Int) -> Option[Int] {
     let bound = offset_of(checks, limit)
     if !slack_fits(bound.offset, shift) {
-        return false
+        return None
     }
-    match checks.lengths.get(bound.base) {
-        Some(lists) => lists.any(fn(list) { checks.roots[list] == length }),
-        None => false,
+    for list in checks.lengths.get(bound.base).unwrap_or([]) {
+        if checks.roots[list] == length {
+            return Some(list)
+        }
     }
+    None
 }
 
-fn proven_in_bounds(checks: IndexChecks, base: Int, index: Int) -> Bool {
+fn index_proof(checks: IndexChecks, base: Int, index: Int) -> Check {
     match checks.constants.get(index) {
         Some(at) => match checks.known_lengths.get(base) {
-            Some(known) => return at >= 0 && at < known,
+            Some(known) => return known_if(at >= 0 && at < known),
             None => {}
         },
         None => {}
     }
     match checks.known_lengths.get(base) {
-        Some(known) if ranges_within(checks.ranges, index, 0, known - 1) => return true,
-        Some(known) if ranges_non_negative(checks.ranges, index) && bounds_upper_limits(checks.facts, index).any(fn(limit) { checks.constants.get(limit).unwrap_or(known + 1) <= known }) => return true,
+        Some(known) if ranges_within(checks.ranges, index, 0, known - 1) => return CheckKnown,
+        Some(known) if non_negative_here(checks, index) && below_constant(checks, index, known) => return CheckKnown,
         _ => {}
     }
+    if !non_negative_here(checks, index) {
+        return CheckKept
+    }
     let length = checks.roots[base]
+    let direct = below_measured(checks, length, bounds_upper_limits(checks.facts, index), 0)
+    if !is_kept(direct) {
+        return direct
+    }
     let shifted = offset_of(checks, index)
-    ranges_non_negative(checks.ranges, index) &&
-        (bounds_upper_limits(checks.facts, index).any(fn(limit) { below_length(checks, length, limit, 0) }) ||
-            bounds_upper_limits(checks.facts, shifted.base).any(fn(limit) { below_length(checks, length, limit, shifted.offset) }))
+    below_measured(checks, length, bounds_upper_limits(checks.facts, shifted.base), shifted.offset)
 }
 
-fn implied(checks: IndexChecks, root: Int, index: Int) -> Bool {
-    if !ranges_non_negative(checks.ranges, index) {
-        return false
+fn implying_check(checks: IndexChecks, root: Int, index: Int) -> Option[Int] {
+    if !non_negative_here(checks, index) {
+        return None
     }
     for entry in checks.checked {
         if pair_smaller(entry.key) == root && bounds_holds(checks.facts, index, pair_larger(entry.key)) {
-            return true
+            return Some(entry.value)
         }
     }
-    false
+    None
 }
 
 fn later_index(checks: IndexChecks, root: Int, index: Int, rest: List[Inst]) -> Option[LaterIndex] {
-    if !ranges_non_negative(checks.ranges, index) {
+    if !non_negative_here(checks, index) {
         return None
     }
     for inst in rest {
@@ -1168,7 +1246,7 @@ fn counted_loop() -> Func {
     let body_insts = [Inst { results: [5], op: OIndex { base: 0, index: 3, site: site } }, Inst { results: [6], op: OInt(1) }, Inst { results: [7], op: OArith { op: OpAdd, lhs: 3, rhs: 6, site: site } }]
     let body = IrBlock { params: [], insts: body_insts, term: TJump(Edge { target: 1, args: [7] }) }
     let exit = IrBlock { params: [], insts: [], term: TReturn([0]) }
-    Func { name: "walk", module_index: 0, results: [TyList(TyInt)], value_types: [TyList(TyInt), TyInt, TyInt, TyInt, TyBool, TyInt, TyInt, TyInt], blocks: [entry, header, body, exit], transparent: false, borrowed_params: [], effects: 0 }
+    Func { name: "walk", module_index: 0, results: [TyList(TyInt)], value_types: [TyList(TyInt), TyInt, TyInt, TyInt, TyBool, TyInt, TyInt, TyInt], blocks: [entry, header, body, exit], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
 }
 
 test "wide arithmetic saturates like i128 then clamps" {
@@ -1197,13 +1275,13 @@ test "loop index below its length needs no check" {
     assert step_order(OArith { op: OpAdd, lhs: 3, rhs: 6, site: test_site() }, 7, int_constants(func)) == Some(Less { smaller: 3, larger: 7 })
     let mut checks = new_index_checks(func, empty_map())
     index_checks_enter(mut checks, 2)
-    assert index_checks_check(mut checks, 0, 3, []) == CheckProven
+    assert index_checks_check(mut checks, 100, 0, 3, []).check == CheckBelow { limit: 2, of: 0 }
     index_checks_enter(mut checks, 0)
-    assert index_checks_check(mut checks, 0, 1, []) == CheckSingle
-    assert index_checks_check(mut checks, 0, 1, []) == CheckProven
+    assert index_checks_check(mut checks, 101, 0, 1, []).check == CheckKept
+    assert index_checks_check(mut checks, 102, 0, 1, []).check == CheckCovered { by: 101 }
     let mut known = new_index_checks(func, empty_map().insert(0, 3))
     index_checks_enter(mut known, 0)
-    assert index_checks_check(mut known, 0, 1, []) == CheckProven
+    assert index_checks_check(mut known, 103, 0, 1, []).check == CheckKnown
 }
 
 fn loop_below(limit_op: Op) -> Func {
@@ -1226,35 +1304,35 @@ fn loop_from(start_insts: List[Inst], limit_op: Op) -> Func {
     let body = IrBlock { params: [], insts: body_insts, term: TJump(Edge { target: 1, args: [12] }) }
     let exit = IrBlock { params: [], insts: [], term: TReturn([0]) }
     let value_types = [TyList(TyInt), TyInt, TyInt, TyInt, TyInt, TyInt, TyBool, TyInt, TyInt, TyInt, TyInt, TyInt, TyInt, TyInt]
-    Func { name: "walk_below", module_index: 0, results: [TyList(TyInt)], value_types: value_types, blocks: [entry, header, body, exit], transparent: false, borrowed_params: [], effects: 0 }
+    Func { name: "walk_below", module_index: 0, results: [TyList(TyInt)], value_types: value_types, blocks: [entry, header, body, exit], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
 }
 
-fn body_check(func: Func, index: Int) -> IndexCheck {
+fn body_check(func: Func, index: Int) -> Check {
     let mut checks = new_index_checks(func, empty_map())
     index_checks_enter(mut checks, 2)
-    index_checks_check(mut checks, 0, index, [])
+    index_checks_check(mut checks, 100, 0, index, []).check
 }
 
 test "an index below a min of the length needs no check" {
     let site = test_site()
     let through_min = loop_below(OBuiltin { name: "min", args: [1, 3], site: site })
     assert bounds_holds(strict_bounds(through_min)[2], 5, 3)
-    assert body_check(through_min, 5) == CheckProven
-    assert body_check(through_min, 9) == CheckProven
+    assert body_check(through_min, 5) == CheckBelow { limit: 3, of: 0 }
+    assert body_check(through_min, 9) == CheckBelow { limit: 3, of: 0 }
     let unrelated = loop_below(OBuiltin { name: "max", args: [1, 3], site: site })
-    assert body_check(unrelated, 5) != CheckProven
-    assert body_check(unrelated, 9) != CheckProven
+    assert body_check(unrelated, 5) == CheckKept
+    assert body_check(unrelated, 9) == CheckKept
 }
 
 test "a walk clamped to max(start, 0) and min(end, len) needs no check" {
     let site = test_site()
     let clamped_start = [Inst { results: [13], op: OInt(0) }, Inst { results: [2], op: OBuiltin { name: "max", args: [1, 13], site: site } }]
     let clamped = loop_from(clamped_start, OBuiltin { name: "min", args: [1, 3], site: site })
-    assert body_check(clamped, 5) == CheckProven
-    assert body_check(clamped, 9) != CheckProven
+    assert body_check(clamped, 5) == CheckBelow { limit: 3, of: 0 }
+    assert body_check(clamped, 9) == CheckKept
     let unclamped_start = [Inst { results: [13], op: OInt(0) }, Inst { results: [2], op: OBuiltin { name: "min", args: [1, 13], site: site } }]
     let unclamped = loop_from(unclamped_start, OBuiltin { name: "min", args: [1, 3], site: site })
-    assert body_check(unclamped, 5) != CheckProven
+    assert body_check(unclamped, 5) == CheckKept
 }
 
 fn lcg_loop(addend: Int) -> Func {
@@ -1263,7 +1341,7 @@ fn lcg_loop(addend: Int) -> Func {
     let step = [Inst { results: [3], op: OInt(5) }, Inst { results: [4], op: OArith { op: OpMul, lhs: 2, rhs: 3, site: site } }, Inst { results: [5], op: OInt(3) }, Inst { results: [6], op: OArith { op: OpAdd, lhs: 4, rhs: addend, site: site } }, Inst { results: [7], op: OInt(8) }, Inst { results: [8], op: OArith { op: OpRem, lhs: 6, rhs: 7, site: site } }]
     let header = IrBlock { params: [2], insts: step, term: TBranch { cond: 0, then_edge: Edge { target: 1, args: [8] }, else_edge: Edge { target: 2, args: [] } } }
     let exit = IrBlock { params: [], insts: [], term: TReturn([2]) }
-    Func { name: "lcg", module_index: 0, results: [TyInt], value_types: [TyBool].concat(range(1, 10).map(fn(_) { TyInt })), blocks: [entry, header, exit], transparent: false, borrowed_params: [], effects: 0 }
+    Func { name: "lcg", module_index: 0, results: [TyInt], value_types: [TyBool].concat(range(1, 10).map(fn(_) { TyInt })), blocks: [entry, header, exit], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
 }
 
 test "a loop state reduced by a constant remainder widens to its landmark" {
@@ -1281,4 +1359,391 @@ test "an unbounded addend keeps the loop add checked" {
     assert ranges.ranges[2] == Some(IntRange { lo: -7, hi: 7 })
     assert ranges_unchecked(ranges, 4)
     assert !ranges_unchecked(ranges, 6)
+}
+
+fn zeroed_text_loop() -> Func {
+    let site = test_site()
+    let entry = IrBlock { params: [0], insts: [Inst { results: [1], op: OInt(0) }, Inst { results: [2], op: OBuiltin { name: "zeroed_str", args: [0], site: site } }], term: TJump(Edge { target: 1, args: [1] }) }
+    let header = IrBlock { params: [3], insts: [Inst { results: [4], op: OCompare { op: OpLt, lhs: 3, rhs: 0 } }], term: TBranch { cond: 4, then_edge: Edge { target: 2, args: [] }, else_edge: Edge { target: 3, args: [] } } }
+    let body_insts = [Inst { results: [5], op: OBuiltin { name: "bytes_at", args: [2, 3], site: site } }, Inst { results: [6], op: OInt(1) }, Inst { results: [7], op: OArith { op: OpAdd, lhs: 3, rhs: 6, site: site } }]
+    let body = IrBlock { params: [], insts: body_insts, term: TJump(Edge { target: 1, args: [7] }) }
+    let exit = IrBlock { params: [], insts: [], term: TReturn([2]) }
+    Func { name: "walk_zeroed", module_index: 0, results: [TyStr], value_types: [TyInt, TyInt, TyStr, TyInt, TyBool, TyInt, TyInt, TyInt], blocks: [entry, header, body, exit], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
+}
+
+test "an index below the size given to zeroed_str needs no check, one past it does" {
+    let func = zeroed_text_loop()
+    let mut checks = new_index_checks(func, empty_map())
+    index_checks_enter(mut checks, 2)
+    assert index_checks_check(mut checks, 100, 2, 3, []).check == CheckBelow { limit: 0, of: 2 }
+    assert index_checks_check(mut checks, 101, 2, 7, []).check == CheckKept
+}
+
+fn zeroed_record_reads(size: Int, first: Int, last: Int) -> Func {
+    let site = test_site()
+    let insts = [
+        Inst { results: [0], op: OInt(size) },
+        Inst { results: [1], op: OBuiltin { name: "zeroed_str", args: [0], site: site } },
+        Inst { results: [2], op: OInt(first) },
+        Inst { results: [3], op: OInt(last) },
+        Inst { results: [4], op: OBuiltin { name: "byte_at", args: [1, 2], site: site } },
+        Inst { results: [5], op: OBuiltin { name: "byte_at", args: [1, 3], site: site } },
+    ]
+    let entry = IrBlock { params: [], insts: insts, term: TReturn([1]) }
+    Func { name: "record_reads", module_index: 0, results: [TyStr], value_types: [TyInt, TyStr, TyInt, TyInt, TyInt, TyInt], blocks: [entry], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
+}
+
+test "a constant offset inside a zeroed_str of constant size needs no check, the size itself does" {
+    let func = zeroed_record_reads(16, 15, 16)
+    let mut checks = new_index_checks(func, empty_map())
+    index_checks_enter(mut checks, 0)
+    assert index_checks_check(mut checks, 100, 1, 2, []).check == CheckKnown
+    assert index_checks_check(mut checks, 101, 1, 3, []).check == CheckKept
+    let negative = zeroed_record_reads(16, -1, 0)
+    let mut below = new_index_checks(negative, empty_map())
+    index_checks_enter(mut below, 0)
+    assert index_checks_check(mut below, 102, 1, 2, []).check == CheckKept
+    assert index_checks_check(mut below, 103, 1, 3, []).check == CheckKnown
+}
+
+fn constant_list_pokes(maker: Str, size: Int, first: Int, last: Int) -> Func {
+    let site = test_site()
+    let insts = [
+        Inst { results: [0], op: OInt(size) },
+        Inst { results: [1], op: OBuiltin { name: maker, args: [0], site: site } },
+        Inst { results: [2], op: OInt(first) },
+        Inst { results: [3], op: OInt(last) },
+        Inst { results: [4], op: OBuiltin { name: "poke", args: [1, 2, 0], site: site } },
+        Inst { results: [5], op: OBuiltin { name: "poke", args: [1, 3, 0], site: site } },
+    ]
+    let entry = IrBlock { params: [], insts: insts, term: TReturn([1]) }
+    Func { name: "list_pokes", module_index: 0, results: [TyList(TyInt)], value_types: [TyInt, TyList(TyInt), TyInt, TyInt, TyUnit, TyUnit], blocks: [entry], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
+}
+
+test "a constant index inside a new_list or unfilled_list of constant length needs no check, the length itself does" {
+    for maker in ["new_list", "unfilled_list"] {
+        let func = constant_list_pokes(maker, 20, 19, 20)
+        let mut checks = new_index_checks(func, empty_map())
+        index_checks_enter(mut checks, 0)
+        assert index_checks_check(mut checks, 100, 1, 2, []).check == CheckKnown
+        assert index_checks_check(mut checks, 101, 1, 3, []).check == CheckKept
+        let negative = constant_list_pokes(maker, 20, -1, 0)
+        let mut below = new_index_checks(negative, empty_map())
+        index_checks_enter(mut below, 0)
+        assert index_checks_check(mut below, 102, 1, 2, []).check == CheckKept
+        assert index_checks_check(mut below, 103, 1, 3, []).check == CheckKnown
+    }
+}
+
+fn first_byte_of_zeroed_when_sized() -> Func {
+    let site = test_site()
+    let entry_insts = [
+        Inst { results: [1], op: OBuiltin { name: "zeroed_str", args: [0], site: site } },
+        Inst { results: [2], op: OInt(0) },
+        Inst { results: [3], op: OCompare { op: OpLt, lhs: 2, rhs: 0 } },
+    ]
+    let entry = IrBlock { params: [0], insts: entry_insts, term: TBranch { cond: 3, then_edge: Edge { target: 1, args: [] }, else_edge: Edge { target: 2, args: [] } } }
+    let read = IrBlock { params: [], insts: [Inst { results: [4], op: OBuiltin { name: "byte_at", args: [1, 2], site: site } }], term: TReturn([1]) }
+    let empty = IrBlock { params: [], insts: [], term: TReturn([1]) }
+    Func { name: "first_byte", module_index: 0, results: [TyStr], value_types: [TyInt, TyStr, TyInt, TyBool, TyInt], blocks: [entry, read, empty], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
+}
+
+test "a constant offset into a zeroed_str of unknown size is proven by the size test, not refused" {
+    let func = first_byte_of_zeroed_when_sized()
+    let mut checks = new_index_checks(func, empty_map())
+    index_checks_enter(mut checks, 1)
+    assert index_checks_check(mut checks, 100, 1, 2, []).check == CheckBelow { limit: 0, of: 1 }
+}
+
+const NEAR_INT_MAX: Int = 9223372036854775803
+
+fn put_run() -> Func {
+    let site = test_site()
+    let insts = [
+        Inst { results: [1], op: OBuiltin { name: "byte_len", args: [10], site: site } },
+        Inst { results: [2], op: OInt(8) },
+        Inst { results: [3], op: OArith { op: OpAdd, lhs: 1, rhs: 2, site: site } },
+        Inst { results: [4], op: OInt(16) },
+        Inst { results: [5], op: OArith { op: OpAdd, lhs: 1, rhs: 4, site: site } },
+        Inst { results: [6], op: OInt(24) },
+        Inst { results: [7], op: OArith { op: OpAdd, lhs: 1, rhs: 6, site: site } },
+        Inst { results: [8], op: OInt(0) },
+        Inst { results: [9], op: OInt(NEAR_INT_MAX) },
+        Inst { results: [13], op: OArith { op: OpAdd, lhs: 1, rhs: 9, site: site } },
+        Inst { results: [15], op: OArith { op: OpSub, lhs: 1, rhs: 4, site: site } },
+        Inst { results: [16], op: OInt(64) },
+        Inst { results: [17], op: OInt(63) },
+    ]
+    let entry = IrBlock { params: [0, 10], insts: insts, term: TReturn([0]) }
+    Func { name: "put_run", module_index: 0, results: [TyStr], value_types: [TyStr, TyInt, TyInt, TyInt, TyInt, TyInt, TyInt, TyInt, TyInt, TyInt, TyStr, TyInt, TyInt, TyInt, TyInt, TyInt, TyInt, TyInt], blocks: [entry], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
+}
+
+fn put_at(result: Int, name: Str, base: Int, at: Int) -> Inst {
+    Inst { results: [result], op: OBuiltin { name: name, args: [base, at, 8], site: test_site() } }
+}
+
+fn run_checks(known_length: Int) -> IndexChecks {
+    let mut checks = new_index_checks(put_run(), empty_map().insert(0, known_length))
+    index_checks_enter(mut checks, 0)
+    checks
+}
+
+fn run_start() -> IndexChecks {
+    let mut checks = new_index_checks(put_run(), empty_map())
+    index_checks_enter(mut checks, 0)
+    checks
+}
+
+fn word_from_start(rest: List[Inst]) -> Check {
+    let mut checks = run_start()
+    index_checks_check_span(mut checks, 100, 0, 1, 8, rest).check
+}
+
+fn bit_op(name: Str, args: List[Int]) -> Inst {
+    Inst { results: [14], op: OBuiltin { name: name, args: args, site: test_site() } }
+}
+
+test "a value is below a limit only when its largest value is one less than the limit" {
+    let checks = run_checks(16)
+    assert index_checks_below(checks, 4, 17)
+    assert !index_checks_below(checks, 4, 16)
+}
+
+test "a put at a constant offset is proven only when the whole word fits" {
+    let mut checks = run_checks(16)
+    assert index_checks_check_span(mut checks, 100, 0, 8, 8, []).check == CheckKnown
+    assert index_checks_check_span(mut checks, 101, 0, 2, 8, []).check == CheckKnown
+    assert index_checks_check_span(mut checks, 102, 0, 4, 8, []).check == CheckKept
+    assert index_checks_check_span(mut checks, 103, 0, 6, 8, []).check == CheckKept
+    assert index_checks_check_span(mut checks, 104, 0, 9, 8, []).check == CheckKept
+    let mut short = run_checks(4)
+    assert index_checks_check_span(mut short, 105, 0, 8, 8, []).check == CheckKept
+    assert index_checks_check_span(mut short, 106, 0, 8, 2, []).check == CheckKnown
+    let mut one_byte_short = run_checks(15)
+    assert index_checks_check_span(mut one_byte_short, 107, 0, 2, 8, []).check == CheckKept
+}
+
+test "a put pairs with the next put from the same base, and a put past the pair keeps its own check" {
+    let mut checks = run_start()
+    let rest = [put_at(11, "put_le64", 0, 3), put_at(12, "put_le64", 0, 5)]
+    let first = index_checks_check_span(mut checks, 100, 0, 1, 8, rest)
+    assert first.check == CheckTestedAs { later: 3 }
+    assert first.later_site == Some(test_site())
+    assert index_checks_check_span(mut checks, 101, 0, 3, 8, [put_at(12, "put_le64", 0, 5)]).check == CheckCovered { by: 100 }
+    assert index_checks_check_span(mut checks, 102, 0, 5, 8, []).check == CheckKept
+}
+
+test "a narrower put inside a checked word needs no check, one past it keeps its own" {
+    let mut checks = run_start()
+    assert index_checks_check_span(mut checks, 100, 0, 1, 8, []).check == CheckKept
+    assert index_checks_check_span(mut checks, 101, 0, 1, 2, []).check == CheckCovered { by: 100 }
+    assert index_checks_check_span(mut checks, 102, 0, 3, 2, []).check == CheckKept
+}
+
+test "a run stops at a put into another buffer, of another width or below its start" {
+    assert word_from_start([put_at(11, "put_le64", 0, 3), put_at(12, "put_le64", 10, 5)]) == CheckTestedAs { later: 3 }
+    assert word_from_start([put_at(12, "put_le64", 10, 5), put_at(11, "put_le64", 0, 3)]) == CheckKept
+    assert word_from_start([put_at(12, "put_le16", 0, 5), put_at(11, "put_le64", 0, 3)]) == CheckKept
+    let mut below = run_start()
+    assert index_checks_check_span(mut below, 100, 0, 5, 8, [put_at(11, "put_le64", 0, 3)]).check == CheckKept
+}
+
+test "a run passes bit operations and shifts by a constant up to 63, and stops at a call or a shift by a variable or by 64" {
+    assert word_from_start([bit_op("bxor", [1, 1]), put_at(11, "put_le64", 0, 3)]) == CheckTestedAs { later: 3 }
+    assert word_from_start([bit_op("shl", [1, 2]), put_at(11, "put_le64", 0, 3)]) == CheckTestedAs { later: 3 }
+    assert word_from_start([bit_op("shl", [1, 1]), put_at(11, "put_le64", 0, 3)]) == CheckKept
+    assert word_from_start([bit_op("ushr", [1, 1]), put_at(11, "put_le64", 0, 3)]) == CheckKept
+    assert word_from_start([bit_op("shl", [1, 17]), put_at(11, "put_le64", 0, 3)]) == CheckTestedAs { later: 3 }
+    assert word_from_start([bit_op("shl", [1, 16]), put_at(11, "put_le64", 0, 3)]) == CheckKept
+    let call = Inst { results: [14], op: OCall { func: 0, args: [], site: test_site() } }
+    assert word_from_start([call, put_at(11, "put_le64", 0, 3)]) == CheckKept
+}
+
+test "a run does not start from a position that may be negative" {
+    let mut checks = run_start()
+    assert index_checks_check_span(mut checks, 100, 0, 15, 8, [put_at(11, "put_le64", 0, 1)]).check == CheckKept
+}
+
+test "a run stops at a put whose position is computed after the check" {
+    let position = Inst { results: [3], op: OArith { op: OpAdd, lhs: 1, rhs: 2, site: test_site() } }
+    assert word_from_start([position, put_at(11, "put_le64", 0, 3)]) == CheckKept
+}
+
+fn put_chain() -> Func {
+    put_chain_by(8, 8)
+}
+
+fn put_chain_by(first: Int, step: Int) -> Func {
+    let site = test_site()
+    let insts = [
+        Inst { results: [1], op: OBuiltin { name: "byte_len", args: [10], site: site } },
+        Inst { results: [2], op: OInt(first) },
+        Inst { results: [7], op: OInt(step) },
+        Inst { results: [3], op: OArith { op: OpAdd, lhs: 1, rhs: 2, site: site } },
+        Inst { results: [4], op: OArith { op: OpAdd, lhs: 3, rhs: 7, site: site } },
+        Inst { results: [5], op: OInt(9) },
+        Inst { results: [6], op: OArith { op: OpAdd, lhs: 3, rhs: 5, site: site } },
+    ]
+    let entry = IrBlock { params: [0, 10], insts: insts, term: TReturn([0]) }
+    Func { name: "put_chain", module_index: 0, results: [TyStr], value_types: [TyStr, TyInt, TyInt, TyInt, TyInt, TyInt, TyInt, TyInt, TyInt, TyInt, TyStr, TyInt, TyInt], blocks: [entry], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
+}
+
+test "a run pairs a put with a later put whose position is the first position plus a constant" {
+    let mut checks = new_index_checks(put_chain(), empty_map())
+    assert index_checks_check_span(mut checks, 100, 0, 3, 8, [put_at(11, "put_le64", 0, 4)]).check == CheckTestedAs { later: 4 }
+    assert index_checks_check_span(mut checks, 101, 0, 4, 8, []).check == CheckCovered { by: 100 }
+    assert index_checks_check_span(mut checks, 102, 0, 6, 8, []).check == CheckKept
+}
+
+test "a later put at the first position plus a constant is not paired when the sum could pass the largest Int or the constant is negative" {
+    let mut far = new_index_checks(put_chain_by(INT_MAX - 10, 16), empty_map())
+    assert index_checks_check_span(mut far, 100, 0, 3, 8, [put_at(11, "put_le64", 0, 4)]).check == CheckKept
+    let mut below = new_index_checks(put_chain_by(8, -9), empty_map())
+    assert index_checks_check_span(mut below, 101, 0, 3, 8, [put_at(11, "put_le64", 0, 4)]).check == CheckKept
+}
+
+test "a byte length read between two puts does not break their run" {
+    let length = Inst { results: [14], op: OBuiltin { name: "byte_len", args: [10], site: test_site() } }
+    assert word_from_start([length, put_at(11, "put_le64", 0, 3)]) == CheckTestedAs { later: 3 }
+}
+
+test "a put or a run whose end would pass the largest Int keeps its own check" {
+    let mut checks = run_start()
+    assert index_checks_check_span(mut checks, 100, 0, 13, 8, []).check == CheckKept
+    assert word_from_start([put_at(11, "put_le64", 0, 13)]) == CheckKept
+}
+
+test "a put of no known width keeps its own check" {
+    let mut checks = run_checks(16)
+    assert index_checks_check_span(mut checks, 100, 0, 8, 0, []).check == CheckKept
+}
+
+fn put_shifted(slack: Int) -> Func {
+    let site = test_site()
+    let insts = [
+        Inst { results: [1], op: OBuiltin { name: "byte_len", args: [10], site: site } },
+        Inst { results: [2], op: OInt(8) },
+        Inst { results: [3], op: OArith { op: OpAdd, lhs: 1, rhs: 2, site: site } },
+        Inst { results: [4], op: OBuiltin { name: "byte_len", args: [0], site: site } },
+        Inst { results: [5], op: OInt(slack) },
+        Inst { results: [6], op: OArith { op: OpSub, lhs: 4, rhs: 5, site: site } },
+        Inst { results: [7], op: OCompare { op: OpLt, lhs: 1, rhs: 6 } },
+    ]
+    let entry = IrBlock { params: [0, 10], insts: insts, term: TBranch { cond: 7, then_edge: Edge { target: 1, args: [] }, else_edge: Edge { target: 2, args: [] } } }
+    let put = IrBlock { params: [], insts: [], term: TReturn([0]) }
+    let outside = IrBlock { params: [], insts: [], term: TReturn([0]) }
+    Func { name: "put_shifted", module_index: 0, results: [TyStr], value_types: [TyStr, TyInt, TyInt, TyInt, TyInt, TyInt, TyInt, TyBool, TyInt, TyInt, TyStr], blocks: [entry, put, outside], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
+}
+
+test "the else edge of a < claims its reverse <=, a merge keeps it only when every incoming edge gives it" {
+    let branch = first_byte_of_zeroed_when_sized()
+    let branch_strict = strict_bounds(branch)
+    let branch_at_most = at_most_bounds(branch, branch_strict)
+    assert bounds_holds(branch_at_most[2], 0, 2)
+    assert bounds_holds(branch_strict[1], 2, 0)
+    assert !bounds_holds(branch_at_most[1], 2, 0)
+    assert branch_at_most[0].less.len() == 0
+    let merge = put_below_constant(0, 16)
+    assert !bounds_holds(at_most_bounds(merge, strict_bounds(merge))[3], 1, 2)
+}
+
+test "a word put eight past a base below the length minus fifteen needs no check, below the length minus fourteen keeps it" {
+    let mut fifteen = new_index_checks(put_shifted(15), empty_map())
+    index_checks_enter(mut fifteen, 1)
+    assert index_checks_check_span(mut fifteen, 100, 0, 3, 8, []).check == CheckBelow { limit: 6, of: 0 }
+    let mut fourteen = new_index_checks(put_shifted(14), empty_map())
+    index_checks_enter(mut fourteen, 1)
+    assert index_checks_check_span(mut fourteen, 101, 0, 3, 8, []).check == CheckKept
+}
+
+fn put_below_constant(lower: Int, limit: Int) -> Func {
+    let site = test_site()
+    let entry = IrBlock { params: [0, 1], insts: [Inst { results: [2], op: OInt(lower) }, Inst { results: [3], op: OCompare { op: OpLt, lhs: 2, rhs: 1 } }], term: TBranch { cond: 3, then_edge: Edge { target: 1, args: [] }, else_edge: Edge { target: 3, args: [] } } }
+    let limited = IrBlock { params: [], insts: [Inst { results: [4], op: OInt(limit) }, Inst { results: [5], op: OCompare { op: OpLt, lhs: 1, rhs: 4 } }], term: TBranch { cond: 5, then_edge: Edge { target: 2, args: [] }, else_edge: Edge { target: 3, args: [] } } }
+    let inside = IrBlock { params: [], insts: [], term: TReturn([0]) }
+    let outside = IrBlock { params: [], insts: [], term: TReturn([0]) }
+    Func { name: "put_below_constant", module_index: 0, results: [TyStr], value_types: [TyStr, TyInt, TyInt, TyBool, TyInt, TyBool], blocks: [entry, limited, inside, outside], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
+}
+
+fn known_sixteen(lower: Int, limit: Int) -> IndexChecks {
+    let mut checks = new_index_checks(put_below_constant(lower, limit), empty_map().insert(0, 16))
+    index_checks_enter(mut checks, 2)
+    checks
+}
+
+test "below a constant limit and above -1, a known length proves a word put and an index that fit" {
+    let mut nine = known_sixteen(-1, 9)
+    assert index_checks_check_span(mut nine, 100, 0, 1, 8, []).check == CheckKnown
+    let mut ten = known_sixteen(-1, 10)
+    assert index_checks_check_span(mut ten, 101, 0, 1, 8, []).check == CheckKept
+    let mut index = known_sixteen(-1, 16)
+    assert index_checks_check(mut index, 102, 0, 1, []).check == CheckKnown
+    let mut below_minus_one = known_sixteen(-2, 16)
+    assert index_checks_check(mut below_minus_one, 103, 0, 1, []).check == CheckKept
+    let mut word_below_minus_one = known_sixteen(-2, 9)
+    assert index_checks_check_span(mut word_below_minus_one, 104, 0, 1, 8, []).check == CheckKept
+}
+
+fn read_above(lower: Int) -> Func {
+    let site = test_site()
+    let entry = IrBlock { params: [0, 1], insts: [Inst { results: [2], op: OInt(lower) }, Inst { results: [3], op: OCompare { op: OpLt, lhs: 2, rhs: 1 } }], term: TBranch { cond: 3, then_edge: Edge { target: 1, args: [] }, else_edge: Edge { target: 3, args: [] } } }
+    let sized = IrBlock { params: [], insts: [Inst { results: [4], op: OBuiltin { name: "byte_len", args: [0], site: site } }, Inst { results: [5], op: OCompare { op: OpLt, lhs: 1, rhs: 4 } }], term: TBranch { cond: 5, then_edge: Edge { target: 2, args: [] }, else_edge: Edge { target: 3, args: [] } } }
+    let read = IrBlock { params: [], insts: [Inst { results: [6], op: OBuiltin { name: "checked_byte_at", args: [0, 1], site: site } }], term: TReturn([6]) }
+    let outside = IrBlock { params: [], insts: [], term: TReturn([2]) }
+    Func { name: "read_above", module_index: 0, results: [TyInt], value_types: [TyStr, TyInt, TyInt, TyBool, TyInt, TyBool, TyInt], blocks: [entry, sized, read, outside], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
+}
+
+test "an index above -1 and below the byte length needs no check, one above -2 keeps it" {
+    let mut above_minus_one = new_index_checks(read_above(-1), empty_map())
+    index_checks_enter(mut above_minus_one, 2)
+    assert index_checks_check(mut above_minus_one, 100, 0, 1, []).check == CheckBelow { limit: 4, of: 0 }
+    let mut above_minus_two = new_index_checks(read_above(-2), empty_map())
+    index_checks_enter(mut above_minus_two, 2)
+    assert index_checks_check(mut above_minus_two, 101, 0, 1, []).check == CheckKept
+}
+
+fn put_below_length_minus(slack: Int) -> Func {
+    let site = test_site()
+    let entry = IrBlock { params: [0, 1], insts: [Inst { results: [2], op: OInt(-1) }, Inst { results: [3], op: OCompare { op: OpLt, lhs: 2, rhs: 1 } }], term: TBranch { cond: 3, then_edge: Edge { target: 1, args: [] }, else_edge: Edge { target: 3, args: [] } } }
+    let limited_insts = [
+        Inst { results: [4], op: OBuiltin { name: "byte_len", args: [0], site: site } },
+        Inst { results: [5], op: OInt(slack) },
+        Inst { results: [6], op: OArith { op: OpSub, lhs: 4, rhs: 5, site: site } },
+        Inst { results: [7], op: OCompare { op: OpLt, lhs: 1, rhs: 6 } },
+    ]
+    let limited = IrBlock { params: [], insts: limited_insts, term: TBranch { cond: 7, then_edge: Edge { target: 2, args: [] }, else_edge: Edge { target: 3, args: [] } } }
+    let put = IrBlock { params: [], insts: [], term: TReturn([0]) }
+    let outside = IrBlock { params: [], insts: [], term: TReturn([0]) }
+    Func { name: "put_below", module_index: 0, results: [TyStr], value_types: [TyStr, TyInt, TyInt, TyBool, TyInt, TyInt, TyInt, TyBool], blocks: [entry, limited, put, outside], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
+}
+
+test "a word put below the length minus seven needs no check, one below the length minus six keeps it" {
+    let mut seven = new_index_checks(put_below_length_minus(7), empty_map())
+    index_checks_enter(mut seven, 2)
+    assert index_checks_check_span(mut seven, 100, 0, 1, 8, []).check == CheckBelow { limit: 6, of: 0 }
+    let mut six = new_index_checks(put_below_length_minus(6), empty_map())
+    index_checks_enter(mut six, 2)
+    assert index_checks_check_span(mut six, 101, 0, 1, 8, []).check == CheckKept
+}
+
+fn literal_reads() -> Func {
+    let site = test_site()
+    let insts = [
+        Inst { results: [0], op: OStr("abc") },
+        Inst { results: [1], op: OBytes([1, 2]) },
+        Inst { results: [2], op: OInt(1) },
+        Inst { results: [3], op: OInt(2) },
+        Inst { results: [4], op: OInt(3) },
+    ]
+    let entry = IrBlock { params: [], insts: insts, term: TReturn([0]) }
+    Func { name: "literal_reads", module_index: 0, results: [TyStr], value_types: [TyStr, TyBytes, TyInt, TyInt, TyInt], blocks: [entry], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
+}
+
+test "a read inside a text or Bytes literal needs no check, one past its end keeps it" {
+    let mut checks = new_index_checks(literal_reads(), empty_map())
+    index_checks_enter(mut checks, 0)
+    assert index_checks_check(mut checks, 100, 0, 3, []).check == CheckKnown
+    assert index_checks_check(mut checks, 101, 0, 4, []).check == CheckKept
+    assert index_checks_check(mut checks, 102, 1, 2, []).check == CheckKnown
+    assert index_checks_check(mut checks, 103, 1, 3, []).check == CheckKept
 }

@@ -3,6 +3,8 @@ module wasm_load
 import std.fs (text_of_bytes)
 import wasm_encode (I32, I64, F64, UNREACHABLE, ELSE, END, RETURN, DROP, SELECT, I32_EQZ, I32_EQ, I32_LE_S, I32_GE_U, I32_ADD, I32_AND, I32_OR, I32_SHL, I64_EQZ, I64_EQ, I64_NE, I64_LT_S, I64_LT_U, I64_GT_S, I64_GT_U, I64_LE_S, I64_LE_U, I64_GE_S, I64_GE_U, F64_EQ, F64_NE, F64_LT, F64_GT, F64_LE, F64_GE, I64_CLZ, I64_CTZ, I64_POPCNT, I64_ADD, I64_SUB, I64_MUL, I64_DIV_S, I64_REM_S, I64_AND, I64_OR, I64_XOR, I64_SHL, I64_SHR_S, I64_SHR_U, I64_ROTL, F64_ABS, F64_NEG, F64_CEIL, F64_FLOOR, F64_TRUNC, F64_SQRT, F64_ADD, F64_SUB, F64_MUL, F64_DIV, F64_COPYSIGN, I32_WRAP_I64, I64_EXTEND_I32_S, I64_EXTEND_I32_U, I64_TRUNC_F64_S, F64_CONVERT_I64_S, I64_REINTERPRET_F64, F64_REINTERPRET_I64, FuncType, WasmModule, type_of, sleb, func_type, new_module, import_func, reserve, define, export_func, export_memory, new_body, new_local, emit, next_call_at, finish, local_get, local_set, local_tee, global_get, global_set, call, call_indirect, i32_const, i64_const, f64_const, load, store, load8, store8, load_as, store_as, memory_grow, memory_copy, memory_fill, begin_block, begin_loop, begin_if, begin_if_result, br, br_if, uleb, text_bytes, custom_section, Global, Segment, FuncName)
 
+pub const PAGE_BYTES: Int = 65_536
+pub const MAX_PAGES: Int = 65_536
 pub const OP_BLOCK: Int = 2
 pub const OP_LOOP: Int = 3
 pub const OP_IF: Int = 4
@@ -132,7 +134,7 @@ fn read_uleb(r: mut Reader) -> Result[Int, Str] {
     let mut shift = 0
     while true {
         let byte = read_byte(mut r)?
-        if shift > 28 {
+        if shift > 28 || (shift == 28 && byte > 15) {
             return Err(failure(r, "LEB128 value over 32 bits"))
         }
         value = bor(value, shl(band(byte, 127), shift))
@@ -286,6 +288,11 @@ pub fn load_module(bytes: List[Int]) -> Result[Loaded, Str] {
     if !saw_code && func_types.len() > 0 {
         return Err(failure(r, "function section without a code section"))
     }
+    for segment in m.data {
+        if segment.offset + segment.bytes.len() > m.memory_pages * PAGE_BYTES {
+            return Err(failure(r, "data segment at ${segment.offset} of ${segment.bytes.len()} bytes runs past the memory of ${m.memory_pages} pages"))
+        }
+    }
     Ok(m)
 }
 
@@ -401,7 +408,11 @@ fn table_section(s: mut Reader) -> Result[Unit, Str] {
 fn memory_section(s: mut Reader) -> Result[Int, Str] {
     expect_byte(mut s, 1, "memory count")?
     expect_byte(mut s, 0, "memory limits")?
-    read_uleb(mut s)
+    let pages = read_uleb(mut s)?
+    if pages > MAX_PAGES {
+        return Err(failure(s, "memory of ${pages} pages is over ${MAX_PAGES}"))
+    }
+    Ok(pages)
 }
 
 fn global_section(s: mut Reader) -> Result[List[Global], Str] {
@@ -976,6 +987,32 @@ test "validation errors name the function and the offset" {
     assert load_error(module_with_body([I32], [I64], local_get(0) + begin_if_result(I64) + i64_const(1) + [END])).starts_with("wasm: if with a result needs an else in probe")
 }
 
+fn module_with_memory(pages: Int, segments: List[Segment]) -> List[Int] {
+    let mut m = new_module()
+    m.memory_pages = pages
+    m.data = segments
+    finish(m)
+}
+
+fn data_only_module(offset: Int, size: Int) -> List[Int] {
+    let segment = [1, 0, OP_I32_CONST] + sleb(offset) + [END] + uleb(size) + range(0, size).map(fn(_) { 7 })
+    [0, 97, 115, 109, 1, 0, 0, 0, 11] + uleb(segment.len()) + segment
+}
+
+test "the initial memory stops at 65536 pages" {
+    assert load_module(module_with_memory(MAX_PAGES, []))?.memory_pages == MAX_PAGES
+    assert load_error(module_with_memory(MAX_PAGES + 1, [])).starts_with("wasm: memory of 65537 pages is over 65536 at offset ")
+    assert load_error(module_with_memory(131_200, [])).starts_with("wasm: memory of 131200 pages is over 65536")
+}
+
+test "a data segment must fit in the initial memory" {
+    assert load_error(module_with_memory(1, [Segment { offset: PAGE_BYTES - 16, bytes: range(0, 16) }])) == "loaded"
+    assert load_error(module_with_memory(1, [Segment { offset: PAGE_BYTES - 6, bytes: range(0, 16) }])).starts_with("wasm: data segment at 65530 of 16 bytes runs past the memory of 1 pages")
+    assert load_error(module_with_memory(1, [Segment { offset: -65_536, bytes: [1] }])).starts_with("wasm: data segment at 4294901760 of 1 bytes runs past")
+    assert load_error(data_only_module(0, 0)) == "loaded"
+    assert load_error(data_only_module(0, 1)).starts_with("wasm: data segment at 0 of 1 bytes runs past the memory of 0 pages")
+}
+
 test "leb128 decoding handles sign extension and the widest values" {
     let mut r = Reader { bytes: sleb(-9_223_372_036_854_775_807 - 1) + sleb(-65) + sleb(64) + uleb(624_485), at: 0, end: 0, func: "" }
     r.end = r.bytes.len()
@@ -983,4 +1020,13 @@ test "leb128 decoding handles sign extension and the widest values" {
     assert read_sleb(mut r)? == -65
     assert read_sleb(mut r)? == 64
     assert read_uleb(mut r)? == 624_485
+}
+
+test "an unsigned LEB128 stops at 32 bits" {
+    let mut top = Reader { bytes: uleb(4_294_967_295), at: 0, end: 5, func: "" }
+    assert read_uleb(mut top)? == 4_294_967_295
+    let mut wide = Reader { bytes: [128, 128, 128, 128, 16], at: 0, end: 5, func: "" }
+    assert read_uleb(mut wide) == Err("wasm: LEB128 value over 32 bits at offset 5")
+    let far_offset = [OP_I32_CONST, 0, 41, 3, 128, 128, 128, 128, 32, DROP]
+    assert load_error(module_with_body([], [], far_offset)).starts_with("wasm: LEB128 value over 32 bits in probe at offset ")
 }

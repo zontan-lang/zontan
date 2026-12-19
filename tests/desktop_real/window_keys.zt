@@ -1,0 +1,128 @@
+module window_keys
+
+import std.io (print, eprint)
+import std.env (args)
+import std.time (monotonic_nanos)
+import std.desktop (Shell, ShellEvent, KeyEvent, KeyKind, open_shell, next_event_within, watch_keys, replace_key, open_window, send_page)
+
+const NANOS_PER_MILLI: Int = 1000000
+const POLL_MILLIS: Int = 5
+const COUNT_MILLIS: Int = 5000
+const WIDTH: Int = 480
+const HEIGHT: Int = 320
+const REPLACEMENT: Str = "ạ"
+
+fn millis_arg(index: Int) -> Int uses env {
+    to_int(args()[index]).unwrap_or(0)
+}
+
+fn counting_page() -> Str {
+    "<!doctype html><meta charset=\"utf-8\"><body><script>let count = 0; addEventListener(\"js:shell\", (event) => { if (event.detail === \"count?\") webkit.messageHandlers.shell.postMessage(\"count \" + count); else count++; }); webkit.messageHandlers.shell.postMessage(\"ready\");</script>"
+}
+
+fn typed_a(event: Option[ShellEvent]) -> Bool {
+    match event {
+        Some(Key(key)) => match key.kind {
+            Down => key.text == "a",
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn page_message(shell: Shell, millis: Int) -> Str uses time, desktop {
+    let deadline = monotonic_nanos() + millis * NANOS_PER_MILLI
+    while monotonic_nanos() < deadline {
+        match next_event_within(shell, POLL_MILLIS) {
+            Some(PageMessage(text)) => return text,
+            _ => {},
+        }
+    }
+    "nothing"
+}
+
+fn opened(answer: Result[Unit, Str]) -> Str {
+    match answer {
+        Ok(_) => "Ok",
+        Err(problem) => "Err ${problem}",
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io, env, time, desktop, keys {
+    let mode = args()[0]
+    let quiet = millis_arg(1) * NANOS_PER_MILLI
+    let limit = millis_arg(2) * NANOS_PER_MILLI
+    let shell = open_shell()?
+    if mode == "page_during_key" {
+        let answer = opened(open_window(shell, "zontan keys", counting_page(), WIDTH, HEIGHT))
+        let first = page_message(shell, COUNT_MILLIS)
+        if answer != "Ok" || first != "ready" {
+            eprint("skip: window ${answer} first ${first}")
+            return Ok(())
+        }
+    }
+    match watch_keys(shell) {
+        Ok(_) => eprint("ready"),
+        Err(problem) => {
+            eprint("skip: ${problem}")
+            return Ok(())
+        }
+    }
+    if mode == "page_during_key" {
+        sends_during_keys(shell, quiet, limit)
+    } else if mode == "open_during_key" {
+        open_during_key(shell, quiet, limit)
+    }
+    Ok(())
+}
+
+fn sends_during_keys(shell: Shell, quiet: Int, limit: Int) -> Unit uses io, time, desktop, keys {
+    let start = monotonic_nanos()
+    let mut last = 0
+    let mut keys = 0
+    let mut refused = 0
+    let mut slowest = 0
+    while true {
+        let now = monotonic_nanos()
+        if now - start > limit || (last > 0 && now - last > quiet) {
+            break
+        }
+        if typed_a(next_event_within(shell, POLL_MILLIS)) {
+            let seen = monotonic_nanos()
+            send_page(shell, "key ${keys}")
+            if !replace_key(shell, 0, REPLACEMENT) {
+                refused = refused + 1
+            }
+            slowest = max(slowest, monotonic_nanos() - seen)
+            keys = keys + 1
+            last = monotonic_nanos()
+        }
+    }
+    send_page(shell, "count?")
+    let counted = page_message(shell, COUNT_MILLIS)
+    let page = if counted.starts_with("count ") { counted.slice(6, counted.len()) } else { counted }
+    print("keys ${keys} refused ${refused} page ${page} slowest_ms ${slowest / NANOS_PER_MILLI}")
+}
+
+fn open_during_key(shell: Shell, quiet: Int, limit: Int) -> Unit uses io, time, desktop, keys {
+    let start = monotonic_nanos()
+    let mut last = 0
+    let mut keys = 0
+    while true {
+        let now = monotonic_nanos()
+        if now - start > limit || (last > 0 && now - last > quiet) {
+            break
+        }
+        if typed_a(next_event_within(shell, POLL_MILLIS)) {
+            if keys == 0 {
+                let answer = opened(open_window(shell, "zontan keys", counting_page(), WIDTH, HEIGHT))
+                print("first open ${answer} replaced ${replace_key(shell, 0, REPLACEMENT)}")
+            } else {
+                print("key ${keys} replaced ${replace_key(shell, 0, REPLACEMENT)}")
+            }
+            keys = keys + 1
+            last = monotonic_nanos()
+        }
+    }
+    print("keys ${keys}")
+}

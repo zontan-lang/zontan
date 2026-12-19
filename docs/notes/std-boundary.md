@@ -32,7 +32,7 @@ proposes one outcome per module; §6 lists what the user decides.
 | Module | Lines | Native for | Imported by std | Tests / bench+tools | Eval task | Go std |
 |---|---|---|---|---|---|---|
 | `std.rand` | 5 | the whole module: three runtime bodies of the `rand` effect | none | 6 / 2 | none | `math/rand` |
-| `std.unicode` | 186 | speed (`raw_byte_at`, `str_from_bytes`) | `std.regex` | 7 / 2 | none | `unicode/utf8` |
+| `std.unicode` | 186 | speed (`raw_byte_slice`, `str_from_bytes`) | `std.regex` | 7 / 2 | none | `unicode/utf8` |
 | `std.text` | 394 | the byte scan itself (`scan_byte`, `str_word`): it is the search library code gets ([pilot-library](pilot-library.md) G1, G2) | `std.tls_cert` | 9 / 0 | none | `bytes`, `strings` |
 | `std.flags` | 663 | nothing but `fail` | none | 7 / 1 | 032-todo-cli | `flag` |
 | `std.csv` | 441 | speed | none | 1 / 3 | 034-csv-rollup | `encoding/csv` |
@@ -238,8 +238,25 @@ Decided 2026-12-05 after the runs of §4.1: `std.flags` stays `preview`, waiting
 (0 of 6 runs of task 032 did), since §3 asks for a run on the module before `stable`; the missed tokens row is accepted
 with its cause not measured. With §4.2 done, §4.3 done and §4.4 recorded, gate 4 is done.
 
+Update 2026-12-06: task 044-tally (a subcommand CLI whose prompt fixes the help text and the usage errors, no module named) ran with agents, Zontan and Go, 3 runs each on Large high and Mid low: 12/12 passed, 0 of 12 on the first attempt. Zontan imported `std.flags` in 1 of 6 runs (Large high, 7,957 output tokens against 21,981 and 21,387 for the two runs that parsed by hand); on Mid low 0 of 3 did. §3 asks for a run on the module, which this is, so `std.flags` is `stable` in the README. The evidence is one run in six.
+
 ## 7. Drift found
 
 - [shapes](../shapes.md) S42 named `eval 041` as a proof; 041 is the signals task and the archives task is
   042-repack (the archives design said 041 before the signals task took the number). Fixed with this note.
 - [web](web.md) §7 names tasks 029-032, numbers other tasks hold since (§4.4).
+
+## Sources read and not opened
+
+Read: this repository (std modules and their line counts on main 22071ce6, the notes direction §6.4 and §8 and §9,
+shapes, goals, archives, database, web, memory-safety, pilot-library, shared-one-task, and the agent-run records in
+`bench/results/`). Named in §1 as "Go std" counterparts, the baseline of every bar, with no record of what was read of
+each: `math/rand`, `unicode/utf8`, `bytes`, `strings`, `flag`, `encoding/csv`, `compress/*`, `hash/crc32`,
+`archive/zip`, `archive/tar`; and in §1 and §2 that Go keeps database drivers such as `pgx` outside its standard library
+(no record of what was read). The evals compare Zontan, Go and Python reference programs by black-box cases (§4.1,
+§4.2). PostgreSQL 14.25 and 19.0 served the oracle of the P0 and P2 results (§4.3). A TypeScript baseline judged in
+headless Chrome is named for web stage 8 (§4.4), not yet run. No record of any implementation code of another project
+opened.
+No record of what was not opened.
+Section added 2026-12-10 from the note's text and its commit messages; the sessions that wrote the note kept no reading
+list.

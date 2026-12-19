@@ -1,0 +1,964 @@
+module url
+
+import std.native (str_word, zeroed_str, put_str_word, str_with_room, append_text, scan_byte, ascii_char, ascii_case, shorten, str_from_bytes)
+
+pub struct Url { scheme: Str, user_info: Str, host: Str, port: Int, path: Str, query: Str, fragment: Str }
+
+const SLASH: Int = 47
+const DOT: Int = 46
+const COLON: Int = 58
+const QUESTION: Int = 63
+const HASH: Int = 35
+const AT: Int = 64
+const PERCENT: Int = 37
+const PLUS: Int = 43
+const AMPERSAND: Int = 38
+const EQUALS: Int = 61
+const SPACE: Int = 32
+const BACKSLASH: Int = 92
+const OPEN_BRACKET: Int = 91
+const CLOSE_BRACKET: Int = 93
+const UPPER_HEX: Str = "0123456789ABCDEF"
+const PORT_LIMIT: Int = 65535
+const WORD_BYTES: Int = 8
+const BYTE_ONES: Int = 0x0101_0101_0101_0101
+const BYTE_HIGH_BITS: Int = 0x8080_8080_8080_8080
+const BYTE_LOW_SEVEN: Int = 0x7f7f_7f7f_7f7f_7f7f
+const LIFT_ABOVE_SPACE_TO_HIGH_BIT: Int = 0x5f5f_5f5f_5f5f_5f5f
+const COLON_LANES: Int = 0x3a3a_3a3a_3a3a_3a3a
+const SLASH_LANES: Int = 0x2f2f_2f2f_2f2f_2f2f
+const QUESTION_LANES: Int = 0x3f3f_3f3f_3f3f_3f3f
+const HASH_LANES: Int = 0x2323_2323_2323_2323
+const BACKSLASH_LANES: Int = 0x5c5c_5c5c_5c5c_5c5c
+const AT_LANES: Int = 0x4040_4040_4040_4040
+const SPACE_LANES: Int = 0x2020_2020_2020_2020
+const DOT_LANES: Int = 0x2e2e_2e2e_2e2e_2e2e
+const DASH_LANES: Int = 0x2d2d_2d2d_2d2d_2d2d
+const LIFT_FROM_LOWER_A: Int = 0x1f1f_1f1f_1f1f_1f1f
+const LIFT_ABOVE_LOWER_Z: Int = 0x0505_0505_0505_0505
+const LIFT_FROM_DIGIT_0: Int = 0x5050_5050_5050_5050
+const LIFT_ABOVE_DIGIT_9: Int = 0x4646_4646_4646_4646
+
+struct Split { scheme_end: Int, authority_start: Int, path_start: Int, path_end: Int, query_end: Int }
+
+struct Reading {
+    split: Split,
+    scheme: Str,
+    user_end: Int,
+    host_start: Int,
+    host_end: Int,
+    host_upper: Bool,
+    port: Int,
+    has_query: Bool,
+    has_fragment: Bool,
+    needs_escapes: Bool,
+    changed: Bool,
+}
+
+pub fn parse_url(text: Str) -> Result[Url, Str] {
+    let r = read(text)?
+    let s = r.split
+    let user_info = if r.user_end >= 0 { byte_slice(text, s.authority_start, r.user_end) } else { "" }
+    Ok(Url { scheme: r.scheme, user_info: user_info, host: host_of(text, r), port: r.port, path: path_of(text, r), query: query_of(text, r), fragment: fragment_of(text, r) })
+}
+
+fn host_of(text: Str, r: Reading) -> Str {
+    let host = byte_slice(text, r.host_start, r.host_end)
+    if r.host_upper { ascii_case(host, 65) } else { host }
+}
+
+fn path_of(text: Str, r: Reading) -> Str {
+    written_part(text, r.split.path_start, r.split.path_end, r.needs_escapes)
+}
+
+fn query_of(text: Str, r: Reading) -> Str {
+    if r.has_query { written_part(text, r.split.path_end + 1, r.split.query_end, r.needs_escapes) } else { "" }
+}
+
+fn fragment_of(text: Str, r: Reading) -> Str {
+    if r.has_fragment { written_part(text, r.split.query_end + 1, byte_len(text), r.needs_escapes) } else { "" }
+}
+
+pub fn resolve_url(base: Str, reference: Str) -> Result[Str, Str] {
+    let ref_split = split_url(reference)?
+    let n = byte_len(reference)
+    if ref_split.scheme_end >= 0 {
+        return checked(with_path_dots_removed(reference, ref_split, 0, ""))
+    }
+    let base_split = split_url(base)?
+    if base_split.scheme_end < 0 {
+        return Err(invalid_url(base, "a base URL needs a scheme, as in https://example.com/"))
+    }
+    let scheme_part = byte_slice(base, 0, base_split.scheme_end + 1)
+    if ref_split.authority_start >= 0 {
+        return checked(with_path_dots_removed(reference, ref_split, 0, scheme_part))
+    }
+    if ref_split.path_end == 0 {
+        let kept = if ref_split.path_end < n && byte_at(reference, 0) == QUESTION { base_split.path_end } else { base_split.query_end }
+        return checked("${byte_slice(base, 0, kept)}${reference}")
+    }
+    let ref_path = byte_slice(reference, 0, ref_split.path_end)
+    let target_path = if byte_at(reference, 0) == SLASH {
+        without_dots(ref_path)
+    } else {
+        without_dots(merged(base, base_split, ref_path))
+    }
+    checked("${byte_slice(base, 0, base_split.path_start)}${kept_out_of_authority(target_path, base_split.authority_start >= 0)}${byte_slice(reference, ref_split.path_end, n)}")
+}
+
+fn kept_out_of_authority(path: Str, has_authority: Bool) -> Str {
+    if !has_authority && starts_at(path, 0, "//") {
+        return "/.${path}"
+    }
+    path
+}
+
+pub fn encode_component(text: Str) -> Str {
+    let n = byte_len(text)
+    let mut first = 0
+    while first < n && unreserved(byte_at(text, first)) {
+        first += 1
+    }
+    if first == n {
+        return text
+    }
+    let out = zeroed_str(first + 3 * (n - first) + WORD_BYTES)
+    let mut end = 0
+    for at in range(0, n) {
+        let byte = byte_at(text, at)
+        if unreserved(byte) {
+            put_str_word(out, end, byte)
+            end += 1
+        } else {
+            put_str_word(out, end, PERCENT + shl(byte_at(UPPER_HEX, shr(byte, 4)), 8) + shl(byte_at(UPPER_HEX, band(byte, 15)), 16))
+            end += 3
+        }
+    }
+    shorten(out, end)
+    out
+}
+
+pub fn decode_component(text: Str) -> Result[Str, Str] {
+    let n = byte_len(text)
+    let first = scan_byte(text, PERCENT, 0, n)
+    if first == n {
+        return Ok(text)
+    }
+    decoded(text, 0, n, false)
+}
+
+pub fn query_pairs(query: Str) -> Result[List[MapEntry[Str, Str]], Str] {
+    let n = byte_len(query)
+    let mut pairs: List[MapEntry[Str, Str]] = []
+    let mut start = 0
+    while start < n {
+        let end = scan_byte(query, AMPERSAND, start, n)
+        if end > start {
+            let equals = scan_byte(query, EQUALS, start, end)
+            let key = query_part(query, start, equals)?
+            let value = if equals < end { query_part(query, equals + 1, end)? } else { "" }
+            pairs = pairs.push(MapEntry { key: key, value: value })
+        }
+        start = end + 1
+    }
+    Ok(pairs)
+}
+
+pub fn query_text(pairs: List[MapEntry[Str, Str]]) -> Str {
+    let mut room = 0
+    for pair in pairs {
+        room += 3 * (byte_len(pair.key) + byte_len(pair.value)) + 2
+    }
+    let out = str_with_room(room)
+    for pair in pairs {
+        if byte_len(out) > 0 {
+            append_text(out, "&")
+        }
+        append_text(out, encode_component(pair.key))
+        append_text(out, "=")
+        append_text(out, encode_component(pair.value))
+    }
+    out
+}
+
+pub fn query_value(query: Str, name: Str) -> Option[Str] {
+    let n = byte_len(query)
+    let mut start = 0
+    while start < n {
+        let end = scan_byte(query, AMPERSAND, start, n)
+        if end > start {
+            let equals = scan_byte(query, EQUALS, start, end)
+            if key_matches(query, start, equals, name) {
+                if equals == end {
+                    return Some("")
+                }
+                match query_part(query, equals + 1, end) {
+                    Ok(value) => return Some(value),
+                    Err(_) => {},
+                }
+            }
+        }
+        start = end + 1
+    }
+    None
+}
+
+fn key_matches(query: Str, start: Int, end: Int, name: Str) -> Bool {
+    if plain_span(query, start, end) {
+        return same_span(query, start, end, name)
+    }
+    match query_part(query, start, end) {
+        Ok(key) => key == name,
+        Err(_) => false,
+    }
+}
+
+fn plain_span(text: Str, start: Int, end: Int) -> Bool {
+    scan_byte(text, PERCENT, start, end) == end && scan_byte(text, PLUS, start, end) == end
+}
+
+fn same_span(text: Str, start: Int, end: Int, other: Str) -> Bool {
+    if end - start != byte_len(other) {
+        return false
+    }
+    for k in range(0, end - start) {
+        if byte_at(text, start + k) != byte_at(other, k) {
+            return false
+        }
+    }
+    true
+}
+
+fn query_part(query: Str, start: Int, end: Int) -> Result[Str, Str] {
+    if plain_span(query, start, end) {
+        return Ok(byte_slice(query, start, end))
+    }
+    decoded(query, start, end, true)
+}
+
+fn decoded(text: Str, start: Int, end: Int, plus_is_space: Bool) -> Result[Str, Str] {
+    let out = zeroed_str(end - start + WORD_BYTES)
+    let mut written = 0
+    let mut at = start
+    let mut wide = false
+    while at < end {
+        let byte = byte_at(text, at)
+        if byte == PERCENT {
+            if at + 2 >= end {
+                return Err(bad_escape(text, start, end, at))
+            }
+            let high = hex_value(byte_at(text, at + 1))
+            let low = hex_value(byte_at(text, at + 2))
+            if high < 0 || low < 0 {
+                return Err(bad_escape(text, start, end, at))
+            }
+            let value = high * 16 + low
+            wide = wide || value >= 128
+            put_str_word(out, written, value)
+            at += 3
+        } else {
+            put_str_word(out, written, if byte == PLUS && plus_is_space { SPACE } else { byte })
+            at += 1
+        }
+        written += 1
+    }
+    shorten(out, written)
+    if wide && !is_utf8(out) {
+        return Err("invalid percent-encoding \"${byte_slice(text, start, end)}\": the decoded bytes are not UTF-8")
+    }
+    Ok(out)
+}
+
+fn bad_escape(text: Str, start: Int, end: Int, at: Int) -> Str {
+    "invalid percent-encoding \"${byte_slice(text, start, end)}\": `%` at byte ${at - start} is not followed by two hex digits"
+}
+
+fn hex_value(byte: Int) -> Int {
+    if byte >= 48 && byte <= 57 {
+        return byte - 48
+    }
+    if byte >= 65 && byte <= 70 {
+        return byte - 55
+    }
+    if byte >= 97 && byte <= 102 {
+        return byte - 87
+    }
+    -1
+}
+
+fn is_utf8(text: Str) -> Bool {
+    let n = byte_len(text)
+    let mut at = 0
+    while at < n {
+        let lead = byte_at(text, at)
+        if lead < 128 {
+            at += 1
+            continue
+        }
+        let size = if lead >= 194 && lead <= 223 { 2 } else if lead >= 224 && lead <= 239 { 3 } else if lead >= 240 && lead <= 244 { 4 } else { 0 }
+        if size == 0 || at + size > n {
+            return false
+        }
+        let second = byte_at(text, at + 1)
+        let low = if lead == 224 { 160 } else if lead == 240 { 144 } else { 128 }
+        let high = if lead == 237 { 159 } else if lead == 244 { 143 } else { 191 }
+        if second < low || second > high {
+            return false
+        }
+        for k in range(2, size) {
+            let next = byte_at(text, at + k)
+            if next < 128 || next > 191 {
+                return false
+            }
+        }
+        at += size
+    }
+    true
+}
+
+fn unreserved(byte: Int) -> Bool {
+    byte >= 97 && byte <= 122 || byte >= 65 && byte <= 90 || byte >= 48 && byte <= 57 || byte == 45 || byte == 46 || byte == 95 || byte == 126
+}
+
+fn append_escape(out: Str, byte: Int) -> Unit {
+    append_text(out, "%")
+    append_text(out, ascii_char(byte_at(UPPER_HEX, shr(byte, 4))))
+    append_text(out, ascii_char(byte_at(UPPER_HEX, band(byte, 15))))
+}
+
+fn invalid_url(text: Str, reason: Str) -> Str {
+    "invalid URL \"${text}\": ${reason}"
+}
+
+fn is_letter(byte: Int) -> Bool {
+    byte >= 97 && byte <= 122 || byte >= 65 && byte <= 90
+}
+
+fn is_decimal(byte: Int) -> Bool {
+    byte >= 48 && byte <= 57
+}
+
+fn valid_scheme(text: Str, end: Int) -> Bool {
+    if end == 0 || !is_letter(byte_at(text, 0)) {
+        return false
+    }
+    for at in range(1, end) {
+        let byte = byte_at(text, at)
+        if !is_letter(byte) && !is_decimal(byte) && byte != PLUS && byte != 45 && byte != DOT {
+            return false
+        }
+    }
+    true
+}
+
+fn split_url(text: Str) -> Result[Split, Str] {
+    let n = byte_len(text)
+    let first = first_of(text, COLON_LANES, SLASH_LANES, QUESTION_LANES, HASH_LANES, 0, n)
+    let mut scheme_end = -1
+    if first < n && byte_at(text, first) == COLON {
+        if !valid_scheme(text, first) {
+            return Err(invalid_url(text, "`${byte_slice(text, 0, first + 1)}` is not a scheme; a scheme is a letter followed by letters, digits, `+`, `-` or `.`, and a relative path with a `:` in its first segment starts with `./`"))
+        }
+        scheme_end = first
+    }
+    let after_scheme = scheme_end + 1
+    let mut authority_start = -1
+    let mut path_start = after_scheme
+    if after_scheme + 1 < n && byte_at(text, after_scheme) == SLASH && byte_at(text, after_scheme + 1) == SLASH {
+        authority_start = after_scheme + 2
+        path_start = first_of(text, SLASH_LANES, QUESTION_LANES, HASH_LANES, HASH_LANES, authority_start, n)
+    }
+    let path_end = first_of(text, QUESTION_LANES, HASH_LANES, HASH_LANES, HASH_LANES, path_start, n)
+    let query_end = if path_end < n && byte_at(text, path_end) == QUESTION { scan_byte(text, HASH, path_end, n) } else { path_end }
+    Ok(Split { scheme_end: scheme_end, authority_start: authority_start, path_start: path_start, path_end: path_end, query_end: query_end })
+}
+
+fn first_of(text: Str, a: Int, b: Int, c: Int, d: Int, from: Int, to: Int) -> Int {
+    let mut at = from
+    while at < to {
+        let word = str_word(text, at)
+        let hits = bor(bor(zero_lanes(bxor(word, a)), zero_lanes(bxor(word, b))), bor(zero_lanes(bxor(word, c)), zero_lanes(bxor(word, d))))
+        if hits != 0 {
+            return min(at + shr(leading_zeros(hits), 3), to)
+        }
+        at += WORD_BYTES
+    }
+    to
+}
+
+fn zero_lanes(word: Int) -> Int {
+    bnot(bor(bor(wrapping_add(band(word, BYTE_LOW_SEVEN), BYTE_LOW_SEVEN), word), BYTE_LOW_SEVEN))
+}
+
+fn read(text: Str) -> Result[Reading, Str] {
+    let n = byte_len(text)
+    let s = split_url(text)?
+    if s.scheme_end < 0 {
+        return Err(invalid_url(text, "a URL needs a scheme, as in https://example.com/; resolve a relative reference against its page with resolve_url(base, reference)"))
+    }
+    let needs_escapes = if all_graphic_ascii(text, n) { false } else { escapes_needed(text, s.path_start)? }
+    let scheme_has_upper = has_upper(text, 0, s.scheme_end)
+    let scheme_text = byte_slice(text, 0, s.scheme_end)
+    let scheme = if scheme_has_upper { ascii_case(scheme_text, 65) } else { scheme_text }
+    let mut changed = scheme_has_upper || needs_escapes
+    let mut user_end = -1
+    let mut host_start = 0
+    let mut host_end = 0
+    let mut host_upper = false
+    let mut port = default_port(scheme)
+    if s.authority_start >= 0 {
+        let start = s.authority_start
+        let end = s.path_start
+        let marked = first_of(text, BACKSLASH_LANES, SPACE_LANES, AT_LANES, AT_LANES, start, end) < end
+        if marked && scan_byte(text, BACKSLASH, start, end) < end {
+            return Err(invalid_url(text, "a backslash in the authority; write `/` to start the path"))
+        }
+        if marked && scan_byte(text, SPACE, start, end) < end {
+            return Err(invalid_url(text, "the authority contains a space"))
+        }
+        let mut at_sign = if marked { end - 1 } else { start - 1 }
+        while at_sign >= start && byte_at(text, at_sign) != AT {
+            at_sign -= 1
+        }
+        host_start = if at_sign >= start { at_sign + 1 } else { start }
+        if at_sign >= start {
+            user_end = at_sign
+        }
+        if host_start < end && byte_at(text, host_start) == OPEN_BRACKET {
+            let close = scan_byte(text, CLOSE_BRACKET, host_start, end)
+            if close == end {
+                return Err(invalid_url(text, "an IPv6 host needs a closing `]`"))
+            }
+            for at in range(host_start + 1, close) {
+                let byte = byte_at(text, at)
+                if hex_value(byte) < 0 && byte != COLON && byte != DOT {
+                    return Err(invalid_url(text, "an IPv6 host in brackets holds hex digits, `:` and `.` only"))
+                }
+            }
+            if scan_byte(text, COLON, host_start, close) == close {
+                return Err(invalid_url(text, "an IPv6 host in brackets holds a `:`; write an IPv4 address without brackets"))
+            }
+            if close + 1 < end && byte_at(text, close + 1) != COLON {
+                return Err(invalid_url(text, "expected `:` and a port after `]`"))
+            }
+            host_end = close + 1
+            host_upper = has_upper(text, host_start, host_end)
+        } else {
+            host_end = scan_byte(text, COLON, host_start, end)
+            if !plain_host(text, host_start, host_end) {
+                host_upper = host_has_upper(text, host_start, host_end)?
+            }
+        }
+        if host_upper {
+            changed = true
+        }
+        let has_port = host_end < end
+        if has_port && host_end + 1 < end {
+            port = port_number(text, host_end + 1, end)?
+        }
+        if host_end == host_start && (has_port || user_end >= 0 || default_port(scheme) > 0) {
+            return Err(invalid_url(text, "the URL has no host"))
+        }
+    }
+    Ok(Reading {
+        split: s,
+        scheme: scheme,
+        user_end: user_end,
+        host_start: host_start,
+        host_end: host_end,
+        host_upper: host_upper,
+        port: port,
+        has_query: s.path_end < n && byte_at(text, s.path_end) == QUESTION,
+        has_fragment: s.query_end < n,
+        needs_escapes: needs_escapes,
+        changed: changed,
+    })
+}
+
+fn all_graphic_ascii(text: Str, n: Int) -> Bool {
+    let mut at = 0
+    while at < n {
+        let word = str_word(text, at)
+        let low = band(word, BYTE_LOW_SEVEN)
+        let above_space = wrapping_add(low, LIFT_ABOVE_SPACE_TO_HIGH_BIT)
+        let delete_or_high = bor(wrapping_add(low, BYTE_ONES), word)
+        let other_lanes = bxor(band(band(above_space, bnot(delete_or_high)), BYTE_HIGH_BITS), BYTE_HIGH_BITS)
+        if lanes_before(other_lanes, at, n) != 0 {
+            return false
+        }
+        at += WORD_BYTES
+    }
+    true
+}
+
+fn lanes_before(lanes: Int, at: Int, end: Int) -> Int {
+    let past_end = at + WORD_BYTES - end
+    if past_end > 0 { band(lanes, shl(-1, 8 * past_end)) } else { lanes }
+}
+
+fn lanes_between(low: Int, lift_from: Int, lift_above: Int) -> Int {
+    band(wrapping_add(low, lift_from), bnot(wrapping_add(low, lift_above)))
+}
+
+fn plain_host(text: Str, start: Int, end: Int) -> Bool {
+    let mut at = start
+    while at < end {
+        let word = str_word(text, at)
+        let low = band(word, BYTE_LOW_SEVEN)
+        let marks = bor(zero_lanes(bxor(word, DOT_LANES)), zero_lanes(bxor(word, DASH_LANES)))
+        let plain_lanes = bor(band(bor(lanes_between(low, LIFT_FROM_LOWER_A, LIFT_ABOVE_LOWER_Z), lanes_between(low, LIFT_FROM_DIGIT_0, LIFT_ABOVE_DIGIT_9)), bnot(word)), marks)
+        if lanes_before(bxor(band(plain_lanes, BYTE_HIGH_BITS), BYTE_HIGH_BITS), at, end) != 0 {
+            return false
+        }
+        at += WORD_BYTES
+    }
+    true
+}
+
+fn host_has_upper(text: Str, start: Int, end: Int) -> Result[Bool, Str] {
+    let mut upper = false
+    for at in range(start, end) {
+        let byte = byte_at(text, at)
+        if byte >= 128 || byte == PERCENT {
+            return Err(invalid_url(text, "the host must be ASCII; write an international name in its `xn--` form"))
+        }
+        if byte >= 65 && byte <= 90 {
+            upper = true
+        } else if !is_letter(byte) && !is_decimal(byte) && byte != 45 && byte != DOT && byte != 95 {
+            return Err(invalid_url(text, "the host may hold letters, digits, `-`, `.` and `_`, or an IPv6 address in brackets"))
+        }
+    }
+    Ok(upper)
+}
+
+fn escapes_needed(text: Str, path_start: Int) -> Result[Bool, Str] {
+    let mut needs_escapes = false
+    for at in range(0, byte_len(text)) {
+        let byte = byte_at(text, at)
+        if byte < SPACE || byte == 127 {
+            return Err(invalid_url(text, "the URL contains a control character"))
+        }
+        if (byte == SPACE || byte >= 128) && at >= path_start {
+            needs_escapes = true
+        }
+    }
+    Ok(needs_escapes)
+}
+
+fn has_upper(text: Str, start: Int, end: Int) -> Bool {
+    for at in range(start, end) {
+        let byte = byte_at(text, at)
+        if byte >= 65 && byte <= 90 {
+            return true
+        }
+    }
+    false
+}
+
+fn default_port(scheme: Str) -> Int {
+    match scheme {
+        "http" => 80,
+        "ws" => 80,
+        "https" => 443,
+        "wss" => 443,
+        _ => 0,
+    }
+}
+
+fn port_number(text: Str, start: Int, end: Int) -> Result[Int, Str] {
+    let mut port = 0
+    for at in range(start, end) {
+        let byte = byte_at(text, at)
+        if !is_decimal(byte) {
+            return Err(invalid_url(text, "the port must be a number"))
+        }
+        port = port * 10 + byte - 48
+        if port > PORT_LIMIT {
+            return Err(invalid_url(text, "the port must be in 0..=65535"))
+        }
+    }
+    Ok(port)
+}
+
+fn written_part(text: Str, start: Int, end: Int, needs_escapes: Bool) -> Str {
+    if !needs_escapes {
+        return byte_slice(text, start, end)
+    }
+    let out = str_with_room(3 * (end - start))
+    let mut run = start
+    for at in range(start, end) {
+        let byte = byte_at(text, at)
+        if byte == SPACE || byte >= 128 {
+            if at > run {
+                append_text(out, byte_slice(text, run, at))
+            }
+            append_escape(out, byte)
+            run = at + 1
+        }
+    }
+    if end > run {
+        append_text(out, byte_slice(text, run, end))
+    }
+    out
+}
+
+fn checked(text: Str) -> Result[Str, Str] {
+    let r = read(text)?
+    if !r.changed {
+        return Ok(text)
+    }
+    let s = r.split
+    let authority = if s.authority_start >= 0 { "//${byte_slice(text, s.authority_start, r.host_start)}${host_of(text, r)}${byte_slice(text, r.host_end, s.path_start)}" } else { "" }
+    let query = if r.has_query { "?${query_of(text, r)}" } else { "" }
+    let fragment = if r.has_fragment { "#${fragment_of(text, r)}" } else { "" }
+    Ok("${r.scheme}:${authority}${path_of(text, r)}${query}${fragment}")
+}
+
+fn with_path_dots_removed(text: Str, s: Split, start: Int, prefix: Str) -> Str {
+    let n = byte_len(text)
+    "${prefix}${byte_slice(text, start, s.path_start)}${kept_out_of_authority(without_dots(byte_slice(text, s.path_start, s.path_end)), s.authority_start >= 0)}${byte_slice(text, s.path_end, n)}"
+}
+
+fn merged(base: Str, s: Split, ref_path: Str) -> Str {
+    if s.authority_start >= 0 && s.path_end == s.path_start {
+        return "/${ref_path}"
+    }
+    let mut last = s.path_end - 1
+    while last >= s.path_start && byte_at(base, last) != SLASH {
+        last -= 1
+    }
+    if last < s.path_start {
+        return ref_path
+    }
+    "${byte_slice(base, s.path_start, last + 1)}${ref_path}"
+}
+
+fn first_dot_segment(path: Str) -> Int {
+    let n = byte_len(path)
+    let mut dot = scan_byte(path, DOT, 0, n)
+    while dot < n {
+        let after = if dot + 1 < n && byte_at(path, dot + 1) == DOT { dot + 2 } else { dot + 1 }
+        if (dot == 0 || byte_at(path, dot - 1) == SLASH) && (after == n || byte_at(path, after) == SLASH) {
+            return dot
+        }
+        dot = scan_byte(path, DOT, dot + 1, n)
+    }
+    -1
+}
+
+fn byte_or_end(text: Str, at: Int, n: Int) -> Int {
+    if at < n { byte_at(text, at) } else { -1 }
+}
+
+fn without_dots(path: Str) -> Str {
+    let first = first_dot_segment(path)
+    if first < 0 {
+        return path
+    }
+    let n = byte_len(path)
+    let out = str_with_room(n)
+    let mut at = max(first - 1, 0)
+    if at > 0 {
+        append_text(out, byte_slice(path, 0, at))
+    }
+    while at < n {
+        let c0 = byte_at(path, at)
+        let c1 = byte_or_end(path, at + 1, n)
+        if c0 == SLASH && c1 != DOT || c0 != SLASH && c0 != DOT {
+            at = with_segment_moved(out, path, at, n)
+            continue
+        }
+        let c2 = byte_or_end(path, at + 2, n)
+        if c0 == DOT && c1 == DOT && c2 == SLASH {
+            at += 3
+        } else if c0 == DOT && c1 == SLASH {
+            at += 2
+        } else if c0 == SLASH && c1 == DOT && c2 == SLASH {
+            at += 2
+        } else if at + 2 == n && c0 == SLASH && c1 == DOT {
+            append_text(out, "/")
+            at = n
+        } else if c0 == SLASH && c1 == DOT && c2 == DOT && byte_or_end(path, at + 3, n) == SLASH {
+            at += 3
+            drop_last_segment(out)
+        } else if at + 3 == n && c0 == SLASH && c1 == DOT && c2 == DOT {
+            drop_last_segment(out)
+            append_text(out, "/")
+            at = n
+        } else if at + 1 == n && c0 == DOT || at + 2 == n && c0 == DOT && c1 == DOT {
+            at = n
+        } else {
+            at = with_segment_moved(out, path, at, n)
+        }
+    }
+    out
+}
+
+fn with_segment_moved(out: Str, path: Str, at: Int, n: Int) -> Int {
+    let from = if byte_at(path, at) == SLASH { at + 1 } else { at }
+    let end = scan_byte(path, SLASH, from, n)
+    append_text(out, byte_slice(path, at, end))
+    end
+}
+
+fn starts_at(text: Str, at: Int, part: Str) -> Bool {
+    let size = byte_len(part)
+    if at + size > byte_len(text) {
+        return false
+    }
+    for k in range(0, size) {
+        if byte_at(text, at + k) != byte_at(part, k) {
+            return false
+        }
+    }
+    true
+}
+
+fn drop_last_segment(out: Str) -> Unit {
+    let mut at = byte_len(out) - 1
+    while at >= 0 && byte_at(out, at) != SLASH {
+        at -= 1
+    }
+    shorten(out, max(at, 0))
+}
+
+test "parse_url reads the parts as written" {
+    let url = parse_url("https://api.example.com:8443/v1/users/42/orders?status=open&page=3&q=caf%C3%A9+au+lait#top")?
+    assert url.scheme == "https"
+    assert url.user_info == ""
+    assert url.host == "api.example.com"
+    assert url.port == 8443
+    assert url.path == "/v1/users/42/orders"
+    assert url.query == "status=open&page=3&q=caf%C3%A9+au+lait"
+    assert url.fragment == "top"
+}
+
+test "parse_url lowers scheme and host and fills the port" {
+    let url = parse_url("HTTP://Example.COM")?
+    assert url.scheme == "http" && url.host == "example.com" && url.port == 80 && url.path == ""
+    assert parse_url("wss://h/")?.port == 443
+    assert parse_url("ws://h:/")?.port == 80
+    assert parse_url("ftp://h/")?.port == 0
+    assert parse_url("http://[::1]:8080/x")?.host == "[::1]"
+}
+
+test "parse_url splits user info at the last @" {
+    let url = parse_url("http://good.example@evil.example/")?
+    assert url.host == "evil.example" && url.user_info == "good.example"
+    assert parse_url("http://a@b@c/")?.user_info == "a@b"
+}
+
+test "resolve_url never turns path text into an authority" {
+    let resolved = resolve_url("http://a/", "https:/.//evil.example/x")?
+    assert resolved == "https:/.//evil.example/x"
+    let url = parse_url(resolved)?
+    assert url.host == "" && url.path == "/.//evil.example/x"
+    assert resolve_url("mailto:a/b", ".//x")? == "mailto:a//x"
+    assert resolve_url("mailto:a", "/.//x")? == "mailto:/.//x"
+}
+
+test "parse_url reads mailto and other URLs without a host" {
+    let url = parse_url("mailto:a@b")?
+    assert url.scheme == "mailto" && url.host == "" && url.path == "a@b" && url.port == 0
+    assert parse_url("file:///etc/hosts")?.path == "/etc/hosts"
+}
+
+test "parse_url encodes spaces and non-ASCII bytes as http_get sends them" {
+    let url = parse_url("http://h/a b/é?q=a b#x y")?
+    assert url.path == "/a%20b/%C3%A9"
+    assert url.query == "q=a%20b"
+    assert url.fragment == "x%20y"
+    assert parse_url("http://h/%zz")?.path == "/%zz"
+}
+
+test "parse_url refuses what it cannot read" {
+    for text in [
+        "example.com/x", "/x", "", "1http://h/", "http://h:x/", "http://h:65536/", "http://café.com/", "http://a%41/",
+        "http://h\\x/", "http://[::1/", "http://[::1]x/", "http://h/\u{9}", "http://h st/", "http://:80/", "http:///x",
+        "http://@/", "http://a!b/", "http://[g::1]/", "http://[127.0.0.1]/", "http://[]/", "http://[fa.ce]:80/",
+    ] {
+        assert parse_url(text).is_err()
+    }
+    assert parse_url("example.com") == Err("invalid URL \"example.com\": a URL needs a scheme, as in https://example.com/; resolve a relative reference against its page with resolve_url(base, reference)")
+    assert parse_url("http://café.com/") == Err("invalid URL \"http://café.com/\": the host must be ASCII; write an international name in its `xn--` form")
+    assert parse_url("http://h:99999/") == Err("invalid URL \"http://h:99999/\": the port must be in 0..=65535")
+}
+
+test "resolve_url passes the normal examples of RFC 3986" {
+    let base = "http://a/b/c/d;p?q"
+    for pair in [
+        ["g:h", "g:h"], ["g", "http://a/b/c/g"], ["./g", "http://a/b/c/g"], ["g/", "http://a/b/c/g/"], ["/g", "http://a/g"],
+        ["//g", "http://g"], ["?y", "http://a/b/c/d;p?y"], ["g?y", "http://a/b/c/g?y"], ["#s", "http://a/b/c/d;p?q#s"],
+        ["g#s", "http://a/b/c/g#s"], ["g?y#s", "http://a/b/c/g?y#s"], [";x", "http://a/b/c/;x"], ["g;x", "http://a/b/c/g;x"],
+        ["g;x?y#s", "http://a/b/c/g;x?y#s"], ["", "http://a/b/c/d;p?q"], [".", "http://a/b/c/"], ["./", "http://a/b/c/"],
+        ["..", "http://a/b/"], ["../", "http://a/b/"], ["../g", "http://a/b/g"], ["../..", "http://a/"], ["../../", "http://a/"],
+        ["../../g", "http://a/g"],
+    ] {
+        assert resolve_url(base, pair[0]) == Ok(pair[1])
+    }
+}
+
+test "resolve_url passes the abnormal examples of RFC 3986" {
+    let base = "http://a/b/c/d;p?q"
+    for pair in [
+        ["../../../g", "http://a/g"], ["../../../../g", "http://a/g"], ["/./g", "http://a/g"], ["/../g", "http://a/g"],
+        ["g.", "http://a/b/c/g."], [".g", "http://a/b/c/.g"], ["g..", "http://a/b/c/g.."], ["..g", "http://a/b/c/..g"],
+        ["./../g", "http://a/b/g"], ["./g/.", "http://a/b/c/g/"], ["g/./h", "http://a/b/c/g/h"], ["g/../h", "http://a/b/c/h"],
+        ["g;x=1/./y", "http://a/b/c/g;x=1/y"], ["g;x=1/../y", "http://a/b/c/y"], ["g?y/./x", "http://a/b/c/g?y/./x"],
+        ["g?y/../x", "http://a/b/c/g?y/../x"], ["g#s/./x", "http://a/b/c/g#s/./x"], ["g#s/../x", "http://a/b/c/g#s/../x"],
+        ["http:g", "http:g"],
+    ] {
+        assert resolve_url(base, pair[0]) == Ok(pair[1])
+    }
+}
+
+test "resolve_url checks and writes its result as parse_url reads" {
+    assert resolve_url("http://a/b/../c", "?y") == Ok("http://a/b/../c?y")
+    assert resolve_url("HTTP://A/x", "y z") == Ok("http://a/y%20z")
+    assert resolve_url("http://a", "b") == Ok("http://a/b")
+    assert resolve_url("http://a/x#f", "") == Ok("http://a/x")
+    assert resolve_url("https://shop.example/items/3", "../../items/7?x=1") == Ok("https://shop.example/items/7?x=1")
+    assert resolve_url("http://a/", "1:b").is_err()
+    assert resolve_url("http://a/", ":b").is_err()
+    assert resolve_url("http://a/", "./1:b") == Ok("http://a/1:b")
+    assert resolve_url("/relative", "x").is_err()
+    assert resolve_url("http://a/", "//b:x/").is_err()
+    assert resolve_url("http://a/", "http://café/").is_err()
+}
+
+test "every result of resolve_url parses" {
+    let refs = ["", "a", "..", "/", "//h", "?", "#", "a b", "é", "%zz", "../../..", "x:y", "./a:b", "//h:1/p?q#f"]
+    for base in ["http://a/b/c", "HTTPS://H:8/", "mailto:x@y", "x:/a/b"] {
+        for reference in refs {
+            match resolve_url(base, reference) {
+                Ok(target) => assert parse_url(target).is_ok(),
+                Err(_) => {},
+            }
+        }
+    }
+}
+
+test "encode_component leaves only unreserved bytes" {
+    assert encode_component("abc-._~XYZ019") == "abc-._~XYZ019"
+    assert encode_component("a b+c/d?e&f=g%") == "a%20b%2Bc%2Fd%3Fe%26f%3Dg%25"
+    assert encode_component("café") == "caf%C3%A9"
+    assert encode_component("") == ""
+}
+
+test "decode_component reverses encode_component" {
+    for text in ["", "a b", "café & crème = 100% / ok?", "~-._", "日本語", "+"] {
+        assert decode_component(encode_component(text)) == Ok(text)
+    }
+    assert decode_component("a+b") == Ok("a+b")
+    assert decode_component("%41%c3%a9") == Ok("Aé")
+}
+
+test "decode_component refuses bad escapes and bytes that are not UTF-8" {
+    for text in ["%", "%4", "a%zz", "%ff", "%c3", "%C3%28", "%ED%A0%80", "%F4%90%80%80", "%C0%80"] {
+        assert decode_component(text).is_err()
+    }
+}
+
+test "query_pairs keeps order and repeats and reads plus as a space" {
+    let pairs = query_pairs("status=open&page=3&q=caf%C3%A9+au+lait&x=1&&x=2&flag&=v")?
+    assert pairs.len() == 7
+    assert pairs[2].key == "q" && pairs[2].value == "café au lait"
+    assert pairs[4].key == "x" && pairs[4].value == "2"
+    assert pairs[5].key == "flag" && pairs[5].value == ""
+    assert pairs[6].key == "" && pairs[6].value == "v"
+    assert query_pairs("a=%zz").is_err()
+    assert query_pairs("")?.len() == 0
+}
+
+test "query_text and resolve_url make room for every escape" {
+    let pairs = [MapEntry { key: "日本語日本語", value: "&&&&&&&&&&&&" }, MapEntry { key: "é", value: "" }]
+    assert query_pairs(query_text(pairs)) == Ok(pairs)
+    assert resolve_url("http://a/", "日本語日本語日本語") == Ok("http://a/%E6%97%A5%E6%9C%AC%E8%AA%9E%E6%97%A5%E6%9C%AC%E8%AA%9E%E6%97%A5%E6%9C%AC%E8%AA%9E")
+}
+
+test "query_text is read back by query_pairs" {
+    let pairs = [MapEntry { key: "q", value: "café au lait" }, MapEntry { key: "a&b", value: "1=2+3" }, MapEntry { key: "", value: "" }]
+    assert query_text(pairs) == "q=caf%C3%A9%20au%20lait&a%26b=1%3D2%2B3&="
+    assert query_pairs(query_text(pairs)) == Ok(pairs)
+}
+
+test "query_value gives the first decoded value and skips bad pieces" {
+    let query = "status=open&page=3&q=caf%C3%A9+au+lait&x=1"
+    assert query_value(query, "q") == Some("café au lait")
+    assert query_value(query, "page") == Some("3")
+    assert query_value(query, "missing") == None
+    assert query_value("id=%zz&id=7", "id") == Some("7")
+    assert query_value("a+b=1", "a b") == Some("1")
+    assert query_value("flag", "flag") == Some("")
+}
+
+test "all_graphic_ascii agrees with a byte loop at every lane and length" {
+    for size in range(0, 18) {
+        for at in range(0, size) {
+            for byte in [0, 9, 31, 32, 33, 47, 126, 127, 128, 195, 255] {
+                let bytes = range(0, size).map(fn(k) { if k == at { byte } else { 97 } })
+                let text = str_from_bytes(bytes, 0, size)
+                assert all_graphic_ascii(text, byte_len(text)) == (byte > 32 && byte < 127)
+            }
+        }
+        assert all_graphic_ascii(str_from_bytes(range(0, size).map(fn(k) { 126 }), 0, size), size)
+    }
+}
+
+test "first_of agrees with a byte loop at every lane, start and end" {
+    for size in range(0, 18) {
+        for at in range(0, size) {
+            for byte in [35, 47, 58, 63, 0, 59, 127, 128, 163, 175, 186, 191] {
+                let text = str_from_bytes(range(0, size).map(fn(k) { if k == at { byte } else { 97 } }), 0, size)
+                for from in range(0, size + 1) {
+                    for to in range(from, size + 1) {
+                        let wanted = if at >= from && at < to && [35, 47, 58, 63].contains(byte) { at } else { to }
+                        assert first_of(text, COLON_LANES, SLASH_LANES, QUESTION_LANES, HASH_LANES, from, to) == wanted
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "plain_host agrees with a byte loop at every lane, start and end" {
+    for size in range(0, 18) {
+        for at in range(0, size) {
+            for byte in [45, 46, 48, 57, 97, 122, 0, 44, 47, 58, 65, 90, 95, 96, 123, 127, 173, 174, 176, 225, 250] {
+                let text = str_from_bytes(range(0, size).map(fn(k) { if k == at { byte } else { 120 } }), 0, size)
+                for from in range(0, size + 1) {
+                    for to in range(from, size + 1) {
+                        let plain = byte == 45 || byte == 46 || byte >= 48 && byte <= 57 || byte >= 97 && byte <= 122
+                        assert plain_host(text, from, to) == (plain || at < from || at >= to)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "parse_url finds the last @ only when the authority holds one" {
+    assert parse_url("http://user@h/")?.user_info == "user"
+    assert parse_url("http://@h/")?.user_info == ""
+    assert parse_url("http://h/a@b")?.user_info == ""
+    assert parse_url("http://h/a@b")?.host == "h"
+    assert parse_url("http://Ex-1.A_b:8/")?.host == "ex-1.a_b"
+}
+
+test "first_dot_segment finds only whole dot segments" {
+    for pair in [
+        ["", "-1"], ["...", "-1"], [".a", "-1"], ["a.", "-1"], ["a/..b", "-1"], ["/a.b/c", "-1"], [".", "0"], ["..", "0"],
+        ["//./x", "2"], ["a/../b", "2"], ["/a/./b", "3"], ["/a/b/.", "5"], ["/a.b/..", "5"],
+    ] {
+        assert to_str(first_dot_segment(pair[0])) == pair[1]
+    }
+}
+
+test "without_dots keeps the path before its first dot segment" {
+    for pair in [
+        ["...", "..."], ["a/..b", "a/..b"], ["//./x", "//x"], ["/a/b/.", "/a/b/"], ["a/../b", "/b"], ["/a/b/../c", "/a/c"],
+        ["/a.b/./c", "/a.b/c"], [".", ""], ["/..", "/"], ["/a/b/c/../../d", "/a/d"],
+    ] {
+        assert without_dots(pair[0]) == pair[1]
+    }
+}

@@ -1,0 +1,132 @@
+module net_follow
+
+import std.net (http_request_bytes, HttpResponse, HttpResponseBytes, NetError)
+import std.url (parse_url, resolve_url, Url)
+
+pub struct Followed[R] { url: Str, response: R }
+
+enum Hop {
+    Downgrade,
+    WithHeaders,
+    WithoutHeaders,
+}
+
+const MOST_REDIRECTS: Int = 10
+
+pub fn http_follow(url: Str) -> Result[Followed[HttpResponse], NetError] uses net {
+    http_follow(url, [])
+}
+
+pub fn http_follow(url: Str, headers: List[Str]) -> Result[Followed[HttpResponse], NetError] uses net {
+    let page = http_follow_bytes(url, headers)?
+    match to_text(page.response.body) {
+        Some(body) => Ok(Followed { url: page.url, response: HttpResponse { status: page.response.status, headers: page.response.headers, body: body } }),
+        None => Err(BadResponse("${page.url}: the body is not UTF-8 text")),
+    }
+}
+
+pub fn http_follow_bytes(url: Str) -> Result[Followed[HttpResponseBytes], NetError] uses net {
+    http_follow_bytes(url, [])
+}
+
+pub fn http_follow_bytes(url: Str, headers: List[Str]) -> Result[Followed[HttpResponseBytes], NetError] uses net {
+    let first = parse_url(url).map_err(fn(reason) { BadRequest(reason) })?
+    let mut current = without_fragment(url)
+    let mut scheme = first.scheme
+    let mut headers_held = true
+    let mut redirects = 0
+    let mut response = http_request_bytes("GET", current, headers, b"")?
+    while true {
+        let location = match redirect_location(response) {
+            Some(found) => found,
+            None => return Ok(Followed { url: current, response: response }),
+        }
+        let from = current
+        let target = without_fragment(resolve_url(from, location).map_err(fn(reason) { refused_redirect(from, reason) })?)
+        redirects += 1
+        if redirects > MOST_REDIRECTS {
+            return Err(BadResponse("${url}: more than ${MOST_REDIRECTS} redirects, the last to ${target}"))
+        }
+        let next = parse_url(target).map_err(fn(reason) { refused_redirect(from, reason) })?
+        match hop_to(first, scheme, headers_held, next) {
+            Downgrade => return Err(BadResponse("${from}: redirect from https to http refused: ${target}")),
+            WithHeaders => {},
+            WithoutHeaders => headers_held = false,
+        }
+        current = target
+        scheme = next.scheme
+        response = http_request_bytes("GET", target, if headers_held { headers } else { [] }, b"").map_err(fn(error) { blamed_on_redirect(from, error) })?
+    }
+}
+
+fn without_fragment(url: Str) -> Str {
+    url.split("#")[0]
+}
+
+fn redirect_location(response: HttpResponseBytes) -> Option[Str] {
+    if [301, 302, 303, 307, 308].contains(response.status) { response.headers.get("location") } else { None }
+}
+
+fn refused_redirect(from: Str, reason: Str) -> NetError {
+    BadResponse("${from}: redirect refused: ${reason}")
+}
+
+fn blamed_on_redirect(from: Str, error: NetError) -> NetError {
+    match error {
+        BadRequest(reason) => refused_redirect(from, reason),
+        _ => error,
+    }
+}
+
+fn hop_to(first: Url, scheme: Str, headers_held: Bool, next: Url) -> Hop {
+    if scheme == "https" && next.scheme == "http" {
+        return Downgrade
+    }
+    if headers_held && same_server(first, next) {
+        return WithHeaders
+    }
+    WithoutHeaders
+}
+
+fn same_server(first: Url, next: Url) -> Bool {
+    first.host == next.host && (first.port == next.port || upgrades_default_port(first, next))
+}
+
+fn upgrades_default_port(first: Url, next: Url) -> Bool {
+    first.scheme == "http" && first.port == 80 && next.scheme == "https" && next.port == 443
+}
+
+fn hop(first: Str, current: Str, headers_held: Bool, next: Str) -> Result[Hop, Str] {
+    Ok(hop_to(parse_url(first)?, parse_url(current)?.scheme, headers_held, parse_url(next)?))
+}
+
+test "a hop on the first host and port keeps the headers" {
+    assert hop("http://a.example/x", "http://a.example/x", true, "http://a.example/y") == Ok(WithHeaders)
+    assert hop("http://a.example/x", "http://a.example/x", true, "http://A.Example:80/y") == Ok(WithHeaders)
+    assert hop("https://a.example:8443/", "https://a.example:8443/", true, "https://a.example:8443/y") == Ok(WithHeaders)
+}
+
+test "the step of the first host from http on 80 to https on 443 keeps the headers" {
+    assert hop("http://a.example/", "http://a.example/", true, "https://a.example/") == Ok(WithHeaders)
+    assert hop("http://a.example/", "https://a.example/", true, "https://a.example/next") == Ok(WithHeaders)
+    assert hop("http://a.example:8080/", "http://a.example:8080/", true, "https://a.example/") == Ok(WithoutHeaders)
+    assert hop("http://a.example/", "http://a.example/", true, "https://a.example:8443/") == Ok(WithoutHeaders)
+}
+
+test "a hop to another host or port drops the headers" {
+    assert hop("https://a.example/", "https://a.example/", true, "https://b.example/") == Ok(WithoutHeaders)
+    assert hop("https://a.example/", "https://a.example/", true, "https://www.a.example/") == Ok(WithoutHeaders)
+    assert hop("https://a.example/", "https://a.example/", true, "https://a.example./") == Ok(WithoutHeaders)
+    assert hop("http://a.example/", "http://a.example/", true, "http://a.example:81/") == Ok(WithoutHeaders)
+}
+
+test "headers that were dropped stay dropped, also on the first host" {
+    assert hop("https://a.example/", "https://b.example/", false, "https://a.example/") == Ok(WithoutHeaders)
+    assert hop("http://a.example/", "http://b.example/", false, "https://a.example/") == Ok(WithoutHeaders)
+}
+
+test "https to http is refused on every hop, also when the first URL was http" {
+    assert hop("https://a.example/", "https://a.example/", true, "http://a.example/") == Ok(Downgrade)
+    assert hop("https://a.example/", "https://b.example/", false, "http://c.example/") == Ok(Downgrade)
+    assert hop("http://a.example/", "https://a.example/", true, "http://a.example/") == Ok(Downgrade)
+}

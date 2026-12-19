@@ -7,8 +7,9 @@ import std.archive (list_archive, extract_archive, create_archive)
 
 Zip and tar archives (`.tar.gz` included) in two layers: `zip`, `unzip`, `tar` and `untar` work on `Bytes` in memory
 and are pure; `list_archive`, `extract_archive` and `create_archive` work on files (`uses fs`). Every function returns
-`Result[_, Str]`, writers too: entry names are data. A program that imports std.archive does not build for
-`--target wasm`, as with every program that uses `Bytes`.
+`Result[_, Str]`, writers too: entry names are data. On `--target wasm`, tar in memory
+(`tar`, `untar`, `file_entry`) builds and runs; zip, gzip and the file functions do not build there yet (the error names
+the builtin the wasm backend lacks).
 
 | Item | Meaning |
 |---|---|

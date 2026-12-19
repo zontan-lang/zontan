@@ -69,6 +69,26 @@ errors; `py_compile` per file). Grading copies the project directory; the tests 
 `solution`). Records store the changed files per attempt (`files`) and `tool_calls` (tool name with the file name or
 grep pattern), read from `--output-format stream-json`, which every agent call now uses.
 
+Understand tasks (a task with `base`, docs/notes/understand.md §2.4) are project tasks on the compiler itself. `base`
+holds `<commit> <tree id>`; the agent gets that commit's `compiler/`, `lib/` and `SPEC.md`, and `check` runs the
+compiler built from it (cached in `~/.cache/zontan-bench`, `ZT_BENCH_CACHE`), then its seed on the changed modules. A
+task directory also holds `task.md` and either `answers` (accepted `<module>.<function>` names, two tries) or the hidden
+cases: `cases/` mirrors `tests/` in its form after the change, `test_modules/` is copied into `compiler/`, `regression`
+lists base case paths such as `tests/native/depth_equal.zt`. The grader runs those and every error fixture with the
+compiler built from the agent's `compiler/` (`run_cases.zt`). An episode stops at 150 turns (`capped`); a run needs
+`--max-cost <USD>` and starts no new episode past it, counting the episodes already in `--out`; episodes already running
+finish, so a run can end above it by up to `--jobs` episodes. A tool call outside the working copy is recorded with its
+full path: look for one before trusting a result. `--doc-files` is the
+tool-on arm.
+
+Tasks 045-052 are the eight understand tasks of the note's §2.2: 045 and 046 bug fixes (0263b4bd, 88bb0cb0), 047 and
+048 features (90956f7c, 1036da6e), 049 and 050 API changes of `diag.make_error` and `diag.with_fix` (their reference is
+`reference.patch`, written for the task), 051 and 052 find the cause (811e0bb8, c9e94db4). A task's `reference` file
+names the commit whose `compiler/` change is the reference; each base has a local tag `understand/<task>-base`, not
+pushed. `uv run --python 3.11 python bench/understand_check.py bench/tasks/<task>...` checks a task: the new compiler
+checks the base tree, the base compiler and seed check it with the reference applied, grading the base fails and
+grading the reference passes (answer tasks: the accepted function exists in the base). It takes 1-2 minutes per task.
+
 `--spec <file>` gives Zontan agents another specification instead of `SPEC.md`, for ablations; Zontan records store it as
 `spec`. `ablations/` holds the variants that were measured. With pass rate saturated, compare mean thinking tokens of
 `--languages zontan --model small --effort low` runs (the largest and cheapest signal; run to run noise of the
@@ -453,8 +473,8 @@ would be an arity error), and one parsed `if`/`while` conditions without the con
 13/15 vs 15/15 is far from significant (Fisher p 0.48). Zontan costs 1.8x Python's thinking here (2.5x on 016). At
 1200 lines the exhaustive `match` still has nothing to catch.
 
-`018-mini-modules` is 017 split into 14 modules (about 2900 lines: `nodes`, `lexer`, `parsing`, `walk`, `checks`,
-`usage`, `callgraph`, `lint`, `arith`, `optimize`, `printing`, `machine`, `stats` and the entry `mini.zt` /
+`018-mini-modules` is 017 split into 14 modules (1567 Zontan lines, 1334 Python: `nodes`, `lexer`, `parsing`, `walk`,
+`checks`, `usage`, `callgraph`, `lint`, `arith`, `optimize`, `printing`, `machine`, `stats` and the entry `mini.zt` /
 `solution.py`; splitter `2026-11-16-split018.py`), run as a project task: the prompt shows no code,
 and the agent must find the 13 walkers itself with file tools. Adding `Cond` to the Zontan starter gives 12 E0239s in 8
 modules. Same tests as 017. First attempts only, Small low, 15 runs each:
@@ -465,7 +485,7 @@ modules. Same tests as 017. First attempts only, Small low, 15 runs each:
 | `run118-small-low-python-018-first` | Python | 14/15 | 8381 | 0/15 | all 14 in 15/15 runs |
 
 Every agent in both languages read every module before editing (Python agents grepped once in 4 runs), so the partial
-view never happened: at 2900 lines reading everything is cheap. No Zontan draft got an E0239. Both failures were misread
+view never happened: at about 1500 lines reading everything is cheap. No Zontan draft got an E0239. Both failures were misread
 rules: Zontan dropped the `constant condition` warning of a conditional inside a condition that is itself folded
 (`(1 ? 0 : 1) ? 7 : 8`), Python parsed `if`/`while` conditions without the conditional (as in 017). Zontan costs 1.25x
 Python's thinking here, the smallest gap so far (reading files costs both languages the same).

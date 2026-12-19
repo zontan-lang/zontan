@@ -4,7 +4,7 @@ import arm64 (Asm, CONTEXT_SPAN, CONTEXT_LIMIT, DataReloc, SP, ZR, FP, LR, EQ, N
 import rt (syscall, GUARD_BYTES, UNCHECKED_FRAME_BYTES, STACK_RESERVE_BYTES, rt_emit_wait_test, SYS_WRITE, SYS_GETPID, SYS_KILL, SYS_EXIT_GROUP, SYS_MMAP, SYS_MUNMAP, SYS_MPROTECT, SYS_PIPE2, SYS_CLONE, SYS_CLOSE, SYS_DUP3, SIGCHLD, FAILURE_FD, PROT_NONE, PROT_READ_WRITE, MAP_PRIVATE_ANONYMOUS, MAP_NORESERVE)
 import wasm_encode (I32, I64, F64, UNREACHABLE, ELSE, END, RETURN, DROP, SELECT, I32_EQZ, I32_EQ, I32_LE_S, I32_GE_U, I32_ADD, I32_AND, I32_OR, I32_SHL, I64_EQZ, I64_EQ, I64_NE, I64_LT_S, I64_LT_U, I64_GT_S, I64_GT_U, I64_LE_S, I64_LE_U, I64_GE_S, I64_GE_U, F64_EQ, F64_NE, F64_LT, F64_GT, F64_LE, F64_GE, I64_CLZ, I64_CTZ, I64_POPCNT, I64_ADD, I64_SUB, I64_MUL, I64_DIV_S, I64_REM_S, I64_AND, I64_OR, I64_XOR, I64_SHL, I64_SHR_S, I64_SHR_U, I64_ROTL, F64_ABS, F64_NEG, F64_CEIL, F64_FLOOR, F64_TRUNC, F64_SQRT, F64_ADD, F64_SUB, F64_MUL, F64_DIV, F64_COPYSIGN, I32_WRAP_I64, I64_EXTEND_I32_S, I64_EXTEND_I32_U, I64_TRUNC_F64_S, F64_CONVERT_I64_S, I64_REINTERPRET_F64, F64_REINTERPRET_I64, FuncType, text_bytes)
 import ir (web_export_names)
-import wasm_load (Loaded, WasmFunc, Instr, OP_BLOCK, OP_LOOP, OP_IF, OP_BR, OP_BR_IF, OP_CALL, OP_CALL_INDIRECT, OP_LOCAL_GET, OP_LOCAL_SET, OP_LOCAL_TEE, OP_GLOBAL_GET, OP_GLOBAL_SET, OP_I64_LOAD, OP_F64_LOAD, OP_I64_LOAD8_U, OP_I64_STORE, OP_F64_STORE, OP_I64_STORE8, OP_MEMORY_GROW, OP_I32_CONST, OP_I64_CONST, OP_F64_CONST, OP_MEMORY_COPY, OP_MEMORY_FILL, VOID, i64_compare_ops, f64_compare_ops)
+import wasm_load (PAGE_BYTES, MAX_PAGES, Loaded, WasmFunc, Instr, OP_BLOCK, OP_LOOP, OP_IF, OP_BR, OP_BR_IF, OP_CALL, OP_CALL_INDIRECT, OP_LOCAL_GET, OP_LOCAL_SET, OP_LOCAL_TEE, OP_GLOBAL_GET, OP_GLOBAL_SET, OP_I64_LOAD, OP_F64_LOAD, OP_I64_LOAD8_U, OP_I64_STORE, OP_F64_STORE, OP_I64_STORE8, OP_MEMORY_GROW, OP_I32_CONST, OP_I64_CONST, OP_F64_CONST, OP_MEMORY_COPY, OP_MEMORY_FILL, VOID, i64_compare_ops, f64_compare_ops)
 import wasm_homes (Home, Homes, choose_homes, scratch_x_pool, scratch_d_pool, is_scratch_x, is_scratch_d, is_caller_saved_home)
 
 pub struct EngineLabels {
@@ -13,6 +13,7 @@ pub struct EngineLabels {
     copy_out: Int,
     copy_in: Int,
     put_byte: Int,
+    text_span: Int,
     trace: Int,
     spawn_test: Int,
     wait_test: Int,
@@ -115,8 +116,6 @@ const INT_MIN: Int = -9_223_372_036_854_775_807 - 1
 const TWO_POW_63_BITS: Int = 4_890_909_195_324_358_656
 const MINUS_TWO_POW_63_BITS: Int = -4_332_462_841_530_417_152
 const FAR_BODY_BYTES: Int = 32_768
-const PAGE_BYTES: Int = 65_536
-const MAX_PAGES: Int = 65_536
 const GUARD_PREFIX: Int = 65_536
 const GLOBALS_PAGE: Int = 16_384
 const RESERVATION: Int = 8_589_934_592
@@ -257,7 +256,8 @@ fn addresses_next_store(body: List[Instr], from: Int) -> Bool {
             return height == 2
         }
         let effect = straight_line_effect(op)
-        if effect == STRAIGHT_LINE_STOP {
+        let takes_the_wrapped_value = height == 1 && effect == 0
+        if effect == STRAIGHT_LINE_STOP || takes_the_wrapped_value {
             return false
         }
         height += effect
@@ -1713,9 +1713,9 @@ pub fn translate_module(asm: mut Asm, m: Loaded, labels: EngineLabels, hosts: Ma
             None => NO_EXPORT,
         })
     }
-    emit_call(mut asm, labels.call, bss, web_exports)
-    emit_copies(mut asm, labels, bss, e.move_bytes)
-    emit_trace(mut asm, labels.trace, bss, return_site_table(mut asm, e.return_sites))
+    emit_call(mut asm, labels.call, bss, web_exports, e.trap)
+    emit_copies(mut asm, labels, bss, e.move_bytes, e.trap)
+    emit_trace(mut asm, labels.trace, bss, return_site_table(mut asm, e.return_sites), e.trap)
     emit_spawn_test(mut asm, labels, bss)
     name_label(mut asm, labels.wait_test, "wasm.wait_test")
     rt_emit_wait_test(mut asm, labels.wait_test)
@@ -1978,13 +1978,17 @@ fn emit_invoke(asm: mut Asm, label: Int, bss: Int, start: Int, run_test: Option[
 const CALL_ARGS: Int = 7
 const NO_EXPORT: Int = -1
 
-fn emit_call(asm: mut Asm, label: Int, bss: Int, exports: List[Int]) -> Unit {
+fn emit_call(asm: mut Asm, label: Int, bss: Int, exports: List[Int], trap: Int) -> Unit {
     let done = new_label(mut asm)
+    let short_list = new_label(mut asm)
     let mut hits: List[Int] = []
     for _ in exports {
         hits = hits.push(new_label(mut asm))
     }
     routine_start(mut asm, label, "call", 32)
+    emit(mut asm, ldr(SPAN_SIZE_REG, 1, LIST_LENGTH_AT))
+    emit(mut asm, cmp_imm(SPAN_SIZE_REG, CALL_ARGS))
+    b_cond(mut asm, LO, short_list)
     emit(mut asm, str(BASE_X, SP, 16))
     end_trace_walk_here(mut asm)
     load_base(mut asm, BASE_X, bss)
@@ -2013,7 +2017,14 @@ fn emit_call(asm: mut Asm, label: Int, bss: Int, exports: List[Int]) -> Unit {
     emit(mut asm, str(TEMP_X, SP, 0))
     emit(mut asm, ldr(BASE_X, SP, 16))
     routine_end(mut asm, 32)
+    let message = text_bytes("wasm engine: wasm_call needs a list of ${CALL_ARGS} arguments\n")
+    bind(mut asm, short_list)
+    adr_data(mut asm, 1, data_bytes(mut asm, message))
+    mov_imm(mut asm, 2, message.len())
+    b(mut asm, trap)
 }
+
+const LIST_LENGTH_AT: Int = 8
 
 fn end_trace_walk_here(asm: mut Asm) -> Unit {
     emit(mut asm, ldr(ADDRESS_X, SP, 0))
@@ -2078,7 +2089,14 @@ fn emit_spawn_test(asm: mut Asm, labels: EngineLabels, bss: Int) -> Unit {
     syscall(mut asm, SYS_EXIT_GROUP)
 }
 
-fn emit_copies(asm: mut Asm, labels: EngineLabels, bss: Int, move_bytes: Int) -> Unit {
+fn emit_copies(asm: mut Asm, labels: EngineLabels, bss: Int, move_bytes: Int, trap: Int) -> Unit {
+    let text_refused = new_label(mut asm)
+    let put_refused = new_label(mut asm)
+    let byte_refused = new_label(mut asm)
+    name_label(mut asm, labels.text_span, "wasm.text_span")
+    bind(mut asm, labels.text_span)
+    emit_span_test(mut asm, bss, 0, 1, text_refused)
+    emit(mut asm, ret())
     routine_start(mut asm, labels.copy_out, "copy_out", 32)
     emit(mut asm, str(0, SP, 16))
     emit(mut asm, add_imm(0, 0, 16))
@@ -2089,14 +2107,63 @@ fn emit_copies(asm: mut Asm, labels: EngineLabels, bss: Int, move_bytes: Int) ->
     routine_end(mut asm, 32)
     name_label(mut asm, labels.copy_in, "wasm.copy_in")
     bind(mut asm, labels.copy_in)
+    emit_span_test(mut asm, bss, 0, 2, put_refused)
+    emit(mut asm, ldur(SPAN_SIZE_REG, 1, TEXT_LENGTH_AT - TEXT_DATA_AT))
+    emit(mut asm, cmp(2, SPAN_SIZE_REG))
+    b_cond(mut asm, HI, put_refused)
     load_base(mut asm, ADDRESS_X, bss)
     emit(mut asm, add(0, ADDRESS_X, 0))
     b(mut asm, move_bytes)
     name_label(mut asm, labels.put_byte, "wasm.put_byte")
     bind(mut asm, labels.put_byte)
+    mov_imm(mut asm, SPAN_ROOM_REG, 1)
+    emit_span_test(mut asm, bss, 0, SPAN_ROOM_REG, byte_refused)
     load_base(mut asm, ADDRESS_X, bss)
     emit(mut asm, strb_idx(1, ADDRESS_X, 0))
     emit(mut asm, ret())
+    emit_refusal(mut asm, text_refused, "wasm_text", trap)
+    emit_refusal(mut asm, put_refused, "wasm_put", trap)
+    emit_refusal(mut asm, byte_refused, "wasm_put_byte", trap)
+}
+
+const PAGE_SHIFT: Int = 16
+const SPAN_SIZE_REG: Int = 11
+const SPAN_ROOM_REG: Int = 12
+const TEXT_LENGTH_AT: Int = 8
+const TEXT_DATA_AT: Int = 16
+const WORD_SHIFT: Int = 3
+
+fn load_memory_size(asm: mut Asm, bss: Int) -> Unit {
+    adr_bss(mut asm, SPAN_SIZE_REG, bss)
+    emit(mut asm, ldr(SPAN_SIZE_REG, SPAN_SIZE_REG, 8))
+    emit(mut asm, lsl_imm(SPAN_SIZE_REG, SPAN_SIZE_REG, PAGE_SHIFT))
+}
+
+fn emit_span_test(asm: mut Asm, bss: Int, at: Int, count: Int, refused: Int) -> Unit {
+    load_memory_size(mut asm, bss)
+    emit(mut asm, cmp(count, SPAN_SIZE_REG))
+    b_cond(mut asm, HI, refused)
+    emit(mut asm, sub(SPAN_ROOM_REG, SPAN_SIZE_REG, count))
+    emit(mut asm, cmp(at, SPAN_ROOM_REG))
+    b_cond(mut asm, HI, refused)
+}
+
+fn emit_words_test(asm: mut Asm, bss: Int, at: Int, words: Int, refused: Int) -> Unit {
+    load_memory_size(mut asm, bss)
+    emit(mut asm, cmp(at, SPAN_SIZE_REG))
+    b_cond(mut asm, HI, refused)
+    emit(mut asm, sub(SPAN_ROOM_REG, SPAN_SIZE_REG, at))
+    emit(mut asm, lsr_imm(SPAN_ROOM_REG, SPAN_ROOM_REG, WORD_SHIFT))
+    emit(mut asm, cmp(words, SPAN_ROOM_REG))
+    b_cond(mut asm, HI, refused)
+}
+
+fn emit_refusal(asm: mut Asm, label: Int, primitive: Str, trap: Int) -> Unit {
+    let message = text_bytes("wasm engine: ${primitive} reaches outside the guest memory\n")
+    bind(mut asm, label)
+    adr_data(mut asm, 1, data_bytes(mut asm, message))
+    mov_imm(mut asm, 2, message.len())
+    b(mut asm, trap)
 }
 
 fn emit_site_lookup(asm: mut Asm, found: Int, missing: Int) -> Unit {
@@ -2127,8 +2194,10 @@ fn emit_site_lookup(asm: mut Asm, found: Int, missing: Int) -> Unit {
     b(mut asm, found)
 }
 
-fn emit_trace(asm: mut Asm, label: Int, bss: Int, table: Int) -> Unit {
+fn emit_trace(asm: mut Asm, label: Int, bss: Int, table: Int, trap: Int) -> Unit {
+    let refused = new_label(mut asm)
     routine_start(mut asm, label, "trace", 16)
+    emit_words_test(mut asm, bss, 0, 1, refused)
     adr_data(mut asm, 9, table)
     emit(mut asm, ldr(10, 9, 0))
     emit(mut asm, add_imm(9, 9, 8))
@@ -2175,4 +2244,5 @@ fn emit_trace(asm: mut Asm, label: Int, bss: Int, table: Int) -> Unit {
     bind(mut asm, second_done)
     emit(mut asm, mov(0, 15))
     routine_end(mut asm, 16)
+    emit_refusal(mut asm, refused, "wasm_trace", trap)
 }

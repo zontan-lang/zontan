@@ -1,0 +1,789 @@
+module ir_mutants
+
+import std.io (print, eprint)
+import std.env (args, exit, getenv)
+import std.fs (read_file, write_file, append_file, make_dir, exists, list_dir)
+import std.json (Json, parse_json, field, as_str, as_int, json_text_ordered)
+import std.process (run, command, Output)
+import std.task (spawn, wait, Task)
+
+fn usage() -> Str {
+    [
+    "usage: zontan run tools/ir_mutants.zt [--zontan <path>] [--work <dir>] [--log <file>] [--jobs N] [--per-class N] [--sets native,parallel,fuzz] [--fuzz-seeds N] [--fuzz-count N] [--mutants <file>] [--only set/name...]  (from the repository root)",
+    "builds each program with ZONTAN_SAFE_IR=strict --guard-heap, lists its IR mutants, samples up to --per-class of each region and class",
+    "(std and runtime for every 20th program), builds each with --ir-mutant <n> and, when the checker rejects it, with --ir-mutant-unchecked <n>,",
+    "runs the binary and compares it with the baseline; one JSON line per mutant goes to the log, programs already in the log are skipped",
+    "an accepted swap_index is built again with --ir-mutant-kept <n> (the access keeps its check): a twin that runs differently makes a hole;",
+    "the same run keeps an equivalent one equivalent and makes a triage one safe_change, a twin that runs away leaves it triage",
+    "--mutants <file> takes \"set/name n\" lines and builds only those mutants of only those programs",
+    "exit 0 only when mutants ran and none is hole or triage; ZONTAN_SAFE_IR_REBUILD must not be set (it would move the mutant)",
+    "outcomes: needed, conservative, hole, equivalent, triage, safe_change, invalid, guard_full; per program: dropped (baseline build fails, runs away, is unstable or fills the guard heap)",
+].join("\n")
+}
+
+const DEFAULT_ZONTAN: Str = "bin/zontan"
+const DEFAULT_PER_CLASS: Int = 4
+const DEFAULT_FUZZ_SEEDS: Int = 5
+const DEFAULT_FUZZ_COUNT: Int = 200
+const SHARED_REGION_EVERY: Int = 20
+const RUN_MILLIS: Int = 10_000
+const BUILD_MILLIS: Int = 600_000
+const STRICT_ENV: Str = "ZONTAN_SAFE_IR=strict"
+const GUARD_HEAP: Str = "--guard-heap"
+const GUARD_HEAP_FULL: Str = "guard heap full"
+const LOWEST_SIGNAL_STATUS: Int = 129
+const HIGHEST_SIGNAL_STATUS: Int = 159
+const NATIVE_INPUT_LINE_BYTES: Int = 70_000
+const NO_INPUT: Str = "/dev/null"
+const STDIN_FROM_FILE: Str = "input=$1; shift; exec \"$@\" < \"$input\""
+
+const REJECTS: Str = "rejects"
+const ACCEPTS: Str = "accepts"
+const INVALID: Str = "invalid"
+const RAN_SAME: Str = "same"
+const RAN_FAULT: Str = "fault"
+const RAN_DIFFERS: Str = "differs"
+const RAN_RUNAWAY: Str = "runaway"
+const RAN_FULL: Str = "full"
+const RAN_NONE: Str = "none"
+const DROPPED: Str = "dropped"
+const TRIAGE: Str = "triage"
+const HOLE: Str = "hole"
+const SAFE_CHANGE: Str = "safe_change"
+const EQUIVALENT: Str = "equivalent"
+const NOT_STARTED: Int = -1
+const SAFE_IR_REBUILD_VARIABLE: Str = "ZONTAN_SAFE_IR_REBUILD"
+
+const LOG_KEYS: List[Str] = ["program", "n", "description", "checker", "rule", "run", "outcome", "detail"]
+
+struct Options {
+    zontan: Str,
+    work: Str,
+    log: Str,
+    jobs: Int,
+    per_class: Int,
+    sets: List[Str],
+    fuzz_seeds: Int,
+    fuzz_count: Int,
+    only: List[Str],
+    mutants: Str,
+    picked: List[Str],
+}
+
+struct Program {
+    id: Str,
+    dir: Str,
+    file: Str,
+    stdin_file: Str,
+    args: List[Str],
+    flags: List[Str],
+    index: Int,
+}
+
+struct Ran {
+    status: Int,
+    stdout: Str,
+    stderr: Str,
+    timed_out: Bool,
+}
+
+struct Span {
+    region: Str,
+    class: Str,
+    first: Int,
+    count: Int,
+}
+
+struct Row {
+    program: Str,
+    n: Int,
+    description: Str,
+    checker: Str,
+    rule: Str,
+    run: Str,
+    outcome: Str,
+    detail: Str,
+}
+
+pub fn outcome_of(checker: Str, ran: Str) -> Str {
+    if checker == INVALID {
+        return INVALID
+    }
+    if ran == RAN_FULL {
+        return "guard_full"
+    }
+    if checker == REJECTS {
+        return if ran == RAN_SAME { "conservative" } else { "needed" }
+    }
+    if ran == RAN_FAULT { HOLE } else if ran == RAN_SAME { EQUIVALENT } else { TRIAGE }
+}
+
+fn is_signal(status: Int) -> Bool {
+    status >= LOWEST_SIGNAL_STATUS && status <= HIGHEST_SIGNAL_STATUS
+}
+
+fn same_run(base: Ran, other: Ran) -> Bool {
+    base.status == other.status && base.stdout == other.stdout && base.stderr == other.stderr && base.timed_out == other.timed_out
+}
+
+pub fn run_kind(base: Ran, mutant: Ran) -> Str {
+    if mutant.stderr.contains(GUARD_HEAP_FULL) {
+        RAN_FULL
+    } else if same_run(base, mutant) {
+        RAN_SAME
+    } else if mutant.timed_out {
+        RAN_RUNAWAY
+    } else if is_signal(mutant.status) {
+        RAN_FAULT
+    } else {
+        RAN_DIFFERS
+    }
+}
+
+fn ran_of(result: Result[Output, Str]) -> Ran {
+    match result {
+        Ok(out) => Ran { status: out.status, stdout: out.stdout, stderr: out.stderr, timed_out: out.timed_out },
+        Err(why) => Ran { status: NOT_STARTED, stdout: "", stderr: why, timed_out: false },
+    }
+}
+
+fn built(options: Options, program: Program, out: Str, extra: List[Str]) -> Ran uses process {
+    let mut cmd = command(options.zontan, ["build", program.file, "-o", out] + program.flags + [GUARD_HEAP] + extra)
+    cmd.dir = program.dir
+    cmd.env = [STRICT_ENV]
+    cmd.timeout_millis = BUILD_MILLIS
+    ran_of(run(cmd))
+}
+
+fn executed(program: Program, binary: Str) -> Ran uses process {
+    let mut cmd = command("/bin/sh", ["-c", STDIN_FROM_FILE, "sh", program.stdin_file, binary] + program.args)
+    cmd.dir = program.dir
+    cmd.timeout_millis = RUN_MILLIS
+    ran_of(run(cmd))
+}
+
+fn lines_starting(text: Str, prefix: Str) -> List[Str] {
+    text.split("\n").filter(fn(line) { line.starts_with(prefix) })
+}
+
+pub fn spans_of(listing: Str) -> List[Span] {
+    let mut spans: List[Span] = []
+    for line in lines_starting(listing, "ir-mutant: ") {
+        let words = line.split(" ")
+        if words.len() == 5 {
+            spans = spans.push(Span { region: words[1], class: words[2], first: words[3].to_int().unwrap_or(0), count: words[4].to_int().unwrap_or(0) })
+        }
+    }
+    spans
+}
+
+pub fn spread(span: Span, per_class: Int) -> List[Int] {
+    let taken = if span.count < per_class { span.count } else { per_class }
+    range(0, taken).map(fn(i) { span.first + i * span.count / taken })
+}
+
+pub fn chosen_mutants(spans: List[Span], per_class: Int, index: Int) -> List[Int] {
+    let shared_too = index % SHARED_REGION_EVERY == 0
+    let mut chosen: List[Int] = []
+    for span in spans {
+        if span.region == "own" || shared_too {
+            chosen = chosen + spread(span, per_class)
+        }
+    }
+    chosen
+}
+
+pub fn picked_for(picked: List[Str], id: Str) -> List[Int] {
+    let mut chosen: List[Int] = []
+    for line in picked {
+        let words = line.trim().split(" ")
+        if words[0] == id {
+            chosen = chosen.push(words[1].to_int().unwrap_or(NOT_STARTED))
+        }
+    }
+    chosen
+}
+
+pub fn picked_lines(text: Str) -> Result[List[Str], Str] {
+    let picked = text.split("\n").filter(fn(line) { line.trim() != "" })
+    for line in picked {
+        let words = line.trim().split(" ")
+        if words.len() != 2 || words[1].to_int().unwrap_or(NOT_STARTED) < 0 {
+            return Err("--mutants: \"${line}\" is not \"set/name n\" with n >= 0")
+        }
+    }
+    Ok(picked)
+}
+
+pub fn unknown_picked(wanted: List[Str], programs: List[Program]) -> List[Str] {
+    let ids = programs.map(fn(program) { program.id })
+    wanted.filter(fn(id) { !ids.contains(id) })
+}
+
+pub fn picked_programs(picked: List[Str]) -> List[Str] {
+    counted(picked.filter(fn(line) { line.trim() != "" }).map(fn(line) { line.trim().split(" ")[0] })).map(fn(entry) { entry.split(" ")[0] })
+}
+
+pub fn rejection_rule(stderr: Str) -> Str {
+    let found = lines_starting(stderr, "safe-ir: ")
+    if found.len() == 0 {
+        return ""
+    }
+    let head = found[0].slice(byte_len("safe-ir: "), byte_len(found[0])).split(": ")[0].split(" ")
+    head[head.len() - 1]
+}
+
+fn description_of(stderr: Str, n: Int) -> Str {
+    let found = lines_starting(stderr, "ir-mutant: ${n} ")
+    if found.len() == 0 { "" } else { found[0] }
+}
+
+fn short(text: Str) -> Str {
+    let rows = text.split("\n").filter(fn(row) { row.trim() != "" })
+    if rows.len() == 0 {
+        return ""
+    }
+    let row = rows[rows.len() - 1]
+    if row.len() > 200 { row.slice(0, 200) } else { row }
+}
+
+fn mutant_row(options: Options, program: Program, base: Ran, place: Str, n: Int) -> Row uses process {
+    let binary = "${place}/m${n}"
+    let checked = built(options, program, binary, ["--ir-mutant", "${n}"])
+    let description = description_of(checked.stderr, n)
+    let rule = rejection_rule(checked.stderr)
+    let mut row = Row { program: program.id, n: n, description: description, checker: ACCEPTS, rule: rule, run: RAN_NONE, outcome: "", detail: "" }
+    if checked.status != 0 && rule == "" {
+        row.checker = INVALID
+        row.outcome = INVALID
+        row.detail = "after acceptance: ${short(checked.stderr)}"
+        return row
+    }
+    if checked.status != 0 {
+        row.checker = REJECTS
+        let unchecked = built(options, program, binary, ["--ir-mutant-unchecked", "${n}"])
+        if unchecked.status != 0 {
+            row.outcome = INVALID
+            row.detail = "unchecked build: ${short(unchecked.stderr)}"
+            return row
+        }
+    }
+    let ran = executed(program, binary)
+    if ran.status == NOT_STARTED {
+        row.outcome = INVALID
+        row.detail = "run did not start: ${ran.stderr}"
+        return row
+    }
+    row.run = run_kind(base, ran)
+    row.outcome = outcome_of(row.checker, row.run)
+    if row.run != RAN_SAME {
+        row.detail = exit_text(ran)
+    }
+    if needs_kept_twin(row) {
+        row = with_kept_twin(options, program, row, ran, "${place}/k${n}")
+    }
+    let removed = quietly("rm", ["-f", binary])
+    row
+}
+
+pub fn needs_kept_twin(row: Row) -> Bool {
+    row.checker == ACCEPTS && (row.outcome == TRIAGE || row.outcome == EQUIVALENT) && row.description.contains(" swap_index ")
+}
+
+fn exit_text(ran: Ran) -> Str {
+    "exit ${ran.status}${if ran.timed_out { " (timed out)" } else { "" }}: ${short(ran.stderr)}"
+}
+
+fn with_kept_twin(options: Options, program: Program, row: Row, ran: Ran, binary: Str) -> Row uses process {
+    let mut decided = row
+    let twin = built(options, program, binary, ["--ir-mutant-kept", "${row.n}"])
+    if twin.status != 0 {
+        decided.detail = "${row.detail}; no kept twin: ${short(twin.stderr)}"
+        return decided
+    }
+    let twin_ran = executed(program, binary)
+    let removed = quietly("rm", ["-f", binary])
+    decided.outcome = twin_outcome(row.outcome, ran, twin_ran)
+    decided.detail = "${row.detail}; kept twin ${if decided.outcome == HOLE || decided.outcome == TRIAGE { exit_text(twin_ran) } else { "runs the same" }}"
+    decided
+}
+
+pub fn twin_outcome(outcome: Str, mutant: Ran, twin: Ran) -> Str {
+    if !same_run(mutant, twin) {
+        HOLE
+    } else if twin.timed_out {
+        TRIAGE
+    } else if outcome == EQUIVALENT {
+        EQUIVALENT
+    } else {
+        SAFE_CHANGE
+    }
+}
+
+fn quietly(program: Str, given: List[Str]) -> Bool uses process {
+    match run(command(program, given)) {
+        Ok(out) => out.status == 0,
+        Err(_) => false,
+    }
+}
+
+fn dropped(program: Program, why: Str) -> Row {
+    Row { program: program.id, n: -1, description: "", checker: "", rule: "", run: RAN_NONE, outcome: DROPPED, detail: why }
+}
+
+fn program_rows(options: Options, program: Program) -> List[Row] uses fs, process {
+    let place = "${options.work}/${program.id.replace("/", "-")}"
+    if make_dir(place).is_err() {
+        return [dropped(program, "cannot create ${place}")]
+    }
+    let base_binary = "${place}/base"
+    let base_build = built(options, program, base_binary, [])
+    if base_build.status != 0 {
+        return [dropped(program, "baseline build: ${short(base_build.stderr)}")]
+    }
+    let base = executed(program, base_binary)
+    let again = executed(program, base_binary)
+    if base.timed_out {
+        return [dropped(program, "baseline runs away")]
+    }
+    if base.stderr.contains(GUARD_HEAP_FULL) {
+        return [dropped(program, "baseline fills the guard heap")]
+    }
+    if !same_run(base, again) {
+        return [dropped(program, "baseline is unstable: two runs differ")]
+    }
+    let chosen = if options.picked.len() > 0 {
+        picked_for(options.picked, program.id)
+    } else {
+        let listed = built(options, program, "${place}/list", ["--ir-mutant", "list"])
+        if listed.status != 0 {
+            return [dropped(program, "mutant list: ${short(listed.stderr)}")]
+        }
+        chosen_mutants(spans_of(listed.stdout), options.per_class, program.index)
+    }
+    let rows = chosen.map(fn(n) { mutant_row(options, program, base, place, n) })
+    let removed = quietly("rm", ["-rf", place])
+    rows
+}
+
+fn log_line(row: Row) -> Str {
+    let mut fields: Map[Str, Json] = empty_map()
+    fields = fields.insert("program", JsonStr(row.program)).insert("n", JsonInt(row.n)).insert("description", JsonStr(row.description))
+    fields = fields.insert("checker", JsonStr(row.checker)).insert("rule", JsonStr(row.rule)).insert("run", JsonStr(row.run))
+    fields = fields.insert("outcome", JsonStr(row.outcome)).insert("detail", JsonStr(row.detail))
+    json_text_ordered(JsonMap(fields), LOG_KEYS) + "\n"
+}
+
+fn text_field(record: Json, key: Str) -> Str {
+    match field(record, key) {
+        Some(value) => as_str(value).unwrap_or(""),
+        None => "",
+    }
+}
+
+fn row_of(line: Str) -> Option[Row] {
+    match parse_json(line) {
+        Ok(record) => Some(Row {
+            program: text_field(record, "program"),
+            n: match field(record, "n") {
+                Some(value) => as_int(value).unwrap_or(-1),
+                None => -1,
+            },
+            description: text_field(record, "description"),
+            checker: text_field(record, "checker"),
+            rule: text_field(record, "rule"),
+            run: text_field(record, "run"),
+            outcome: text_field(record, "outcome"),
+            detail: text_field(record, "detail"),
+        }),
+        Err(_) => None,
+    }
+}
+
+fn logged_rows(text: Str) -> List[Row] {
+    let mut rows: List[Row] = []
+    for line in text.split("\n") {
+        if line.trim() != "" {
+            match row_of(line) {
+                Some(row) => rows = rows.push(row),
+                None => {},
+            }
+        }
+    }
+    rows
+}
+
+pub fn class_of(description: Str) -> Str {
+    let words = description.split(" ")
+    if words.len() < 4 { "" } else { words[3] }
+}
+
+fn rule_family(rule: Str) -> Str {
+    rule.split(".")[0]
+}
+
+fn counted(items: List[Str]) -> List[Str] {
+    let mut seen: List[Str] = []
+    for item in items {
+        if !seen.contains(item) {
+            seen = seen.push(item)
+        }
+    }
+    seen.sort().map(fn(item) { "${item} ${items.filter(fn(other) { other == item }).len()}" })
+}
+
+pub fn summary_lines(rows: List[Row]) -> List[Str] {
+    let mutants = rows.filter(fn(row) { row.outcome != DROPPED })
+    let mut lines: List[Str] = ["programs ${counted(rows.map(fn(row) { row.program })).len()}, dropped ${rows.filter(fn(row) { row.outcome == DROPPED }).len()}, mutants ${mutants.len()}"]
+    lines = lines.push("outcomes: ${counted(mutants.map(fn(row) { row.outcome })).join(", ")}")
+    let classes = counted(mutants.map(fn(row) { class_of(row.description) })).map(fn(entry) { entry.split(" ")[0] })
+    for class in classes {
+        let mine = mutants.filter(fn(row) { class_of(row.description) == class })
+        let rejected = mine.filter(fn(row) { row.checker == REJECTS })
+        lines = lines.push("${class}: ${mine.len()} mutants; rejected by ${counted(rejected.map(fn(row) { rule_family(row.rule) })).join(", ")}; outcomes ${counted(mine.map(fn(row) { row.outcome })).join(", ")}")
+    }
+    for row in mutants.filter(fn(row) { row.outcome == HOLE || row.outcome == TRIAGE || row.outcome == INVALID }) {
+        lines = lines.push("${row.outcome}: ${row.program} ${row.description} (${row.run}; ${row.detail})")
+    }
+    lines
+}
+
+fn work_through(options: Options, mine: List[Program]) -> Int uses io, fs, process {
+    for program in mine {
+        let rows = program_rows(options, program)
+        for row in rows {
+            let appended = append_file(options.log, log_line(row))
+        }
+        let holes = rows.filter(fn(row) { row.outcome == HOLE }).len()
+        print("${program.id}: ${rows.len()} rows${if holes > 0 { ", ${holes} HOLES" } else { "" }}")
+    }
+    mine.len()
+}
+
+fn shard(items: List[Program], jobs: Int, index: Int) -> List[Program] {
+    let mut mine: List[Program] = []
+    let mut at = 0
+    for item in items {
+        if at % jobs == index {
+            mine = mine.push(item)
+        }
+        at += 1
+    }
+    mine
+}
+
+fn native_input() -> Str {
+    "a\r\nb\n\n${range(0, NATIVE_INPUT_LINE_BYTES).map(fn(_) { "x" }).join("")}\nlast\r"
+}
+
+fn args_of(file: Str) -> List[Str] uses fs {
+    match read_file(file) {
+        Ok(text) => text.split("\n").filter(fn(line) { line != "" }),
+        Err(_) => ["one", "twö", "", "three four"],
+    }
+}
+
+fn sources(dir: Str) -> List[Str] uses fs {
+    list_dir(dir).unwrap_or([]).filter(fn(name) { name.ends_with(".zt") }).map(fn(name) { name.replace(".zt", "") }).sort()
+}
+
+fn native_programs(options: Options, repo: Str) -> Result[List[Program], Str] uses fs {
+    let dir = "${repo}/tests/native"
+    let input = "${options.work}/native.in"
+    write_file(input, native_input()).map_err(fn(_) { "cannot write ${input}" })?
+    Ok(sources(dir).map(fn(name) { Program { id: "native/${name}", dir: dir, file: "${name}.zt", stdin_file: input, args: args_of("${dir}/expected/${name}.args"), flags: [], index: 0 } }))
+}
+
+fn parallel_programs(repo: Str) -> List[Program] uses fs {
+    let dir = "${repo}/tests/parallel"
+    sources(dir).map(fn(name) { Program { id: "parallel/${name}", dir: dir, file: "${name}.zt", stdin_file: NO_INPUT, args: [], flags: ["--parallel-always"], index: 0 } })
+}
+
+fn fuzz_programs(options: Options, repo: Str, seed: Int) -> Result[List[Program], Str] uses fs, process {
+    let dir = "${options.work}/fuzz-${seed}"
+    make_dir(dir).map_err(fn(_) { "cannot create ${dir}" })?
+    let mut cmd = command(options.zontan, ["run", "${repo}/tools/fuzz.zt", "${seed}", "${options.fuzz_count}", dir])
+    cmd.timeout_millis = BUILD_MILLIS
+    let made = ran_of(run(cmd))
+    if made.status != 0 {
+        return Err("fuzz seed ${seed}: ${short(made.stderr)}")
+    }
+    Ok(sources(dir).map(fn(name) { Program { id: "fuzz${seed}/${name}", dir: dir, file: "${name}.zt", stdin_file: input_or_none("${dir}/${name}.in"), args: [], flags: [], index: 0 } }))
+}
+
+fn input_or_none(file: Str) -> Str uses fs {
+    if exists(file) { file } else { NO_INPUT }
+}
+
+fn numbered(programs: List[Program]) -> List[Program] {
+    let mut placed: List[Program] = []
+    for at in range(0, programs.len()) {
+        let mut program = programs[at]
+        program.index = at
+        placed = placed.push(program)
+    }
+    placed
+}
+
+fn parse_options(given: List[Str]) -> Result[Options, Str] {
+    let mut options = Options { zontan: DEFAULT_ZONTAN, work: "", log: "", jobs: 1, per_class: DEFAULT_PER_CLASS, sets: ["native", "parallel", "fuzz"], fuzz_seeds: DEFAULT_FUZZ_SEEDS, fuzz_count: DEFAULT_FUZZ_COUNT, only: [], mutants: "", picked: [] }
+    let mut at = 0
+    while at < given.len() {
+        let flag = given[at]
+        if flag == "--only" {
+            options.only = given.slice(at + 1, given.len())
+            at = given.len()
+        } else if at + 1 < given.len() && ["--zontan", "--work", "--log", "--sets", "--mutants"].contains(flag) {
+            let value = given[at + 1]
+            match flag {
+                "--zontan" => options.zontan = value,
+                "--work" => options.work = value,
+                "--log" => options.log = value,
+                "--mutants" => options.mutants = value,
+                _ => options.sets = value.split(","),
+            }
+            at += 1
+        } else if at + 1 < given.len() && ["--jobs", "--per-class", "--fuzz-seeds", "--fuzz-count"].contains(flag) {
+            let value = given[at + 1].to_int().unwrap_or(-1)
+            if value < 0 || value == 0 && flag != "--fuzz-seeds" {
+                return Err("${flag} wants a positive number")
+            }
+            match flag {
+                "--jobs" => options.jobs = value,
+                "--per-class" => options.per_class = value,
+                "--fuzz-seeds" => options.fuzz_seeds = value,
+                _ => options.fuzz_count = value,
+            }
+            at += 1
+        } else {
+            return Err("${flag}: unknown option or missing value\n${usage()}")
+        }
+        at += 1
+    }
+    for set in options.sets {
+        if !["native", "parallel", "fuzz"].contains(set) {
+            return Err("--sets: ${set} is not native, parallel or fuzz")
+        }
+    }
+    Ok(options)
+}
+
+fn absolute(path: Str, repo: Str) -> Str {
+    if path.starts_with("/") { path } else { "${repo}/${path}" }
+}
+
+fn all_programs(options: Options, repo: Str) -> Result[List[Program], Str] uses fs, process {
+    let mut programs: List[Program] = []
+    if options.sets.contains("native") {
+        programs = programs + native_programs(options, repo)?
+    }
+    if options.sets.contains("parallel") {
+        programs = programs + parallel_programs(repo)
+    }
+    if options.sets.contains("fuzz") {
+        for seed in range(1, options.fuzz_seeds + 1) {
+            programs = programs + fuzz_programs(options, repo, seed)?
+        }
+    }
+    let numbered_programs = numbered(programs)
+    Ok(if options.only.len() == 0 { numbered_programs } else { numbered_programs.filter(fn(program) { options.only.contains(program.id) }) })
+}
+
+fn mutation_run(given: List[Str]) -> Result[Bool, Str] uses io, env, fs, process, task {
+    let asked = parse_options(given)?
+    let repo = match getenv("PWD") {
+        Some(dir) => dir,
+        None => return Err("cannot find the working directory"),
+    }
+    let work = if asked.work == "" { "${repo}/.ir-mutants-work" } else { absolute(asked.work, repo) }
+    let mut options = asked
+    options.work = work
+    options.log = if asked.log == "" { "${work}.jsonl" } else { absolute(asked.log, repo) }
+    options.zontan = absolute(asked.zontan, repo)
+    if asked.mutants != "" {
+        options.picked = picked_lines(read_file(absolute(asked.mutants, repo)).map_err(fn(_) { "cannot read ${asked.mutants}" })?)?
+        options.only = picked_programs(options.picked)
+    }
+    if getenv(SAFE_IR_REBUILD_VARIABLE).is_some() {
+        return Err("${SAFE_IR_REBUILD_VARIABLE} is set: a forced rebuild applies the mutant number again to other IR; unset it")
+    }
+    if exists(work) {
+        return Err("${work} exists; give a new --work directory")
+    }
+    make_dir(work).map_err(fn(_) { "cannot create ${work}" })?
+    let done = if exists(options.log) { logged_rows(read_file(options.log).unwrap_or("")).map(fn(row) { row.program }) } else { [] }
+    let programs = all_programs(options, repo)?
+    let unknown = unknown_picked(options.only, programs)
+    if unknown.len() > 0 {
+        let removed = quietly("rm", ["-rf", work])
+        return Err("not in the chosen sets: ${unknown.join(", ")}")
+    }
+    let pending = programs.filter(fn(program) { !done.contains(program.id) })
+    print("${pending.len()} programs to run, log ${options.log}")
+    let mut tasks: List[Task[Int]] = []
+    for index in range(0, options.jobs) {
+        let mine = shard(pending, options.jobs, index)
+        tasks = tasks.push(spawn(fn() { work_through(options, mine) }))
+    }
+    for task in tasks {
+        let finished = wait(task).map_err(fn(e) { "a worker task failed: ${e}" })?
+    }
+    let removed = quietly("rm", ["-rf", work])
+    let rows = logged_rows(read_file(options.log).unwrap_or(""))
+    for line in summary_lines(rows) {
+        print(line)
+    }
+    Ok(passed(rows))
+}
+
+pub fn passed(rows: List[Row]) -> Bool {
+    rows.any(fn(row) { row.outcome != DROPPED }) && !rows.any(fn(row) { row.outcome == HOLE || row.outcome == TRIAGE })
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs, process, task {
+    match mutation_run(args()) {
+        Ok(true) => Ok(()),
+        Ok(false) => exit(1),
+        Err(message) => {
+            eprint(message)
+            exit(2)
+        },
+    }
+}
+
+fn ran(status: Int, stdout: Str, stderr: Str, timed_out: Bool) -> Ran {
+    Ran { status: status, stdout: stdout, stderr: stderr, timed_out: timed_out }
+}
+
+test "the outcome table: a rejection" {
+    assert outcome_of(REJECTS, RAN_FAULT) == "needed"
+    assert outcome_of(REJECTS, RAN_SAME) == "conservative"
+    assert outcome_of(REJECTS, RAN_DIFFERS) == "needed"
+    assert outcome_of(REJECTS, RAN_RUNAWAY) == "needed"
+}
+
+test "the outcome table: an acceptance" {
+    assert outcome_of(ACCEPTS, RAN_FAULT) == "hole"
+    assert outcome_of(ACCEPTS, RAN_SAME) == "equivalent"
+    assert outcome_of(ACCEPTS, RAN_DIFFERS) == "triage"
+    assert outcome_of(ACCEPTS, RAN_RUNAWAY) == "triage"
+}
+
+test "the outcome table: a build that fails after the checker, and a full guard heap" {
+    assert outcome_of(INVALID, RAN_NONE) == "invalid"
+    assert outcome_of(ACCEPTS, RAN_FULL) == "guard_full"
+    assert outcome_of(REJECTS, RAN_FULL) == "guard_full"
+}
+
+test "a kept twin that runs the same makes a safe change, one that stops on its check a hole" {
+    let mutant = ran(0, "2\n", "", false)
+    assert twin_outcome(TRIAGE, mutant, ran(0, "2\n", "", false)) == SAFE_CHANGE
+    assert twin_outcome(TRIAGE, mutant, ran(1, "", "index 5 is out of bounds for a list of length 3", false)) == HOLE
+    assert twin_outcome(EQUIVALENT, mutant, ran(0, "2\n", "", false)) == EQUIVALENT
+    assert twin_outcome(EQUIVALENT, mutant, ran(1, "", "index 5 is out of bounds for a list of length 3", false)) == HOLE
+    let runaway = ran(137, "part", "", true)
+    assert twin_outcome(TRIAGE, runaway, runaway) == TRIAGE
+}
+
+test "every accepted swap_index gets a kept twin, nothing else does" {
+    let accepted = Row { program: "native/a", n: 3, description: "ir-mutant: 3 own swap_index f0 m b0 v1: v2 -> v3", checker: ACCEPTS, rule: "", run: RAN_SAME, outcome: EQUIVALENT, detail: "" }
+    assert needs_kept_twin(accepted)
+    let mut differs = accepted
+    differs.outcome = TRIAGE
+    assert needs_kept_twin(differs)
+    let mut rejected = accepted
+    rejected.checker = REJECTS
+    rejected.outcome = "conservative"
+    assert !needs_kept_twin(rejected)
+    let mut other = accepted
+    other.description = "ir-mutant: 3 own swap_count f0 m b0 v1: x"
+    assert !needs_kept_twin(other)
+}
+
+test "a run passes only with mutants and no hole or triage" {
+    let row = Row { program: "native/a", n: 0, description: "", checker: ACCEPTS, rule: "", run: RAN_SAME, outcome: EQUIVALENT, detail: "" }
+    let mut open = row
+    open.outcome = TRIAGE
+    let mut gone = row
+    gone.outcome = DROPPED
+    assert passed([row, gone])
+    assert !passed([gone])
+    assert !passed([])
+    assert !passed([row, open])
+}
+
+test "a run is the same, a fault, a runaway or differs" {
+    let base = ran(0, "out", "", false)
+    assert run_kind(base, ran(0, "out", "", false)) == RAN_SAME
+    assert run_kind(base, ran(139, "", "", false)) == RAN_FAULT
+    assert run_kind(base, ran(138, "", "", false)) == RAN_FAULT
+    assert run_kind(base, ran(-1, "", "", true)) == RAN_RUNAWAY
+    assert run_kind(base, ran(1, "", "index out of range", false)) == RAN_DIFFERS
+    assert run_kind(base, ran(0, "other", "", false)) == RAN_DIFFERS
+    assert run_kind(base, ran(1, "", "guard heap full: over", false)) == RAN_FULL
+    assert run_kind(ran(139, "", "", false), ran(139, "", "", false)) == RAN_SAME
+}
+
+test "the listing gives spans and the sample spreads over each" {
+    let spans = spans_of("ir-mutant: own drop_order 0 10\nir-mutant: own shift_range 10 2\nnoise\nir-mutant: std drop_order 12 0\nir-mutant: runtime forge_check 12 8\n")
+    assert spans.len() == 4
+    assert spans[1] == Span { region: "own", class: "shift_range", first: 10, count: 2 }
+    assert spread(spans[0], 4) == [0, 2, 5, 7]
+    assert spread(spans[1], 4) == [10, 11]
+    assert spread(spans[2], 4) == []
+    assert chosen_mutants(spans, 4, 1) == [0, 2, 5, 7, 10, 11]
+    assert chosen_mutants(spans, 4, 20) == [0, 2, 5, 7, 10, 11, 12, 14, 16, 18]
+}
+
+test "the rejection rule and the class come from the compiler's lines" {
+    assert rejection_rule("ir-mutant: 0 own drop_order f0 main b2 v26: order v29 < v26 removed\nsafe-ir: user f0 main b3 v- O2: the claim\n") == "O2"
+    assert rejection_rule("error: something else\n") == ""
+    assert rejection_rule("safe-ir: std f41 click[Int, Int] b3 v72 V1.4: no field\n") == "V1.4"
+    assert class_of("ir-mutant: 0 own drop_order f0 main b2 v26: order removed") == "drop_order"
+    assert description_of("x\nir-mutant: 12 own forge_check f1 g b0 v3: check kept -> free\n", 12) == "ir-mutant: 12 own forge_check f1 g b0 v3: check kept -> free"
+}
+
+test "picked mutants name their programs and numbers" {
+    let picked = ["fuzz4/fuzz_4_68 5045", "native/a 3", "fuzz4/fuzz_4_68 12", "  "]
+    assert picked_for(picked, "fuzz4/fuzz_4_68") == [5045, 12]
+    assert picked_for(picked, "native/b") == []
+    assert picked_programs(picked) == ["fuzz4/fuzz_4_68", "native/a"]
+    assert picked_lines("native/a 3\n\nfuzz1/b 0\n").unwrap_or([]) == ["native/a 3", "fuzz1/b 0"]
+    assert picked_lines("native/a x\n").is_err()
+    assert picked_lines("native/a\n").is_err()
+    assert picked_lines("native/a -2\n").is_err()
+    let known = [Program { id: "native/a", dir: "", file: "", stdin_file: "", args: [], flags: [], index: 0 }]
+    assert unknown_picked(["native/a", "native/nosuch"], known) == ["native/nosuch"]
+    assert parse_options(["--mutants", "m.txt"]).unwrap_or(empty_options()).mutants == "m.txt"
+}
+
+test "a log line reads back as the same row" {
+    let row = Row { program: "native/a", n: 3, description: "ir-mutant: 3 own x f0 m b0 v1: \"q\"", checker: REJECTS, rule: "V3.B", run: RAN_FAULT, outcome: "needed", detail: "exit 139: \n" }
+    assert logged_rows(log_line(row) + "\n" + log_line(row)) == [row, row]
+}
+
+test "the summary counts outcomes and the rules per class, and lists holes" {
+    let rows = [
+        Row { program: "native/a", n: 0, description: "ir-mutant: 0 own drop_order f0 m b0 v1: x", checker: REJECTS, rule: "O2", run: RAN_SAME, outcome: "conservative", detail: "" },
+        Row { program: "native/a", n: 4, description: "ir-mutant: 4 own forge_check f0 m b0 v2: y", checker: ACCEPTS, rule: "", run: RAN_FAULT, outcome: "hole", detail: "exit 139: " },
+        Row { program: "native/b", n: -1, description: "", checker: "", rule: "", run: RAN_NONE, outcome: DROPPED, detail: "baseline runs away" },
+    ]
+    let lines = summary_lines(rows)
+    assert lines[0] == "programs 2, dropped 1, mutants 2"
+    assert lines[1] == "outcomes: conservative 1, hole 1"
+    assert lines[2] == "drop_order: 1 mutants; rejected by O2 1; outcomes conservative 1"
+    assert lines[4].starts_with("hole: native/a ir-mutant: 4 own forge_check")
+}
+
+test "options read flags and refuse the rest" {
+    let options = parse_options(["--jobs", "3", "--sets", "native,parallel", "--per-class", "2", "--only", "native/a"]).unwrap_or(empty_options())
+    assert options.jobs == 3 && options.per_class == 2 && options.sets == ["native", "parallel"] && options.only == ["native/a"]
+    assert parse_options(["--jobs", "0"]).is_err()
+    assert parse_options(["--sets", "native,wasm"]).is_err()
+    assert parse_options(["--bogus"]).is_err()
+    assert parse_options([]).unwrap_or(empty_options()).fuzz_count == DEFAULT_FUZZ_COUNT
+}
+
+fn empty_options() -> Options {
+    Options { zontan: "", work: "", log: "", jobs: 0, per_class: 0, sets: [], fuzz_seeds: 0, fuzz_count: 0, only: [], mutants: "", picked: [] }
+}

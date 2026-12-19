@@ -25,6 +25,51 @@ pub fn const_int(ctx: Ctx, module_index: Int, item: Int) -> Result[Option[Int], 
     }
 }
 
+pub fn refers_to_itself(ctx: Ctx, module_index: Int, start: Int) -> Bool {
+    let mut seen: List[Int] = []
+    let mut pending = consts_named_by_item(ctx, module_index, start)
+    while pending.len() > 0 {
+        let item = pending[pending.len() - 1]
+        pending = pending.take(pending.len() - 1)
+        if item == start {
+            return true
+        }
+        if !seen.contains(item) {
+            seen = seen.push(item)
+            pending = pending.concat(consts_named_by_item(ctx, module_index, item))
+        }
+    }
+    false
+}
+
+fn consts_named_by_item(ctx: Ctx, module_index: Int, item: Int) -> List[Int] {
+    match ctx.tree.items[item].kind {
+        IConst(decl) => consts_named(ctx, module_index, decl.value),
+        _ => [],
+    }
+}
+
+fn consts_named(ctx: Ctx, module_index: Int, id: Int) -> List[Int] {
+    let parts = match ctx.ast.exprs[id].kind {
+        EName(name) => return match lookup(ctx, name) {
+            Some(SymConst(_, OriginItem(owner, item))) if owner == module_index => [item],
+            _ => [],
+        },
+        EParen(inner) => [inner],
+        EUnary { operand, .. } => [operand],
+        EBinary { lhs, rhs, .. } => [lhs, rhs],
+        EList(items) => items,
+        EStructLit { fields, .. } => fields.map(fn(field) { field.value }),
+        ECall { args, .. } => args,
+        _ => [],
+    }
+    let mut named: List[Int] = []
+    for part in parts {
+        named = named.concat(consts_named(ctx, module_index, part))
+    }
+    named
+}
+
 fn item_value(ctx: Ctx, module_index: Int, item: Int, visiting: List[Int]) -> ConstInt {
     if visiting.contains(item) {
         return IntUnknown

@@ -1,7 +1,7 @@
 # std.web
 
 ```
-import std.web (Html, Attr, Cmd, Step, App, Page, Event, el, text, lazy, attr, flag, key, on_click, on_input, on_submit, on, map_msg, to_html, step, app, listen, start, fetch, fetch_with, after, focus, load_item, save_item, remove_item, path, go, set_title, open, click, input, submit, fire, window, visit, requests, respond, respond_error, advance, html, text_of)
+import std.web (Html, Attr, Cmd, Step, App, Page, Event, el, text, lazy, attr, flag, key, on_click, on_input, on_submit, on, map_msg, to_html, step, app, listen, start, fetch, fetch_with, after, focus, load_item, save_item, remove_item, path, go, set_title, open, click, input, submit, fire, window, visit, requests, respond, respond_error, advance, html, text_of, send_js, listen_js, message_js, sent_js)
 ```
 
 A page in the Elm architecture: a model, `update(model, msg) -> Step` and `view(model) -> Html[Msg]`. `main` ends in
@@ -34,6 +34,9 @@ plays an event script; `zontan build --target web` writes the page for a browser
 | `focus(id: Str) -> Cmd[M]` uses `web` | Focuses the element with that `id` after the frame (nothing when there is none) |
 | `load_item(key: Str) -> Option[Str]`, `save_item(key, value)`, `remove_item(key)` uses `web` | The origin's local storage |
 | `path() -> Str`, `go(path: Str)`, `set_title(text: Str)` uses `web` | Path, query and fragment; a new history entry without reload; the document title |
+| `send_js(name: Str, text: Str) -> Cmd[M]` uses `js` | A command: text for the page's own script, or for the program that shows the page in a window (name `shell`) |
+| `listen_js(app, name: Str, handle: fn(Str) -> Option[M]) -> App[S, M]` uses `js` | Receives the texts sent to that name |
+| `message_js(page, name: Str, text: Str)`, `sent_js(page) -> List[Str]` | In tests: delivers a script's message; every send since `open` as `"<name> <text>"` |
 | `open(app) -> Page[S, M]` | Mounts the first view on a reference DOM and issues the first step's commands |
 | `click(page, selector)`, `input(page, selector, value)`, `submit(page, selector)`, `fire(page, selector, event, data)` | Sends one event to the first match and returns the page after `update` and one frame |
 | `window(page, event: Str, data: Event)`, `visit(page, path: Str)` | A window event; a history move (`path()` changes) followed by `popstate` |
@@ -63,6 +66,10 @@ plays an event script; `zontan build --target web` writes the page for a browser
 - Commands of a step are issued after the frame that shows its model. Naming `update` in `app(...)` charges its
   effects to the caller: `main` and every test that opens the page list `net` when `update` calls `fetch`.
 - A window listener also sees an element's event after the element's own handlers, as the event bubbles up.
+- `send_js` and `listen_js` carry text only. A `.js` page's site calls `mount(element, handlers)`: a send goes to
+  `handlers[name]`, and `send(name, text)` of the object `mount` resolves to reaches `listen_js`. A `.js` mount without a
+  table sends nowhere. Only the one-file `.html` page hands sends to the webview's message handler of that name
+  when there is one (a `std.desktop` window). Texts arrive after the current step, never inside it.
 - Storage, path and title are one per process: a test that writes them sees them in the next `open` of the same
   test; each test runs in its own process. The path starts as `/`.
 
@@ -75,6 +82,7 @@ every line that produces a message.
 |---|---|
 | `click <sel>`, `input <sel> <text>`, `submit <sel>`, `key <sel> <key>` (a `keydown`), `fire <sel> <event>` | An event on the first match |
 | `window <event> [key]`, `visit <path>` | A window event; a history move followed by `popstate` |
+| `message_js <name> <text>` | A text from the page's script |
 | `respond <status> <body>`, `drop` | Answers the oldest waiting request, or fails it with `Unreachable(url)` |
 | `wait <millis>` | Moves the clock and fires the timers that are due, in order |
 | `item <key> <text>` | Sets a storage item (for reads after this line) |
@@ -82,8 +90,8 @@ every line that produces a message.
 
 - Text after the selector or key may hold spaces and the escapes `\n`, `\t` and `\\`. Empty lines and lines that
   start with `#` are skipped.
-- The session prints `request <method> <url>` when a request starts, `go <path>` and `title <text>` when the page
-  calls them, the program's own output, and at the end the whole page when the script never said `show`.
+- The session prints `request <method> <url>` when a request starts, `send_js <name> <text>` for a send, `go <path>` and
+  `title <text>` when the page calls them, the program's own output, and at the end the whole page when the script never said `show`.
 - A malformed line makes `start` return `Err("script line N: ...")`, so the program exits with 1. A selector with
   no match aborts. Nothing leaves the process: requests wait for `respond`, timers for `wait`.
 

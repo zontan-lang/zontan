@@ -292,6 +292,8 @@ func serveHTTP(conn *tls.Conn, name string) {
 		if size, sized := requestedSize(name, req.path); sized {
 			fmt.Fprintf(writer, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: %s\r\n\r\n", size, connection)
 			patternBody(writer, size)
+		} else if target, ok := strings.CutPrefix(req.path, "/redirect/"); ok {
+			fmt.Fprintf(writer, "HTTP/1.1 302 Found\r\nLocation: %s\r\nContent-Length: 0\r\nConnection: %s\r\n\r\n", target, connection)
 		} else {
 			body := []byte(req.method + " " + req.path + " on " + name + "\n")
 			if req.method == "POST" || req.method == "PUT" {

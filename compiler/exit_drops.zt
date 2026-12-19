@@ -11,18 +11,22 @@ pub fn skip_drops_before_exit(program: mut IrProgram) -> Unit {
     let straight = straight_to_exit(func)
     for block in range(0, func.blocks.len()) {
         if straight[block] {
-            func.blocks[block].insts = func.blocks[block].insts.filter(fn(inst) { !is_drop(inst.op) })
+            func.blocks[block].insts = without_drops(func.blocks[block].insts)
         }
     }
     program.funcs[main] = func
 }
 
-fn is_drop(op: Op) -> Bool {
-    match op {
-        ODrop(_) => true,
-        ODropKeeping { .. } => true,
-        _ => false,
+fn without_drops(insts: List[Inst]) -> List[Inst] {
+    let mut out: List[Inst] = []
+    for inst in insts {
+        match inst.op {
+            ODrop(_) => {},
+            ODropKeeping { kept, .. } => out = out + kept.map(fn(value) { Inst { results: [], op: ODup(value) } }),
+            _ => out = out.push(inst),
+        }
     }
+    out
 }
 
 fn is_call(op: Op) -> Bool {
@@ -47,4 +51,18 @@ fn straight_to_exit(func: Func) -> List[Bool] {
         }
     }
     straight
+}
+
+test "a skipped drop keeping fields gives each kept field its count" {
+    let insts = [
+        Inst { results: [], op: ODrop(1) },
+        Inst { results: [], op: ODropKeeping { value: 2, kept: [3, 4], released: [] } },
+        Inst { results: [], op: ODropKeeping { value: 5, kept: [], released: [] } },
+        Inst { results: [6], op: ODup(7) },
+    ]
+    let ops = without_drops(insts).map(fn(inst) { inst.op })
+    assert ops.len() == 3
+    assert match ops[0] { ODup(3) => true, _ => false }
+    assert match ops[1] { ODup(4) => true, _ => false }
+    assert match ops[2] { ODup(7) => true, _ => false }
 }

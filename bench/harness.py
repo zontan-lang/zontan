@@ -28,6 +28,8 @@ PYSUB_SPEC = BENCH / "ablations" / "pysub.md"
 FEEDBACK_LIMIT = 8000
 IMPORTED_MODULE_HAS_ERRORS = "E0207"
 TEST_TIMEOUT_SECONDS = 60
+CHECK_WORKERS = 4
+EPISODE_TURN_CAP = 150
 MODEL_TIERS = ("small", "mid", "large", "top")
 FENCED_BLOCK = re.compile(r"```[^\n`]*\n(.*?)```", re.S)
 USAGE_FIELDS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens",
@@ -59,14 +61,16 @@ def truncate(text: str) -> str:
     return text[:FEEDBACK_LIMIT] + f"\n... ({len(text) - FEEDBACK_LIMIT} more characters truncated)"
 
 
-def run_in(workdir: Path, command: list) -> Optional[subprocess.CompletedProcess]:
+def run_in(workdir: Path, command: list, timeout: int = TEST_TIMEOUT_SECONDS,
+           environment: Optional[dict] = None) -> Optional[subprocess.CompletedProcess]:
     try:
         return subprocess.run(
             [str(part) for part in command],
             cwd=workdir,
             capture_output=True,
             text=True,
-            timeout=TEST_TIMEOUT_SECONDS,
+            timeout=timeout,
+            env=environment,
         )
     except subprocess.TimeoutExpired:
         return None
@@ -97,17 +101,36 @@ def starter_section(language, task: Path) -> str:
 
 
 def is_project(task: Path) -> bool:
-    return (task / "starter-py").is_dir()
+    return (task / "starter-py").is_dir() or is_understand(task)
+
+
+def is_understand(task: Path) -> bool:
+    return (task / "base").is_file()
+
+
+def language_for(language, task: Path, doc_files: bool = False):
+    if language.name != "zontan" or not is_understand(task):
+        return language
+    import understand
+    return understand.UnderstandLanguage(task, doc_files)
 
 
 def project_files(directory: Path) -> dict:
-    return {path.name: path.read_text() for path in sorted(directory.iterdir()) if path.is_file()}
+    return {path.relative_to(directory).as_posix(): path.read_text()
+            for path in sorted(directory.rglob("*")) if path.is_file() and "__pycache__" not in path.parts}
 
 
-def changed_files(language, task: Path, directory: Path) -> dict:
-    starter = project_files(task / f"starter-{language.suffix}")
+def starter_directory(language, task: Path) -> Path:
+    return language.base.tree if is_understand(task) else task / f"starter-{language.suffix}"
+
+
+def changed_files(language, starter: Path, directory: Path) -> dict:
     return {name: text for name, text in project_files(directory).items()
-            if name.endswith(f".{language.suffix}") and starter.get(name) != text}
+            if name.endswith(f".{language.suffix}") and file_text(starter / name) != text}
+
+
+def file_text(path: Path) -> Optional[str]:
+    return path.read_text() if path.is_file() else None
 
 
 def module_listing(language, task: Path) -> str:
@@ -163,11 +186,12 @@ def stage_vendored(task: Path, workdir: Path) -> None:
 
 
 def is_zontan_only(task: Path) -> bool:
-    return (task / "library").is_dir()
+    return (task / "library").is_dir() or is_understand(task)
 
 
 def write_files(workdir: Path, files: dict) -> None:
     for name, text in files.items():
+        (workdir / name).parent.mkdir(parents=True, exist_ok=True)
         (workdir / name).write_text(text)
 
 
@@ -188,13 +212,14 @@ def check_verdict(result: Optional[subprocess.CompletedProcess]) -> tuple:
     return False, f"{result.stdout}{result.stderr}"
 
 
-def check_project(language, directory: Path) -> tuple:
-    reports = []
-    for path in sorted(directory.glob(f"*.{language.suffix}")):
+def check_project(language, directory: Path, skipped: tuple = ()) -> tuple:
+    def own_report(path: Path) -> str:
         clean, report = check_verdict(run_in(directory, language.check_file_command(path.name)))
-        report = "" if clean else language.own_diagnostics(report).rstrip()
-        if report:
-            reports.append(report)
+        return "" if clean else language.own_diagnostics(report).rstrip()
+
+    paths = [path for path in sorted(directory.glob(f"*.{language.suffix}")) if path.name not in skipped]
+    with ThreadPoolExecutor(max_workers=CHECK_WORKERS) as pool:
+        reports = [report for report in pool.map(own_report, paths) if report]
     if not reports:
         return True, "No problems found."
     return False, "\n".join(reports)
@@ -450,6 +475,8 @@ LANGUAGES = {language.name: language
 
 def first_prompt(language, task: Path, check_tool: bool = False, draft_first: bool = False,
                  check_first: bool = False) -> str:
+    if is_understand(task):
+        return language.prompt(task, check_tool, draft_first)
     if is_project(task):
         return project_prompt(language, task, check_tool, draft_first)
     if is_program(task):
@@ -523,6 +550,8 @@ def draft_first_hint(check_tool: bool) -> str:
 
 
 def retry_prompt(grade: Grade, project: bool = False) -> str:
+    if grade.stage == "answer":
+        return f"{grade.feedback}\n\nReply again; the last line must be `answer: <module>.<function>`."
     ask = ("Fix the files, then reply with one sentence saying so." if project
            else "Reply with the complete corrected file in one fenced code block.")
     return f"That attempt failed at the {grade.stage} stage.\n\n{truncate(grade.feedback)}\n\n{ask}"
@@ -534,6 +563,12 @@ NO_CODE = Grade(False, "no_code", "Your reply contained no fenced code block.")
 def extract_code(text: str) -> Optional[str]:
     blocks = FENCED_BLOCK.findall(text)
     return blocks[-1] if blocks else None
+
+
+def grade_project(language, task: Path, directory: Path, reply: str) -> Grade:
+    if is_understand(task):
+        return language.grade_reply(task, directory, reply)
+    return language.grade(task, project_files(directory))
 
 
 def run_episode(agent: Agent, language, task: Path, max_iterations: int, check_tool: bool = False,
@@ -548,6 +583,9 @@ def run_episode(agent: Agent, language, task: Path, max_iterations: int, check_t
     agent_seconds = 0.0
     started = time.monotonic()
     stop_reason = ""
+    answers_only = bool(getattr(language, "answers", []))
+    if answers_only:
+        max_iterations = min(max_iterations, 2)
     for iteration in range(1, max_iterations + 1):
         call_started = time.monotonic()
         turn = agent(system, messages)
@@ -557,10 +595,18 @@ def run_episode(agent: Agent, language, task: Path, max_iterations: int, check_t
         messages.append({"role": "assistant", "content": turn.content})
         if stop_reason == "refusal":
             break
+        if stop_reason == CAPPED:
+            attempts.append({"stage": CAPPED, "feedback": ""})
+            if project:
+                attempts[-1]["files"] = changed_files(language, starter_directory(language, task), agent.project)
+            break
         if project:
-            grade = language.grade(task, project_files(agent.project))
-            attempts.append({"files": changed_files(language, task, agent.project), "stage": grade.stage,
+            grade = grade_project(language, task, agent.project, turn.text)
+            starter = starter_directory(language, task)
+            attempts.append({"files": changed_files(language, starter, agent.project), "stage": grade.stage,
                              "feedback": grade.feedback})
+            if answers_only:
+                attempts[-1]["reply"] = turn.text
         else:
             code = extract_code(turn.text)
             grade = NO_CODE if code is None else language.grade(task, {language.solution_file(task): code})
@@ -582,13 +628,22 @@ def run_episode(agent: Agent, language, task: Path, max_iterations: int, check_t
     }
 
 
+CAPPED = "capped"
+CLI_TURN_LIMIT_SUBTYPE = "error_max_turns"
 PROJECT_TOOLS = "Read,Edit,Write,Glob,Grep"
 SPEC_TOOLS = "Read,Glob,Grep"
 
 
 class CliAgent:
     def __init__(self, model: str, effort: str, checker: Optional[tuple] = None, project: Optional[tuple] = None,
-                 spec_file: Optional[Path] = None, doc_tool: bool = False):
+                 spec_file: Optional[Path] = None, doc_tool: bool = False, max_turns: Optional[int] = None,
+                 doc_files: bool = False):
+        self.doc_files = doc_files
+        self.max_turns = max_turns
+        self.turns_used = 0
+        self.cost_usd = 0.0
+        self.turn_usage = []
+        self.invocation_costs = []
         self.model = model
         self.effort = effort
         self.workdir = Path(tempfile.mkdtemp(prefix="zontan-bench-"))
@@ -608,12 +663,17 @@ class CliAgent:
             self.tools = PROJECT_TOOLS
             language, task = project
             self.project = self.workdir / "project"
-            shutil.copytree(task / f"starter-{language.suffix}", self.project)
+            if is_understand(task):
+                language.write_starter(self.project)
+            else:
+                shutil.copytree(task / f"starter-{language.suffix}", self.project)
             self.cwd = self.project
         self.tool_flags = self.check_tool_flags(*checker) if checker else []
 
     def check_tool_flags(self, language_name: str, task: Path) -> list:
         doc_args = ["--doc-log", str(self.doc_log)] if self.doc_log else []
+        if self.doc_files:
+            doc_args.append("--doc-files")
         args = [str(BENCH / "check_tool.py"), *doc_args, language_name, str(task), str(self.check_log)]
         if self.project:
             args.append(str(self.project))
@@ -639,6 +699,10 @@ class CliAgent:
             return []
         return [json.loads(line)["topic"] for line in self.doc_log.read_text().splitlines()]
 
+    def check_diagnostics(self) -> list:
+        import understand
+        return [understand.diagnostic_summary(report) for report in self.check_reports()]
+
     def check_reports(self) -> list:
         if not self.check_log.is_file():
             return []
@@ -654,6 +718,10 @@ class CliAgent:
                    "--thinking-display", "summarized"]
         if self.session_id:
             command += ["--resume", self.session_id]
+        if self.max_turns is not None:
+            if self.turns_used >= self.max_turns:
+                return Turn("", "", {}, CAPPED)
+            command += ["--max-turns", str(self.max_turns - self.turns_used)]
         result = subprocess.run(command, cwd=self.cwd, input=messages[-1]["content"],
                                 capture_output=True, text=True)
         events = stream_events(result.stdout)
@@ -661,14 +729,21 @@ class CliAgent:
         if not replies:
             raise RuntimeError(f"agent CLI failed: {result.stdout[-2000:]}{result.stderr}")
         reply = replies[-1]
-        self.tool_calls += tool_uses(events)
-        if reply.get("is_error"):
+        self.tool_calls += tool_uses(events, self.cwd)
+        self.turn_usage += turn_usage(events)
+        self.turns_used += reply.get("num_turns") or 0
+        session_cost = max(reply.get("total_cost_usd") or 0, self.cost_usd)
+        self.invocation_costs.append(session_cost - self.cost_usd)
+        self.cost_usd = session_cost
+        capped = reply.get("subtype") == CLI_TURN_LIMIT_SUBTYPE
+        if reply.get("is_error") and not capped:
             raise RuntimeError(f"agent CLI failed: {reply.get('result')}")
         self.session_id = reply["session_id"]
         usage = {name: reply["usage"].get(name, 0) or 0 for name in USAGE_FIELDS}
         usage["thinking_tokens"] = (reply["usage"].get("output_tokens_details") or {}).get("thinking_tokens", 0) or 0
         text = reply.get("result") or ""
-        return Turn(text, text, usage, reply.get("stop_reason") or "", thinking_text(events))
+        stop_reason = CAPPED if capped else reply.get("stop_reason") or ""
+        return Turn(text, text, usage, stop_reason, thinking_text(events))
 
 
 def agent_command() -> list:
@@ -699,19 +774,70 @@ def thinking_text(events: list) -> str:
 
 
 TOOL_TARGET_FIELDS = ("file_path", "pattern", "path")
+RECORDED_TOOL_INPUTS = ("pattern", "path", "offset", "limit")
 
 
-def tool_uses(events: list) -> list:
-    calls = []
+def tool_results(events: list) -> dict:
+    results = {}
     for event in events:
-        if event.get("type") != "assistant":
-            continue
-        for block in event["message"].get("content") or []:
-            if block.get("type") != "tool_use":
-                continue
-            target = next((str(block["input"][field]) for field in TOOL_TARGET_FIELDS if field in block["input"]), "")
-            calls.append({"tool": block["name"], "target": Path(target).name if "/" in target else target})
-    return calls
+        content = event.get("message", {}).get("content") if event.get("type") == "user" else None
+        for block in content if isinstance(content, list) else []:
+            if block.get("type") == "tool_result":
+                results[block.get("tool_use_id")] = result_text(block.get("content"))
+    return results
+
+
+def result_text(content) -> str:
+    if isinstance(content, list):
+        return "".join(part.get("text", "") for part in content)
+    return content or ""
+
+
+def shown_path(target: str, root: Optional[Path]) -> str:
+    if "/" not in target:
+        return target
+    if root is None:
+        return Path(target).name
+    if Path(target).is_absolute() and Path(target).resolve().is_relative_to(root.resolve()):
+        return Path(target).resolve().relative_to(root.resolve()).as_posix()
+    return target
+
+
+def tool_call(block: dict, results: dict, root: Optional[Path]) -> dict:
+    given = block["input"]
+    target = next((str(given[field]) for field in TOOL_TARGET_FIELDS if field in given), "")
+    call = {"tool": block["name"], "target": shown_path(target, root)}
+    call.update({name: given[name] for name in RECORDED_TOOL_INPUTS if name in given})
+    if "path" in call:
+        call["path"] = shown_path(call["path"], root)
+    result = results.get(block.get("id"))
+    if result is not None:
+        call["result_bytes"] = len(result.encode())
+        call["result_lines"] = len(result.splitlines())
+    return call
+
+
+def tool_uses(events: list, root: Optional[Path] = None) -> list:
+    results = tool_results(events)
+    return [tool_call(block, results, root)
+            for event in events if event.get("type") == "assistant"
+            for block in event["message"].get("content") or []
+            if block.get("type") == "tool_use"]
+
+
+def turn_usage(events: list) -> list:
+    by_message = {}
+    for event in events:
+        if event.get("type") == "assistant" and event["message"].get("usage"):
+            by_message[event["message"].get("id")] = event["message"]["usage"]
+    return [{name: usage.get(name, 0) or 0 for name in USAGE_FIELDS if name != "thinking_tokens"}
+            for usage in by_message.values()]
+
+
+def reading_totals(tool_calls: list) -> dict:
+    reads = [call for call in tool_calls if call["tool"] == "Read"]
+    return {"files_read": len({call["target"] for call in reads}),
+            "lines_read": sum(call.get("result_lines", 0) for call in reads)}
 
 
 def select_tasks(filters: list) -> list:
@@ -739,6 +865,11 @@ def run_benchmark(args) -> Path:
     library_tasks = [task.name for task in select_tasks(args.tasks) if not is_program(task)]
     if "go" in args.languages and library_tasks:
         raise SystemExit(f"Go supports only program tasks; not: {', '.join(library_tasks)}")
+    understand_tasks = [task for task in select_tasks(args.tasks) if is_understand(task)]
+    if understand_tasks and (args.max_cost is None or not args.check_tool):
+        raise SystemExit("understand tasks need the check tool and --max-cost, the amount approved for the run")
+    for task in understand_tasks:
+        language_for(zontan, task)
     jobs = [
         (run_index, task, language)
         for run_index in range(args.runs)
@@ -749,9 +880,14 @@ def run_benchmark(args) -> Path:
     out = Path(args.out) if args.out else default_results_path(args.model)
     out.parent.mkdir(parents=True, exist_ok=True)
     lock = threading.Lock()
+    spent = [spent_usd(out)]
 
     def run_job(job) -> None:
         run_index, task, language = job
+        if args.max_cost is not None and spent[0] >= args.max_cost:
+            print(f"SKIP {task.name} {language.name} run {run_index}: spent ${spent[0]:.2f}", flush=True)
+            return
+        agent = None
         record = {"task": task.name, "language": language.name, "run": run_index, "agent": "cli",
                   "model": args.model, "effort": args.effort, "max_iterations": args.max_iterations}
         if language.name in variants:
@@ -765,11 +901,17 @@ def run_benchmark(args) -> Path:
         if args.check_first:
             record["check_first"] = True
         try:
+            language = language_for(language, task, args.doc_files)
+            if is_understand(task):
+                record["base"] = language.base.commit
+                record["spec"] = "base SPEC.md"
+                record["doc_files"] = args.doc_files
             project = (language, task) if is_project(task) else None
             spec_file = (spec,) if getattr(language, "spec_in_file", False) else ()
+            limits = {"max_turns": EPISODE_TURN_CAP, "doc_files": args.doc_files} if is_understand(task) else {}
             if args.check_tool:
                 agent = CliAgent(args.model, args.effort, (language.name, task), project, *spec_file,
-                                   doc_tool=getattr(language, "doc_tool", False))
+                                   doc_tool=getattr(language, "doc_tool", False), **limits)
                 record["check_tool"] = True
                 record.update(run_episode(agent, language, task, args.max_iterations, True, args.draft_first,
                                           args.check_first))
@@ -779,6 +921,8 @@ def run_benchmark(args) -> Path:
                     record["doc_calls"] = agent.doc_calls()
                 if project:
                     record["tool_calls"] = agent.tool_calls
+                if is_understand(task):
+                    record.update(understand_record(agent, record))
             else:
                 agent = CliAgent(args.model, args.effort, None, project, *spec_file) if project or spec_file \
                     else CliAgent(args.model, args.effort)
@@ -786,6 +930,9 @@ def run_benchmark(args) -> Path:
         except Exception as error:
             record["error"] = f"{type(error).__name__}: {error}"
         with lock:
+            if agent is not None:
+                record["cost_usd"] = round(agent.cost_usd, 4)
+                spent[0] += agent.cost_usd
             with out.open("a") as sink:
                 sink.write(json.dumps(record) + "\n")
             print(progress_line(record), flush=True)
@@ -793,6 +940,20 @@ def run_benchmark(args) -> Path:
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         list(pool.map(run_job, jobs))
     return out
+
+
+def spent_usd(results: Path) -> float:
+    if not results.is_file():
+        return 0.0
+    return sum(json.loads(line).get("cost_usd", 0) for line in results.read_text().splitlines() if line.strip())
+
+
+def understand_record(agent: CliAgent, record: dict) -> dict:
+    import understand
+    replies = [attempt["reply"] for attempt in record["attempts"] if "reply" in attempt]
+    return {"turn_usage": agent.turn_usage, "invocation_costs_usd": agent.invocation_costs, "check_diagnostics": agent.check_diagnostics(),
+            "capped": CAPPED in record["stages"], "answers": [understand.answer_in(reply) for reply in replies],
+            **reading_totals(agent.tool_calls)}
 
 
 def spec_label(spec: Path) -> str:
@@ -916,6 +1077,11 @@ def parse_args(argv: list):
                              "`zontan doc` topic in the prompt, tool = only the `doc` tool (a fresh sandbox)")
     parser.add_argument("--check-first", action="store_true",
                         help="also ask the agent to check its first draft before reviewing it")
+    parser.add_argument("--max-cost", type=float,
+                        help="start no new episode once the summed cost in USD passes this; required for understand "
+                             "tasks")
+    parser.add_argument("--doc-files", action="store_true",
+                        help="understand tasks: the tool-on arm, where `doc` also takes the compiler's own files")
     parser.add_argument("--out", help="JSON lines file to append to")
     parser.add_argument("--summary", help="print the summary of an existing results file and exit")
     args = parser.parse_args(argv)
@@ -933,4 +1099,5 @@ def main(argv: list) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    import harness
+    sys.exit(harness.main(sys.argv[1:]))

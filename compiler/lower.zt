@@ -5,7 +5,9 @@ import ast (Ast, ItemKind, FnDecl, TestDecl, ContractKind, ExprKind, StrSegment,
 import types (Ty, type_key, AdtDef, AdtKind, Payload, FieldDef, FnSig, Binding, GlobalRef, Origin, show, substitute, substitution, struct_fields, variants_of, payload_types)
 import check (Checked, LoadedModule)
 import legalize (DEEP_EQUAL, DEEP_NOT_EQUAL, is_scalar)
-import ir (web_entry_names, Site, Target, Op, Edge, Term, Inst, IrBlock, Func, SourceFile, IrProgram, NO_HOOK_ENTRY, tls_hooks, term_edges, with_edges, map_operands, map_term_uses, aborts_or_calls_back)
+import web_gate (refused_somewhere, is_follow_module)
+import ir (web_entry_names, Site, Target, Op, Edge, Term, Inst, IrBlock, Func, SourceFile, IrProgram, NO_HOOK_ENTRY, tls_hooks, term_edges, with_edges, map_operands, map_term_uses, aborts_or_calls_back, no_witness)
+import safe_builtins (builtin_table)
 
 const SUCCESS: Int = 0
 const FAILURE: Int = 1
@@ -130,6 +132,7 @@ struct Lowerer {
     lambda_count: Int,
     f: FnState,
     hosted: Bool,
+    desktop_native: Bool,
     builtin_effects: Map[Str, Int],
 }
 
@@ -141,9 +144,16 @@ pub struct LoweredRoots {
 const TLS_MODULE_PATH: Str = "<std>/tls.zt"
 const WEB_MODULE_PATH: Str = "<std>/web.zt"
 const WEB_HOSTED: Str = "web_hosted"
+const DESKTOP_NATIVE: Str = "desktop_native"
 
 pub fn lower_program(checked: Checked) -> IrProgram {
     lowered_main(new_lowerer(checked))
+}
+
+pub fn lower_desktop_program(checked: Checked) -> IrProgram {
+    let mut l = new_lowerer(checked)
+    l.desktop_native = true
+    lowered_main(l)
 }
 
 pub fn lower_web_program(checked: Checked) -> IrProgram {
@@ -231,7 +241,7 @@ fn effects_by_builtin(fns: List[FnSig]) -> Map[Str, Int] {
 }
 
 fn new_lowerer(checked: Checked) -> Lowerer {
-    Lowerer { checked: checked, funcs: [], instances: empty_map(), worklist: [], lambda_count: 0, f: new_fn_state("", 0, [], TyUnit, None), hosted: false, builtin_effects: effects_by_builtin(checked.fns) }
+    Lowerer { checked: checked, funcs: [], instances: empty_map(), worklist: [], lambda_count: 0, f: new_fn_state("", 0, [], TyUnit, None), hosted: false, desktop_native: false, builtin_effects: effects_by_builtin(checked.fns) }
 }
 
 fn finish_program(l: mut Lowerer) -> IrProgram {
@@ -240,8 +250,8 @@ fn finish_program(l: mut Lowerer) -> IrProgram {
         l.worklist = l.worklist.take(l.worklist.len() - 1)
         lower_instance(mut l, work.key, work.id)
     }
-    let files = l.checked.modules.map(fn(loaded) { SourceFile { name: loaded.shown_path, source: loaded.source } })
-    IrProgram { funcs: l.funcs, adts: l.checked.adts, builtins: l.checked.builtins, files: files, main: None, tests: [], test_names: [], hooks: [], called_from_outside: [], threads: false, crossing: false, shares: false, waits: false, parallel: 0, web_entries: [], guard_heap: false, trim_always: false, level_b_units: [], all_shared: false, check_text: false, report_charged: false }
+    let files = l.checked.modules.map(fn(loaded) { SourceFile { name: loaded.shown_path, source: loaded.source, std: loaded.path.starts_with("<std>/") } })
+    IrProgram { funcs: l.funcs, adts: l.checked.adts, builtins: l.checked.builtins, files: files, main: None, tests: [], test_names: [], hooks: [], called_from_outside: [], threads: false, crossing: false, shares: false, waits: false, parallel: 0, web_entries: [], guard_heap: false, trim_always: false, level_b_units: [], all_shared: false, check_text: false, report_charged: false, x64_pad: 0, strict_checks: false, degrade_all: false, unmade_variants: [], builtin_table: builtin_table() }
 }
 
 fn root_tests(checked: Checked) -> List[TestDecl] {
@@ -262,7 +272,7 @@ fn lower_test(l: mut Lowerer, decl: TestDecl) -> Int {
     let module_index = l.checked.modules.len() - 1
     let id = l.funcs.len()
     let name = "test ${id}"
-    l.funcs = l.funcs.push(Func { name: name, module_index: module_index, results: [TyUnit], value_types: [], blocks: [], transparent: false, borrowed_params: [], effects: 0 })
+    l.funcs = l.funcs.push(Func { name: name, module_index: module_index, results: [TyUnit], value_types: [], blocks: [], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() })
     l.f = new_fn_state(name, module_index, [], TyUnit, None)
     l.f.in_test = true
     let entry = sealed_block(mut l.f)
@@ -440,7 +450,7 @@ fn names_in_block(ast: Ast, block: Block, out: mut List[Str]) -> Unit {
 
 fn new_fn_state(name: Str, module_index: Int, subst: List[Binding], ret: Ty, decl: Option[FnDecl]) -> FnState {
     FnState {
-        func: Func { name: name, module_index: module_index, results: [], value_types: [], blocks: [], transparent: false, borrowed_params: [], effects: 0 },
+        func: Func { name: name, module_index: module_index, results: [], value_types: [], blocks: [], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() },
         states: [],
         current: 0,
         var_types: [],
@@ -837,7 +847,7 @@ fn instance(l: mut Lowerer, module_index: Int, item: Int, type_args: List[Ty]) -
         "${base}[${type_args.map(fn(arg) { show(arg, adts) }).join(", ")}]"
     }
     let id = l.funcs.len()
-    l.funcs = l.funcs.push(Func { name: name, module_index: module_index, results: results, value_types: [], blocks: [], transparent: false, borrowed_params: [], effects: sig.effects })
+    l.funcs = l.funcs.push(Func { name: name, module_index: module_index, results: results, value_types: [], blocks: [], transparent: false, borrowed_params: [], effects: sig.effects, witness: no_witness() })
     l.instances[key_text] = id
     l.worklist = l.worklist.push(Work { key: key, id: id })
     id
@@ -1034,6 +1044,13 @@ fn literal_word(l: Lowerer, id: Int, element: Ty, negated: Bool) -> Option[Int] 
     }
 }
 
+fn negates_to_plain_literal(l: Lowerer, operand: Int) -> Bool {
+    match current_ast(l).exprs[operand].kind {
+        EInt(magnitude) => magnitude >= 0,
+        _ => false,
+    }
+}
+
 fn lower_expr(l: mut Lowerer, id: Int, tail: Bool) -> Int {
     let expr = current_ast(l).exprs[id]
     let at = expr.span
@@ -1057,6 +1074,10 @@ fn lower_expr(l: mut Lowerer, id: Int, tail: Bool) -> Int {
         }
         EStructLit { name, fields } => struct_literal(mut l, id, name.text, fields),
         EParen(inner) => lower_expr(mut l, inner, tail),
+        EUnary { op, operand } if op == OpNeg && negates_to_plain_literal(l, operand) => match current_ast(l).exprs[operand].kind {
+            EInt(magnitude) => emit(mut l.f, OInt(-magnitude), TyInt),
+            _ => unreachable("a negative integer literal"),
+        },
         EUnary { op, operand } => {
             let value = lower_expr(mut l, operand, false)
             let ty = expr_ty(l, id)
@@ -1128,6 +1149,9 @@ fn lower_name(l: mut Lowerer, id: Int, name: Str) -> Int {
                 let subst = l.f.subst
                 let type_args = global.type_args.map(fn(arg) { concrete(arg, subst) })
                 let func = instance(mut l, module_index, item, type_args)
+                if is_follow_module(l.checked.modules[module_index].path) {
+                    return forwarding_lambda(mut l, id, ForwardFunc(func), ty)
+                }
                 emit(mut l.f, OClosure { target: TargetFunc(func), captures: [] }, ty)
             }
             IConst(decl) => const_value(mut l, module_index, decl.value),
@@ -1136,10 +1160,14 @@ fn lower_name(l: mut Lowerer, id: Int, name: Str) -> Int {
         OriginBuiltin => {
             if name == "PI" {
                 emit(mut l.f, OFloat(PI), TyFloat)
-            } else if reports_at_reference(name, ty) {
-                builtin_lambda(mut l, id, name, ty)
             } else {
-                emit(mut l.f, OClosure { target: TargetBuiltin(name), captures: [] }, ty)
+                let version = builtin_version(name, first_param(ty), l.checked.builtins.file, l.checked.builtins.child, l.checked.builtins.udp)
+                if reports_at_reference(version, ty) || refused_somewhere(version) {
+                    forwarding_lambda(mut l, id, ForwardBuiltin(BuiltinVersion { name: name, version: version }), ty)
+                } else {
+                    charge_builtin_effects(mut l, name)
+                    emit(mut l.f, OClosure { target: TargetBuiltin(version), captures: [] }, ty)
+                }
             }
         }
         OriginVariant(adt, index) => {
@@ -1280,6 +1308,10 @@ fn lower_call(l: mut Lowerer, id: Int, callee: Int, args: List[Int], tail: Bool)
     emit(mut l.f, OCallClosure { callee: callee_value, args: arg_values, site: site_at(l, expr_span(l, id)) }, ty)
 }
 
+fn charge_builtin_effects(l: mut Lowerer, name: Str) -> Unit {
+    l.f.func.effects = bor(l.f.func.effects, l.builtin_effects.get(name).unwrap_or(0))
+}
+
 fn global_call(l: mut Lowerer, id: Int, args: List[Int], tail: Bool) -> Int {
     let global = match global_at(l, id) {
         Some(found) => found,
@@ -1289,7 +1321,7 @@ fn global_call(l: mut Lowerer, id: Int, args: List[Int], tail: Bool) -> Int {
     let site = site_at(l, expr_span(l, id))
     match global.origin {
         OriginBuiltin => {
-            l.f.func.effects = bor(l.f.func.effects, l.builtin_effects.get(global.name).unwrap_or(0))
+            charge_builtin_effects(mut l, global.name)
             let arg_values = lower_exprs(mut l, args)
             let first = if args.len() > 0 { Some(expr_ty(l, args[0])) } else { None }
             emit(mut l.f, OBuiltin { name: builtin_version(global.name, first, l.checked.builtins.file, l.checked.builtins.child, l.checked.builtins.udp), args: arg_values, site: site }, ty)
@@ -1315,6 +1347,13 @@ fn builtin_version(name: Str, first: Option[Ty], file: Int, child: Int, udp: Int
         Some(TyAdt(adt, _)) if adt == child && (name == "write" || name == "wait" || name == "stop") => "child_${name}",
         Some(TyAdt(adt, _)) if adt == udp && (name == "set_timeout" || name == "close") => "udp_${name}",
         Some(_) => if name == "read_bytes" || name == "write_bytes" { "net_${name}" } else { name },
+    }
+}
+
+fn first_param(ty: Ty) -> Option[Ty] {
+    match ty {
+        TyFn(params, _) if params.len() > 0 => Some(params[0]),
+        _ => None,
     }
 }
 
@@ -1534,7 +1573,7 @@ fn lower_lambda(l: mut Lowerer, id: Int, lambda: Lambda) -> Int {
     let func = l.funcs.len()
     l.lambda_count += 1
     let name = "${l.f.func.name}.lambda${l.lambda_count}"
-    l.funcs = l.funcs.push(Func { name: name, module_index: l.f.module_index, results: [ret], value_types: [], blocks: [], transparent: false, borrowed_params: [], effects: 0 })
+    l.funcs = l.funcs.push(Func { name: name, module_index: l.f.module_index, results: [ret], value_types: [], blocks: [], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() })
     let outer = l.f
     l.f = new_fn_state(name, outer.module_index, outer.subst, ret, None)
     let entry = sealed_block(mut l.f)
@@ -1563,7 +1602,17 @@ fn reports_at_reference(name: Str, ty: Ty) -> Bool {
     }
 }
 
-fn builtin_lambda(l: mut Lowerer, id: Int, builtin: Str, ty: Ty) -> Int {
+struct BuiltinVersion {
+    name: Str,
+    version: Str,
+}
+
+enum Forward {
+    ForwardBuiltin(BuiltinVersion),
+    ForwardFunc(Int),
+}
+
+fn forwarding_lambda(l: mut Lowerer, id: Int, forward: Forward, ty: Ty) -> Int {
     let params = match ty {
         TyFn(params, _) => params,
         _ => unreachable("a builtin value has a function type"),
@@ -1576,7 +1625,7 @@ fn builtin_lambda(l: mut Lowerer, id: Int, builtin: Str, ty: Ty) -> Int {
     let func = l.funcs.len()
     l.lambda_count += 1
     let name = "${l.f.func.name}.lambda${l.lambda_count}"
-    l.funcs = l.funcs.push(Func { name: name, module_index: l.f.module_index, results: [ret], value_types: [], blocks: [], transparent: false, borrowed_params: [], effects: 0 })
+    l.funcs = l.funcs.push(Func { name: name, module_index: l.f.module_index, results: [ret], value_types: [], blocks: [], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() })
     let outer = l.f
     l.f = new_fn_state(name, outer.module_index, outer.subst, ret, None)
     let entry = sealed_block(mut l.f)
@@ -1585,7 +1634,13 @@ fn builtin_lambda(l: mut Lowerer, id: Int, builtin: Str, ty: Ty) -> Int {
     for param in params {
         args = args.push(block_param(mut l.f, entry, param))
     }
-    let value = emit(mut l.f, OBuiltin { name: builtin, args: args, site: site }, ret)
+    let value = match forward {
+        ForwardBuiltin(builtin) => {
+            charge_builtin_effects(mut l, builtin.name)
+            emit(mut l.f, OBuiltin { name: builtin.version, args: args, site: site }, ret)
+        }
+        ForwardFunc(func) => emit(mut l.f, OCall { func: func, args: args, site: site }, ret),
+    }
     emit_return(mut l, value)
     let state = l.f
     l.f = outer
@@ -1619,6 +1674,7 @@ fn hosted_branch(l: Lowerer, cond: Int) -> Option[Bool] {
     match current_ast(l).exprs[cond].kind {
         ECall { .. } => match global_at(l, cond) {
             Some(global) if global.name == WEB_HOSTED => Some(l.hosted),
+            Some(global) if global.name == DESKTOP_NATIVE => Some(l.desktop_native),
             _ => None,
         },
         _ => None,
@@ -1960,7 +2016,7 @@ fn for_loop(l: mut Lowerer, pattern: Int, iterable: Int, body: Int) -> Unit {
     seal(mut l.f, body_start)
     switch_to(mut l.f, body_start)
     let item = match bounds.items {
-        Some(items) if over_bytes => emit(mut l.f, OBuiltin { name: "raw_byte_at", args: [items, at], site: site }, TyInt),
+        Some(items) if over_bytes => emit(mut l.f, OBuiltin { name: "checked_byte_at", args: [items, at], site: site }, TyInt),
         Some(items) => emit(mut l.f, OIndex { base: items, index: at, site: site }, element),
         None => at,
     }

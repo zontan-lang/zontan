@@ -288,7 +288,8 @@ DFA found means the two disagree, an engine bug: the search aborts naming the pa
 
 The program and both DFAs are `List[Int]` tables in one struct with the group names, the prefilter strings and the
 flags of the pattern: no `Bytes`, so the module builds for `--target web` as std.unicode and std.json do. Text is
-read with `raw_byte_at` after one bounds check per search, as std.unicode does.
+read with `byte_at`, checked unless the bounds analysis proves the read, as std.unicode does; the DFA loops are
+proven, the one entry read of `reverse_start` stays checked.
 
 ## 7. Sources and the clean room
 
@@ -514,7 +515,7 @@ container C++ is the best std-only implementation on those rows (the §9.1 rule,
 
 ## 10. Build
 
-- `lib/std/regex.zt` with `test` blocks; no import of `std.native` beyond what std.unicode uses (`raw_byte_at`, `fail`).
+- `lib/std/regex.zt` with `test` blocks; imports from `std.native` only `scan_byte` and `fail`.
 - `compiler/check.zt`: `std.regex` in `STD_MODULE_LIST`, `regex_guesses()` and `REGEX_HINT`;
   `tests/modules/expected/unknown_std_module.stdout` follows the list.
 - `compiler/declare.zt`: the std.regex names of §8 in `missing_export`.

@@ -1,0 +1,430 @@
+module generate
+
+import std.fs (write_file, FsError)
+import std.env (args)
+import std.io (print)
+
+const USAGE: Str = "usage: zontan run tools/matrix/generate.zt <dir> | --list"
+const INPUT: Str = "13\n-5\n4\n9223372036854775807\n0\nhi\na heap string longer than seven\n"
+const INT_PRESSURE: Int = 40
+const FLOAT_PRESSURE: Int = 32
+const INPUT_A: Int = 13
+const INPUT_X_QUARTERS: Int = 13
+
+struct Case {
+    op: Str,
+    form: Str,
+    reach: Str,
+    body: List[Str],
+    expected: List[Str],
+    exit: Int,
+    pressure: Bool,
+    wasm: Bool,
+}
+
+fn shown(op: Str, form: Str, reach: Str, body: List[Str], expected: List[Str]) -> Case {
+    Case { op: op, form: form, reach: reach, body: body, expected: expected, exit: 0, pressure: false, wasm: true }
+}
+
+fn aborts(op: Str, form: Str, reach: Str, body: List[Str], expected: List[Str]) -> Case {
+    Case { op: op, form: form, reach: reach, body: body, expected: expected, exit: 1, pressure: false, wasm: true }
+}
+
+fn native_only(c: Case) -> Case {
+    Case { op: c.op, form: c.form, reach: c.reach, body: c.body, expected: c.expected, exit: c.exit, pressure: c.pressure, wasm: false }
+}
+
+fn under_pressure(c: Case) -> Case {
+    Case { op: c.op, form: "${c.form}_slot", reach: c.reach, body: c.body, expected: c.expected, exit: c.exit, pressure: true, wasm: c.wasm }
+}
+
+fn helpers() -> List[Str] {
+    [
+        "struct P {",
+        "    x: Int,",
+        "    y: Int,",
+        "}",
+        "",
+        "struct V {",
+        "    u: Float,",
+        "    w: Float,",
+        "}",
+        "",
+        "struct Named {",
+        "    name: Str,",
+        "    n: Int,",
+        "}",
+        "",
+        "struct Bag {",
+        "    name: Str,",
+        "    items: List[Int],",
+        "}",
+        "",
+        "enum Shape {",
+        "    Circle(Int),",
+        "    Rect(Int, Int),",
+        "    Empty,",
+        "}",
+        "",
+        "fn area(s: Shape) -> Int {",
+        "    match s {",
+        "        Circle(r) => 3 * r * r,",
+        "        Rect(w, h) => w * h,",
+        "        Empty => 0,",
+        "    }",
+        "}",
+        "",
+        "fn fact(n: Int) -> Int {",
+        "    if n <= 1 { 1 } else { n * fact(n - 1) }",
+        "}",
+        "",
+        "fn sum10(p0: Int, p1: Int, p2: Int, p3: Int, p4: Int, p5: Int, p6: Int, p7: Int, p8: Int, p9: Int) -> Int {",
+        "    if p0 < 0 { sum10(0 - p0, p1, p2, p3, p4, p5, p6, p7, p8, p9) - 2 * p0 } else { p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9 }",
+        "}",
+        "",
+        "fn mix(u: Float, v: Float, n: Int) -> Float {",
+        "    if n < 0 { mix(u, v, 0 - n) * 2.0 } else { u * v + to_float(n) }",
+        "}",
+        "",
+        "fn split_digits(n: Int) -> P {",
+        "    if n < 0 {",
+        "        let p = split_digits(0 - n)",
+        "        P { x: p.y, y: p.x }",
+        "    } else {",
+        "        P { x: n / 10, y: n % 10 }",
+        "    }",
+        "}",
+        "",
+        "fn apply_n(f: fn(Int) -> Int, v: Int, times: Int) -> Int {",
+        "    if times == 0 { v } else { apply_n(f, f(v), times - 1) }",
+        "}",
+        "",
+        "fn triple(n: Int) -> Int {",
+        "    n * 3",
+        "}",
+        "",
+        "fn half(n: Int) -> Int",
+        "    requires n % 2 == 0",
+        "{",
+        "    n / 2",
+        "}",
+        "",
+        "fn read_lines() -> List[Str] uses io {",
+        "    let mut lines: List[Str] = []",
+        "    while true {",
+        "        match read_line() {",
+        "            Some(line) => lines = lines.push(line),",
+        "            None => break,",
+        "        }",
+        "    }",
+        "    lines",
+        "}",
+    ]
+}
+
+fn preamble() -> List[Str] {
+    [
+        "let lines = read_lines()",
+        "let ins = lines.map(fn(line) { to_int(line.trim()).unwrap_or(0) })",
+        "let a = ins[0]",
+        "let b = ins[1]",
+        "let c = ins[2]",
+        "let big = ins[3]",
+        "let zero = ins[4]",
+        "let short = lines[5]",
+        "let long = lines[6]",
+        "let x = to_float(a) / 4.0",
+        "let y = to_float(b) / 2.0",
+        "let t = a > 0",
+    ]
+}
+
+fn pressure_before() -> List[Str] {
+    range(0, INT_PRESSURE).map(fn(k) { "let pi${k} = a + ${k}" }).concat(range(0, FLOAT_PRESSURE).map(fn(k) { "let pf${k} = x + ${k}.0" }))
+}
+
+fn pressure_after() -> List[Str] {
+    let ints = range(0, INT_PRESSURE).map(fn(k) { "pi${k}" }).join(" + ")
+    let floats = range(0, FLOAT_PRESSURE).map(fn(k) { "pf${k}" }).join(" + ")
+    ["print('#{${ints} == ${int_pressure_sum()}} #{${floats} == ${float_pressure_sum()}.0}')"]
+}
+
+fn int_pressure_sum() -> Int {
+    INT_PRESSURE * INPUT_A + INT_PRESSURE * (INT_PRESSURE - 1) / 2
+}
+
+fn float_pressure_sum() -> Int {
+    FLOAT_PRESSURE * INPUT_X_QUARTERS / 4 + FLOAT_PRESSURE * (FLOAT_PRESSURE - 1) / 2
+}
+
+fn pressure_line() -> Str {
+    "true true"
+}
+
+fn file_name(c: Case) -> Str {
+    "${c.op}__${c.form}"
+}
+
+fn source_of(name: Str, body: List[Str], pressure: Bool) -> Str {
+    let inner = if pressure { pressure_before().concat(body).concat(pressure_after()) } else { body }
+    let main = ["fn main() -> Result[Unit, Str] uses io {"].concat(preamble().concat(inner).concat(["Ok(())"]).map(fn(line) { "    ${line}" })).concat(["}"])
+    let lines = ["module ${name}", "", "import std.io (print, read_line)", ""].concat(helpers()).concat([""]).concat(main)
+    lines.map(fn(line) { line.replace("#{", "\${").replace("'", "\"") }).join("\n") + "\n"
+}
+
+fn expected_of(c: Case) -> Str {
+    let shown_lines = if c.pressure && c.exit == 0 { c.expected.push(pressure_line()) } else { c.expected }
+    shown_lines.concat(["exit ${c.exit}"]).join("\n") + "\n"
+}
+
+fn arith_cases() -> List[Case] {
+    [
+        shown("arith_add", "reg", "arith \\+ ", ["print('#{a + b}')"], ["8"]),
+        shown("arith_add", "imm", "arith \\+ ", ["print('#{a + 57}')"], ["70"]),
+        shown("arith_add", "wide_const", "arith \\+ ", ["print('#{a + 5000000000000}')"], ["5000000000013"]),
+        shown("arith_add", "negative_const", "arith \\+ ", ["print('#{a + -77}')"], ["-64"]),
+        aborts("arith_add", "overflow", "arith \\+ ", ["print('#{big + a}')"], []),
+        aborts("arith_add", "imm_overflow", "arith \\+ ", ["print('#{big + 3}')"], []),
+        shown("arith_add", "range_known", "arith \\+ ", ["let mut s = 0", "for i in range(0, c) {", "    s = s + i", "}", "print('#{s}')"], ["6"]),
+        shown("arith_sub", "reg", "arith - ", ["print('#{a - b}')"], ["18"]),
+        shown("arith_sub", "imm", "arith - ", ["print('#{a - 20}')"], ["-7"]),
+        shown("arith_sub", "const_lhs", "arith - ", ["print('#{100 - a}')"], ["87"]),
+        aborts("arith_sub", "overflow", "arith - ", ["let m = 0 - big", "print('#{m - a}')"], []),
+        shown("arith_mul", "reg", "arith \\* ", ["print('#{a * b}')"], ["-65"]),
+        shown("arith_mul", "power_of_two", "arith \\* ", ["print('#{a * 8} #{b * 8}')"], ["104 -40"]),
+        shown("arith_mul", "shift_add", "arith \\* ", ["print('#{a * 9} #{b * 5} #{a * 3}')"], ["117 -25 39"]),
+        shown("arith_mul", "other_const", "arith \\* ", ["print('#{a * 7} #{a * -3} #{b * 1000003}')"], ["91 -39 -5000015"]),
+        aborts("arith_mul", "overflow", "arith \\* ", ["print('#{big * c}')"], []),
+        aborts("arith_mul", "negative_overflow", "arith \\* ", ["let m = 0 - big - 1", "print('#{m * b}')"], []),
+        shown("arith_div", "reg", "arith / ", ["print('#{a / c} #{b / c}')"], ["3 -1"]),
+        shown("arith_div", "power_of_two", "arith / ", ["print('#{b / 4} #{a / 4} #{b / 2}')"], ["-1 3 -2"]),
+        shown("arith_div", "power_of_two_non_negative", "arith / ", ["print('#{byte_len(long) / 4}')"], ["7"]),
+        shown("arith_div", "one", "arith / ", ["print('#{a / 1} #{b / 1}')"], ["13 -5"]),
+        shown("arith_div", "magic", "arith / ", ["print('#{a / 7} #{b / 7} #{b / 3} #{big / 10}')"], ["1 0 -1 922337203685477580"]),
+        shown("arith_div", "magic_non_negative", "arith / ", ["print('#{byte_len(long) / 3} #{byte_len(long) / 10}')"], ["10 3"]),
+        aborts("arith_div", "zero", "arith / ", ["print('#{a / zero}')"], []),
+        aborts("arith_div", "min_by_minus_one", "arith / ", ["let m = 0 - big - 1", "print('#{m / (b + 4)}')"], []),
+        shown("arith_div", "minus_one", "arith / ", ["print('#{a / (b + 4)}')"], ["-13"]),
+        shown("arith_rem", "reg", "arith % ", ["print('#{a % c} #{b % c}')"], ["1 -1"]),
+        shown("arith_rem", "magic", "arith % ", ["print('#{a % 7} #{b % 3} #{big % 10}')"], ["6 -2 7"]),
+        shown("arith_rem", "power_of_two", "arith % ", ["print('#{byte_len(long) % 4} #{b % 4} #{a % 8}')"], ["3 -1 5"]),
+        aborts("arith_rem", "zero", "arith % ", ["print('#{a % zero}')"], []),
+        shown("arith_rem", "min_by_minus_one", "arith % ", ["let m = 0 - big - 1", "print('#{m % (b + 4)}')"], ["0"]),
+        shown("farith_add", "reg", "arith \\+ ", ["print('#{x + y}')"], ["0.75"]),
+        shown("farith_add", "const", "arith \\+ ", ["print('#{x + 0.5}')"], ["3.75"]),
+        shown("farith_sub", "reg", "arith - ", ["print('#{x - y}')"], ["5.75"]),
+        shown("farith_mul", "reg", "arith \\* ", ["print('#{x * y}')"], ["-8.125"]),
+        shown("farith_mul", "const", "arith \\* ", ["print('#{x * 2.5}')"], ["8.125"]),
+        shown("farith_div", "reg", "arith / ", ["print('#{x / y}')"], ["-1.3"]),
+        shown("farith_div", "const", "arith / ", ["print('#{x / 0.5}')"], ["6.5"]),
+        shown("neg", "int", "neg ", ["print('#{-a} #{-b}')"], ["-13 5"]),
+        aborts("neg", "overflow", "neg ", ["let m = 0 - big - 1", "print('#{-m}')"], []),
+        shown("neg", "float", "neg ", ["print('#{-x} #{-y}')"], ["-3.25 2.5"]),
+        shown("not", "reg", "not ", ["print('#{!t} #{!(b > 0)}')"], ["false true"]),
+    ]
+}
+
+fn compare_cases() -> List[Case] {
+    [
+        shown("cmp_int", "reg", "cmp ", ["print('#{a < b} #{a >= b} #{a == b} #{a != b}')"], ["false true false true"]),
+        shown("cmp_int", "imm", "cmp ", ["print('#{a < 100} #{a == 13} #{c >= 4}')"], ["true true true"]),
+        shown("cmp_int", "wide_const", "cmp ", ["print('#{a < 5000000000} #{b > -10} #{big == 9223372036854775807}')"], ["true true true"]),
+        shown("cmp_bool", "reg", "cmp ", ["print('#{t == (b > 0)} #{t != (b > 0)}')"], ["false true"]),
+        shown("cmp_float", "reg", "cmp ", ["print('#{x > y} #{x <= y} #{x == 3.25} #{y < -2.0}')"], ["true false true true"]),
+        shown("cmp_str", "eq_inline", "cmp == ", ["print('#{short == 'hi'} #{short != 'ho'}')"], ["true true"]),
+        shown("cmp_str", "eq_heap", "cmp == ", ["print('#{long == 'a heap string longer than seven'} #{long == 'a heap string longer than eight'}')"], ["true false"]),
+        shown("cmp_str", "eq_mixed", "cmp == ", ["print('#{short == long} #{long == short}')"], ["false false"]),
+        shown("cmp_str", "order", "cmp < ", ["print('#{short < long} #{long < short} #{short < 'hj'}')"], ["false true true"]),
+        shown("cmp_str", "order_heap", "cmp < ", ["print('#{long < 'a heap string longer than sevens'} #{long < 'a heap string longer than sev'}')"], ["true false"]),
+        shown("cmp_int", "bit_test", "cmp ", ["print('#{band(a, 4) != 0} #{band(a, 2) == 0}')"], ["true true"]),
+    ]
+}
+
+fn text_cases() -> List[Case] {
+    [
+        shown("str", "inline_literal", "str \"hi\"", ["let s = 'hi'", "print('#{s == short}')"], ["true"]),
+        shown("str", "heap_literal", "str \"a heap string", ["let s = 'a heap string longer than seven'", "print('#{s == long}')"], ["true"]),
+        shown("concat", "inline_constant_rhs", "concat ", ["print(short + '!')"], ["hi!"]),
+        shown("concat", "heap_heap", "concat ", ["print(long + long)"], ["a heap string longer than sevena heap string longer than seven"]),
+        shown("concat", "inline_to_heap", "concat ", ["print(short + short + short + short)"], ["hihihihi"]),
+        shown("concat", "append_loop", "concat ", ["let mut s = ''", "for i in range(0, c) {", "    s = s + short", "}", "print(s)"], ["hihihihi"]),
+        shown("concat", "empty_lhs", "concat ", ["let e = byte_slice(short, 0, zero)", "print(e + long)"], ["a heap string longer than seven"]),
+        shown("concat", "heap_rhs_on_inline", "concat ", ["print(short + long)"], ["hia heap string longer than seven"]),
+    ]
+}
+
+fn object_cases() -> List[Case] {
+    [
+        shown("make", "struct_heap_field", "make Named", ["let named = [Named { name: long, n: a }, Named { name: short, n: b }]", "print('#{named[1].name} #{named[0].n + named[1].n}')"], ["hi 8"]),
+        shown("make", "variant_fields", "make Shape.Rect", ["let shapes = [Rect(a, b), Circle(a)]", "print('#{area(shapes[c - 4])}')"], ["-65"]),
+        shown("make", "static_variant", "make Shape.Rect", ["let shapes = [Rect(3, 4), Circle(2), Empty]", "print('#{area(shapes[c - 4]) + area(shapes[c - 3]) + area(shapes[c - 2])}')"], ["24"]),
+        shown("make", "option", "make Option.Some", ["let os = [Some(a), None]", "print('#{os[c - 4].unwrap_or(0)} #{os[c - 3].unwrap_or(0)}')"], ["13 0"]),
+        shown("tag", "variant", "tag ", ["let shapes = [Rect(a, c), Circle(c), Empty]", "print('#{area(shapes[0])} #{area(shapes[1])} #{area(shapes[2])}')"], ["52 48 0"]),
+        shown("field", "struct", "field ", ["let named = [Named { name: long, n: a }]", "let first = named[0]", "print('#{first.n} #{byte_len(first.name)}')"], ["13 31"]),
+        shown("set_field", "unique", "set_field ", ["let mut bag = Bag { name: short, items: [a] }", "bag.name = long", "let all = [bag]", "print('#{all[0].name} #{all[0].items.len()}')"], ["a heap string longer than seven 1"]),
+        shown("set_field", "shared", "set_field ", ["let mut bag = Bag { name: short, items: [a] }", "let kept = bag", "bag.name = long", "let all = [kept, bag]", "print('#{all[0].name} #{all[1].name}')"], ["hi a heap string longer than seven"]),
+        shown("take_field", "list_field", "take ", ["let mut bag = Bag { name: short, items: [a] }", "bag.items = bag.items.push(b)", "let all = [bag]", "print('#{all[0].items.len()} #{all[0].items[1]}')"], ["2 -5"]),
+        shown("dup", "shared_text", "dup ", ["let pair = [long, long]", "print('#{byte_len(pair[0]) + byte_len(pair[1])}')"], ["62"]),
+    ]
+}
+
+fn list_cases() -> List[Case] {
+    [
+        shown("list", "scalar", "list\\[", ["let xs = [a, b, c]", "print('#{xs[0] + xs[1] + xs[2]} #{xs.len()}')"], ["12 3"]),
+        shown("list", "length_0", "list\\[\\]", ["let e: List[Int] = []", "print('#{e.len()}')"], ["0"]),
+        shown("list", "length_1", "list\\[", ["let one = [a]", "print('#{one.len()} #{one[0]}')"], ["1 13"]),
+        shown("list", "text_items", "list\\[", ["let ss = [short, long]", "print('#{byte_len(ss[0]) + byte_len(ss[1])}')"], ["33"]),
+        shown("list", "inline_items", "list\\[", ["let ps = [P { x: a, y: b }, P { x: c, y: a }]", "print('#{ps[1].x} #{ps[0].y}')"], ["4 -5"]),
+        shown("const_list", "ints", "const_list ", ["let ks = [1, 2, 3, 5, 8]", "print('#{ks[c - 2]} #{ks[c]}')"], ["3 8"]),
+        shown("index", "scalar", "index ", ["let xs = [a, b, c]", "print('#{xs[c - 2]}')"], ["4"]),
+        shown("index", "text", "index ", ["let ss = [short, long]", "print(ss[c - 3])"], ["a heap string longer than seven"]),
+        shown("index", "inline_item_view", "index ", ["let ps = [P { x: a, y: b }, P { x: c, y: a }]", "let mut s = 0", "for i in range(0, ps.len()) {", "    s = s + ps[i].y", "}", "print('#{s}')"], ["8"]),
+        shown("index", "forwarded", "set_index ", ["let mut xs = ins", "xs[0] = a + 86", "let mut s = 0", "for i in range(0, c - 1) {", "    s = s + xs[i]", "}", "print('#{xs[0]} #{s}')"], ["99 98"]),
+        aborts("index", "past_end", "index ", ["let xs = [a, b, c]", "print('#{xs[a]}')"], []),
+        aborts("index", "negative", "index ", ["let xs = [a, b, c]", "print('#{xs[b]}')"], []),
+        shown("set_index", "unique", "set_index ", ["let mut xs = ins", "xs[1] = a - 6", "let mut s = 0", "for i in range(0, c - 1) {", "    s = s + xs[i]", "}", "print('#{s}')"], ["24"]),
+        shown("set_index", "shared", "set_index ", ["let mut xs = ins", "let ys = xs", "xs[1] = a - 6", "print('#{ys[1]} #{xs[1]}')"], ["-5 7"]),
+        shown("set_index", "text", "set_index ", ["let mut ss = lines", "ss[0] = long", "ss[1] = short", "print(ss[0] + ss[1] + ss[2])"], ["a heap string longer than sevenhi4"]),
+        aborts("set_index", "past_end", "set_index ", ["let mut xs = ins", "xs[a] = 1", "print('#{xs[0]}')"], []),
+        shown("set_index", "inline_item", "set_item_fields |set_index ", ["let mut ps = ins.map(fn(n) { P { x: n, y: b } })", "ps[1] = P { x: b, y: c }", "let mut s = 0", "for i in range(0, c - 1) {", "    s = s + ps[i].x + ps[i].y", "}", "print('#{s}')"], ["6"]),
+        shown("set_item_fields", "one_field", "set_item_fields ", ["let mut ps = ins.map(fn(n) { P { x: n, y: b } })", "ps[0].x = a - 4", "let mut s = 0", "for i in range(0, c - 1) {", "    s = s + ps[i].x", "}", "print('#{s} #{ps[0].y}')"], ["8 -5"]),
+        shown("copy_item", "before_change", "copy_item ", ["let mut ps = ins.map(fn(n) { P { x: n, y: b } })", "let kept = ps[1]", "ps[1].x = a + 87", "let mut s = 0", "for i in range(0, c - 1) {", "    s = s + ps[i].x", "}", "print('#{kept.x} #{s}')"], ["-5 117"]),
+        shown("take", "row_of_grid", "take ", ["let mut grid = [[a], [b]]", "let row = grid[0]", "grid[0] = row.push(c)", "print('#{grid[0].len()} #{grid[1].len()}')"], ["2 1"]),
+        shown("push", "length_0", "builtin push", ["let mut e: List[Int] = []", "e = e.push(a)", "print('#{e.len()} #{e[0]}')"], ["1 13"]),
+        shown("push", "growth_boundaries", "builtin push", ["let mut e: List[Int] = []", "let mut s = 0", "for i in range(0, 40) {", "    e = e.push(i * a)", "    s = s + e[e.len() - 1]", "}", "print('#{e.len()} #{s} #{e[39]} #{e[17]}')"], ["40 10140 507 221"]),
+        shown("push", "shared", "builtin push", ["let base = [a]", "let more = base.push(b)", "print('#{base.len()} #{more.len()} #{more[1]}')"], ["1 2 -5"]),
+        shown("push", "text_growth", "builtin push", ["let mut ss: List[Str] = []", "for i in range(0, 20) {", "    ss = ss.push(if i % 2 == 0 { long } else { short })", "}", "print('#{ss.len()} #{ss.map(fn(s) { byte_len(s) }).sum()}')"], ["20 330"]),
+        shown("push", "inline_items_growth", "builtin push", ["let mut ps: List[P] = []", "for i in range(0, 20) {", "    ps = ps.push(P { x: i, y: a })", "}", "print('#{ps.len()} #{ps[19].x + ps[19].y}')"], ["20 32"]),
+        shown("concat", "lists", "builtin concat|concat ", ["let l = [a, b].concat([c])", "print('#{l.len()} #{l[2]}')"], ["3 4"]),
+    ]
+}
+
+fn call_cases() -> List[Case] {
+    [
+        shown("call", "recursive", "call f[0-9]+ fact", ["print('#{fact(c)}')"], ["24"]),
+        shown("call", "ten_args", "call f[0-9]+ sum10", ["print('#{sum10(a, b, c, a, b, c, a, b, c, a)}')"], ["49"]),
+        shown("call", "float_args", "call f[0-9]+ mix", ["print('#{mix(x, y, a)}')"], ["4.875"]),
+        shown("call", "struct_result", "call f[0-9]+ split_digits", ["let p = split_digits(a)", "print('#{p.x} #{p.y}')"], ["1 3"]),
+        shown("closure", "no_capture", "closure ", ["let fs: List[fn(Int) -> Int] = [fn(n) { n + 1 }]", "print('#{fs[0](b)}')"], ["-4"]),
+        shown("closure", "one_capture", "closure ", ["let fs: List[fn(Int) -> Int] = [fn(n) { n + a }]", "print('#{fs[0](b)}')"], ["8"]),
+        shown("closure", "many_captures", "closure ", ["let fs: List[fn(Int) -> Int] = [fn(n) { n + a + c + byte_len(short) }]", "print('#{fs[0](b)}')"], ["14"]),
+        shown("call_closure", "list_of_functions", "call_closure ", ["let fs: List[fn(Int) -> Int] = [fn(n) { n + 1 }, fn(n) { n * 2 }]", "print('#{fs[c - 3](a)} #{fs[c - 4](a)}')"], ["26 14"]),
+        shown("inlined", "small_function", "inlined|call f[0-9]+ triple", ["print('#{triple(a)}')"], ["39"]),
+        aborts("show", "requires_failure", "show ", ["print('#{half(c)}')", "print('#{half(a)}')"], ["2"]),
+    ]
+}
+
+fn builtin_cases() -> List[Case] {
+    [
+        shown("builtin", "bit_operations", "builtin band", ["print('#{band(a, 6)} #{bor(a, 2)} #{bxor(a, 6)} #{shl(a, 2)} #{shr(b, 1)}')"], ["4 15 11 52 -3"]),
+        aborts("builtin", "shift_out_of_range", "builtin shl", ["print('#{shl(a, a * 5)}')"], []),
+        shown("builtin", "wrapping", "builtin wrapping_add", ["print('#{wrapping_add(big, 1)} #{wrapping_mul(big, 2)} #{wrapping_sub(0 - big, 2)}')"], ["-9223372036854775808 -2 9223372036854775807"]),
+        shown("builtin", "min_max_abs", "builtin max", ["print('#{max(a, b)} #{min(a, b)} #{abs(b)}')"], ["13 -5 5"]),
+        aborts("call", "std_abs_overflow", "call f[0-9]+ abs\\(", ["let m = 0 - big - 1", "print('#{abs(m)}')"], []),
+        shown("builtin", "float_rounding", "builtin floor", ["print('#{floor(x) == 3.0} #{ceil(y) == -2.0} #{round(x) == 3.0} #{sqrt(to_float(c * c)) == 4.0}')"], ["true true true true"]),
+        shown("builtin", "option_result", "builtin unwrap_or", ["print('#{to_int(short).unwrap_or(7)} #{to_int(short).is_some()} #{to_int(lines[0]).is_some()}')"], ["7 false true"]),
+        shown("builtin", "text", "builtin byte_at", ["print('#{byte_at(long, 2)} #{long.contains('heap')} #{long.starts_with('a h')} #{long.split(' ').len()} #{[short, long].join('-')}')"], ["104 true true 6 hi-a heap string longer than seven"]),
+        shown("builtin", "sum", "add_overflows |builtin sum", ["let xs = [a, b, c]", "print('#{xs.sum()} #{xs.map(fn(n) { n * 2 }).sum()}')"], ["12 24"]),
+        aborts("builtin", "sum_overflow", "add_overflows |builtin sum", ["let xs = [big, a]", "print('#{xs.sum()}')"], []),
+    ]
+}
+
+fn flow_cases() -> List[Case] {
+    [
+        shown("bool", "list_item", "bool ", ["let flags = [t, true, b > 0]", "let mut n = 0", "for f in flags {", "    if f { n = n + 1 }", "}", "print('#{n}')"], ["2"]),
+        shown("tuple", "map_update", "tuple", ["let mut m: Map[Str, Int] = empty_map()", "for i in range(0, c) {", "    let k = if i % 2 == 0 { short } else { long }", "    m = m.insert(k, m.get(k).unwrap_or(0) + i)", "}", "let all = [m]", "print('#{all[0].get(long).unwrap_or(0)} #{all[0].len()}')"], ["4 2"]),
+        shown("select", "int", "select ", ["let m = if a > b { a } else { b }", "print('#{m}')"], ["13"]),
+        shown("select", "increment", "select |arith \\+ ", ["let k = if b > 0 { a + 1 } else { a }", "let j = if t { a + 1 } else { a }", "print('#{k} #{j}')"], ["13 14"]),
+        shown("select", "float", "select ", ["let fs = [x, y, x]", "print('#{fs.filter(fn(v) { v > 0.0 }).sum()}')"], ["6.5"]),
+        shown("pair", "dot_product", "pack |pair_sum ", ["let vs = ins.map(fn(n) { V { u: to_float(n), w: x } })", "let mut s = 0.0", "for i in range(0, c - 1) {", "    s = s + (vs[i].u * x + vs[i].w * y)", "}", "print('#{s}')"], ["14.625"]),
+        shown("pair", "item_fields", "pack ", ["let mut vs = ins.map(fn(n) { V { u: to_float(n), w: x } })", "for i in range(0, c - 1) {", "    vs[i] = V { u: vs[i].u + x, w: vs[i].w + y }", "}", "print('#{vs[0].u} #{vs[1].w}')"], ["16.25 0.75"]),
+        shown("undef", "scalarized_none", "undef", ["let mut best: Option[Int] = None", "for i in range(0, c) {", "    if i * a > 20 {", "        best = Some(i)", "    }", "}", "print('#{best.unwrap_or(0)}')"], ["3"]),
+    ]
+}
+
+fn slot_forms() -> List[Str] {
+    [
+        "arith_add__reg", "arith_add__imm", "arith_sub__reg", "arith_mul__reg", "arith_div__reg", "arith_div__magic", "arith_rem__reg",
+        "farith_add__reg", "farith_sub__reg", "farith_mul__reg", "farith_div__reg", "neg__int", "neg__float", "cmp_int__reg",
+        "cmp_int__imm", "cmp_float__reg", "cmp_str__eq_inline", "cmp_str__eq_heap", "cmp_str__order", "concat__inline_constant_rhs",
+        "concat__heap_heap", "list__inline_items", "set_field__unique", "index__scalar", "index__inline_item_view", "set_index__unique",
+        "set_item_fields__one_field", "call__recursive", "call__ten_args", "call__float_args", "closure__one_capture",
+        "call_closure__list_of_functions", "select__int", "select__float", "arith_add__overflow", "index__past_end",
+    ]
+}
+
+fn base_cases() -> List[Case] {
+    arith_cases().concat(compare_cases()).concat(text_cases()).concat(object_cases()).concat(list_cases()).concat(call_cases()).concat(builtin_cases()).concat(flow_cases())
+}
+
+fn all_cases() -> List[Case] {
+    let base = base_cases()
+    let slots = slot_forms()
+    base.concat(base.filter(fn(c) { slots.contains(file_name(c)) }).map(under_pressure))
+}
+
+fn baseline(pressure: Bool) -> Case {
+    Case { op: "baseline", form: if pressure { "slot" } else { "plain" }, reach: "", body: [], expected: [], exit: 0, pressure: pressure, wasm: true }
+}
+
+fn describe(error: FsError) -> Str {
+    match error {
+        NotFound(path) => "${path}: not found",
+        PermissionDenied(path) => "${path}: permission denied",
+        Other(reason) => reason,
+    }
+}
+
+fn write_case(dir: Str, c: Case) -> Result[Unit, Str] uses fs {
+    let name = file_name(c)
+    write_file("${dir}/${name}.zt", source_of(name, c.body, c.pressure)).map_err(describe)?
+    write_file("${dir}/${name}.in", INPUT).map_err(describe)?
+    write_file("${dir}/${name}.expected", expected_of(c)).map_err(describe)?
+    write_file("${dir}/${name}.reach", "${c.reach}\n").map_err(describe)?
+    write_file("${dir}/${name}.base", if c.pressure { "baseline__slot\n" } else { "baseline__plain\n" }).map_err(describe)?
+    write_file("${dir}/${name}.wasm", if c.wasm { "yes\n" } else { "no\n" }).map_err(describe)
+}
+
+fn listing() -> Str {
+    all_cases().map(fn(c) { "${c.op} ${c.form}" }).join("\n")
+}
+
+fn main() -> Result[Unit, Str] uses io, fs, env {
+    match args() {
+        ["--list"] => {
+            print(listing())
+            Ok(())
+        }
+        [dir] => {
+            write_case(dir, baseline(false))?
+            write_case(dir, baseline(true))?
+            for c in all_cases() {
+                write_case(dir, c)?
+            }
+            Ok(())
+        }
+        _ => Err(USAGE),
+    }
+}
+
+test "every case name is unique" {
+    let names = all_cases().map(file_name)
+    for index in range(0, names.len()) {
+        assert !names.drop(index + 1).contains(names[index])
+    }
+}
+
+test "every slot form names a base case" {
+    let names = base_cases().map(file_name)
+    assert slot_forms().all(fn(name) { names.contains(name) })
+}
+
+test "the pressure sums are what the preamble inputs give" {
+    assert int_pressure_sum() == 1300
+    assert float_pressure_sum() == 600
+}
+
+test "a case's source closes main and turns the quote and interpolation marks into Zontan" {
+    let source = source_of("x", ["print('#{a}')"], false)
+    assert source.contains("    print(\"\${a}\")\n    Ok(())\n}\n")
+}

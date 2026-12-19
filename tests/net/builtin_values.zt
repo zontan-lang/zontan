@@ -1,0 +1,73 @@
+module builtin_values
+
+import std.io (print)
+import std.fs (create, write, write_bytes, close, read_file, remove_file, File, FsError)
+import std.process (command, run, start_with_input, write, close_input, wait, stop, Child, Command, Output)
+import std.net (connect, listen, accept, read_all, read_bytes, write, write_bytes, close, close_listener, udp_bind, set_timeout, Conn, Listener, UdpSocket, NetError)
+
+const PATH: Str = "/tmp/zontan-fixture-builtin-values.txt"
+
+fn file_values() -> Result[Unit, FsError] uses io, fs {
+    let put: fn(File, Str) -> Result[Unit, FsError] = write
+    let put_bytes: fn(File, Bytes) -> Result[Unit, FsError] = write_bytes
+    let shut: fn(File) -> Result[Unit, FsError] = close
+    let out = create(PATH)?
+    put(out, "text ")?
+    put_bytes(out, b"bytes\n")?
+    shut(out)?
+    print("file: ${read_file(PATH)?.trim()}")
+    remove_file(PATH)
+}
+
+fn child_values() -> Result[Unit, Str] uses io, process {
+    let put: fn(Child, Str) -> Result[Unit, Str] = write
+    let finish: fn(Child) -> Output = wait
+    let halt: fn(Child) -> Unit = stop
+    let ran: fn(Command) -> Result[Output, Str] = run
+    let echo = start_with_input(command("cat", []))?
+    put(echo, "to the child\n")?
+    close_input(echo)
+    print("child: ${finish(echo).stdout.trim()}")
+    let sleeper = start_with_input(command("sleep", ["30"]))?
+    halt(sleeper)
+    print("stopped: ${finish(sleeper).status != 0}")
+    print("run: ${ran(command("echo", ["by command"]))?.stdout.trim()}")
+    Ok(())
+}
+
+fn conn_values(listener: Listener) -> Result[Unit, NetError] uses io, net {
+    let put: fn(Conn, Str) -> Result[Unit, NetError] = write
+    let put_bytes: fn(Conn, Bytes) -> Result[Unit, NetError] = write_bytes
+    let take_bytes: fn(Conn) -> Result[Bytes, NetError] = read_bytes
+    let take_all: fn(Conn) -> Result[Str, NetError] = read_all
+    let shut: fn(Conn) -> Unit = close
+    let client = connect("127.0.0.1", listener.port)?
+    let server = accept(listener)?
+    put_bytes(client, b"\x01\x02")?
+    print("conn bytes: ${take_bytes(server)?}")
+    put(server, "all of it")?
+    shut(server)
+    print("conn all: ${take_all(client)?}")
+    shut(client)
+    Ok(())
+}
+
+fn udp_values() -> Result[Unit, NetError] uses io, net {
+    let limit: fn(UdpSocket, Int) -> Result[Unit, NetError] = set_timeout
+    let shut: fn(UdpSocket) -> Unit = close
+    let socket = udp_bind("127.0.0.1", 0)?
+    limit(socket, 50)?
+    shut(socket)
+    print("udp: done")
+    Ok(())
+}
+
+fn main() -> Result[Unit, Str] uses io, fs, process, net {
+    file_values().map_err(fn(error) { "${error}" })?
+    child_values()?
+    let listener = listen("127.0.0.1", 0).map_err(fn(error) { "${error}" })?
+    conn_values(listener).map_err(fn(error) { "${error}" })?
+    close_listener(listener)
+    udp_values().map_err(fn(error) { "${error}" })?
+    Ok(())
+}

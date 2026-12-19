@@ -3,10 +3,10 @@ module wasm_host
 import std.env (exit, target, getenv)
 import std.time (now_nanos, monotonic_nanos, sleep_millis)
 import std.process (run)
-import std.native (arg_count, arg_text, new_str, sys_open, sys_read, sys_write, sys_close, sys_fchmod, sys_access, sys_mkdir, sys_unlink, sys_rmdir, sys_getdents, sys_exec, sys_poll, str_from_bytes, raw_byte_at, raw_byte_slice, ascii_char)
+import std.native (arg_count, arg_text, str_with_room, room, sys_open, sys_read_more, sys_write, sys_close, sys_fchmod, sys_access, sys_mkdir, sys_unlink, sys_rmdir, sys_getdents, sys_exec, sys_poll, str_from_bytes, raw_byte_slice, ascii_char)
 import std.native (wasm_instantiate, wasm_invoke, wasm_text, wasm_put, wasm_put_byte, wasm_trace, wasm_entropy, wasm_spawn_test, wasm_wait_test, wasm_call)
-import std.native (web_slots, keep_object, take_object, object_address, poke, stdin_lines)
-import std.web_dom (Dom, new_dom, apply, dom_html, element_html, select, attr_of, has_flag, tag_of, set_flag, set_attr, parent_of, handler_of, split_word, unescape, needs, whole_number, SCRIPT_COMMANDS, CREATE_ELEMENT, CREATE_TEXT, SET_TEXT, SET_ATTR, REMOVE_ATTR, SET_FLAG, LISTEN, UNLISTEN, INSERT, REMOVE, CLEAR, MOUNT)
+import std.native (slot_full, slot_take, slot_put, stdin_lines)
+import std.web_dom (Dom, new_dom, apply, dom_html, element_html, select, attr_of, has_flag, tag_of, set_flag, set_attr, parent_of, handler_of, split_word, unescape, needs, whole_number, shown_text, SCRIPT_COMMANDS, SCRIPT_EVENT_PREFIX, CREATE_ELEMENT, CREATE_TEXT, SET_TEXT, SET_ATTR, REMOVE_ATTR, SET_FLAG, LISTEN, UNLISTEN, INSERT, REMOVE, CLEAR, MOUNT)
 
 const START: Int = 0
 const CLOCK_REALTIME: Int = 0
@@ -102,8 +102,8 @@ fn env_write(fd: Int, ptr: Int, len: Int) -> Unit uses env {
 }
 
 fn env_read(ptr: Int, cap: Int) -> Int {
-    let buffer = new_str(cap)
-    let count = sys_read(0, buffer, 0, cap)
+    let buffer = str_with_room(cap)
+    let count = sys_read_more(0, buffer, cap)
     if count > 0 {
         wasm_put(ptr, buffer, count)
     }
@@ -136,8 +136,8 @@ fn env_open(ptr: Int, len: Int, flags: Int) -> Int {
 }
 
 fn env_read_fd(fd: Int, ptr: Int, len: Int) -> Int {
-    let buffer = new_str(len)
-    let count = sys_read(fd, buffer, 0, len)
+    let buffer = str_with_room(if len > 0 { len } else { 1 })
+    let count = sys_read_more(fd, buffer, len)
     if count > 0 {
         wasm_put(ptr, buffer, count)
     }
@@ -166,7 +166,7 @@ fn env_exec(image_ptr: Int, image_len: Int, blob_ptr: Int, blob_len: Int, count:
 }
 
 fn is_wasm(image: Str) -> Bool {
-    byte_len(image) >= 4 && raw_byte_at(image, 0) + 256 * raw_byte_at(image, 1) + 65_536 * raw_byte_at(image, 2) + 16_777_216 * raw_byte_at(image, 3) == WASM_MAGIC
+    byte_len(image) >= 4 && byte_at(image, 0) + 256 * byte_at(image, 1) + 65_536 * byte_at(image, 2) + 16_777_216 * byte_at(image, 3) == WASM_MAGIC
 }
 
 fn exec_wasm(image: Str, blob: Str, count: Int) -> Int uses env, process {
@@ -242,8 +242,8 @@ fn read_file_fully(path: Str) -> Str {
     let mut parts: List[Str] = []
     let mut count = READ_CHUNK
     while count > 0 {
-        let buffer = new_str(READ_CHUNK)
-        count = sys_read(fd, buffer, 0, READ_CHUNK)
+        let buffer = str_with_room(READ_CHUNK)
+        count = sys_read_more(fd, buffer, READ_CHUNK)
         if count > 0 {
             parts = parts.push(raw_byte_slice(buffer, 0, count))
         }
@@ -284,8 +284,21 @@ fn env_rmdir(ptr: Int, len: Int) -> Int {
     sys_rmdir(wasm_text(ptr, len))
 }
 
+fn room_at_most(len: Int) -> Str {
+    let mut ask = len
+    let mut buffer = str_with_room(ask)
+    while room(buffer) > len && ask > 0 {
+        ask = ask / 2
+        buffer = str_with_room(ask)
+    }
+    buffer
+}
+
 fn env_getdents(fd: Int, ptr: Int, len: Int) -> Int {
-    let buffer = new_str(len)
+    let buffer = room_at_most(len)
+    if room(buffer) > len {
+        return 0 - EINVAL
+    }
     let filled = sys_getdents(fd, buffer)
     if filled <= 0 {
         return filled
@@ -297,8 +310,8 @@ fn env_getdents(fd: Int, ptr: Int, len: Int) -> Int {
     let mut at = 0
     let mut out = 0
     while at < filled {
-        let length = raw_byte_at(buffer, at + LENGTH_AT) + 256 * raw_byte_at(buffer, at + LENGTH_AT + 1)
-        let name_length = raw_byte_at(buffer, at + DARWIN_NAME_LENGTH_AT) + 256 * raw_byte_at(buffer, at + DARWIN_NAME_LENGTH_AT + 1)
+        let length = byte_at(buffer, at + LENGTH_AT) + 256 * byte_at(buffer, at + LENGTH_AT + 1)
+        let name_length = byte_at(buffer, at + DARWIN_NAME_LENGTH_AT) + 256 * byte_at(buffer, at + DARWIN_NAME_LENGTH_AT + 1)
         let linux_length = band(LINUX_NAME_AT + name_length + 1 + 7, -8)
         for offset in range(0, linux_length) {
             wasm_put_byte(ptr + out + offset, 0)
@@ -306,7 +319,7 @@ fn env_getdents(fd: Int, ptr: Int, len: Int) -> Int {
         wasm_put_byte(ptr + out + LENGTH_AT, band(linux_length, 255))
         wasm_put_byte(ptr + out + LENGTH_AT + 1, shr(linux_length, 8))
         for offset in range(0, name_length) {
-            wasm_put_byte(ptr + out + LINUX_NAME_AT + offset, raw_byte_at(buffer, at + DARWIN_NAME_AT + offset))
+            wasm_put_byte(ptr + out + LINUX_NAME_AT + offset, byte_at(buffer, at + DARWIN_NAME_AT + offset))
         }
         out += linux_length
         at += length
@@ -318,8 +331,7 @@ fn env_sleep(millis: Int) -> Unit uses time {
     sleep_millis(millis)
 }
 
-const WEB_HOST_SLOT: Int = 0
-const NO_WEB_HOST: Int = 0
+const WEB_HOST_SLOT: Str = "web_host"
 const LOW_32_BITS: Int = 4_294_967_295
 const SIGN_32: Int = 2_147_483_648
 const TEXT_EXPORT: Int = 0
@@ -352,7 +364,6 @@ struct WebTimer {
 
 struct WebHost {
     dom: Dom,
-    held: List[Str],
     listeners: List[WindowListener],
     requests: List[WebRequest],
     timers: List[WebTimer],
@@ -371,17 +382,14 @@ struct Fired {
 }
 
 fn take_host() -> WebHost {
-    let slots = web_slots()
-    if slots[WEB_HOST_SLOT] == NO_WEB_HOST {
-        return WebHost { dom: new_dom(), held: [], listeners: [], requests: [], timers: [], clock: 0, issued: 0, keys: [], values: [], path: "/", answer: "" }
+    if !slot_full(WEB_HOST_SLOT) {
+        return WebHost { dom: new_dom(), listeners: [], requests: [], timers: [], clock: 0, issued: 0, keys: [], values: [], path: "/", answer: "" }
     }
-    let host: WebHost = take_object(slots[WEB_HOST_SLOT])
-    poke(slots, WEB_HOST_SLOT, NO_WEB_HOST)
-    host
+    slot_take(WEB_HOST_SLOT)
 }
 
 fn put_host(host: WebHost) -> Unit {
-    poke(web_slots(), WEB_HOST_SLOT, keep_object(host))
+    slot_put(WEB_HOST_SLOT, host)
 }
 
 fn low_32(value: Int) -> Int {
@@ -396,7 +404,7 @@ fn signed_32(value: Int) -> Int {
 fn word_at(bytes: Str, at: Int) -> Int {
     let mut word = 0
     for k in range(0, 8) {
-        word = bor(shl(word, 8), raw_byte_at(bytes, at + 7 - k))
+        word = bor(shl(word, 8), byte_at(bytes, at + 7 - k))
     }
     word
 }
@@ -470,16 +478,13 @@ fn env_web_apply(list: Int) -> Unit {
             break
         }
         for slot in text_slots(ops[i]) {
-            let text = module_str(ops[i + slot])
-            held = held.push(text)
-            ops[i + slot] = object_address(text)
+            held = held.push(module_str(ops[i + slot]))
+            ops[i + slot] = held.len() - 1
         }
         i += size
     }
     let mut host = take_host()
-    host.held = held
-    apply(mut host.dom, ops)
-    host.held = []
+    apply(mut host.dom, ops, held)
     put_host(host)
 }
 
@@ -570,11 +575,16 @@ fn env_web_title(text: Int) -> Unit {
     say("title ${module_str(text)}")
 }
 
+fn env_web_send(name: Int, text: Int) -> Unit {
+    say("send_js ${module_str(name)} ${shown_text(module_str(text))}")
+}
+
 fn env_web_read(text: Int) -> Unit {
     let host = take_host()
     let length = byte_len(host.answer)
-    if length > 0 {
-        wasm_put(low_32(text) + 16, host.answer, length)
+    let at = low_32(text)
+    if length > 0 && length <= word_at(wasm_text(at + 8, 8), 0) {
+        wasm_put(at + 16, host.answer, length)
     }
     put_host(host)
 }
@@ -628,6 +638,9 @@ fn play_line(line: Str) -> Result[Bool, Str] {
         fire_on(selector, needs(word, "an event name", args[1])?, false, "")
     } else if word == "window" {
         dispatch(0, needs(word, "an event name", args[0])?, Fired { value: "", key: args[1], bits: 0 }, false)
+    } else if word == "message_js" {
+        let name = needs(word, "a name", args[0])?
+        dispatch(0, "${SCRIPT_EVENT_PREFIX}${name}", Fired { value: unescape(args[1])?, key: "", bits: 0 }, false)
     } else if word == "visit" {
         let path = needs(word, "a path", rest)?
         let mut host = take_host()

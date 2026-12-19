@@ -32,15 +32,27 @@ alone is then a complete documentation source:
 - `zontan doc` prints how to use it, then one padded `name  summary` line per topic.
 - `zontan doc <topic>` prints the topic byte for byte (an exact name, else `std.<topic>`, so `zontan doc net` works).
 - `zontan doc all` prints every topic in listing order, separated by a blank line.
-- An unknown topic prints `unknown topic `x`; run `zontan doc` for the list` to stderr and exits with 2.
+- `zontan doc <name>` for a name that is not a topic prints that item from every item topic (`std.*`, `prelude`,
+  `bytes`) that defines it, a blank line between topics: the import line, the rows that define it, the other rows
+  naming it inside a code span, the signature lines that define it in one fence, then the bullets and paragraphs
+  naming it inside a code span, under their `##` heading. Defining rows come only from tables headed `Item` or
+  `Function` without a `Module` column; the names of a topic's import block, `enum X { ... }` spans and `Also `x``
+  in a meaning cell define items too. `zontan doc <topic> <name>` and `zontan doc <topic>.<name>` look in one topic
+  (and name the topics that have the item when it lacks it). Example fences are never printed. A name that is also
+  a topic prints the topic, with a stderr note naming the `<topic>.<name>` spelling.
+- `zontan doc <topic> --short` prints the title, the import block, every table row and every signature line.
+- An unknown name prints `unknown topic or item `x`` to stderr and exits with 2, followed by the closest item, near
+  names or the closest topic, else `; run `zontan doc` for the list`. A topic that lacks the item prints `topic `t`
+  has no item `x`` with the same hints; an unknown topic before an item or `--short` prints `unknown topic `x``.
 
 ## Keeping it true
 
 `tests/golden.sh` has one job per markdown file (`SPEC.md`, `lib/doc/*.md`): it extracts every fenced block whose
 first line starts with `module `, writes it as `<module>.zt` in a fresh directory and runs `zontan test` when it has a
-`test "` line, else `zontan check`. Under the wasm golden, programs that import `std.net` or `std.task`, read
-standard input as a stream or use `Bytes` are only checked. The `doc_cli` job compares `zontan doc <name>` with each
-file, which catches a stale `compiler/stdlib.zt`, and checks the exit codes of `zontan doc` and an unknown topic.
+`test "` line, else `zontan check`. Under the wasm golden, programs that import `std.net` or `std.task`, read standard
+input as a stream or use `Bytes` are only checked. The `doc_cli` job compares `zontan doc <name>` with each file,
+which catches a stale `compiler/stdlib.zt`, checks the exit codes of `zontan doc` and an unknown topic, and checks one
+item (`parse_json`), `std.net --short` and the hint for a misspelled item.
 
 ## Why SPEC.md stays the core
 

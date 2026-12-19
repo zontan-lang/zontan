@@ -3,35 +3,39 @@ module codegen
 import diag (Span, LineIndex, line_index, position)
 import ast (BinaryOp, binary_symbol)
 import types (Ty, AdtKind, show, substitute, substitution, struct_fields, payload_types, type_key)
-import ir (called_builtins, fs_env_routine, policy_wrappers, hook_entry, NO_HOOK_ENTRY, is_tls_hook, Site, InlineSite, Target, Released, Op, Edge, Term, Inst, IrBlock, Func, IrProgram, func_params, term_edges, term_uses, op_operands, test_manifest_text, runtime_routines, scalar_constant_words, static_enum_words, static_constant_lists, product_field, variant_field, product_words, is_struct, inline_words, inline_item_words)
+import ir (no_witness, called_builtins, fs_env_routine, policy_wrappers, hook_entry, NO_HOOK_ENTRY, is_tls_hook, Site, InlineSite, Target, Released, Op, Edge, Term, Inst, IrBlock, Func, IrProgram, Check, check_of, result_key, NO_RESULT, needs_test, claimed_range, func_params, term_edges, term_uses, op_operands, writes_unique, unshared_at_jump, test_manifest_text, runtime_routines, scalar_constant_words, static_enum_words, static_constant_lists, product_field, variant_field, product_words, is_struct, inline_words, inline_item_words, int_constants, widest_undef)
 import stdlib (runtime_roots)
 import legalize (SHOW_TEXT, TRUNCATE_TEXT)
-import bytes (BYTES_SET, BYTE_DATA, binary_int_names, binary_int_width)
-import threads (emit_thread_routines, HIDDEN_SPAWN_SITE, EVERYONE_WAITS_STATUS, emit_shared_make, emit_shared_lock, emit_shared_unlock, emit_shared_enter, emit_shared_deliver, offset_from, WAITER_STEP, WAITER_REPLY, WAITER_SP, WAITER_DEPTH)
-import parallel (UNIT_STORE, UNIT_RECORD, region_records, PARALLEL_ALWAYS, SORT_SEQUENTIAL, sort_comparators, sort_mode, has_parallel_sort)
+import bytes (BYTES_SET, BYTE_DATA, binary_int_names, binary_int_width, put_width)
+import threads (critical_enter, critical_leave, emit_thread_routines, take_inherited_stdin, HIDDEN_SPAWN_SITE, EVERYONE_WAITS_STATUS, emit_shared_make, emit_shared_lock, emit_shared_unlock, emit_shared_enter, emit_shared_deliver, offset_from, WAITER_STEP, WAITER_REPLY, WAITER_SP, WAITER_DEPTH)
+import parallel (UNIT_STORE, UNIT_RECORD, REGION_START, region_records, PARALLEL_ALWAYS, SORT_SEQUENTIAL, SORT_GENERAL, sort_mode)
 import regions (Pool, new_pool, sort_regions, running_word, site_words, emit_region_routines, MAX_REGION_ARGS, REGION_ARGS, SITE_MIN, RECORD_BYTES, WALKS, WALK_MODE_GATHER, WALK_MODE_CLEAR)
 import tasks (FLOAT_FROM_BITS, TASK_SPAWN, TASK_JOIN, TASK_TAKE, TASK_REPORT, TASK_STOP_THREAD, SHARED_MAKE, SHARED_LOCK, SHARED_UNLOCK, SHARED_ENTER, SHARED_ROOT, SHARED_COPY, SHARED_PASS, SHARED_WAITER, SHARED_SLEEP, SHARED_WAIT_STEP, SHARED_WAIT_TAKE, SHARED_DELIVER, SHARED_MADE_HERE, task_builtins, shared_builtins)
-import lengths (Len, solve)
 import rc (is_heap, REGION_GATHER, REGION_ADOPT, REGION_FILLED, UNIT_MOVE, SHARED_SET_ROOT, SHARED_DISCARD, SHARED_WAIT_KEEP, SHARED_WAIT_REPLY)
 import sort_keys (SortKey, closure_sort_keys)
 import unroll (predecessors)
+import lower (remove_unreachable)
 import dominance (dominators_of, strict_dominators)
-import regalloc (Home, allocate, is_callee_saved, home_less, NO_SLOT)
-import unique (Uniqueness, uniqueness)
-import bounds (IndexCheck, IndexChecks, IntRanges, int_constants, new_index_checks, index_checks_enter, index_checks_learn, index_checks_check, bounds_ordered, ranges_unchecked, ranges_non_negative, ranges_within)
+import regalloc_check (Rules, Folded, Rejection, check_allocation, allocation_at_fault)
+import regalloc (Home, Machine, Allocation, Place, Move, MovePlan, arm64_machine, allocate, frame_slots_only, is_callee_saved, is_scratch, home_less, sequence_moves, NO_SLOT)
+import safe_ir (OrderView, order_view, ordered_at)
+import decide (later_access)
 import words (WORD_ADD, WORD_SUB, WORD_MUL, WORD_ROTR, FUNNEL_SHR, ADD_CARRY, CARRY_OUT, SUB_BORROW, BORROW_OUT, word_builtins, carry_builtins)
 import arm64 (Asm, ldr_d, context_base, ldr_d_data, align_code, logical_immediate, and_imm, tst_imm, orr_imm, eor_imm, add_w, sub_w, mul_w, ror_w, extr, adcs, sbcs, DataReloc, name_label, name_user_function, reserve_bss, reserve_context, adr_context, clz, strb_idx, SP, ZR, FP, LR, EQ, NE, HS, LO, MI, VS, HI, LS, GE, LT, GT, LE, new_asm, new_label, bind, here, emit, data_words, next_multiple_of, b, bl, b_cond, cbz, cbnz, tbz, tbnz, adr_code, adr_data, adr_bss, mov_imm, ldr_off, str_off, ldr_d_off, str_d_off, ldr_q_off, str_q_off, sub_imm_any, add_imm, sub_imm, adds_imm, subs_imm, cmp_imm, cmp_imm_lsl12, cmn_imm, add, add_lsr, sub, adds, subs, cmp, cmp_asr, negs, mul, smulh, umulh, crc32x, crc32b, msr_dit, mrs_dit, rev, msub, sdiv, udiv, lslv, lsrv, asrv, and, orr, eor, mov, mov_sp, lsr_imm, lsl_imm, asr_imm, cset, csel, csinc, ldar, stlr, ldr, str, ldr_idx, str_idx, ldrb_idx, ldrb, ldrh_idx, ldr_w, strh, stp_pre, ldp_post, stp, ldp, stp_d, ldp_d, blr, br, ret, brk, CONTEXT_SPAN, CONTEXT_LIMIT, fadd, fsub, fmul, fdiv, fsqrt, fneg, fabs, frintm, frintp, frinta, fcmp, fcsel, fmov_to_d, fmov_to_x, scvtf, fcvtzs, float_imm8, fmov_d_imm, fmov_dd, add_lsl, ldr_d_idx, str_d, fadd_2d, fsub_2d, fmul_2d, fdiv_2d, fsqrt_2d, fmul_2d_by_lane, faddp_d, zip1_2d, dup_2d, dup_d_lane, mov_16b)
 import elf (write_executable)
 import macho (write_macho)
-import rt (Rt, SortRegions, SYS_IOCTL, SYS_PREAD64, SYS_PWRITE64, SYS_FTRUNCATE, SYS_FSYNC, unblock_window_signal, TERMINAL_SETTINGS_BYTES, words_to_bytes, OUT_OF_MEMORY, OUT_OF_MEMORY_SITE, EVERYONE_WAITS, EVERYONE_WAITS_SITE, TLS_SLOT_COUNT, RegPair, exact_class, OPEN_FILE_SLOTS, flush_open_files, BUFFER_SIZE, STREAM_STATE_WORDS, SYS_LSEEK, DEPTH_CEILING_UNITS, GUARD_BYTES, UNCHECKED_FRAME_BYTES, STACK_PER_CALL_BYTES, STACK_RESERVE_BYTES, CHARGED_FRAME_BYTES, BELOW_FRAME_RESERVE_BYTES, call_stack_grow, call_depth_step, STEP_OVERFLOW, unshifted_depth, depth_room, HASH_FOLD, HASH_MULTIPLIER, INLINE_BIT, INLINE_MAX, INLINE_CHAR_TAG, NO_CALLER, STATIC_RC, STATIC_BIT, SHARED_BIT, TEXT_ASCII_BIT, TEXT_WIDE_BIT, mark_text_kind, SYS_CLOSE, SYS_READ, SYS_WRITE, SYS_FCHMOD, SYS_SOCKET, SYS_BIND, SYS_LISTEN, SYS_CONNECT, SYS_GETSOCKNAME, SYS_SENDTO, SYS_RECVFROM, SYS_SETSOCKOPT, SYS_ACCEPT4, SYS_PIPE2, SYS_CLONE, SYS_WAIT4, SYS_KILL, SYS_PPOLL, SYS_FCNTL, SYS_EXIT_GROUP, SYS_DUP3, SYS_CHDIR, SYS_RT_SIGACTION, SYS_EXECVE, SIGCHLD, SPAWN_SYMBOL, EXIT_DESCRIPTOR_SYMBOL, SYS_PIDFD_OPEN, SPAWN_INPUT, SPAWN_OUTPUT, SPAWN_ERRORS, SPAWN_DIR, SPAWN_PATH, SPAWN_ARGV, SPAWN_ENVP, TASK_SLOT_WORDS, SHARED_OWNER, SYS_CLOCK_GETTIME, SYS_GETRANDOM, CLOCK_MONOTONIC, SYS_FACCESSAT, SYS_MKDIRAT, SYS_UNLINKAT, SYS_GETDENTS64, SYS_OPENAT, OPENAT_SYMBOL, AT_FDCWD, AT_REMOVEDIR, darwin_call, FAILURE_FD, rt_emit_shims, new_rt, rt_emit_routines, rt_emit_keyed_sort, rt_emit_exec, rt_emit_start, rt_emit_cpu_limit, rt_emit_test_start, rt_emit_spawn_test, rt_emit_wait_test, rt_emit_abort, static_str, static_bytes, inline_bytes_bits, enter, leave, syscall, inline_str_bits, inline_len, inline_data, str_len, concat_inline, box_inline, capacity_bytes, inc_rc, dec_rc, release, branch_if_shared, flush_count_stubs, flush_old_count_stubs, load_owner, LARGE_CLASS, uncount_discarded_guarded, fd_enter, fd_owned, TASK_RESULT, TASK_CLOSURE, OWNED_FD_LIMIT, call_routine)
+import rt (Rt, SortRegions, builder_routine_names, emit_builder_routine, FILL_BUFFER_REG, FILL_ROOM_REG, PATH_REG, SPAN_TEXT_REG, SPAN_AT_REG, SPAN_COUNT_REG, KERNEL_VERDICT_REG, HASH_STATE_SIZE_REG, HASH_BLOCK_SHIFT_REG, RECORD_REG, RECORD_SIZE_REG, SYS_IOCTL, SYS_PWRITE64, SYS_FTRUNCATE, SYS_FSYNC, unblock_window_signal, TERMINAL_SETTINGS_BYTES, words_to_bytes, OUT_OF_MEMORY, OUT_OF_MEMORY_SITE, EVERYONE_WAITS, EVERYONE_WAITS_SITE, RegPair, exact_class, flush_open_files, BUFFER_SIZE, STREAM_STATE_WORDS, SYS_LSEEK, DEPTH_CEILING_UNITS, GUARD_BYTES, UNCHECKED_FRAME_BYTES, STACK_PER_CALL_BYTES, STACK_RESERVE_BYTES, CHARGED_FRAME_BYTES, BELOW_FRAME_RESERVE_BYTES, call_stack_grow, call_depth_step, STEP_OVERFLOW, unshifted_depth, depth_room, HASH_FOLD, HASH_MULTIPLIER, INLINE_BIT, SIGN_BIT, INLINE_MAX, INLINE_CHAR_TAG, NO_CALLER, STATIC_RC, STATIC_BIT, SHARED_BIT, TEXT_ASCII_BIT, TEXT_WIDE_BIT, mark_text_kind, SYS_CLOSE, SYS_WRITE, SYS_FCHMOD, SYS_SOCKET, SYS_BIND, SYS_LISTEN, SYS_CONNECT, SYS_GETSOCKNAME, SYS_SENDTO, SYS_RECVFROM, SYS_SETSOCKOPT, SYS_ACCEPT4, SYS_PIPE2, SYS_CLONE, SYS_WAIT4, SYS_KILL, SYS_PPOLL, SYS_FCNTL, SYS_EXIT_GROUP, SYS_DUP3, SYS_CHDIR, SYS_RT_SIGACTION, SYS_EXECVE, SIGCHLD, SPAWN_SYMBOL, SMC_CALL_SYMBOL, NO_SMC_SERVICE, EXIT_DESCRIPTOR_SYMBOL, SYS_PIDFD_OPEN, SPAWN_INPUT, SPAWN_OUTPUT, SPAWN_ERRORS, SPAWN_DIR, SPAWN_PATH, SPAWN_ARGV, SPAWN_ENVP, TASK_SLOT_WORDS, SHARED_OWNER, SYS_CLOCK_GETTIME, SYS_GETRANDOM, CLOCK_MONOTONIC, SYS_FACCESSAT, SYS_MKDIRAT, SYS_UNLINKAT, SYS_GETDENTS64, SYS_OPENAT, OPENAT_SYMBOL, AT_FDCWD, AT_REMOVEDIR, darwin_call, FAILURE_FD, rt_emit_shims, new_rt, rt_emit_routines, rt_emit_keyed_sort, rt_emit_exec, count_blob_nuls, pointer_block_bytes, POINTER_BLOCK_DATA, rt_emit_start, rt_emit_cpu_limit, rt_emit_test_start, rt_emit_spawn_test, rt_emit_wait_test, rt_emit_abort, static_str, static_bytes, inline_bytes_bits, enter, leave, syscall, inline_str_bits, inline_len, inline_data, str_len, concat_inline, box_inline, capacity_bytes, capacity_words, capacity_from_header, inc_rc, dec_rc, release, branch_if_shared, flush_count_stubs, flush_old_count_stubs, load_owner, LARGE_CLASS, uncount_discarded_guarded, fd_enter, fd_owned, TASK_RESULT, TASK_RESULT_TYPE, TASK_CLOSURE, OWNED_FD_LIMIT, call_routine)
 import signals (emit_signal_routines)
 import terminal (emit_terminal_routines, terminal_request, TERMINAL_GET, TERMINAL_SET, TERMINAL_WINDOW)
 import children (emit_child_routines)
+import desktop (Desktop, new_desktop, desktop_intrinsics, reaches_desktop_intrinsics, reaches_window, desktop_policy_root, emit_desktop_start, emit_desktop_routines, emit_desktop_intrinsic, DESKTOP_ENTITLEMENT)
 import x64_translate (write_x64_executable, x64_added_jumps)
 import wasm_load (Loaded)
 import wasm_native (EngineLabels, translate_module)
 import hash_kernels (is_hash_kernel, hash_algorithms, emit_hash_kernel)
-import gcm_kernels (is_gcm_kernel, gcm_kernel_names, emit_gcm_kernel, gcm_inline_arguments, gcm_returns_int)
+import slots (Slot, find_slot, slot_problem, task_slot_index, holds_plain_word, constant_text)
+import safe_builtins (BuiltinRow, ownership_row, writes_memory)
+import gcm_kernels (is_gcm_kernel, gcm_kernel_names, emit_gcm_kernel, gcm_inline_arguments, gcm_returns_int, gcm_written_kernel, gcm_appends)
 
 const INLINE_DATA_MASK: Int = 72_057_594_037_927_935
 const DIT_BIT: Int = 24
@@ -56,9 +60,18 @@ const MILLIS_PER_SECOND: Int = 1_000
 const NANOS_PER_MILLI: Int = 1_000_000
 const O_CLOEXEC: Int = 524_288
 const F_SETFD: Int = 2
+const F_SETFL: Int = 4
+const F_DUPFD_CLOEXEC_LINUX: Int = 1030
+const F_DUPFD_CLOEXEC_DARWIN: Int = 67
+const F_SETNOSIGPIPE_DARWIN: Int = 73
+const PR_SET_NO_NEW_PRIVS: Int = 38
+const SOL_SOCKET_LINUX: Int = 1
+const SOL_SOCKET_DARWIN: Int = 65535
+const IPPROTO_TCP: Int = 6
+const TCP_NODELAY: Int = 1
+const CMP_IMMEDIATE_LIMIT: Int = 4096
 const FD_CLOEXEC: Int = 1
 const SIGPIPE: Int = 13
-const SIGACTION_BYTES: Int = 32
 const SIGSET_BYTES: Int = 8
 const CLONE_VM: Int = 256
 const CLONE_VFORK: Int = 16384
@@ -74,6 +87,11 @@ const SPAWN_EVERY_SIGNAL_AT: Int = 8
 const SPAWN_DEFAULT_ACTION_AT: Int = 16
 const SIG_BLOCK: Int = 0
 const SIG_SETMASK: Int = 2
+const SIG_UNBLOCK: Int = 1
+const SYS_RT_SIGTIMEDWAIT: Int = 137
+const SIGPIPE_SET_BIT: Int = 4096
+const SIGPIPE_FRAME_BYTES: Int = 32
+const SIGPIPE_NO_WAIT_AT: Int = 16
 const SYS_RT_SIGPROCMASK: Int = 135
 const SIGNAL_WORD_BITS: Int = 32
 const SPAWN_ARGUMENT_BYTES: Int = 64
@@ -87,11 +105,6 @@ const CRYPTO_HWCAP_BITS: Int = 18_874_617
 const SPLITMIX_GAMMA: Int = -7_046_029_254_386_353_131
 const SPLITMIX_FIRST: Int = -4_658_895_280_553_007_687
 const SPLITMIX_SECOND: Int = -7_723_592_293_110_705_685
-const NO_POLICY_SLOTS: Int = -1
-const LIST_HEADER_BYTES: Int = 16
-const POLICY_SLOT_COUNT: Int = 4
-const NO_WEB_SLOTS: Int = -1
-const WEB_SLOT_COUNT: Int = 1
 const TLS_NOT_LINKED: Str = "TLS is not linked into this program"
 const ENOSYS_RESULT: Int = -38
 const SYS_CLOSE_RANGE: Int = 436
@@ -103,8 +116,25 @@ const SYS_LANDLOCK_RESTRICT_SELF: Int = 446
 const LANDLOCK_CREATE_RULESET_VERSION: Int = 1
 const SECCOMP_SET_MODE_FILTER: Int = 1
 const SOCK_FPROG_BYTES: Int = 16
+const SOCK_FPROG_ENTRY_LIMIT_PAGES: Int = 16
+const FILTER_ENTRY_BYTES: Int = 8
+const FILTER_ENTRY_SHIFT: Int = 3
+const LANDLOCK_PATH_RULE_BYTES: Int = 12
+const LANDLOCK_PORT_RULE_BYTES: Int = 16
+const LANDLOCK_PORT_RULE: Int = 2
+const TIMESPEC_PAIR_BYTES: Int = 32
 const F_GETPATH: Int = 50
+const FCNTL_PATH_RECORD_BYTES: Int = 1_024
+const SANDBOX_ERROR_SLOT_BYTES: Int = 8
+const STAT_RECORD_BYTES: Int = 256
+const PIPE_RECORD_BYTES: Int = 8
+const WAIT_STATUS_BYTES: Int = 4
+const POLL_ENTRY_SHIFT: Int = 3
+const POLL_COUNT_LIMIT_SHIFT: Int = 60
 const SANDBOX_INIT_SYMBOL: Str = "_sandbox_init"
+const SMC_RECORD_BYTES: Int = 80
+const SMC_RECORD_KEPT: Int = 14
+const SMC_TASK_REG: Int = 13
 const SYS_STATX: Int = 291
 const SYS_OPENAT2: Int = 437
 const OPEN_HOW_BYTES: Int = 24
@@ -116,6 +146,14 @@ const SYS_SYMLINKAT: Int = 36
 const STATX_BASIC_STATS: Int = 2047
 const CLOSE_RANGE_CLOEXEC: Int = 4
 const ALL_DESCRIPTORS: Int = 4_294_967_295
+
+struct BoxStub {
+    p: Int,
+    ty: Ty,
+    code: Int,
+    drop: Int,
+    share: Int,
+}
 
 struct Thunk {
     p: Int,
@@ -175,6 +213,7 @@ struct PutAt {
 
 enum Stub {
     StubMessage { builder: Str, args: List[Arg], site: Trace },
+    StubRefusal { builder: Str, index: Int, length: Int, site: Trace },
     StubStatic { text: Int, site: Trace },
     StubUnshareTaken { list: Int, back: Int },
     StubStackStep { overflow: Int, refused: Int, back: Int },
@@ -182,6 +221,7 @@ enum Stub {
     StubCloneStruct { base: Int, index: Int, value: Int, result: Int, back: Int, put: Option[PutAt] },
     StubCloneList { base: Int, index: Int, value: Int, result: Int, back: Int },
     StubOrderedBounds { base: Int, first: Int, first_out: Int, second_out: Int },
+    StubOrderedSpan { base: Int, first: Int, width: Int, first_out: Int, second_out: Int },
     StubSlowPush { list: Int, item: Int, flag: Int, result: Int, back: Int },
     StubReserve { list: Int, words: Int, store: Int },
     StubInlineWordRead { width: Int, outside: Int, result: Int, back: Int },
@@ -192,6 +232,12 @@ enum Stub {
 struct LabeledStub {
     label: Int,
     stub: Stub,
+}
+
+struct RefusalTail {
+    label: Int,
+    builder: Str,
+    has_callers: Bool,
 }
 
 struct KeyedSort {
@@ -221,11 +267,6 @@ enum Loc {
     LocSlot(Int),
 }
 
-struct Move {
-    dst: Loc,
-    src: Loc,
-}
-
 struct Flags {
     value: Int,
     cond: Int,
@@ -244,10 +285,11 @@ struct Stored {
 
 struct Codegen {
     asm: Asm,
+    machine: Machine,
+    builtin_names: BuiltinNames,
     rt: Rt,
     programs: List[IrProgram],
     func_labels: List[List[Int]],
-    known_lengths: List[List[Map[Int, Int]]],
     runtime_roots: List[Int],
     strs: Map[Str, Int],
     constant_lists: Map[Str, Int],
@@ -257,6 +299,8 @@ struct Codegen {
     caller_chains: Map[Str, Int],
     return_sites: List[ReturnSite],
     thunks: List[Thunk],
+    box_stubs: List[BoxStub],
+    box_index: Map[Str, BoxStub],
     thunk_index: Map[Int, Thunk],
     drops: Map[Str, Int],
     drop_queue: List[DropJob],
@@ -269,16 +313,16 @@ struct Codegen {
     system_scratch: Int,
     target: Str,
     policy: Bool,
-    policy_slots: Int,
-    tls_slots: Int,
-    web_slots: Int,
+    process_slots: Map[Str, Int],
+    slot_types: Map[Str, Str],
     close_site: Int,
     reporting: Bool,
     notes: List[BranchNote],
     marks: List[InstMark],
     pool: Option[Pool],
     sorts: Option[SortRegions],
-    sort_comparators: List[Bool],
+    unlisted_comparators: List[Bool],
+    desktop: Option[Desktop],
 }
 
 struct BranchNote {
@@ -305,6 +349,7 @@ struct FuncGen {
     index: Int,
     program: IrProgram,
     func: Func,
+    plan: MovePlan,
     out: Int,
     blocks: List[Int],
     stubs: List[LabeledStub],
@@ -312,22 +357,19 @@ struct FuncGen {
     slots: List[Int],
     slot_words: Int,
     saves: List[Home],
-    unique: Map[Int, Bool],
-    uniqueness: Uniqueness,
     taken: Map[Int, Int],
     taken_fields: Map[Int, Bool],
     field_takes: Map[Int, Bool],
     maybe_moved: Map[Int, Bool],
     in_place: Map[Int, Int],
     clone_stubs: Map[Int, Int],
-    stored: Map[Int, Stored],
+    forwarded: List[Map[Int, Int]],
     int_values: Map[Int, Int],
     inline_texts: Map[Int, Int],
     fresh_texts: Map[Int, Bool],
     scalar_words: Map[Int, Int],
     at: Int,
     items_at: Option[Int],
-    checks: IndexChecks,
     current: Int,
     use_counts: List[Int],
     consts: Map[Int, Int],
@@ -378,6 +420,7 @@ pub fn build_engine(user: IrProgram, runtime: IrProgram, runtime_roots: List[Int
         copy_out: kernel_label(mut cg, "wasm_copy_out"),
         copy_in: kernel_label(mut cg, "wasm_copy_in"),
         put_byte: kernel_label(mut cg, "wasm_put_byte"),
+        text_span: kernel_label(mut cg, "wasm_text_span"),
         trace: kernel_label(mut cg, "wasm_trace"),
         spawn_test: kernel_label(mut cg, "wasm_spawn_test"),
         wait_test: kernel_label(mut cg, "wasm_wait_test"),
@@ -497,13 +540,18 @@ fn referenced_funcs(program: IrProgram, roots: List[Int]) -> List[Bool] {
 }
 
 fn has_parallel_sites(program: IrProgram) -> Bool {
-    let regions = program.funcs.any(fn(func) { func.blocks.any(fn(block) { block.insts.any(fn(inst) {
+    let unlisted = unlisted_comparators(program)
+    program.funcs.any(fn(func) { func.witness.sorts.len() > 0 || func.blocks.any(fn(block) { block.insts.any(fn(inst) {
         match inst.op {
             OParallel { .. } => true,
+            OBuiltin { name, args, .. } => sort_mode(program, unlisted, func, name, args) != SORT_SEQUENTIAL,
             _ => false,
         }
     }) }) })
-    regions || has_parallel_sort(program)
+}
+
+fn unlisted_comparators(program: IrProgram) -> List[Bool] {
+    program.funcs.map(fn(_) { false })
 }
 
 const CPU_LIMIT_LINE: Str = "max-cpu-time "
@@ -557,7 +605,16 @@ fn cpu_limit_routine(asm: mut Asm, manifest: Str) -> List[Int] {
     []
 }
 
-fn assembled(user: IrProgram, runtime: IrProgram, runtime_roots: List[Int], target: Str, manifest: Str, policy: Bool, reporting: Bool) -> Result[Codegen, Str] {
+fn policy_root(desktop: Option[Desktop]) -> Str {
+    match desktop {
+        Some(found) => desktop_policy_root(found),
+        None => "policy_start",
+    }
+}
+
+fn assembled(given_user: IrProgram, given_runtime: IrProgram, runtime_roots: List[Int], target: Str, manifest: Str, policy: Bool, reporting: Bool) -> Result[Codegen, Str] {
+    let user = without_dead_blocks(given_user)
+    let runtime = without_dead_blocks(given_runtime)
     let mut cg = new_codegen(user, runtime, runtime_roots, target, manifest, policy)
     cg.reporting = reporting
     cg.asm.darwin = target == MACOS_ARM64
@@ -568,7 +625,7 @@ fn assembled(user: IrProgram, runtime: IrProgram, runtime_roots: List[Int], targ
         let pool = new_pool(mut cg.asm, user.parallel == PARALLEL_ALWAYS)
         cg.pool = Some(pool)
         cg.sorts = Some(sort_regions(mut cg.asm, pool))
-        cg.sort_comparators = sort_comparators(user)
+        cg.unlisted_comparators = unlisted_comparators(user)
         cg.asm.parallel = true
     }
     for p in [USER, RUNTIME] {
@@ -586,6 +643,10 @@ fn assembled(user: IrProgram, runtime: IrProgram, runtime_roots: List[Int], targ
         gen_thunk(mut cg, cg.thunks[index])?
         flush_count_stubs(cg.rt, mut cg.asm)
         index += 1
+    }
+    for stub in cg.box_stubs {
+        gen_box_stub(mut cg, stub)?
+        flush_count_stubs(cg.rt, mut cg.asm)
     }
     while cg.drop_queue.len() > 0 || cg.walk_queue.len() > 0 {
         if cg.walk_queue.len() > 0 {
@@ -627,6 +688,13 @@ fn assembled(user: IrProgram, runtime: IrProgram, runtime_roots: List[Int], targ
             emit_gcm_kernel(mut cg.asm, name, label)
         }
     }
+    for name in builder_routine_names() {
+        if cg.kernel_labels.any(fn(kernel) { kernel.name == name }) {
+            let label = kernel_label(mut cg, name)
+            name_label(mut cg.asm, label, "rt.${name}")
+            emit_builder_routine(cg.rt, mut cg.asm, name, label)
+        }
+    }
     emit_flush_files(mut cg)
     emit_stdout_problem(mut cg)
     flush_count_stubs(cg.rt, mut cg.asm)
@@ -640,6 +708,10 @@ fn assembled(user: IrProgram, runtime: IrProgram, runtime_roots: List[Int], targ
     if cg.asm.children {
         emit_child_routines(cg.rt, mut cg.asm)
     }
+    match cg.desktop {
+        Some(desktop) => emit_desktop_routines(desktop, mut cg.asm),
+        None => {}
+    }
     if cg.asm.threads {
         emit_thread_routines(cg.rt, mut cg.asm, cg.pool.map(running_word))
         flush_count_stubs(cg.rt, mut cg.asm)
@@ -651,9 +723,14 @@ fn assembled(user: IrProgram, runtime: IrProgram, runtime_roots: List[Int], targ
     let mut render_abort = runtime_label(cg, "render_abort")
     let mut abort_fd = 2
     let cpu_limit = cpu_limit_routine(mut cg.asm, manifest)
-    let start_calls = cpu_limit + if policy { [runtime_label(cg, "policy_start")] } else { [] }
+    let start_calls = cpu_limit + if policy { [runtime_label(cg, policy_root(cg.desktop))] } else { [] }
     match user.main {
-        Some(main) => rt_emit_start(cg.rt, mut cg.asm, cg.func_labels[USER][main], start_calls),
+        Some(main) => {
+            match cg.desktop {
+                Some(desktop) => emit_desktop_start(cg.rt, desktop, mut cg.asm, cg.func_labels[USER][main], start_calls),
+                None => rt_emit_start(cg.rt, mut cg.asm, cg.func_labels[USER][main], start_calls),
+            }
+        }
         None => {
             match cg.test_routines {
                 Some(routines) => {
@@ -788,7 +865,7 @@ fn is_list_ty(ty: Ty) -> Bool {
     }
 }
 
-fn keeps_scratch(types: List[Ty], inst: Inst) -> Bool {
+fn keeps_scratch(scratch_free_names: Map[Str, Bool], types: List[Ty], inst: Inst) -> Bool {
     match inst.op {
         OInt(_) => true,
         OFloat(_) => true,
@@ -805,7 +882,7 @@ fn keeps_scratch(types: List[Ty], inst: Inst) -> Bool {
         OBuiltin { name, args, .. } => {
             if name == "len" {
                 is_list_ty(types[args[0]])
-            } else if scratch_free_builtins().contains(name) {
+            } else if scratch_free_names.get(name) != None {
                 true
             } else if name == "max" || name == "min" || name == "abs" {
                 args.all(fn(arg) { is_scalar_ty(types[arg]) })
@@ -825,23 +902,23 @@ fn inline_builtins() -> List[Str] {
     [
         "print", "ok_or", "unwrap_or", "is_some", "is_ok", "is_none", "is_err", "to_float", "sqrt", "floor",
         "ceil", "round", "abs", "range", "max", "min", "push", "concat", "take", "drop", "band", "hash", "bor", "bxor",
-        "shl", "shr", "byte_len", "raw_byte_at", "str_word", "ascii_char", "char_at", "checked_byte_at", "byte_at", "bytes_at", BYTE_DATA, "arg_count",
+        "shl", "shr", "byte_len", "str_word", "ascii_char", "char_at", "checked_byte_at", "byte_at", "bytes_at", BYTE_DATA, "arg_count",
         "is_alpha", "is_digit", "is_space", "find_byte", "raw_byte_slice", "str_from_bytes", "float_bits", "new_list",
-        "new_str", "put_str", "poke", "float_from_bits", "task_slots", "push_fields", "ushr", "bnot",
-        "file_table", "object_address", "object_at", "take_object", "policy_table", "tls_slots", "web_slots", "web_print", "keep_object", "wrapping_add", "wrapping_sub", "wrapping_mul", "count_ones", "leading_zeros", "trailing_zeros",
-        "mul_high", "crc32_word", "crc32_byte", "set_dit", "clear_dit", "put_le64", "put_le16", "put_be64", "put_str_word", "push_at", "list_capacity", "task_identity", "running_task",
-        "owned_here", UNIT_STORE, UNIT_MOVE, UNIT_RECORD, REGION_GATHER, REGION_FILLED,
+        "poke", "swap_item", "float_from_bits", "task_slots", "push_fields", "ushr", "bnot",
+        "slot_full", "slot_get", "slot_take", "box_holds", "unboxed", "closure_code", "same_object", "text_address", "web_print", "wrapping_add", "wrapping_sub", "wrapping_mul", "count_ones", "leading_zeros", "trailing_zeros",
+        "mul_high", "crc32_word", "crc32_byte", "set_dit", "clear_dit", "put_le64", "put_le16", "put_be64", "push_at", "list_capacity", "task_identity", "running_task",
+        "owned_here", UNIT_STORE, UNIT_MOVE, UNIT_RECORD, REGION_START, REGION_GATHER, REGION_FILLED,
     ] + region_records() + word_builtins()
 }
 
-fn calls_code(types: List[Ty], inst: Inst) -> Bool {
+fn calls_code(inline_names: Map[Str, Bool], types: List[Ty], inst: Inst) -> Bool {
     match inst.op {
         OCall { .. } => true,
         OCallClosure { .. } => true,
         OShow { .. } => true,
         OParallel { .. } => true,
         OBuiltin { name, args, .. } => {
-            if inline_builtins().contains(name) || is_word_read(name, args) {
+            if inline_names.get(name) != None || is_word_read(name, args) {
                 return false
             }
             if args.len() == 0 {
@@ -856,15 +933,119 @@ fn calls_code(types: List[Ty], inst: Inst) -> Bool {
     }
 }
 
-fn inst_writes_memory(inst: Inst) -> Bool {
+fn inst_writes_memory(table: Map[Str, List[BuiltinRow]], inst: Inst) -> Bool {
     match inst.op {
-        OBuiltin { name, .. } => name == "poke" || name == "put_str" || name == "put_str_word" || name == "set_byte_len" || name == BYTES_SET || writes_buffer(name),
+        OBuiltin { name, args, .. } => writes_memory(ownership_row(table, name, args.len())),
         _ => false,
     }
 }
 
-fn writes_buffer(name: Str) -> Bool {
-    ["hex_encode", "hex_decode", "base64_encode", "base64_decode", "sys_getrandom", "sys_pread", "sys_fstat", "put_le64", "put_le16", "put_be64", "put_range"].contains(name) || is_hash_kernel(name) || is_gcm_kernel(name)
+fn builder_builtins() -> List[Str] {
+    ["str_with_room", "zeroed_str", "room", "append_text", "shorten", "put_str_word", "sys_read_more", "sys_pread_more", "put_range"]
+}
+
+fn builder_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, result: Int) -> Unit {
+    let refused = if refusing_builtins().contains(name) { Some(builder_refusal(mut fg, name, site)) } else { None }
+    let appended = new_label(mut fg.cg.asm)
+    for index in range(0, args.len()) {
+        ld(mut fg, index, args[index])
+    }
+    if name == "append_text" {
+        append_inline_piece_in_place(mut fg, appended)
+    } else if name == "put_str_word" {
+        put_word_in_place(mut fg, appended)
+    }
+    let routine = if name == "sys_read_more" { "read_more" } else if name == "sys_pread_more" { "pread_more" } else { name }
+    bl(mut fg.cg.asm, kernel_label(mut fg.cg, routine))
+    if allocates_text(name) {
+        mark_inlined_callers(mut fg, site)
+    }
+    match refused {
+        Some(label) => {
+            cbnz(mut fg.cg.asm, 0, label)
+            bind(mut fg.cg.asm, appended)
+            st(mut fg, ZR, result)
+        }
+        None => st(mut fg, 0, result),
+    }
+}
+
+const PLAIN_HEAP_TEXT_REFUSING_BITS: Int = 67_553_994_410_557_440
+
+fn append_inline_piece_in_place(fg: mut FuncGen, appended: Int) -> Unit {
+    let header = 9
+    let capacity = 11
+    let length = 12
+    let end = 13
+    let added = 14
+    let routine = new_label(mut fg.cg.asm)
+    tbnz(mut fg.cg.asm, 0, INLINE_BIT, routine)
+    tbz(mut fg.cg.asm, 1, INLINE_BIT, routine)
+    emit(mut fg.cg.asm, ldr(header, 0, 0))
+    emit(mut fg.cg.asm, tst_imm(header, logical_immediate(PLAIN_HEAP_TEXT_REFUSING_BITS).unwrap_or(0)))
+    b_cond(mut fg.cg.asm, NE, routine)
+    capacity_from_header(fg.cg.rt, mut fg.cg.asm, capacity, header)
+    emit(mut fg.cg.asm, ldr(length, 0, 8))
+    emit(mut fg.cg.asm, add_imm(end, length, 8))
+    emit(mut fg.cg.asm, cmp(end, capacity))
+    b_cond(mut fg.cg.asm, HI, routine)
+    inline_len(mut fg.cg.asm, added, 1)
+    inline_data(mut fg.cg.asm, header, 1)
+    emit(mut fg.cg.asm, add(end, 0, length))
+    emit(mut fg.cg.asm, str(header, end, 16))
+    emit(mut fg.cg.asm, add(length, length, added))
+    emit(mut fg.cg.asm, str(length, 0, 8))
+    b(mut fg.cg.asm, appended)
+    bind(mut fg.cg.asm, routine)
+}
+
+fn refusing_builtins() -> List[Str] {
+    ["append_text", "shorten", "put_str_word", "put_range"]
+}
+
+fn put_word_in_place(fg: mut FuncGen, written: Int) -> Unit {
+    let header = 9
+    let length = 12
+    let end = 13
+    let routine = new_label(mut fg.cg.asm)
+    tbnz(mut fg.cg.asm, 0, INLINE_BIT, routine)
+    tbnz(mut fg.cg.asm, 1, SIGN_BIT, routine)
+    emit(mut fg.cg.asm, ldr(header, 0, 0))
+    emit(mut fg.cg.asm, tst_imm(header, logical_immediate(PLAIN_HEAP_TEXT_REFUSING_BITS).unwrap_or(0)))
+    b_cond(mut fg.cg.asm, NE, routine)
+    emit(mut fg.cg.asm, ldr(length, 0, 8))
+    emit(mut fg.cg.asm, add_imm(end, 1, 8))
+    emit(mut fg.cg.asm, cmp(end, length))
+    b_cond(mut fg.cg.asm, HI, routine)
+    emit(mut fg.cg.asm, add(end, 0, 1))
+    emit(mut fg.cg.asm, str(2, end, 16))
+    b(mut fg.cg.asm, written)
+    bind(mut fg.cg.asm, routine)
+}
+
+fn allocates_text(name: Str) -> Bool {
+    name == "str_with_room" || name == "zeroed_str"
+}
+
+fn builder_refusal(fg: mut FuncGen, name: Str, site: Site) -> Int {
+    let refusal = if name == "append_text" { "no room in the text" } else if name == "shorten" { "cannot shorten the text" } else if name == "put_range" { "range outside the bytes" } else { "no word room in the text" }
+    static_refusal(mut fg, refusal, site)
+}
+
+fn static_refusal(fg: mut FuncGen, refusal: Str, site: Site) -> Int {
+    let text = str_const(mut fg.cg, refusal)
+    let trace = site_trace(mut fg, site)
+    stub_label(mut fg, StubStatic { text: text, site: trace })
+}
+
+fn refuse_outside_ascii(fg: mut FuncGen, value: Int, loaded: Int, site: Site, result: Int) -> Unit {
+    if is_free(fg, result) {
+        return
+    }
+    note_branch(mut fg, "codegen", "ascii_char", [value])
+    let refused = static_refusal(mut fg, ASCII_CHAR_REFUSAL, site)
+    emit(mut fg.cg.asm, cmp_imm(loaded, ASCII_HI))
+    b_cond(mut fg.cg.asm, HI, refused)
 }
 
 fn small_int_consts(func: Func) -> Map[Int, Int] {
@@ -886,10 +1067,10 @@ fn is_float_like(ty: Ty) -> Bool {
     ty == TyFloat || ty == TyFloat2
 }
 
-fn writes_result_last(types: List[Ty], ranges: IntRanges, inst: Inst) -> Bool {
+fn writes_result_last(scratch_free_names: Map[Str, Bool], func: Func, inst: Inst) -> Bool {
     match inst.op {
-        OArith { lhs, .. } => is_float_like(types[lhs]) || ranges_unchecked(ranges, inst.results[0]),
-        OBuiltin { name, .. } => scratch_free_builtins().contains(name),
+        OArith { lhs, .. } => is_float_like(func.value_types[lhs]) || check_of(func, inst.results[0]) == CheckFree,
+        OBuiltin { name, .. } => scratch_free_names.get(name) != None,
         OPack(_, _) => true,
         OLane { .. } => true,
         OPairSum(_) => true,
@@ -930,6 +1111,7 @@ fn immediate_operand(op: Op, types: List[Ty], consts: Map[Int, Int]) -> Option[I
         OIndex { index, .. } => if consts.has_key(index) { Some(index) } else { None },
         OSetIndex { index, .. } => if consts.has_key(index) { Some(index) } else { None },
         OTake { index, .. } => if consts.has_key(index) { Some(index) } else { None },
+        OBuiltin { name, args, .. } => if name == "poke" && consts.has_key(args[1]) { Some(args[1]) } else { None },
         _ => None,
     }
 }
@@ -1167,7 +1349,7 @@ fn int_select_code(fg: mut FuncGen, cond: Int, then_value: Int, else_value: Int,
     let other = if then_incremented { then_value } else { else_value }
     let incremented = fg.fused_increments.get(other)
     let yes = use_x(mut fg, kept, 10)
-    let no = use_x(mut fg, incremented.unwrap_or(other), 11)
+    let no = use_x(mut fg, incremented.unwrap_or(other), 13)
     let flags = match test_cond(mut fg, cond) {
         TestFlags(found) => found,
         TestNonZero(register) => {
@@ -1320,19 +1502,6 @@ fn float_cond(op: BinaryOp) -> Int {
     }
 }
 
-pub fn known_list_lengths(program: IrProgram) -> List[Map[Int, Int]] {
-    solve(program).map(fn(lengths) {
-        let mut known: Map[Int, Int] = empty_map()
-        for value in range(0, lengths.len()) {
-            match lengths[value] {
-                Known(n) => known = known.insert(value, n),
-                _ => {}
-            }
-        }
-        known
-    })
-}
-
 fn new_codegen(user: IrProgram, runtime: IrProgram, runtime_roots: List[Int], target: Str, manifest: Str, policy: Bool) -> Codegen {
     let mut asm = new_asm()
     asm.guard_heap = user.guard_heap
@@ -1342,17 +1511,24 @@ fn new_codegen(user: IrProgram, runtime: IrProgram, runtime_roots: List[Int], ta
     asm.all_shared = user.all_shared
     asm.check_text = user.check_text
     asm.report_charged = user.report_charged
+    asm.x64_pad = user.x64_pad
+    asm.widest_undef = widest_undef(user, runtime)
     set_memory_limit(mut asm, manifest)
     asm.arena = user.level_b_units.any(fn(unit) { unit })
     asm.terminal = called_builtins(user).any(fn(name) { terminal_builtins().contains(name) })
     asm.signals = asm.terminal || called_builtins(user).any(fn(name) { name == "wait_signal" || name == "wait_signal_within" })
     asm.children = called_builtins(user).any(fn(name) { name == "start" || name == "start_with_input" })
+    asm.desktop = reaches_desktop_intrinsics(called_builtins(user))
+    asm.smc = called_builtins(user).contains("smc_call")
+    if asm.desktop {
+        asm.entitlements = [DESKTOP_ENTITLEMENT]
+    }
     if manifest != "" {
         asm.manifest = static_str(mut asm, manifest)
     }
     let rt = new_rt(mut asm)
     let system_scratch = rt.system_scratch
-    let policy_slots = if policy { reserve_bss(mut asm, LIST_HEADER_BYTES + 8 * POLICY_SLOT_COUNT) } else { NO_POLICY_SLOTS }
+    let desktop = if asm.desktop { Some(new_desktop(mut asm, reaches_window(called_builtins(user)))) } else { None }
     let mut func_labels: List[List[Int]] = []
     for program in [user, runtime] {
         let mut labels: List[Int] = []
@@ -1361,7 +1537,6 @@ fn new_codegen(user: IrProgram, runtime: IrProgram, runtime_roots: List[Int], ta
         }
         func_labels = func_labels.push(labels)
     }
-    let runtime_unknown: List[Map[Int, Int]] = runtime.funcs.map(fn(_) { empty_map() })
     let test_routines = if user.main == None { Some(TestRoutines { spawn: new_label(mut asm), wait: new_label(mut asm) }) } else { None }
     let testing = test_routines != None
     let close_site = fixed_site(testing, UNCLOSED_FILE)
@@ -1369,10 +1544,11 @@ fn new_codegen(user: IrProgram, runtime: IrProgram, runtime_roots: List[Int], ta
     let fixed_sites = if asm.shares { [close_site, memory_site, fixed_site(testing, EVERYONE_WAITS)] } else { [close_site, memory_site] }
     Codegen {
         asm: asm,
+        machine: arm64_machine(),
+        builtin_names: BuiltinNames { inline: name_set(inline_builtins()), scratch_free: name_set(scratch_free_builtins()) },
         rt: rt,
         programs: [user, runtime],
         func_labels: func_labels,
-        known_lengths: [known_list_lengths(user), runtime_unknown],
         runtime_roots: runtime_roots,
         strs: empty_map(),
         constant_lists: empty_map(),
@@ -1383,12 +1559,13 @@ fn new_codegen(user: IrProgram, runtime: IrProgram, runtime_roots: List[Int], ta
         return_sites: [],
         target: target,
         policy: policy,
-        policy_slots: policy_slots,
-        tls_slots: rt.tls_slots,
-        web_slots: NO_WEB_SLOTS,
+        process_slots: empty_map(),
+        slot_types: empty_map(),
         close_site: 0,
         thunks: [],
         thunk_index: empty_map(),
+        box_stubs: [],
+        box_index: empty_map(),
         drops: empty_map(),
         drop_queue: [],
         walks: empty_map(),
@@ -1403,7 +1580,8 @@ fn new_codegen(user: IrProgram, runtime: IrProgram, runtime_roots: List[Int], ta
         marks: [],
         pool: None,
         sorts: None,
-        sort_comparators: [],
+        unlisted_comparators: [],
+        desktop: desktop,
     }
 }
 
@@ -1541,6 +1719,12 @@ fn site_table(cg: mut Codegen) -> Int {
     let relocs = range(0, strs.len()).map(fn(index) { DataReloc { at: table + 16 + 8 * index, target: strs[index] } })
     cg.asm.data_relocs = cg.asm.data_relocs + relocs
     table
+}
+
+fn mark_inlined_callers(fg: mut FuncGen, site: Site) -> Unit {
+    if fg.p == USER && inline_depth(site) > 0 {
+        mark_return_site(mut fg.cg, inlined_callers_site_id(mut fg, site))
+    }
 }
 
 fn mark_return_site(cg: mut Codegen, site: Int) -> Unit {
@@ -1772,11 +1956,21 @@ fn gen_drop(cg: mut Codegen, p: Int, ty: Ty, label: Int) -> Result[Unit, Str] {
     Ok(())
 }
 
-fn passing_register(ty: Ty, index: Int) -> Option[Loc] {
-    if index >= REGISTER_ARGS {
+fn passing_place(machine: Machine, ty: Ty, index: Int) -> Option[Place] {
+    let regs = if ty == TyFloat { machine.passing_float } else { machine.passing_general }
+    if index >= regs.len() {
         return None
     }
-    Some(if ty == TyFloat { LocD(index) } else { LocX(index) })
+    Some(if ty == TyFloat { PlaceD(regs[index]) } else { PlaceX(regs[index]) })
+}
+
+fn passing_register(machine: Machine, ty: Ty, index: Int) -> Option[Loc] {
+    match passing_place(machine, ty, index) {
+        Some(PlaceX(reg)) => Some(LocX(reg)),
+        Some(PlaceD(reg)) => Some(LocD(reg)),
+        Some(PlaceSlot(_)) => unreachable("a passing register, not a frame slot"),
+        None => None,
+    }
 }
 
 fn epilogue(asm: mut Asm) -> Unit {
@@ -1828,7 +2022,7 @@ fn gen_thunk(cg: mut Codegen, thunk: Thunk) -> Result[Unit, Str] {
         } else {
             ldr_off(mut cg.asm, 9, FP, 16 + 8 * (1 + index - thunk.captures))
         }
-        match passing_register(ty, index) {
+        match passing_register(cg.machine, ty, index) {
             Some(LocD(register)) => emit(mut cg.asm, fmov_to_d(register, 9)),
             Some(LocX(register)) => emit(mut cg.asm, mov(register, 9)),
             _ => str_off(mut cg.asm, 9, SP, 8 * index),
@@ -1860,6 +2054,120 @@ fn gen_thunk(cg: mut Codegen, thunk: Thunk) -> Result[Unit, Str] {
         bind(mut cg.asm, thunk.share)
         gen_share_body(mut cg, p, SlotChildren(captures_at(cg.asm), capture_types), false)?
     }
+    Ok(())
+}
+
+fn box_stub(cg: mut Codegen, p: Int, ty: Ty) -> BoxStub {
+    let key = "${p}:${type_key(ty)}"
+    match cg.box_index.get(key) {
+        Some(stub) => return stub,
+        None => {}
+    }
+    let stub = BoxStub { p: p, ty: ty, code: new_label(mut cg.asm), drop: new_label(mut cg.asm), share: new_label(mut cg.asm) }
+    cg.box_stubs = cg.box_stubs.push(stub)
+    cg.box_index = cg.box_index.insert(key, stub)
+    stub
+}
+
+fn gen_box_stub(cg: mut Codegen, stub: BoxStub) -> Result[Unit, Str] {
+    let p = stub.p
+    name_label(mut cg.asm, stub.drop, "box_drop.${type_key(stub.ty)}")
+    name_label(mut cg.asm, stub.code, "box.${type_key(stub.ty)}")
+    bind(mut cg.asm, stub.drop)
+    let pairs = callee_pairs(1)
+    enter(mut cg.asm, pairs)
+    emit(mut cg.asm, mov(19, 0))
+    release_slots(mut cg, p, 19, captures_at(cg.asm), [stub.ty])?
+    emit(mut cg.asm, mov(0, 19))
+    bl(mut cg.asm, cg.rt.free)
+    leave(mut cg.asm, pairs)
+    bind(mut cg.asm, stub.code)
+    emit(mut cg.asm, str(ZR, SP, 0))
+    emit(mut cg.asm, ret())
+    if cg.asm.crossing {
+        name_label(mut cg.asm, stub.share, "box_share.${type_key(stub.ty)}")
+        bind(mut cg.asm, stub.share)
+        gen_share_body(mut cg, p, SlotChildren(captures_at(cg.asm), [stub.ty]), false)?
+    }
+    Ok(())
+}
+
+fn box_builtins() -> List[Str] {
+    ["keep_boxed", "box_holds", "unboxed", "closure_code", "same_object", "text_address"]
+}
+
+fn boxable(fg: FuncGen, value: Int) -> Result[Ty, Str] {
+    let ty = type_of(fg, value)
+    if ty == TyFloat {
+        return Err("a box holds a one-word value that is not `Float`, not ${show(ty, fg.program.adts)}")
+    }
+    Ok(ty)
+}
+
+fn box_code(fg: mut FuncGen, name: Str, args: List[Int], result: Int) -> Result[Unit, Str] {
+    if name == "closure_code" {
+        ld(mut fg, 9, args[0])
+        emit(mut fg.cg.asm, ldr(9, 9, 8))
+        st(mut fg, 9, result)
+        return Ok(())
+    }
+    if name == "text_address" {
+        ld(mut fg, 9, args[0])
+        st(mut fg, 9, result)
+        return Ok(())
+    }
+    if name == "same_object" {
+        let ty = boxable(fg, args[0])?
+        ld(mut fg, 9, args[0])
+        ld(mut fg, 10, args[1])
+        emit(mut fg.cg.asm, cmp(9, 10))
+        emit(mut fg.cg.asm, cset(9, EQ))
+        st(mut fg, 9, result)
+        return Ok(())
+    }
+    let held = if name == "keep_boxed" { args[0] } else { args[1] }
+    let ty = boxable(fg, held)?
+    let stub = box_stub(mut fg.cg, fg.p, ty)
+    let first = captures_at(fg.cg.asm)
+    if name == "keep_boxed" {
+        if is_heap(ty) {
+            ld(mut fg, 9, held)
+            inc_rc(mut fg.cg.asm, 9, 10)
+        }
+        alloc_fixed(mut fg, first + 8)
+        adr_code(mut fg.cg.asm, 9, stub.code)
+        emit(mut fg.cg.asm, str(9, 0, 8))
+        adr_code(mut fg.cg.asm, 9, stub.drop)
+        emit(mut fg.cg.asm, str(9, 0, 16))
+        if fg.cg.asm.crossing {
+            adr_code(mut fg.cg.asm, 9, stub.share)
+            emit(mut fg.cg.asm, str(9, 0, CLOSURE_SHARE))
+        }
+        store_from(mut fg, held, 0, first)
+        st(mut fg, 0, result)
+        return Ok(())
+    }
+    ld(mut fg, 9, args[0])
+    emit(mut fg.cg.asm, ldr(10, 9, 8))
+    adr_code(mut fg.cg.asm, 11, stub.code)
+    emit(mut fg.cg.asm, cmp(10, 11))
+    if name == "box_holds" {
+        emit(mut fg.cg.asm, cset(9, EQ))
+        st(mut fg, 9, result)
+        return Ok(())
+    }
+    let other = new_label(mut fg.cg.asm)
+    let done = new_label(mut fg.cg.asm)
+    b_cond(mut fg.cg.asm, NE, other)
+    emit(mut fg.cg.asm, ldr(9, 9, first))
+    b(mut fg.cg.asm, done)
+    fg_bind(mut fg, other)
+    ld(mut fg, 9, held)
+    fg_bind(mut fg, done)
+    if is_heap(ty) {
+        inc_rc(mut fg.cg.asm, 9, 10)
+    }
+    st(mut fg, 9, result)
     Ok(())
 }
 
@@ -2259,6 +2567,61 @@ fn home_sorted_unique(homes: List[Home]) -> List[Home] {
     unique
 }
 
+struct BuiltinNames {
+    inline: Map[Str, Bool],
+    scratch_free: Map[Str, Bool],
+}
+
+fn name_set(names: List[Str]) -> Map[Str, Bool] {
+    names.fold(empty_map(), fn(set, name) { set.insert(name, true) })
+}
+
+struct Homed {
+    allocation: Allocation,
+    saves: List[Home],
+    plan: MovePlan,
+    forwarded: List[Map[Int, Int]],
+    folded: Folded,
+}
+
+fn homed_with(machine: Machine, program: IrProgram, func: Func, allocation: Allocation, counts: List[Int], bit_tests: Map[Int, BitTest], fused_increments: Map[Int, Int], names: BuiltinNames) -> Homed {
+    let forwarded = forwarded_items(machine, program, func, allocation.homes, names)
+    Homed {
+        allocation: allocation,
+        saves: home_sorted_unique(allocation.homes.filter(fn(home) { is_callee_saved(machine, home) })),
+        plan: move_plan(machine, func, allocation),
+        forwarded: forwarded,
+        folded: folded_insts(func, counts, bit_tests, fused_increments, forwarded),
+    }
+}
+
+fn rejected(func: Func, chosen: Homed, machine: Machine, rules: Rules) -> Option[Rejection] {
+    check_allocation(func, chosen.allocation, chosen.plan, chosen.saves, machine, rules, chosen.folded)
+}
+
+fn rejection_line(p: Int, f: Int, func: Func, found: Rejection) -> Str {
+    "regalloc: ${if p == USER { "user" } else { "runtime" }} f${f} ${func.name} b${found.block} v${found.value} ${found.rule}: ${found.reason}"
+}
+
+fn chosen_allocation(user: IrProgram, p: Int, f: Int, func: Func, machine: Machine, rules: Rules, homed: fn(Allocation) -> Homed) -> Result[Homed, Str] {
+    if !user.degrade_all {
+        let unshared = rules.unshared_before_jump
+        let normal = homed(allocate(machine, func, rules.calls_code, rules.writes_result_last, rules.needs_home, rules.keeps_scratch, fn(block) { unshared(block).len() == 0 }))
+        match rejected(func, normal, machine, rules) {
+            None => return Ok(normal),
+            Some(found) if user.strict_checks => return Err(rejection_line(p, f, func, found)),
+            Some(found) if !allocation_at_fault(found) => return unreachable(rejection_line(p, f, func, found)),
+            Some(_) => {}
+        }
+    }
+    let degraded = homed(frame_slots_only(func))
+    match rejected(func, degraded, machine, rules) {
+        None => Ok(degraded),
+        Some(found) if user.strict_checks => Err(rejection_line(p, f, func, found)),
+        Some(found) => unreachable("the frame-slot allocation is rejected too: ${rejection_line(p, f, func, found)}"),
+    }
+}
+
 fn gen_func(start: Codegen, p: Int, f: Int) -> Result[Codegen, Str] {
     let mut cg = start
     let program = cg.programs[p]
@@ -2268,30 +2631,37 @@ fn gen_func(start: Codegen, p: Int, f: Int) -> Result[Codegen, Str] {
         blocks = blocks.push(new_label(mut cg.asm))
     }
     let consts = small_int_consts(func)
-    let checks = new_index_checks(func, cg.known_lengths[p][f])
     let counts = use_counts(func, consts, int_constants(func))
     let checked_at_entry = depth_checked_at_entry(func)
     let flag_only = flag_only_values(func, counts, checked_at_entry)
     let bit_tests = bit_test_ands(func, counts, int_constants(func))
     let types = func.value_types
-    let ranges = checks.ranges
-    let unique_lists = uniqueness(func)
-    let allocation = allocate(
-        func,
-        fn(inst) { calls_code(types, inst) },
-        fn(_, inst) { writes_result_last(types, ranges, inst) },
-        fn(value) { counts[value] > 0 && !flag_only[value] && bit_tests.get(value) == None },
-        fn(inst) { keeps_scratch(types, inst) },
-        fn(block) { unique_lists.unshared_before_jump[block].len() == 0 },
-    )
+    let machine = cg.machine
+    let names = cg.builtin_names
+    let inline_names = names.inline
+    let scratch_free_names = names.scratch_free
+    let rules = Rules {
+        calls_code: fn(inst) { calls_code(inline_names, types, inst) },
+        writes_result_last: fn(_, inst) { writes_result_last(scratch_free_names, func, inst) },
+        needs_home: fn(value) { counts[value] > 0 && !flag_only[value] && bit_tests.get(value) == None },
+        keeps_scratch: fn(inst) { keeps_scratch(scratch_free_names, types, inst) },
+        unshared_before_jump: fn(block) { unshared_at_jump(func, block) },
+    }
+    let fused_increments = select_increments(func, counts, int_constants(func), bit_tests)
+    let homed = fn(allocation: Allocation) -> Homed { homed_with(machine, program, func, allocation, counts, bit_tests, fused_increments, names) }
+    let chosen = chosen_allocation(cg.programs[USER], p, f, func, machine, rules, homed)?
+    let allocation = chosen.allocation
     let homes = allocation.homes
-    let saves = home_sorted_unique(homes.filter(is_callee_saved))
+    let saves = chosen.saves
+    let plan = chosen.plan
+    let forwarded = chosen.forwarded
     let mut fg = FuncGen {
         cg: cg,
         p: p,
         index: f,
         program: program,
         func: func,
+        plan: plan,
         out: outgoing_words(func),
         blocks: blocks,
         stubs: [],
@@ -2299,22 +2669,19 @@ fn gen_func(start: Codegen, p: Int, f: Int) -> Result[Codegen, Str] {
         slots: allocation.slots,
         slot_words: allocation.slot_words,
         saves: saves,
-        unique: empty_map(),
-        uniqueness: unique_lists,
         taken: empty_map(),
         taken_fields: empty_map(),
         field_takes: field_takes(func),
         maybe_moved: empty_map(),
         in_place: empty_map(),
         clone_stubs: empty_map(),
-        stored: empty_map(),
+        forwarded: forwarded,
         int_values: int_constants(func),
         inline_texts: inline_text_constants(func),
         fresh_texts: fresh_text_values(func),
         scalar_words: scalar_constant_words(func),
         at: 0,
         items_at: None,
-        checks: checks,
         current: 0,
         use_counts: counts,
         consts: consts,
@@ -2324,7 +2691,7 @@ fn gen_func(start: Codegen, p: Int, f: Int) -> Result[Codegen, Str] {
         depth_checked: NO_DEPTH_CHECK,
         carry_flags: None,
         flag_only: flag_only,
-        fused_increments: select_increments(func, counts, int_constants(func), bit_tests),
+        fused_increments: fused_increments,
         bit_tests: bit_tests,
         static_lists: static_constant_lists(func),
     }
@@ -2338,6 +2705,86 @@ fn gen_func(start: Codegen, p: Int, f: Int) -> Result[Codegen, Str] {
     emit_stubs(mut fg)
     flush_count_stubs(fg.cg.rt, mut fg.cg.asm)
     Ok(fg.cg)
+}
+
+fn is_free(fg: FuncGen, value: Int) -> Bool {
+    check_of(fg.func, value) == CheckFree
+}
+
+fn claimed_non_negative(fg: FuncGen, value: Int) -> Bool {
+    claimed_range(fg.func, value).lo >= 0
+}
+
+fn later_site(fg: FuncGen, span: Bool, later: Int) -> Site {
+    match later_access(fg.func.blocks[fg.current].insts, fg.at, span) {
+        Some(found) if found.start == later => found.site,
+        _ => unreachable("a tested_as entry in `${fg.func.name}` b${fg.current} names v${later}, and the later-site search does not start there"),
+    }
+}
+
+fn without_dead_blocks(given: IrProgram) -> IrProgram {
+    let mut program = given
+    program.funcs = program.funcs.map(func_without_dead_blocks)
+    program
+}
+
+fn func_without_dead_blocks(func: Func) -> Func {
+    let reached = reached_blocks(func)
+    if reached.all(fn(seen) { seen }) {
+        return func
+    }
+    let mut live = remove_unreachable(func)
+    live.witness.orders = rows_of_reached(func.witness.orders, reached)
+    live.witness.opens = rows_of_reached(func.witness.opens, reached)
+    live.witness.unshares = rows_of_reached(func.witness.unshares, reached)
+    live
+}
+
+fn rows_of_reached[T](rows: List[T], reached: List[Bool]) -> List[T] {
+    range(0, rows.len()).filter(fn(block) { reached[block] }).map(fn(block) { rows[block] })
+}
+
+fn reached_blocks(func: Func) -> List[Bool] {
+    let mut reached = func.blocks.map(fn(_) { false })
+    reached[0] = true
+    let mut pending = [0]
+    while pending.len() > 0 {
+        let block = pending[pending.len() - 1]
+        pending = pending.take(pending.len() - 1)
+        for edge in term_edges(func.blocks[block].term) {
+            if !reached[edge.target] {
+                reached[edge.target] = true
+                pending = pending.push(edge.target)
+            }
+        }
+    }
+    reached
+}
+
+fn folded_insts(func: Func, counts: List[Int], bit_tests: Map[Int, BitTest], fused_increments: Map[Int, Int], forwarded: List[Map[Int, Int]]) -> Folded {
+    let types = func.value_types
+    let fused_at = func.blocks.map(fn(block) { fused_compare_at(types, counts, block) })
+    let flags_only_at = range(0, func.blocks.len()).map(fn(block) { range(0, func.blocks[block].insts.len()).map(fn(at) { fused_at[block] == Some(at) || feeds_select(types, counts, func.blocks[block].insts, at) }) })
+    let silent_at = range(0, func.blocks.len()).map(fn(block) { range(0, func.blocks[block].insts.len()).map(fn(at) { !flags_only_at[block][at] && emits_nothing(types, counts, bit_tests, fused_increments, func.blocks[block].insts[at]) }) })
+    let mut read_instead: Map[Int, Int] = empty_map()
+    for entry in bit_tests.entries() {
+        read_instead = read_instead.insert(entry.key, entry.value.tested)
+    }
+    for entry in fused_increments.entries() {
+        read_instead = read_instead.insert(entry.key, entry.value)
+    }
+    Folded {
+        silent: fn(block, at) { silent_at[block][at] },
+        flags_only: fn(block, at) { flags_only_at[block][at] },
+        read_instead: read_instead,
+        forwarded: forwarded,
+    }
+}
+
+fn emits_nothing(types: List[Ty], counts: List[Int], bit_tests: Map[Int, BitTest], fused_increments: Map[Int, Int], inst: Inst) -> Bool {
+    let result = if inst.results.len() > 0 { inst.results[0] } else { 0 }
+    let fused_increment = inst.results.len() == 1 && fused_increments.get(result) != None
+    fused_increment || is_bit_test_and(bit_tests, inst) || (is_pure(types, inst) && counts[result] == 0)
 }
 
 fn depth_checked_at_entry(func: Func) -> List[Int] {
@@ -2371,6 +2818,28 @@ fn slot_of(fg: FuncGen, value: Int) -> Int {
         return unreachable("a frame slot for value ${value}, which lives nowhere in `${fg.func.name}`")
     }
     8 * (fg.out + fg.saves.len() + slot)
+}
+
+fn place_of(func: Func, allocation: Allocation, value: Int) -> Place {
+    match allocation.homes[value] {
+        HomeX(reg) => PlaceX(reg),
+        HomeD(reg) => PlaceD(reg),
+        HomeSlot => {
+            let slot = allocation.slots[value]
+            if slot == NO_SLOT {
+                return unreachable("a frame slot for value ${value}, which lives nowhere in `${func.name}`")
+            }
+            PlaceSlot(slot)
+        }
+    }
+}
+
+fn place_loc(fg: FuncGen, place: Place) -> Loc {
+    match place {
+        PlaceX(reg) => LocX(reg),
+        PlaceD(reg) => LocD(reg),
+        PlaceSlot(word) => LocSlot(8 * (fg.out + fg.saves.len() + word)),
+    }
 }
 
 fn loc_of(fg: FuncGen, value: Int) -> Loc {
@@ -2600,32 +3069,9 @@ fn move_loc(fg: mut FuncGen, dst: Loc, src: Loc) -> Unit {
     }
 }
 
-fn ready_move(moves: List[Move]) -> Option[Int] {
-    for at in range(0, moves.len()) {
-        let dst = moves[at].dst
-        if moves.all(fn(other) { other.src != dst }) {
-            return Some(at)
-        }
-    }
-    None
-}
-
-fn parallel_move(fg: mut FuncGen, start: List[Move]) -> Unit {
-    let mut moves = start.filter(fn(entry) { entry.dst != entry.src })
-    while moves.len() > 0 {
-        match ready_move(moves) {
-            Some(at) => {
-                let entry = moves[at]
-                moves = moves.take(at) + moves.drop(at + 1)
-                move_loc(mut fg, entry.dst, entry.src)
-            }
-            None => {
-                let blocked = moves[0].dst
-                let temp = LocX(9)
-                move_loc(mut fg, temp, blocked)
-                moves = moves.map(fn(entry) { if entry.src == blocked { Move { dst: entry.dst, src: temp } } else { entry } })
-            }
-        }
+fn emit_moves(fg: mut FuncGen, moves: List[Move]) -> Unit {
+    for entry in moves {
+        move_loc(mut fg, place_loc(fg, entry.dst), place_loc(fg, entry.src))
     }
 }
 
@@ -2659,6 +3105,12 @@ fn message_stub(fg: mut FuncGen, builder: Str, tested: List[Int], args: List[Arg
     note_branch(mut fg, "codegen", builder, tested)
     let trace = site_trace(mut fg, site)
     stub_label(mut fg, StubMessage { builder: builder, args: args, site: trace })
+}
+
+fn refusal_stub(fg: mut FuncGen, builder: Str, tested: List[Int], index: Int, length: Int, site: Site) -> Int {
+    note_branch(mut fg, "codegen", builder, tested)
+    let trace = site_trace(mut fg, site)
+    stub_label(mut fg, StubRefusal { builder: builder, index: index, length: length, site: trace })
 }
 
 fn arg_to(fg: mut FuncGen, reg: Int, arg: Arg) -> Unit {
@@ -2752,14 +3204,13 @@ fn copy_item_code(fg: mut FuncGen, value: Int, result: Int) -> Unit {
     let src = use_x(mut fg, value, 9)
     copy_item_words(mut fg, 0, product_field(0), src, words)
     st(mut fg, 0, result)
-    mark_unique(mut fg.unique, result)
 }
 
 fn set_item_fields_code(fg: mut FuncGen, base: Int, index: Int, fields: List[Int], values: List[Int], site: Site, result: Int) -> Unit {
     let _ = checked_index(mut fg, base, index, site)
     let back = new_label(mut fg.cg.asm)
     let list = use_x(mut fg, base, 13)
-    let shared_list = !fg.unique.has_key(base)
+    let shared_list = !writes_unique(fg.func, result)
     if shared_list {
         let shared = stub_label(mut fg, StubCloneItemFields { base: base, index: index, fields: fields, values: values, result: result, back: back })
         branch_if_shared(mut fg.cg.asm, list, shared)
@@ -2768,7 +3219,6 @@ fn set_item_fields_code(fg: mut FuncGen, base: Int, index: Int, fields: List[Int
     if shared_list {
         fg_bind(mut fg, back)
     }
-    mark_unique(mut fg.unique, result)
 }
 
 fn store_item_fields(fg: mut FuncGen, list: Int, index: Int, fields: List[Int], values: List[Int], result: Int) -> Unit {
@@ -2790,7 +3240,6 @@ fn inline_list_code(fg: mut FuncGen, items: List[Int], result: Int) -> Unit {
         copy_item_words(mut fg, 0, 16 + 8 * words * at, src, words)
     }
     st(mut fg, 0, result)
-    mark_unique(mut fg.unique, result)
 }
 
 fn constant_list_code(fg: mut FuncGen, words: List[Int], result: Int) -> Unit {
@@ -2803,7 +3252,6 @@ fn constant_list_code(fg: mut FuncGen, words: List[Int], result: Int) -> Unit {
         str_off(mut fg.cg.asm, 9, 0, 16 + 8 * at)
     }
     st(mut fg, 0, result)
-    mark_unique(mut fg.unique, result)
 }
 
 fn push_items_code(fg: mut FuncGen, list_arg: Int, item: Option[Int], fields: List[Int], result: Int) -> Unit {
@@ -2927,8 +3375,11 @@ fn arg_values(args: List[Arg]) -> List[Int] {
 fn call_runtime(fg: mut FuncGen, name: Str, args: List[Arg]) -> Unit {
     note_branch(mut fg, "runtime", name, arg_values(args))
     load_owned_args(mut fg, args)
-    let label = runtime_label(fg.cg, if fg.p == USER && fg.cg.policy { checked_routine(name) } else { name })
-    bl(mut fg.cg.asm, label)
+    bl(mut fg.cg.asm, runtime_routine_label(fg, name))
+}
+
+fn runtime_routine_label(fg: FuncGen, name: Str) -> Int {
+    runtime_label(fg.cg, if fg.p == USER && fg.cg.policy { checked_routine(name) } else { name })
 }
 
 fn load_owned_args(fg: mut FuncGen, args: List[Arg]) -> Unit {
@@ -2971,25 +3422,106 @@ fn tls_hook_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, result
     st(mut fg, if type_of(fg, result) == TyUnit { ZR } else { 0 }, result)
 }
 
-fn tls_slots_code(fg: mut FuncGen, result: Int) -> Unit {
-    adr_context(mut fg.cg.asm, 9, fg.cg.tls_slots)
-    static_list_code(mut fg, TLS_SLOT_COUNT, result)
+fn slot_builtins() -> List[Str] {
+    ["slot_full", "slot_get", "slot_take", "slot_put"]
 }
 
-fn web_slots_code(fg: mut FuncGen, result: Int) -> Unit {
-    if fg.cg.web_slots == NO_WEB_SLOTS {
-        fg.cg.web_slots = reserve_bss(mut fg.cg.asm, LIST_HEADER_BYTES + 8 * WEB_SLOT_COUNT)
+fn slot_named(fg: mut FuncGen, op: Str, args: List[Int], ty: Option[Ty]) -> Result[Slot, Str] {
+    let name = match constant_text(fg.func, args[0]) {
+        Some(text) => text,
+        None => return Err("`${op}` takes the slot name as a text constant"),
     }
-    adr_bss(mut fg.cg.asm, 9, fg.cg.web_slots)
-    static_list_code(mut fg, WEB_SLOT_COUNT, result)
+    let written = match ty {
+        Some(ty) => show(ty, fg.program.adts),
+        None => match find_slot(name) {
+            Some(slot) => slot.ty,
+            None => "",
+        },
+    }
+    match slot_problem(name, written, op) {
+        Some(problem) => return Err(problem),
+        None => {}
+    }
+    match fg.cg.slot_types.get(name) {
+        Some(was) => if was != written {
+            return Err("slot `${name}` is used at `${was}` and at `${written}` in one program")
+        },
+        None => fg.cg.slot_types = fg.cg.slot_types.insert(name, written),
+    }
+    match find_slot(name) {
+        Some(slot) => Ok(slot),
+        None => Err("`${op}` names no slot `${name}`"),
+    }
 }
 
-fn static_list_code(fg: mut FuncGen, count: Int, result: Int) -> Unit {
-    mov_imm(mut fg.cg.asm, 10, STATIC_RC)
-    emit(mut fg.cg.asm, str(10, 9, 0))
-    mov_imm(mut fg.cg.asm, 10, count)
-    emit(mut fg.cg.asm, str(10, 9, 8))
-    st(mut fg, 9, result)
+fn slot_address(fg: mut FuncGen, slot: Slot, reg: Int) -> Unit {
+    if !slot.process_wide {
+        adr_context(mut fg.cg.asm, reg, fg.cg.rt.slot_words + 8 * task_slot_index(slot.name))
+        return
+    }
+    let at = match fg.cg.process_slots.get(slot.name) {
+        Some(at) => at,
+        None => {
+            let reserved = reserve_bss(mut fg.cg.asm, 8)
+            fg.cg.process_slots = fg.cg.process_slots.insert(slot.name, reserved)
+            reserved
+        }
+    }
+    adr_bss(mut fg.cg.asm, reg, at)
+}
+
+fn slot_abort_label(fg: mut FuncGen, slot: Slot, state: Str, site: Site) -> Int {
+    let text = str_const(mut fg.cg, "slot `${slot.name}` is ${state}")
+    let trace = site_trace(mut fg, site)
+    stub_label(mut fg, StubStatic { text: text, site: trace })
+}
+
+fn slot_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, result: Int) -> Result[Unit, Str] {
+    let ty = if name == "slot_full" { None } else if name == "slot_put" { Some(type_of(fg, args[1])) } else { Some(type_of(fg, result)) }
+    let slot = slot_named(mut fg, name, args, ty)?
+    let plain = holds_plain_word(slot)
+    if name == "slot_full" {
+        slot_address(mut fg, slot, 9)
+        emit(mut fg.cg.asm, ldr(9, 9, 0))
+        emit(mut fg.cg.asm, cmp_imm(9, 0))
+        emit(mut fg.cg.asm, cset(9, NE))
+        st(mut fg, 9, result)
+    } else if name == "slot_get" {
+        slot_address(mut fg, slot, 9)
+        emit(mut fg.cg.asm, ldr(9, 9, 0))
+        if !plain {
+            let empty = slot_abort_label(mut fg, slot, "empty", site)
+            cbz(mut fg.cg.asm, 9, empty)
+            inc_rc(mut fg.cg.asm, 9, 10)
+        }
+        st(mut fg, 9, result)
+    } else if name == "slot_take" {
+        let empty = slot_abort_label(mut fg, slot, "empty", site)
+        slot_address(mut fg, slot, 9)
+        emit(mut fg.cg.asm, ldr(10, 9, 0))
+        cbz(mut fg.cg.asm, 10, empty)
+        emit(mut fg.cg.asm, str(ZR, 9, 0))
+        st(mut fg, 10, result)
+    } else if plain {
+        ld(mut fg, 10, args[1])
+        slot_address(mut fg, slot, 9)
+        emit(mut fg.cg.asm, str(10, 9, 0))
+        st(mut fg, ZR, result)
+    } else {
+        let full = slot_abort_label(mut fg, slot, "full", site)
+        slot_address(mut fg, slot, 9)
+        emit(mut fg.cg.asm, ldr(9, 9, 0))
+        cbnz(mut fg.cg.asm, 9, full)
+        if slot.process_wide {
+            share_object_code(mut fg, args[1], result)
+        }
+        ld(mut fg, 9, args[1])
+        inc_rc(mut fg.cg.asm, 9, 10)
+        slot_address(mut fg, slot, 10)
+        emit(mut fg.cg.asm, str(9, 10, 0))
+        st(mut fg, ZR, result)
+    }
+    Ok(())
 }
 
 fn checked_routine(name: Str) -> Str {
@@ -3039,14 +3571,7 @@ fn prologue(fg: mut FuncGen, f: Int) -> Unit {
     sub_imm_any(mut fg.cg.asm, SP, SP, frame)
     transfer_saves(mut fg, true)
     let params = func_params(fg.func)
-    let mut moves: List[Move] = []
-    for index in range(0, params.len()) {
-        match passing_register(type_of(fg, params[index]), index) {
-            Some(register) => moves = moves.push(Move { dst: loc_of(fg, params[index]), src: register }),
-            None => {}
-        }
-    }
-    parallel_move(mut fg, moves)
+    emit_moves(mut fg, fg.plan.entry)
     for index in range(REGISTER_ARGS, params.len()) {
         load_into(mut fg, params[index], FP, 16 + 8 * index)
     }
@@ -3054,14 +3579,11 @@ fn prologue(fg: mut FuncGen, f: Int) -> Unit {
 
 fn block_code(fg: mut FuncGen, block: Int) -> Result[Unit, Str] {
     fg_bind(mut fg, fg.blocks[block])
-    index_checks_enter(mut fg.checks, block)
-    fg.unique = fg.uniqueness.at_entry[block]
     fg.taken = empty_map()
     fg.taken_fields = empty_map()
     fg.maybe_moved = empty_map()
     fg.in_place = empty_map()
     fg.clone_stubs = empty_map()
-    fg.stored = empty_map()
     fg.current = block
     fg.next_block = block + 1
     fg.depth_checked = fg.checked_at_entry[block]
@@ -3087,61 +3609,128 @@ fn block_code(fg: mut FuncGen, block: Int) -> Result[Unit, Str] {
         } else if !is_fused_increment(fg, inst) && !is_bit_test_and(fg.bit_tests, inst) {
             inst_code(mut fg, inst)?
         }
-        track_stored(mut fg, inst)
-        index_checks_learn(mut fg.checks, inst)
         forget_items_address(mut fg, inst)
     }
-    for list in fg.uniqueness.unshared_before_jump[block] {
-        make_unique(mut fg, list)
+    for list in unshared_at_jump(fg.func, block) {
+        unshare_taken(mut fg, list)
     }
-    term_code(mut fg, fg.func.blocks[block].term)
+    term_code(mut fg, block)
     fg.flags = None
     Ok(())
 }
 
-fn clobbers_stored(fg: FuncGen, inst: Inst) -> Bool {
+fn clobbers_stored(table: Map[Str, List[BuiltinRow]], inline_names: Map[Str, Bool], types: List[Ty], inst: Inst) -> Bool {
     let dup_like = match inst.op {
         ODup(_) => true,
         ODropKeeping { .. } => true,
         _ => false,
     }
-    calls_code(fg.func.value_types, inst) || dup_like || inst_writes_memory(inst)
+    calls_code(inline_names, types, inst) || dup_like || inst_writes_memory(table, inst)
 }
 
-fn track_stored(fg: mut FuncGen, inst: Inst) -> Unit {
-    if clobbers_stored(fg, inst) {
-        fg.stored = empty_map()
-        return
+fn forwarded_items(machine: Machine, program: IrProgram, func: Func, homes: List[Home], names: BuiltinNames) -> List[Map[Int, Int]] {
+    if !func.blocks.any(fn(block) { block.insts.any(fn(inst) { loads_item(inst.op) }) }) {
+        return func.blocks.map(fn(_) { empty_map() })
+    }
+    let orders = order_view(func)
+    range(0, func.blocks.len()).map(fn(block) { block_forwarded_items(machine, program, func, homes, orders, names, block) })
+}
+
+fn block_forwarded_items(machine: Machine, program: IrProgram, func: Func, homes: List[Home], orders: OrderView, names: BuiltinNames, block: Int) -> Map[Int, Int] {
+    let types = func.value_types
+    let insts = func.blocks[block].insts
+    if !insts.any(fn(inst) { loads_item(inst.op) }) {
+        return empty_map()
+    }
+    let mut stored: Map[Int, Stored] = empty_map()
+    let mut forwarded: Map[Int, Int] = empty_map()
+    for at in range(0, insts.len()) {
+        let inst = insts[at]
+        match inst.op {
+            OIndex { base, index, .. } if inline_item_words(program.adts, types[base]) == 0 => match stored.get(pair_key(base, index)) {
+                Some(found) => forwarded = forwarded.insert(at, found.item),
+                None => {}
+            },
+            _ => {}
+        }
+        stored = stored_after(machine, program, types, homes, fn(a, b) { ordered_at(orders, block, at, a, b) }, names, stored, inst)
+    }
+    forwarded
+}
+
+fn stored_without(stored: Map[Int, Stored], homes: List[Home], overwritten: fn(Home) -> Bool) -> Map[Int, Stored] {
+    let mut kept: Map[Int, Stored] = empty_map()
+    for entry in stored.entries() {
+        if !overwritten(homes[entry.value.item]) {
+            kept = kept.insert(entry.key, entry.value)
+        }
+    }
+    kept
+}
+
+fn stored_after(machine: Machine, program: IrProgram, types: List[Ty], homes: List[Home], ordered: fn(Int, Int) -> Bool, names: BuiltinNames, before: Map[Int, Stored], inst: Inst) -> Map[Int, Stored] {
+    if before.len() == 0 && !stores_or_loads_item(inst.op) {
+        return before
+    }
+    if clobbers_stored(program.builtin_table, names.inline, types, inst) {
+        return empty_map()
+    }
+    let mut stored = before
+    if !keeps_scratch(names.scratch_free, types, inst) {
+        stored = stored_without(stored, homes, fn(home) { is_scratch(machine, home) })
     }
     for result in inst.results {
-        let home = fg.homes[result]
+        let home = homes[result]
         if home != HomeSlot {
-            let homes = fg.homes
-            let mut kept: Map[Int, Stored] = empty_map()
-            for entry in fg.stored.entries() {
-                if homes[entry.value.item] != home {
-                    kept = kept.insert(entry.key, entry.value)
-                }
-            }
-            fg.stored = kept
+            stored = stored_without(stored, homes, fn(item_home) { item_home == home })
         }
     }
     let target = match inst.op {
-        OSetIndex { base, .. } if item_words(fg, base) > 0 => return,
-        OIndex { base, .. } if item_words(fg, base) > 0 => return,
+        OSetIndex { base, .. } if inline_item_words(program.adts, types[base]) > 0 => return stored,
+        OIndex { base, .. } if inline_item_words(program.adts, types[base]) > 0 => return stored,
         OSetIndex { base, index, value, .. } => {
-            keep_other_slots(mut fg, base, index, inst.results[0])
+            stored = with_other_slots(stored, ordered, base, index, inst.results[0])
             Stored { list: inst.results[0], index: index, item: value }
         }
         OIndex { base, index, .. } => Stored { list: base, index: index, item: inst.results[0] },
-        _ => return,
+        _ => return stored,
     }
     let item = target.item
-    let homes = fg.homes
     let held_by_another = inst.results.any(fn(result) { result != item && homes[result] == homes[item] })
     if homes[item] != HomeSlot && !held_by_another {
-        fg.stored = fg.stored.insert(pair_key(target.list, target.index), target)
+        return stored.insert(pair_key(target.list, target.index), target)
     }
+    stored
+}
+
+fn loads_item(op: Op) -> Bool {
+    match op {
+        OIndex { .. } => true,
+        _ => false,
+    }
+}
+
+fn stores_or_loads_item(op: Op) -> Bool {
+    match op {
+        OSetIndex { .. } => true,
+        OIndex { .. } => true,
+        _ => false,
+    }
+}
+
+fn with_other_slots(stored: Map[Int, Stored], ordered: fn(Int, Int) -> Bool, base: Int, written: Int, list: Int) -> Map[Int, Stored] {
+    let mut kept: List[Stored] = []
+    for entry in stored.entries() {
+        let other = entry.value
+        if other.list == base && ordered(other.index, written) {
+            kept = kept.push(other)
+        }
+    }
+    let mut result = stored
+    for other in kept {
+        result = result.insert(pair_key(list, other.index), Stored { list: list, index: other.index, item: other.item })
+    }
+    result
 }
 
 fn fg_bind(fg: mut FuncGen, label: Int) -> Unit {
@@ -3200,27 +3789,48 @@ fn items_address(fg: mut FuncGen, list: Int) -> Unit {
     fg.items_at = if list >= 19 { Some(list) } else { None }
 }
 
-fn keep_other_slots(fg: mut FuncGen, base: Int, written: Int, list: Int) -> Unit {
-    let facts = fg.checks.facts
-    let mut kept: List[Stored] = []
-    for entry in fg.stored.entries() {
-        let stored = entry.value
-        if stored.list == base && bounds_ordered(facts, stored.index, written) {
-            kept = kept.push(stored)
-        }
-    }
-    for stored in kept {
-        fg.stored = fg.stored.insert(pair_key(list, stored.index), Stored { list: list, index: stored.index, item: stored.item })
+fn move_plan(machine: Machine, func: Func, allocation: Allocation) -> MovePlan {
+    MovePlan {
+        entry: sequence_moves(entry_moves(machine, func, allocation)),
+        edges: func.blocks.map(fn(block) { term_edges(block.term).map(fn(edge) { sequence_moves(edge_moves(func, allocation, edge)) }) }),
+        returns: func.blocks.map(fn(block) { sequence_moves(return_moves(machine, func, allocation, block.term)) }),
     }
 }
 
-fn edge_moves(fg: FuncGen, edge: Edge) -> List[Move] {
-    let params = fg.func.blocks[edge.target].params
+fn entry_moves(machine: Machine, func: Func, allocation: Allocation) -> List[Move] {
+    let params = func_params(func)
+    let mut moves: List[Move] = []
+    for index in range(0, params.len()) {
+        match passing_place(machine, func.value_types[params[index]], index) {
+            Some(register) => moves = moves.push(Move { dst: place_of(func, allocation, params[index]), src: register }),
+            None => {}
+        }
+    }
+    moves
+}
+
+fn return_moves(machine: Machine, func: Func, allocation: Allocation, term: Term) -> List[Move] {
+    let returned = match term {
+        TReturn(values) => values,
+        _ => return [],
+    }
+    let mut moves: List[Move] = []
+    for index in range(0, returned.len()) {
+        match passing_place(machine, func.value_types[returned[index]], index) {
+            Some(register) => moves = moves.push(Move { dst: register, src: place_of(func, allocation, returned[index]) }),
+            None => {}
+        }
+    }
+    moves
+}
+
+fn edge_moves(func: Func, allocation: Allocation, edge: Edge) -> List[Move] {
+    let params = func.blocks[edge.target].params
     let mut moves: List[Move] = []
     let count = if params.len() < edge.args.len() { params.len() } else { edge.args.len() }
     for at in range(0, count) {
-        let dst = loc_of(fg, params[at])
-        let src = loc_of(fg, edge.args[at])
+        let dst = place_of(func, allocation, params[at])
+        let src = place_of(func, allocation, edge.args[at])
         if dst != src {
             moves = moves.push(Move { dst: dst, src: src })
         }
@@ -3228,8 +3838,8 @@ fn edge_moves(fg: FuncGen, edge: Edge) -> List[Move] {
     moves
 }
 
-fn edge_code(fg: mut FuncGen, edge: Edge) -> Unit {
-    parallel_move(mut fg, edge_moves(fg, edge))
+fn edge_code(fg: mut FuncGen, edge: Edge, moves: List[Move]) -> Unit {
+    emit_moves(mut fg, moves)
     if edge.target != fg.next_block {
         b(mut fg.cg.asm, fg.blocks[edge.target])
     }
@@ -3252,52 +3862,50 @@ fn branch_when(fg: mut FuncGen, test: Test, holds: Bool, label: Int) -> Unit {
     }
 }
 
-fn term_code(fg: mut FuncGen, term: Term) -> Unit {
-    match term {
+fn term_code(fg: mut FuncGen, block: Int) -> Unit {
+    let edge_plan = fg.plan.edges[block]
+    match fg.func.blocks[block].term {
         TJump(edge) => {
             if edge.target != fg.next_block && only_tests(fg, edge.target) {
-                parallel_move(mut fg, edge_moves(fg, edge))
+                emit_moves(mut fg, edge_plan[0])
                 inline_test(mut fg, edge.target)
             } else {
-                edge_code(mut fg, edge)
+                edge_code(mut fg, edge, edge_plan[0])
             }
         }
         TBranch { cond, then_edge, else_edge } => {
             let test = test_cond(mut fg, cond)
-            let then_direct = edge_moves(fg, then_edge).len() == 0
-            let otherwise_direct = edge_moves(fg, else_edge).len() == 0
+            let then_moves = edge_plan[0]
+            let else_moves = edge_plan[1]
+            let then_direct = then_moves.len() == 0
+            let otherwise_direct = else_moves.len() == 0
             if then_direct && (then_edge.target != fg.next_block || !otherwise_direct) {
                 branch_when(mut fg, test, true, fg.blocks[then_edge.target])
-                edge_code(mut fg, else_edge)
+                edge_code(mut fg, else_edge, else_moves)
             } else if otherwise_direct {
                 branch_when(mut fg, test, false, fg.blocks[else_edge.target])
-                edge_code(mut fg, then_edge)
+                edge_code(mut fg, then_edge, then_moves)
             } else {
                 let then_last = then_edge.target == fg.next_block
                 let first = if then_last { else_edge } else { then_edge }
+                let first_moves = if then_last { else_moves } else { then_moves }
                 let last = if then_last { then_edge } else { else_edge }
+                let last_moves = if then_last { then_moves } else { else_moves }
                 let other = new_label(mut fg.cg.asm)
                 branch_when(mut fg, test, then_last, other)
                 let next_block = fg.next_block
                 fg.next_block = NO_BLOCK
-                edge_code(mut fg, first)
+                edge_code(mut fg, first, first_moves)
                 fg.next_block = next_block
                 fg_bind(mut fg, other)
-                edge_code(mut fg, last)
+                edge_code(mut fg, last, last_moves)
             }
         }
         TReturn(returned) => {
             for index in range(REGISTER_ARGS, returned.len()) {
                 store_from(mut fg, returned[index], FP, 16 + 8 * index)
             }
-            let mut moves: List[Move] = []
-            for index in range(0, returned.len()) {
-                match passing_register(type_of(fg, returned[index]), index) {
-                    Some(register) => moves = moves.push(Move { dst: register, src: loc_of(fg, returned[index]) }),
-                    None => {}
-                }
-            }
-            parallel_move(mut fg, moves)
+            emit_moves(mut fg, fg.plan.returns[block])
             transfer_saves(mut fg, false)
             epilogue(mut fg.cg.asm)
         }
@@ -3320,7 +3928,7 @@ fn inline_test(fg: mut FuncGen, header: Int) -> Unit {
     fg.flags = Some(Flags { value: block.insts[0].results[0], cond: flags_code(mut fg, block.insts[0]) })
     let next_block = fg.next_block
     fg.next_block = NO_BLOCK
-    term_code(mut fg, block.term)
+    term_code(mut fg, header)
     fg.next_block = next_block
     fg.flags = None
 }
@@ -3383,11 +3991,42 @@ fn check_depth(fg: mut FuncGen, trace: Trace) -> Unit {
     fg_bind(mut fg, back)
 }
 
+fn refusal_pad(fg: mut FuncGen, index: Int, length: Int, site: Trace, tail: Int) -> Unit {
+    if index != 10 {
+        emit(mut fg.cg.asm, mov(10, index))
+    }
+    if length != 15 {
+        emit(mut fg.cg.asm, mov(15, length))
+    }
+    mov_imm(mut fg.cg.asm, 16, site.site)
+    match site.callers {
+        Some(at) => adr_data(mut fg.cg.asm, 17, at),
+        None => {}
+    }
+    b(mut fg.cg.asm, tail)
+}
+
+fn emit_refusal_tail(fg: mut FuncGen, tail: RefusalTail) -> Unit {
+    fg_bind(mut fg, tail.label)
+    emit(mut fg.cg.asm, stp_pre(16, 17, SP, -16))
+    emit(mut fg.cg.asm, mov(0, 10))
+    emit(mut fg.cg.asm, mov(1, 15))
+    bl(mut fg.cg.asm, runtime_routine_label(fg, tail.builder))
+    emit(mut fg.cg.asm, mov(1, 0))
+    emit(mut fg.cg.asm, ldp_post(0, 2, SP, 16))
+    if !tail.has_callers {
+        mov_imm(mut fg.cg.asm, 2, NO_CALLER)
+    }
+    bl(mut fg.cg.asm, fg.cg.rt.abort)
+}
+
 fn emit_stubs(fg: mut FuncGen) -> Unit {
     let stubs = fg.stubs
     let reporting = fg.cg.reporting
     fg.stubs = []
     fg.cg.reporting = false
+    let mut tail_labels: Map[Str, Int] = empty_map()
+    let mut tails: List[RefusalTail] = []
     for entry in stubs {
         fg_bind(mut fg, entry.label)
         match entry.stub {
@@ -3395,6 +4034,20 @@ fn emit_stubs(fg: mut FuncGen) -> Unit {
                 call_runtime(mut fg, builder, args)
                 emit(mut fg.cg.asm, mov(1, 0))
                 abort_with_site(mut fg, site)
+            }
+            StubRefusal { builder, index, length, site } => {
+                let has_callers = site.callers.is_some()
+                let key = "${builder} ${has_callers}"
+                let tail = match tail_labels.get(key) {
+                    Some(label) => label,
+                    None => {
+                        let label = new_label(mut fg.cg.asm)
+                        tail_labels = tail_labels.insert(key, label)
+                        tails = tails.push(RefusalTail { label: label, builder: builder, has_callers: has_callers })
+                        label
+                    }
+                }
+                refusal_pad(mut fg, index, length, site, tail)
             }
             StubStatic { text, site } => {
                 adr_data(mut fg.cg.asm, 1, text)
@@ -3437,6 +4090,12 @@ fn emit_stubs(fg: mut FuncGen) -> Unit {
                 b_cond(mut fg.cg.asm, HS, first_out)
                 b(mut fg.cg.asm, second_out)
             }
+            StubOrderedSpan { base, first, width, first_out, second_out } => {
+                ld(mut fg, 9, base)
+                ld(mut fg, 10, first)
+                span_past_end(mut fg, 9, 10, width, first_out)
+                b(mut fg.cg.asm, second_out)
+            }
             StubSlowPush { list, item, flag, result, back } => {
                 rt_call_flagged(mut fg, fg.cg.rt.list_push, [list, item], flag, result)
                 b(mut fg.cg.asm, back)
@@ -3465,8 +4124,7 @@ fn emit_stubs(fg: mut FuncGen) -> Unit {
                 ld(mut fg, 9, text)
                 emit(mut fg.cg.asm, lsl_imm(out, at, 3))
                 emit(mut fg.cg.asm, lsrv(out, 9, out))
-                emit(mut fg.cg.asm, lsl_imm(out, out, 56))
-                emit(mut fg.cg.asm, lsr_imm(out, out, 56))
+                emit(mut fg.cg.asm, low_byte(out, out))
                 st(mut fg, out, result)
                 b(mut fg.cg.asm, back)
             }
@@ -3479,6 +4137,9 @@ fn emit_stubs(fg: mut FuncGen) -> Unit {
                 b(mut fg.cg.asm, store)
             }
         }
+    }
+    for tail in tails {
+        emit_refusal_tail(mut fg, tail)
     }
     fg.cg.reporting = reporting
 }
@@ -3621,7 +4282,7 @@ fn append_text(fg: mut FuncGen, text: Int, piece: Int, result: Int) -> Unit {
     st(mut fg, 0, result)
 }
 
-fn is_pure(fg: FuncGen, inst: Inst) -> Bool {
+fn is_pure(types: List[Ty], inst: Inst) -> Bool {
     match inst.op {
         OInt(_) => true,
         OFloat(_) => true,
@@ -3640,26 +4301,14 @@ fn is_pure(fg: FuncGen, inst: Inst) -> Bool {
         OLane { .. } => true,
         OPairSum(_) => true,
         OAddOverflows { .. } => true,
-        OArith { lhs, .. } => is_float_like(type_of(fg, lhs)),
+        OArith { lhs, .. } => is_float_like(types[lhs]),
         _ => false,
     }
 }
 
-fn set_add(set: mut Map[Int, Bool], value: Int) -> Bool {
-    if set.has_key(value) {
-        return false
-    }
-    set = set.insert(value, true)
-    true
-}
-
-fn mark_unique(set: mut Map[Int, Bool], value: Int) -> Unit {
-    set = set.insert(value, true)
-}
-
 fn inst_code(fg: mut FuncGen, inst: Inst) -> Result[Unit, Str] {
-    let result = if inst.results.len() > 0 { inst.results[0] } else { 0 }
-    if is_pure(fg, inst) && fg.use_counts[result] == 0 {
+    let result = result_key(inst)
+    if is_pure(fg.func.value_types, inst) && (result == NO_RESULT || fg.use_counts[result] == 0) {
         return Ok(())
     }
     match inst.op {
@@ -3676,12 +4325,11 @@ fn inst_code(fg: mut FuncGen, inst: Inst) -> Result[Unit, Str] {
         ODup(value) if fg.static_lists.has_key(value) => {}
         ODrop(value) if fg.static_lists.has_key(value) => {}
         ODup(value) => {
-            fg.unique = fg.unique.remove(value)
             ld(mut fg, 0, value)
             inc_rc(mut fg.cg.asm, 0, 9)
         }
         OTake { value, base, index } => take_code(mut fg, value, base, index),
-        OTakeField { base, index, .. } => take_field_code(mut fg, base, index),
+        OTakeField { value, base, index } => take_field_code(mut fg, value, base, index),
         ODrop(value) if fields_taken_from(fg, value) => drop_keeping_code(mut fg, value, [], heap_field_releases(fg, value))?,
         ODrop(value) => {
             ld(mut fg, 0, value)
@@ -3711,7 +4359,7 @@ fn inst_code(fg: mut FuncGen, inst: Inst) -> Result[Unit, Str] {
             let operand = use_x(mut fg, value, 9)
             let negated = def_x(fg, result, 14)
             emit(mut fg.cg.asm, negs(negated, operand))
-            if !ranges_unchecked(fg.checks.ranges, result) {
+            if !is_free(fg, result) {
                 let overflow = message_stub(mut fg, "neg_overflow", [value], [ArgVal(value)], site)
                 b_cond(mut fg.cg.asm, VS, overflow)
             }
@@ -3777,18 +4425,21 @@ fn inst_code(fg: mut FuncGen, inst: Inst) -> Result[Unit, Str] {
         }
         OSetField { base, index, value } => {
             set_field_code(mut fg, base, index, value, result)?
-            mark_unique(mut fg.unique, result)
         }
         OIndex { base, index, site } if item_words(fg, base) > 0 => view_code(mut fg, base, index, site, result),
-        OIndex { base, index, site } => match fg.stored.get(pair_key(base, index)) {
-            Some(stored) => forward_item(mut fg, stored.item, result),
+        OIndex { base, index, site } => match fg.forwarded[fg.current].get(fg.at) {
+            Some(item) => {
+                if needs_test(check_of(fg.func, result)) {
+                    let _ = checked_index(mut fg, base, index, site)
+                }
+                forward_item(mut fg, item, result)
+            }
             None => load_index(mut fg, base, index, site, result)?,
         },
         OSetIndex { base, index, value, site } => {
             list_only(fg, base, "index assignment")?
             let _ = checked_index(mut fg, base, index, site)
             set_index_code(mut fg, base, index, value, result)?
-            mark_unique(mut fg.unique, result)
         }
         OCall { func, args, site } => call_func(mut fg, func, args, site, inst.results),
         OClosure { target, captures } => {
@@ -3830,7 +4481,7 @@ fn inst_code(fg: mut FuncGen, inst: Inst) -> Result[Unit, Str] {
             lower_depth(mut fg, site, 0)
             load_into(mut fg, result, SP, 0)
         }
-        OBuiltin { name, args, site } => builtin_code(mut fg, name, args, site, result)?,
+        OBuiltin { name, args, site } => builtin_code(mut fg, byte_buffer_twin(name), args, site, result)?,
         OInlined(site) => if fg.p == USER && inline_depth(site) > fg.depth_checked {
             let trace = site_trace(mut fg, site)
             raise_depth(mut fg, site)
@@ -3949,9 +4600,10 @@ fn checked_byte_at_code(fg: mut FuncGen, builder: Str, args: List[Int], site: Si
     }
     let text = args[0]
     let index = args[1]
-    let bytes = match index_checks_check(mut fg.checks, text, index, []) {
-        CheckProven => use_x(mut fg, text, 9),
-        _ => text_bounds_check(mut fg, builder, text, index, site),
+    let bytes = if needs_test(check_of(fg.func, result)) {
+        text_bounds_check(mut fg, builder, text, index, site)
+    } else {
+        use_x(mut fg, text, 9)
     }
     let at = use_x(mut fg, index, 10)
     load_byte(mut fg, 11, bytes, at)
@@ -3964,14 +4616,11 @@ fn byte_at_with_setup_code(fg: mut FuncGen, builder: Str, args: List[Int], site:
     let length = args[2]
     let data = args[3]
     let at = use_x(mut fg, index, 10)
-    match index_checks_check(mut fg.checks, text, index, []) {
-        CheckProven => {}
-        _ => {
-            let limit = use_x(mut fg, length, 15)
-            emit(mut fg.cg.asm, cmp(at, limit))
-            let outside = message_stub(mut fg, builder, [index], [ArgVal(index), ArgVal(length)], site)
-            b_cond(mut fg.cg.asm, HS, outside)
-        }
+    if needs_test(check_of(fg.func, result)) {
+        let limit = use_x(mut fg, length, 15)
+        emit(mut fg.cg.asm, cmp(at, limit))
+        let outside = refusal_stub(mut fg, builder, [index], at, limit, site)
+        b_cond(mut fg.cg.asm, HS, outside)
     }
     let base = use_x(mut fg, data, 12)
     let out = def_x(fg, result, 11)
@@ -3997,14 +4646,17 @@ fn byte_data_code(fg: mut FuncGen, text: Int, result: Int) -> Unit {
     st(mut fg, out, result)
 }
 
+fn low_byte(rd: Int, rn: Int) -> Int {
+    and_imm(rd, rn, logical_immediate(255).unwrap_or(0))
+}
+
 fn load_byte(fg: mut FuncGen, out: Int, text: Int, at: Int) -> Unit {
     let heap = new_label(mut fg.cg.asm)
     let loaded = new_label(mut fg.cg.asm)
     tbz(mut fg.cg.asm, text, INLINE_BIT, heap)
     emit(mut fg.cg.asm, lsl_imm(out, at, 3))
     emit(mut fg.cg.asm, lsrv(out, text, out))
-    emit(mut fg.cg.asm, lsl_imm(out, out, 56))
-    emit(mut fg.cg.asm, lsr_imm(out, out, 56))
+    emit(mut fg.cg.asm, low_byte(out, out))
     b(mut fg.cg.asm, loaded)
     bind(mut fg.cg.asm, heap)
     emit(mut fg.cg.asm, add_imm(out, text, 16))
@@ -4054,7 +4706,7 @@ fn text_bounds_check(fg: mut FuncGen, builder: Str, text: Int, index: Int, site:
     let at = use_x(mut fg, index, 10)
     str_len(mut fg.cg.asm, 15, bytes)
     emit(mut fg.cg.asm, cmp(at, 15))
-    let outside = message_stub(mut fg, builder, [index], [ArgVal(index), ArgStrLen(text)], site)
+    let outside = refusal_stub(mut fg, builder, [index], at, 15, site)
     b_cond(mut fg.cg.asm, HS, outside)
     bytes
 }
@@ -4064,9 +4716,6 @@ fn forward_item(fg: mut FuncGen, item: Int, result: Int) -> Unit {
     let src = loc_of(fg, item)
     if dst != src {
         move_loc(mut fg, dst, src)
-    }
-    if fg.unique.has_key(item) {
-        mark_unique(mut fg.unique, result)
     }
 }
 
@@ -4102,7 +4751,6 @@ fn store_fields(fg: mut FuncGen, fields: List[Int], first: Int, result: Int) -> 
         store_from(mut fg, fields[index], 0, first + 8 * index)
     }
     st(mut fg, 0, result)
-    mark_unique(mut fg.unique, result)
 }
 
 fn set_field_code(fg: mut FuncGen, base: Int, index: Int, value: Int, result: Int) -> Result[Unit, Str] {
@@ -4113,7 +4761,7 @@ fn set_field_code(fg: mut FuncGen, base: Int, index: Int, value: Int, result: In
     let field_slot = product_field(index)
     let back = new_label(mut fg.cg.asm)
     let object = use_x(mut fg, base, 0)
-    let unique = fg.unique.has_key(base)
+    let unique = writes_unique(fg.func, result)
     if unique {
         fg.in_place = fg.in_place.insert(result, base)
     } else {
@@ -4182,9 +4830,9 @@ fn unshare_struct(fg: mut FuncGen, base: Int) -> Unit {
     st(mut fg, 0, base)
 }
 
-fn take_field_code(fg: mut FuncGen, base: Int, index: Int) -> Unit {
+fn take_field_code(fg: mut FuncGen, value: Int, base: Int, index: Int) -> Unit {
     fg.taken_fields = fg.taken_fields.insert(pair_key(base, index), true)
-    if set_add(mut fg.unique, base) {
+    if !writes_unique(fg.func, value) {
         fg.maybe_moved = fg.maybe_moved.insert(base, true)
         let back = new_label(mut fg.cg.asm)
         let shared = stub_label(mut fg, StubUnshareStruct { base: base, back: back })
@@ -4223,7 +4871,9 @@ pub fn field_takes(func: Func) -> Map[Int, Bool] {
 
 fn take_code(fg: mut FuncGen, item: Int, base: Int, index: Int) -> Unit {
     fg.taken = fg.taken.insert(pair_key(base, index), item)
-    make_unique(mut fg, base)
+    if !writes_unique(fg.func, item) {
+        unshare_taken(mut fg, base)
+    }
     if !put_back_in_block(fg, base, index) {
         empty_slot(mut fg, base, index)
     }
@@ -4253,10 +4903,7 @@ fn empty_slot(fg: mut FuncGen, base: Int, index: Int) -> Unit {
     emit(mut fg.cg.asm, str_idx(ZR, 11, at))
 }
 
-fn make_unique(fg: mut FuncGen, list: Int) -> Unit {
-    if !set_add(mut fg.unique, list) {
-        return
-    }
+fn unshare_taken(fg: mut FuncGen, list: Int) -> Unit {
     let back = new_label(mut fg.cg.asm)
     let shared = stub_label(mut fg, StubUnshareTaken { list: list, back: back })
     let object = use_x(mut fg, list, 0)
@@ -4325,7 +4972,7 @@ fn set_index_code(fg: mut FuncGen, base: Int, index: Int, value: Int, result: In
         None => {}
     }
     let back = new_label(mut fg.cg.asm)
-    let shared_list = !fg.unique.has_key(base)
+    let shared_list = !writes_unique(fg.func, result)
     if shared_list {
         let shared = stub_label(mut fg, StubCloneList { base: base, index: index, value: value, result: result, back: back })
         branch_if_shared(mut fg.cg.asm, list, shared)
@@ -4591,7 +5238,7 @@ fn unit_entry(fg: mut FuncGen, entry: Int, unit: Int, stored: Int, keyed: Bool) 
     }
     for index in range(0, stored) {
         let at = index + first_stored
-        match passing_register(types[at], at) {
+        match passing_register(fg.cg.machine, types[at], at) {
             Some(LocX(register)) => emit(mut fg.cg.asm, ldr(register, 9, 8 * index)),
             Some(LocD(register)) => emit(mut fg.cg.asm, ldr_d(register, 9, 8 * index)),
             _ => {
@@ -4648,12 +5295,46 @@ fn region_record_code(fg: mut FuncGen, name: Str, args: List[Int], result: Int) 
     st(mut fg, out, result)
 }
 
+fn region_start_code(fg: mut FuncGen, args: List[Int], result: Int) -> Unit {
+    let pool = match fg.cg.pool {
+        Some(found) => found,
+        None => {
+            st(mut fg, ZR, result)
+            return
+        }
+    }
+    let first_record = new_label(mut fg.cg.asm)
+    let slot = use_x(mut fg, args[0], 10)
+    emit(mut fg.cg.asm, mov(13, ZR))
+    cbz(mut fg.cg.asm, slot, first_record)
+    adr_context(mut fg.cg.asm, 12, pool.records)
+    emit(mut fg.cg.asm, add_lsl(12, 12, slot, trailing_zeros(RECORD_BYTES)))
+    emit(mut fg.cg.asm, sub_imm(12, 12, RECORD_BYTES))
+    emit(mut fg.cg.asm, ldr(13, 12, 0))
+    bind(mut fg.cg.asm, first_record)
+    st(mut fg, 13, result)
+}
+
+fn trap_above(asm: mut Asm, value: Int, limit: Int) -> Unit {
+    let within = new_label(mut asm)
+    emit(mut asm, cmp(value, limit))
+    b_cond(mut asm, LS, within)
+    emit(mut asm, brk())
+    bind(mut asm, within)
+}
+
 fn region_gather_code(fg: mut FuncGen, args: List[Int], result: Int) -> Unit {
     let done = new_label(mut fg.cg.asm)
     ld(mut fg, 0, args[0])
     ld(mut fg, 1, args[1])
     ld(mut fg, 2, args[2])
     ld(mut fg, 3, args[3])
+    let room = 11
+    trap_above(mut fg.cg.asm, 2, 1)
+    capacity_words(fg.cg.rt, mut fg.cg.asm, room, 0)
+    trap_above(mut fg.cg.asm, 1, room)
+    emit(mut fg.cg.asm, sub(room, room, 1))
+    trap_above(mut fg.cg.asm, 3, room)
     emit(mut fg.cg.asm, cmp(1, 2))
     b_cond(mut fg.cg.asm, EQ, done)
     cbz(mut fg.cg.asm, 3, done)
@@ -4670,15 +5351,25 @@ fn region_gather_code(fg: mut FuncGen, args: List[Int], result: Int) -> Unit {
     st(mut fg, 0, result)
 }
 
+fn trap_above_capacity(fg: mut FuncGen, count: Int, list: Int) -> Unit {
+    let capacity = 11
+    capacity_words(fg.cg.rt, mut fg.cg.asm, capacity, list)
+    trap_above(mut fg.cg.asm, count, capacity)
+}
+
 fn region_filled_code(fg: mut FuncGen, args: List[Int], result: Int) -> Unit {
     ld(mut fg, 9, args[0])
-    ld(mut fg, 10, args[1])
-    emit(mut fg.cg.asm, str(10, 9, 8))
+    ld(mut fg, 12, args[1])
+    trap_above_capacity(mut fg, 12, 9)
+    emit(mut fg.cg.asm, str(12, 9, 8))
     fg.items_at = None
     st(mut fg, 9, result)
 }
 
 fn region_adopt_code(fg: mut FuncGen, args: List[Int], result: Int) -> Unit {
+    ld(mut fg, 9, args[0])
+    ld(mut fg, 12, args[1])
+    trap_above_capacity(mut fg, 12, 9)
     if element_flag(fg, args[0]) != 0 {
         ld(mut fg, 0, args[0])
         emit(mut fg.cg.asm, add_imm(0, 0, 16))
@@ -4696,21 +5387,24 @@ fn list_only(fg: FuncGen, base: Int, what: Str) -> Result[Unit, Str] {
     if is_list_ty(type_of(fg, base)) { Ok(()) } else { Err("${what} on ${shown(fg, base)}") }
 }
 
+fn asking_access(fg: FuncGen) -> Int {
+    result_key(fg.func.blocks[fg.current].insts[fg.at])
+}
+
 fn checked_index(fg: mut FuncGen, base: Int, index: Int, site: Site) -> Int {
-    let rest = fg.func.blocks[fg.current].insts.drop(fg.at + 1)
-    match index_checks_check(mut fg.checks, base, index, rest) {
-        CheckProven => use_x(mut fg, base, 9),
-        CheckSingle => bounds_check(mut fg, base, index, site),
-        CheckOrdered { later, site: later_site } => ordered_check(mut fg, base, index, site, later, later_site),
+    match check_of(fg.func, asking_access(fg)) {
+        CheckKept => bounds_check(mut fg, base, index, site),
+        CheckTestedAs { later } => ordered_check(mut fg, base, index, site, later, later_site(fg, false, later)),
+        _ => use_x(mut fg, base, 9),
     }
 }
 
 fn ordered_check(fg: mut FuncGen, base: Int, first: Int, first_site: Site, later: Int, later_site: Site) -> Int {
-    let first_out = message_stub(mut fg, "out_of_bounds", [first], [ArgVal(first), ArgListLen(base)], first_site)
-    let second_out = message_stub(mut fg, "out_of_bounds", [later], [ArgVal(later), ArgListLen(base)], later_site)
-    let shared = stub_label(mut fg, StubOrderedBounds { base: base, first: first, first_out: first_out, second_out: second_out })
     let list = use_x(mut fg, base, 9)
     let at = use_x(mut fg, later, 14)
+    let first_out = refusal_stub(mut fg, "out_of_bounds", [first], 10, 15, first_site)
+    let second_out = refusal_stub(mut fg, "out_of_bounds", [later], at, 15, later_site)
+    let shared = stub_label(mut fg, StubOrderedBounds { base: base, first: first, first_out: first_out, second_out: second_out })
     emit(mut fg.cg.asm, ldr(15, list, 8))
     emit(mut fg.cg.asm, cmp(at, 15))
     b_cond(mut fg.cg.asm, HS, shared)
@@ -4722,7 +5416,7 @@ fn bounds_check(fg: mut FuncGen, base: Int, index: Int, site: Site) -> Int {
     let at = use_x(mut fg, index, 10)
     emit(mut fg.cg.asm, ldr(15, list, 8))
     emit(mut fg.cg.asm, cmp(at, 15))
-    let outside = message_stub(mut fg, "out_of_bounds", [index], [ArgVal(index), ArgListLen(base)], site)
+    let outside = refusal_stub(mut fg, "out_of_bounds", [index], at, 15, site)
     b_cond(mut fg.cg.asm, HS, outside)
     list
 }
@@ -4739,7 +5433,7 @@ fn call_func(fg: mut FuncGen, func: Int, args: List[Int], site: Site, results: L
     }
     for index in range(0, args.len()) {
         let arg = args[index]
-        match passing_register(type_of(fg, arg), index) {
+        match passing_register(fg.cg.machine, type_of(fg, arg), index) {
             Some(register) => move_loc(mut fg, register, loc_of(fg, arg)),
             None => store_from(mut fg, arg, SP, 8 * index),
         }
@@ -4750,14 +5444,14 @@ fn call_func(fg: mut FuncGen, func: Int, args: List[Int], site: Site, results: L
             mark_return_site(mut fg.cg, return_site_id(mut fg, site))
             lower_depth(mut fg, site, 1)
         }
-        None => if fg.p == USER && inline_depth(site) > 0 {
-            mark_return_site(mut fg.cg, inlined_callers_site_id(mut fg, site))
+        None => {
+            mark_inlined_callers(mut fg, site)
             lower_depth(mut fg, site, 0)
-        },
+        }
     }
     for index in range(0, results.len()) {
         let result = results[index]
-        match passing_register(type_of(fg, result), index) {
+        match passing_register(fg.cg.machine, type_of(fg, result), index) {
             Some(register) => move_loc(mut fg, loc_of(fg, result), register),
             None => load_into(mut fg, result, SP, 8 * index),
         }
@@ -4813,7 +5507,7 @@ fn int_arith(fg: mut FuncGen, op: BinaryOp, lhs: Int, rhs: Int, site: Site, resu
     let symbol = binary_symbol(op)
     let overflow_args = [ArgVal(lhs), ArgStr(symbol), ArgVal(rhs)]
     let a = use_x(mut fg, lhs, 9)
-    let unchecked = ranges_unchecked(fg.checks.ranges, result)
+    let unchecked = is_free(fg, result)
     let small = fg.consts.get(rhs)
     match small {
         Some(imm) => if op == OpAdd || op == OpSub {
@@ -4835,7 +5529,7 @@ fn int_arith(fg: mut FuncGen, op: BinaryOp, lhs: Int, rhs: Int, site: Site, resu
         Some(divisor) => if op == OpDiv && is_power_of_two(divisor) {
             let out = def_x(fg, result, 14)
             let shift = power_of_two_exponent(divisor)
-            if shift > 0 && ranges_non_negative(fg.checks.ranges, lhs) {
+            if shift > 0 && claimed_non_negative(fg, lhs) {
                 emit(mut fg.cg.asm, asr_imm(out, a, shift))
                 st(mut fg, out, result)
                 return
@@ -4906,7 +5600,7 @@ fn int_arith(fg: mut FuncGen, op: BinaryOp, lhs: Int, rhs: Int, site: Site, resu
 
 fn divide_by_constant(fg: mut FuncGen, remainder: Bool, lhs: Int, dividend: Int, divisor: Int, result: Int) -> Unit {
     let out = def_x(fg, result, 14)
-    let non_negative = ranges_non_negative(fg.checks.ranges, lhs)
+    let non_negative = claimed_non_negative(fg, lhs)
     if remainder && non_negative && is_power_of_two(divisor) {
         emit(mut fg.cg.asm, and_imm(out, dividend, logical_immediate(divisor - 1).unwrap_or(0)))
         st(mut fg, out, result)
@@ -4988,6 +5682,7 @@ fn compare_flags(fg: mut FuncGen, op: BinaryOp, lhs: Int, rhs: Int) -> Option[In
         TyStr => {
             ld(mut fg, 0, lhs)
             ld(mut fg, 1, rhs)
+            fg.items_at = None
             if op == OpEq || op == OpNotEq {
                 return Some(str_equality_flags(mut fg, op))
             }
@@ -5114,8 +5809,7 @@ fn char_class(fg: mut FuncGen, name: Str, text: Int, result: Int) -> Unit {
     emit(mut fg.cg.asm, lsr_imm(10, 9, 56))
     emit(mut fg.cg.asm, cmp_imm(10, 129))
     b_cond(mut fg.cg.asm, NE, not_single)
-    emit(mut fg.cg.asm, lsl_imm(12, 9, 56))
-    emit(mut fg.cg.asm, lsr_imm(12, 12, 56))
+    emit(mut fg.cg.asm, low_byte(12, 9))
     b(mut fg.cg.asm, classify)
     bind(mut fg.cg.asm, heap)
     emit(mut fg.cg.asm, ldr(10, 9, 8))
@@ -5161,6 +5855,8 @@ fn byte_class(fg: mut FuncGen, name: Str, byte: Int, result: Int) -> Unit {
 }
 
 const ASCII_SPACES: Int = 4_294_981_120
+const ASCII_HI: Int = 127
+const ASCII_CHAR_REFUSAL: Str = "ascii_char outside 0..127"
 
 fn classify_byte(fg: mut FuncGen, name: Str, not_space: Int) -> Unit {
     if name == "is_alpha" {
@@ -5224,7 +5920,6 @@ fn push_at_inline(fg: mut FuncGen, args: List[Int], result: Int) -> Unit {
     emit(mut fg.cg.asm, str(12, list, 8))
     st(mut fg, list, result)
     fg_bind(mut fg, back)
-    mark_unique(mut fg.unique, result)
 }
 
 fn reserve_items(fg: mut FuncGen, args: List[Int], result: Int) -> Unit {
@@ -5234,7 +5929,6 @@ fn reserve_items(fg: mut FuncGen, args: List[Int], result: Int) -> Unit {
     mov_imm(mut fg.cg.asm, 3, element_flag(fg, args[0]))
     bl(mut fg.cg.asm, fg.cg.rt.list_reserve_items)
     st(mut fg, 0, result)
-    mark_unique(mut fg.unique, result)
 }
 
 fn list_capacity(fg: mut FuncGen, list: Int, result: Int) -> Unit {
@@ -5327,6 +6021,18 @@ fn child_runtime(name: Str) -> Str {
         }
     }
     ""
+}
+
+fn desktop_intrinsic_code(fg: mut FuncGen, name: Str, args: List[Int], result: Int) -> Unit {
+    let desktop = match fg.cg.desktop {
+        Some(found) => found,
+        None => unreachable("desktop intrinsic ${name} without the desktop flag"),
+    }
+    for index in range(0, args.len()) {
+        ld(mut fg, index, args[index])
+    }
+    emit_desktop_intrinsic(fg.cg.rt, desktop, mut fg.cg.asm, name)
+    st(mut fg, 0, result)
 }
 
 fn signal_routine(rt: Rt, name: Str) -> Int {
@@ -5468,7 +6174,7 @@ fn file_offset_builtin_code(fg: mut FuncGen, name: Str, args: List[Int], site: S
 }
 
 fn file_offset_intrinsics() -> List[Str] {
-    ["sys_pread", "sys_pwrite", "sys_ftruncate", "sys_fsync", "sys_file_lock", "sys_fstat"]
+    ["sys_pwrite", "sys_ftruncate", "sys_fsync", "sys_file_lock", "sys_fstat"]
 }
 
 const F_FULLFSYNC: Int = 51
@@ -5486,8 +6192,8 @@ fn file_offset_intrinsic_code(fg: mut FuncGen, name: Str, args: List[Int], resul
     }
     let unfit = new_label(mut fg.cg.asm)
     let done = new_label(mut fg.cg.asm)
-    if name == "sys_pread" || name == "sys_pwrite" {
-        positioned_io_code(mut fg, name == "sys_pread", unfit)
+    if name == "sys_pwrite" {
+        positioned_write_code(mut fg, unfit)
     } else if name == "sys_ftruncate" {
         branch_if_negative(mut fg, 1, unfit)
         syscall(mut fg.cg.asm, SYS_FTRUNCATE)
@@ -5511,12 +6217,8 @@ fn branch_if_negative(fg: mut FuncGen, reg: Int, unfit: Int) -> Unit {
     b_cond(mut fg.cg.asm, LT, unfit)
 }
 
-fn positioned_io_code(fg: mut FuncGen, reading: Bool, unfit: Int) -> Unit {
-    if reading {
-        tbnz(mut fg.cg.asm, 1, INLINE_BIT, unfit)
-    } else {
-        box_inline(mut fg.cg.asm, 1, fg.cg.rt.box_a, 9, 10)
-    }
+fn positioned_write_code(fg: mut FuncGen, unfit: Int) -> Unit {
+    box_inline(mut fg.cg.asm, 1, fg.cg.rt.box_a, 9, 10)
     branch_if_negative(mut fg, 2, unfit)
     branch_if_negative(mut fg, 3, unfit)
     branch_if_negative(mut fg, 4, unfit)
@@ -5530,7 +6232,7 @@ fn positioned_io_code(fg: mut FuncGen, reading: Bool, unfit: Int) -> Unit {
     emit(mut fg.cg.asm, add(1, 1, 2))
     emit(mut fg.cg.asm, mov(2, 3))
     emit(mut fg.cg.asm, mov(3, 4))
-    syscall(mut fg.cg.asm, if reading { SYS_PREAD64 } else { SYS_PWRITE64 })
+    syscall(mut fg.cg.asm, SYS_PWRITE64)
 }
 
 fn full_sync_code(fg: mut FuncGen) -> Unit {
@@ -5641,9 +6343,18 @@ fn flush_keeping_arguments(fg: mut FuncGen) -> Unit {
     emit(mut fg.cg.asm, add_imm(SP, SP, SPAWN_ARGUMENT_BYTES))
 }
 
+const SPAWN_LEADING_STRINGS: Int = 2
+const SPAWN_BLOCK_AT: Int = 64
+const SPAWN_RESULT_AT: Int = 72
+const SPAWN_BLOCK_FRAME: Int = 80
+
 fn spawn_code(fg: mut FuncGen) -> Unit {
+    let refused = new_label(mut fg.cg.asm)
+    let done = new_label(mut fg.cg.asm)
     flush_keeping_arguments(mut fg)
     data_pointer(mut fg, 0)
+    spawn_blob_test(mut fg, refused)
+    spawn_pointer_block(mut fg)
     emit(mut fg.cg.asm, mov(SPAWN_DIR, 0))
     emit(mut fg.cg.asm, mov(11, 0))
     skip_c_string(mut fg, 11)
@@ -5656,6 +6367,51 @@ fn spawn_code(fg: mut FuncGen) -> Unit {
         vfork_exec(mut fg)
     }
     emit(mut fg.cg.asm, mov_sp(SP, SPAWN_SAVED_SP))
+    emit(mut fg.cg.asm, str(0, SP, SPAWN_RESULT_AT))
+    emit(mut fg.cg.asm, ldr(0, SP, SPAWN_BLOCK_AT))
+    bl(mut fg.cg.asm, fg.cg.rt.free)
+    emit(mut fg.cg.asm, ldr(0, SP, SPAWN_RESULT_AT))
+    emit(mut fg.cg.asm, add_imm(SP, SP, SPAWN_BLOCK_FRAME))
+    b(mut fg.cg.asm, done)
+    fg_bind(mut fg, refused)
+    mov_imm(mut fg.cg.asm, 0, EINVAL_RESULT)
+    fg_bind(mut fg, done)
+}
+
+fn spawn_blob_test(fg: mut FuncGen, refused: Int) -> Unit {
+    let nuls = 12
+    let kept_env = 13
+    emit(mut fg.cg.asm, cmn_imm(2, 1))
+    b_cond(mut fg.cg.asm, LT, refused)
+    emit(mut fg.cg.asm, sub_imm(11, 0, 16))
+    count_blob_nuls(mut fg.cg.asm, 11, nuls, 9, 10, refused)
+    emit(mut fg.cg.asm, cmp(1, nuls))
+    b_cond(mut fg.cg.asm, HI, refused)
+    emit(mut fg.cg.asm, sub(nuls, nuls, 1))
+    emit(mut fg.cg.asm, cmp_imm(2, 0))
+    emit(mut fg.cg.asm, csel(kept_env, 2, ZR, GE))
+    emit(mut fg.cg.asm, cmp(kept_env, nuls))
+    b_cond(mut fg.cg.asm, HI, refused)
+    emit(mut fg.cg.asm, sub(nuls, nuls, kept_env))
+    emit(mut fg.cg.asm, cmp_imm(nuls, SPAWN_LEADING_STRINGS))
+    b_cond(mut fg.cg.asm, LO, refused)
+}
+
+fn spawn_pointer_block(fg: mut FuncGen) -> Unit {
+    emit(mut fg.cg.asm, sub_imm(SP, SP, SPAWN_BLOCK_FRAME))
+    for first in [0, 2, 4, 6] {
+        emit(mut fg.cg.asm, stp(first, first + 1, SP, 8 * first))
+    }
+    emit(mut fg.cg.asm, cmp_imm(2, 0))
+    emit(mut fg.cg.asm, csel(9, 2, ZR, GE))
+    emit(mut fg.cg.asm, add(9, 9, 1))
+    emit(mut fg.cg.asm, add_imm(9, 9, 2))
+    pointer_block_bytes(mut fg.cg.asm, 0, 9)
+    bl(mut fg.cg.asm, fg.cg.rt.alloc)
+    emit(mut fg.cg.asm, str(0, SP, SPAWN_BLOCK_AT))
+    for first in [0, 2, 4, 6] {
+        emit(mut fg.cg.asm, ldp(first, first + 1, SP, 8 * first))
+    }
 }
 
 fn vfork_exec(fg: mut FuncGen) -> Unit {
@@ -5783,17 +6539,39 @@ fn sigpipe_code(fg: mut FuncGen) -> Unit {
         syscall(mut fg.cg.asm, SYS_RT_SIGACTION)
         return
     }
-    emit(mut fg.cg.asm, sub_imm(SP, SP, SIGACTION_BYTES))
-    emit(mut fg.cg.asm, str(0, SP, 0))
-    for offset in [8, 16, 24] {
+    let unblock = new_label(mut fg.cg.asm)
+    let done = new_label(mut fg.cg.asm)
+    emit(mut fg.cg.asm, sub_imm(SP, SP, SIGPIPE_FRAME_BYTES))
+    mov_imm(mut fg.cg.asm, 1, SIGPIPE_SET_BIT)
+    emit(mut fg.cg.asm, str(1, SP, 0))
+    for offset in [8, SIGPIPE_NO_WAIT_AT, SIGPIPE_NO_WAIT_AT + 8] {
         emit(mut fg.cg.asm, str(ZR, SP, offset))
     }
-    mov_imm(mut fg.cg.asm, 0, SIGPIPE)
+    cbz(mut fg.cg.asm, 0, unblock)
+    sigpipe_mask_change(mut fg, SIG_BLOCK)
+    b(mut fg.cg.asm, done)
+    fg_bind(mut fg, unblock)
+    drain_pending_sigpipe(mut fg)
+    sigpipe_mask_change(mut fg, SIG_UNBLOCK)
+    fg_bind(mut fg, done)
+    emit(mut fg.cg.asm, add_imm(SP, SP, SIGPIPE_FRAME_BYTES))
+}
+
+fn sigpipe_mask_change(fg: mut FuncGen, how: Int) -> Unit {
+    mov_imm(mut fg.cg.asm, 0, how)
     emit(mut fg.cg.asm, mov_sp(1, SP))
     mov_imm(mut fg.cg.asm, 2, 0)
     mov_imm(mut fg.cg.asm, 3, SIGSET_BYTES)
-    syscall(mut fg.cg.asm, SYS_RT_SIGACTION)
-    emit(mut fg.cg.asm, add_imm(SP, SP, SIGACTION_BYTES))
+    syscall(mut fg.cg.asm, SYS_RT_SIGPROCMASK)
+}
+
+fn drain_pending_sigpipe(fg: mut FuncGen) -> Unit {
+    emit(mut fg.cg.asm, mov_sp(0, SP))
+    mov_imm(mut fg.cg.asm, 1, 0)
+    emit(mut fg.cg.asm, mov_sp(2, SP))
+    emit(mut fg.cg.asm, add_imm(2, 2, SIGPIPE_NO_WAIT_AT))
+    mov_imm(mut fg.cg.asm, 3, SIGSET_BYTES)
+    syscall(mut fg.cg.asm, SYS_RT_SIGTIMEDWAIT)
 }
 
 fn skip_c_string(fg: mut FuncGen, cursor: Int) -> Unit {
@@ -5824,15 +6602,8 @@ fn execve_arrays(fg: mut FuncGen) -> Unit {
     let startup_env = new_label(mut fg.cg.asm)
     let built = new_label(mut fg.cg.asm)
     emit(mut fg.cg.asm, mov_sp(SPAWN_SAVED_SP, SP))
-    emit(mut fg.cg.asm, cmp_imm(2, 0))
-    emit(mut fg.cg.asm, csel(9, 2, ZR, GE))
-    emit(mut fg.cg.asm, add(9, 9, 1))
-    emit(mut fg.cg.asm, add_imm(9, 9, 3))
-    emit(mut fg.cg.asm, lsr_imm(9, 9, 1))
-    emit(mut fg.cg.asm, lsl_imm(9, 9, 4))
-    emit(mut fg.cg.asm, mov_sp(SPAWN_ARGV, SP))
-    emit(mut fg.cg.asm, sub(SPAWN_ARGV, SPAWN_ARGV, 9))
-    emit(mut fg.cg.asm, mov_sp(SP, SPAWN_ARGV))
+    emit(mut fg.cg.asm, ldr(SPAWN_ARGV, SPAWN_SAVED_SP, SPAWN_BLOCK_AT))
+    emit(mut fg.cg.asm, add_imm(SPAWN_ARGV, SPAWN_ARGV, POINTER_BLOCK_DATA))
     emit(mut fg.cg.asm, mov(cursor, 0))
     skip_c_string(mut fg, cursor)
     pointer_array(mut fg, SPAWN_ARGV, cursor, 1)
@@ -5874,8 +6645,25 @@ fn net_syscall(name: Str) -> Int {
     }
 }
 
+fn stdin_buffer_code(fg: mut FuncGen, buffer: Int) -> Unit {
+    let rt = fg.cg.rt
+    let made = new_label(mut fg.cg.asm)
+    adr_context(mut fg.cg.asm, buffer, rt.stdin_buffer)
+    emit(mut fg.cg.asm, ldr(buffer, buffer, 0))
+    cbnz(mut fg.cg.asm, buffer, made)
+    mov_imm(mut fg.cg.asm, 0, BUFFER_SIZE)
+    bl(mut fg.cg.asm, kernel_label(mut fg.cg, "zeroed_str"))
+    adr_context(mut fg.cg.asm, 9, rt.stdin_buffer)
+    emit(mut fg.cg.asm, str(0, 9, 0))
+    take_inherited_stdin(rt, mut fg.cg.asm, 0)
+    adr_context(mut fg.cg.asm, buffer, rt.stdin_buffer)
+    emit(mut fg.cg.asm, ldr(buffer, buffer, 0))
+    bind(mut fg.cg.asm, made)
+}
+
 fn stdin_stream_code(fg: mut FuncGen, result: Int) -> Unit {
     let rt = fg.cg.rt
+    stdin_buffer_code(mut fg, 13)
     adr_context(mut fg.cg.asm, 9, rt.stdin_stream)
     mov_imm(mut fg.cg.asm, 10, STATIC_RC)
     emit(mut fg.cg.asm, str(10, 9, 0))
@@ -5884,11 +6672,7 @@ fn stdin_stream_code(fg: mut FuncGen, result: Int) -> Unit {
     mov_imm(mut fg.cg.asm, 12, STREAM_STATE_WORDS)
     emit(mut fg.cg.asm, str(12, 11, 8))
     emit(mut fg.cg.asm, str(11, 9, product_field(0)))
-    adr_context(mut fg.cg.asm, 11, rt.stdin_buffer)
-    emit(mut fg.cg.asm, str(10, 11, 0))
-    mov_imm(mut fg.cg.asm, 12, BUFFER_SIZE)
-    emit(mut fg.cg.asm, str(12, 11, 8))
-    emit(mut fg.cg.asm, str(11, 9, product_field(1)))
+    emit(mut fg.cg.asm, str(13, 9, product_field(1)))
     adr_data(mut fg.cg.asm, 11, rt.stdin_path)
     emit(mut fg.cg.asm, str(11, 9, product_field(2)))
     st(mut fg, 9, result)
@@ -5898,21 +6682,121 @@ fn data_pointer(fg: mut FuncGen, reg: Int) -> Unit {
     data_pointer_in(mut fg, reg, fg.cg.rt.box_a)
 }
 
-fn second_data_pointer(fg: mut FuncGen, reg: Int) -> Unit {
-    data_pointer_in(mut fg, reg, fg.cg.rt.box_b)
-}
-
 fn data_pointer_in(fg: mut FuncGen, reg: Int, box: Int) -> Unit {
     box_inline(mut fg.cg.asm, reg, box, 9, 10)
     emit(mut fg.cg.asm, add_imm(reg, reg, 16))
 }
 
-fn address_slot(fg: mut FuncGen) -> Unit {
+fn path_argument(fg: mut FuncGen, reg: Int, refused: Int) -> Unit {
+    path_argument_through(mut fg, reg, "path_pointer_a", refused)
+}
+
+fn second_path_argument(fg: mut FuncGen, reg: Int, refused: Int) -> Unit {
+    path_argument_through(mut fg, reg, "path_pointer_b", refused)
+}
+
+fn path_argument_through(fg: mut FuncGen, reg: Int, routine: Str, refused: Int) -> Unit {
+    emit(mut fg.cg.asm, mov(PATH_REG, reg))
+    bl(mut fg.cg.asm, kernel_label(mut fg.cg, routine))
+    tbnz(mut fg.cg.asm, PATH_REG, 63, refused)
+    emit(mut fg.cg.asm, mov(reg, PATH_REG))
+}
+
+fn sized_text_argument(fg: mut FuncGen, reg: Int, length_reg: Int) -> Unit {
+    box_inline(mut fg.cg.asm, reg, fg.cg.rt.box_a, 9, 10)
+    emit(mut fg.cg.asm, ldr(length_reg, reg, 8))
+    emit(mut fg.cg.asm, add_imm(reg, reg, 16))
+}
+
+fn record_argument(fg: mut FuncGen, reg: Int, size: Int, refused: Int) -> Unit {
+    record_argument_in(mut fg, reg, size, refused, fg.cg.rt.box_a)
+}
+
+fn record_argument_in(fg: mut FuncGen, reg: Int, size: Int, refused: Int, box: Int) -> Unit {
+    box_inline(mut fg.cg.asm, reg, box, 9, 10)
+    emit(mut fg.cg.asm, ldr(10, reg, 8))
+    emit(mut fg.cg.asm, cmp_imm(10, size))
+    b_cond(mut fg.cg.asm, LO, refused)
+    emit(mut fg.cg.asm, add_imm(reg, reg, 16))
+}
+
+fn written_record_argument(fg: mut FuncGen, reg: Int, size: Int, refused: Int) -> Unit {
+    mov_imm(mut fg.cg.asm, RECORD_SIZE_REG, size)
+    record_room_argument(mut fg, reg, refused)
+}
+
+fn record_room_argument(fg: mut FuncGen, reg: Int, refused: Int) -> Unit {
+    emit(mut fg.cg.asm, mov(RECORD_REG, reg))
+    bl(mut fg.cg.asm, kernel_label(mut fg.cg, "record_room"))
+    tbnz(mut fg.cg.asm, RECORD_REG, 63, refused)
+    emit(mut fg.cg.asm, mov(reg, RECORD_REG))
+}
+
+fn span_argument(fg: mut FuncGen, refused: Int) -> Unit {
+    bl(mut fg.cg.asm, kernel_label(mut fg.cg, "span_pointer"))
+    tbnz(mut fg.cg.asm, SPAN_TEXT_REG, 63, refused)
+}
+
+fn compare_with(fg: mut FuncGen, reg: Int, value: Int) -> Unit {
+    if value < CMP_IMMEDIATE_LIMIT {
+        emit(mut fg.cg.asm, cmp_imm(reg, value))
+    } else {
+        mov_imm(mut fg.cg.asm, 9, value)
+        emit(mut fg.cg.asm, cmp(reg, 9))
+    }
+}
+
+fn socket_level_names(darwin: Bool) -> List[Int] {
+    if darwin { [4102, 4101, 4, 4130, 4097] } else { [20, 21, 2] }
+}
+
+fn socket_option_test(fg: mut FuncGen, refused: Int) -> Unit {
+    let darwin = fg.cg.asm.darwin
+    let allowed = new_label(mut fg.cg.asm)
+    let other_level = new_label(mut fg.cg.asm)
+    compare_with(mut fg, 1, if darwin { SOL_SOCKET_DARWIN } else { SOL_SOCKET_LINUX })
+    b_cond(mut fg.cg.asm, NE, other_level)
+    for name in socket_level_names(darwin) {
+        compare_with(mut fg, 2, name)
+        b_cond(mut fg.cg.asm, EQ, allowed)
+    }
+    fg_bind(mut fg, other_level)
+    compare_with(mut fg, 1, IPPROTO_TCP)
+    b_cond(mut fg.cg.asm, NE, refused)
+    compare_with(mut fg, 2, TCP_NODELAY)
+    b_cond(mut fg.cg.asm, NE, refused)
+    fg_bind(mut fg, allowed)
+}
+
+fn fcntl_command_test(fg: mut FuncGen, refused: Int) -> Unit {
+    let allowed = new_label(mut fg.cg.asm)
+    emit(mut fg.cg.asm, sub_imm(9, 1, F_SETFD))
+    emit(mut fg.cg.asm, cmp_imm(9, F_SETFL - F_SETFD))
+    b_cond(mut fg.cg.asm, LS, allowed)
+    if fg.cg.asm.darwin {
+        compare_with(mut fg, 1, F_SETNOSIGPIPE_DARWIN)
+        b_cond(mut fg.cg.asm, EQ, allowed)
+    }
+    compare_with(mut fg, 1, if fg.cg.asm.darwin { F_DUPFD_CLOEXEC_DARWIN } else { F_DUPFD_CLOEXEC_LINUX })
+    b_cond(mut fg.cg.asm, NE, refused)
+    fg_bind(mut fg, allowed)
+}
+
+fn answer_refused(fg: mut FuncGen, refused: Int) -> Unit {
+    let done = new_label(mut fg.cg.asm)
+    b(mut fg.cg.asm, done)
+    fg_bind(mut fg, refused)
+    mov_imm(mut fg.cg.asm, 0, EINVAL_RESULT)
+    fg_bind(mut fg, done)
+}
+
+fn address_slot(fg: mut FuncGen, refused: Int) -> Unit {
+    emit(mut fg.cg.asm, mov(2, 1))
+    written_record_argument(mut fg, 2, ADDRESS_LENGTH_WORD, refused)
     emit(mut fg.cg.asm, ldr(9, 1, 8))
-    emit(mut fg.cg.asm, sub_imm(9, 9, 8))
-    emit(mut fg.cg.asm, add_imm(2, 1, 16))
+    emit(mut fg.cg.asm, sub_imm(9, 9, ADDRESS_LENGTH_WORD))
     emit(mut fg.cg.asm, str(9, 2, 0))
-    emit(mut fg.cg.asm, add_imm(1, 2, 8))
+    emit(mut fg.cg.asm, add_imm(1, 2, ADDRESS_LENGTH_WORD))
 }
 
 const EINTR_RESULT_MAGNITUDE: Int = 4
@@ -5936,23 +6820,24 @@ fn net_syscall_code(fg: mut FuncGen, name: Str, args: List[Int], result: Int) ->
         return datagram_syscall_code(mut fg, name, args, result)
     }
     let again = if name == "sys_send" { interrupted_retry_point(mut fg) } else { None }
+    let refused = new_label(mut fg.cg.asm)
     for index in range(0, args.len()) {
         ld(mut fg, index, args[index])
     }
     if name == "sys_socket" {
         mov_imm(mut fg.cg.asm, 2, 0)
     } else if name == "sys_connect" || name == "sys_bind" {
-        data_pointer(mut fg, 1)
+        sized_text_argument(mut fg, 1, 2)
     } else if name == "sys_accept" {
         emit(mut fg.cg.asm, mov(3, 2))
-        address_slot(mut fg)
+        address_slot(mut fg, refused)
     } else if name == "sys_getsockname" {
-        address_slot(mut fg)
+        address_slot(mut fg, refused)
     } else if name == "sys_setsockopt" {
-        data_pointer(mut fg, 3)
+        socket_option_test(mut fg, refused)
+        sized_text_argument(mut fg, 3, 4)
     } else if name == "sys_send" {
-        data_pointer(mut fg, 1)
-        emit(mut fg.cg.asm, add(1, 1, 2))
+        span_argument(mut fg, refused)
         emit(mut fg.cg.asm, mov(2, 3))
         emit(mut fg.cg.asm, mov(3, 4))
         mov_imm(mut fg.cg.asm, 4, 0)
@@ -5972,6 +6857,9 @@ fn net_syscall_code(fg: mut FuncGen, name: Str, args: List[Int], result: Int) ->
     if creates_fd {
         fd_owned(fg.cg.rt, mut fg.cg.asm)
     }
+    if ["sys_send", "sys_setsockopt", "sys_accept", "sys_getsockname"].contains(name) {
+        answer_refused(mut fg, refused)
+    }
     fg_bind(mut fg, answered)
     st(mut fg, 0, result)
 }
@@ -5985,14 +6873,16 @@ fn datagram_syscall_code(fg: mut FuncGen, name: Str, args: List[Int], result: In
         ld(mut fg, index, args[index])
     }
     let answered = new_label(mut fg.cg.asm)
+    let unfit = new_label(mut fg.cg.asm)
     if name == "sys_sendto" {
         sendto_address(mut fg)
+        box_inline(mut fg.cg.asm, 1, fg.cg.rt.box_a, 9, 10)
+        emit(mut fg.cg.asm, ldr(2, 1, 8))
+        emit(mut fg.cg.asm, add_imm(1, 1, 16))
     } else {
         recvfrom_address(mut fg, answered)
+        room_to_fill(mut fg, 1, 2, unfit)
     }
-    box_inline(mut fg.cg.asm, 1, fg.cg.rt.box_a, 9, 10)
-    emit(mut fg.cg.asm, ldr(2, 1, 8))
-    emit(mut fg.cg.asm, add_imm(1, 1, 16))
     mov_imm(mut fg.cg.asm, 3, 0)
     if name == "sys_recvfrom" {
         call_routine(mut fg.cg.asm, fg.cg.rt.idle_fd)
@@ -6001,7 +6891,29 @@ fn datagram_syscall_code(fg: mut FuncGen, name: Str, args: List[Int], result: In
     syscall(mut fg.cg.asm, net_syscall(name))
     fg_bind(mut fg, answered)
     retry_when_interrupted(mut fg, again)
+    if name == "sys_recvfrom" {
+        filled_length(mut fg, unfit, args[1])
+    }
     st(mut fg, 0, result)
+}
+
+fn room_to_fill(fg: mut FuncGen, buffer: Int, bound: Int, unfit: Int) -> Unit {
+    emit(mut fg.cg.asm, mov(FILL_BUFFER_REG, buffer))
+    bl(mut fg.cg.asm, kernel_label(mut fg.cg, "room_to_fill"))
+    tbnz(mut fg.cg.asm, FILL_ROOM_REG, 63, unfit)
+    emit(mut fg.cg.asm, mov(bound, FILL_ROOM_REG))
+    emit(mut fg.cg.asm, add_imm(buffer, buffer, 16))
+}
+
+fn filled_length(fg: mut FuncGen, unfit: Int, buffer: Int) -> Unit {
+    let failed = new_label(mut fg.cg.asm)
+    tbnz(mut fg.cg.asm, 0, 63, failed)
+    ld(mut fg, 9, buffer)
+    emit(mut fg.cg.asm, str(0, 9, 8))
+    b(mut fg.cg.asm, failed)
+    fg_bind(mut fg, unfit)
+    mov_imm(mut fg.cg.asm, 0, EINVAL_RESULT)
+    fg_bind(mut fg, failed)
 }
 
 fn sendto_address(fg: mut FuncGen) -> Unit {
@@ -6073,33 +6985,39 @@ fn darwin_path_symbol(name: Str) -> Str {
     }
 }
 
-fn getdents_code(fg: mut FuncGen) -> Unit {
-    data_pointer(mut fg, 1)
-    emit(mut fg.cg.asm, sub_imm(9, 1, 16))
-    emit(mut fg.cg.asm, ldr(2, 9, 8))
+const DARWIN_DIRENTRY_BASE_BYTES: Int = 8
+
+fn getdents_code(fg: mut FuncGen, buffer: Int) -> Unit {
+    let unfit = new_label(mut fg.cg.asm)
+    room_to_fill(mut fg, 1, 2, unfit)
     if fg.cg.asm.darwin {
-        emit(mut fg.cg.asm, sub_imm(2, 2, 8))
+        emit(mut fg.cg.asm, cmp_imm(2, DARWIN_DIRENTRY_BASE_BYTES))
+        b_cond(mut fg.cg.asm, LT, unfit)
+        emit(mut fg.cg.asm, sub_imm(2, 2, DARWIN_DIRENTRY_BASE_BYTES))
         emit(mut fg.cg.asm, add(3, 1, 2))
         darwin_call(mut fg.cg.asm, "___getdirentries64")
     } else {
         syscall(mut fg.cg.asm, SYS_GETDENTS64)
     }
+    filled_length(mut fg, unfit, buffer)
 }
 
 fn path_syscall_code(fg: mut FuncGen, name: Str) -> Unit {
-    data_pointer(mut fg, 0)
+    let refused = new_label(mut fg.cg.asm)
+    path_argument(mut fg, 0, refused)
     if fg.cg.asm.darwin {
         darwin_call(mut fg.cg.asm, darwin_path_symbol(name))
-        return
-    }
-    if name == "sys_access" || name == "sys_mkdir" {
-        emit(mut fg.cg.asm, mov(2, 1))
     } else {
-        mov_imm(mut fg.cg.asm, 2, if name == "sys_rmdir" { AT_REMOVEDIR } else { 0 })
+        if name == "sys_access" || name == "sys_mkdir" {
+            emit(mut fg.cg.asm, mov(2, 1))
+        } else {
+            mov_imm(mut fg.cg.asm, 2, if name == "sys_rmdir" { AT_REMOVEDIR } else { 0 })
+        }
+        emit(mut fg.cg.asm, mov(1, 0))
+        mov_imm(mut fg.cg.asm, 0, AT_FDCWD)
+        syscall(mut fg.cg.asm, fs_syscall(name))
     }
-    emit(mut fg.cg.asm, mov(1, 0))
-    mov_imm(mut fg.cg.asm, 0, AT_FDCWD)
-    syscall(mut fg.cg.asm, fs_syscall(name))
+    answer_refused(mut fg, refused)
 }
 
 fn beneath_syscall(name: Str) -> Int {
@@ -6129,15 +7047,18 @@ fn link_syscall_code(fg: mut FuncGen, name: Str, args: List[Int], result: Int) -
         ld(mut fg, index, args[index])
     }
     if name == "sys_symlinkat" {
-        second_data_pointer(mut fg, 2)
-        data_pointer(mut fg, 0)
+        let refused = new_label(mut fg.cg.asm)
+        second_path_argument(mut fg, 2, refused)
+        path_argument(mut fg, 0, refused)
         if fg.cg.asm.darwin {
             darwin_call(mut fg.cg.asm, "_symlinkat")
         } else {
             syscall(mut fg.cg.asm, SYS_SYMLINKAT)
         }
+        answer_refused(mut fg, refused)
     } else {
-        data_pointer(mut fg, 1)
+        let refused = new_label(mut fg.cg.asm)
+        record_argument(mut fg, 1, TIMESPEC_PAIR_BYTES, refused)
         if fg.cg.asm.darwin {
             darwin_call(mut fg.cg.asm, "_futimens")
         } else {
@@ -6146,6 +7067,7 @@ fn link_syscall_code(fg: mut FuncGen, name: Str, args: List[Int], result: Int) -
             mov_imm(mut fg.cg.asm, 3, 0)
             syscall(mut fg.cg.asm, SYS_UTIMENSAT)
         }
+        answer_refused(mut fg, refused)
     }
     st(mut fg, 0, result)
 }
@@ -6170,8 +7092,8 @@ fn darwin_beneath_symbol(name: Str) -> Str {
     }
 }
 
-fn stat_at_arguments(fg: mut FuncGen) -> Unit {
-    data_pointer(mut fg, 2)
+fn stat_at_arguments(fg: mut FuncGen, refused: Int) -> Unit {
+    written_record_argument(mut fg, 2, STAT_RECORD_BYTES, refused)
     if fg.cg.asm.darwin {
         return
     }
@@ -6184,18 +7106,21 @@ fn beneath_syscall_code(fg: mut FuncGen, name: Str, args: List[Int], result: Int
     for index in range(0, args.len()) {
         ld(mut fg, index, args[index])
     }
+    let unfit = new_label(mut fg.cg.asm)
     if name == "sys_stat_at" {
-        stat_at_arguments(mut fg)
+        stat_at_arguments(mut fg, unfit)
     } else if name == "sys_readlinkat" {
-        data_pointer(mut fg, 2)
-        emit(mut fg.cg.asm, sub_imm(9, 2, 16))
-        emit(mut fg.cg.asm, ldr(3, 9, 8))
+        room_to_fill(mut fg, 2, 3, unfit)
     } else if name == "sys_renameat" {
-        second_data_pointer(mut fg, 3)
+        second_path_argument(mut fg, 3, unfit)
     } else if name == "sys_utimensat" {
-        second_data_pointer(mut fg, 2)
+        record_argument_in(mut fg, 2, TIMESPEC_PAIR_BYTES, unfit, fg.cg.rt.box_b)
     }
-    data_pointer(mut fg, 1)
+    if name == "sys_stat_at" {
+        second_path_argument(mut fg, 1, unfit)
+    } else {
+        path_argument(mut fg, 1, unfit)
+    }
     let creates_fd = name == "sys_openat"
     if creates_fd {
         fd_enter(fg.cg.rt, mut fg.cg.asm)
@@ -6207,6 +7132,11 @@ fn beneath_syscall_code(fg: mut FuncGen, name: Str, args: List[Int], result: Int
     }
     if creates_fd {
         fd_owned(fg.cg.rt, mut fg.cg.asm)
+    }
+    if name == "sys_readlinkat" {
+        filled_length(mut fg, unfit, args[2])
+    } else {
+        answer_refused(mut fg, unfit)
     }
     st(mut fg, 0, result)
 }
@@ -6227,8 +7157,13 @@ fn kernel_layer_syscall(name: Str) -> Int {
     }
 }
 
-fn seccomp_filter_arguments(fg: mut FuncGen) -> Unit {
-    data_pointer(mut fg, 0)
+fn seccomp_filter_arguments(fg: mut FuncGen, refused: Int) -> Unit {
+    sized_text_argument(mut fg, 0, 1)
+    emit(mut fg.cg.asm, tst_imm(1, logical_immediate(FILTER_ENTRY_BYTES - 1).unwrap_or(0)))
+    b_cond(mut fg.cg.asm, NE, refused)
+    emit(mut fg.cg.asm, lsr_imm(1, 1, FILTER_ENTRY_SHIFT))
+    emit(mut fg.cg.asm, cmp_imm_lsl12(1, SOCK_FPROG_ENTRY_LIMIT_PAGES))
+    b_cond(mut fg.cg.asm, HS, refused)
     emit(mut fg.cg.asm, sub_imm(SP, SP, SOCK_FPROG_BYTES))
     emit(mut fg.cg.asm, str(1, SP, 0))
     emit(mut fg.cg.asm, str(0, SP, 8))
@@ -6237,8 +7172,10 @@ fn seccomp_filter_arguments(fg: mut FuncGen) -> Unit {
     emit(mut fg.cg.asm, mov_sp(2, SP))
 }
 
-fn kernel_layer_arguments(fg: mut FuncGen, name: Str) -> Unit {
+fn kernel_layer_arguments(fg: mut FuncGen, name: Str, refused: Int) -> Unit {
     if name == "sys_prctl" {
+        emit(mut fg.cg.asm, cmp_imm(0, PR_SET_NO_NEW_PRIVS))
+        b_cond(mut fg.cg.asm, NE, refused)
         mov_imm(mut fg.cg.asm, 2, 0)
         mov_imm(mut fg.cg.asm, 3, 0)
         mov_imm(mut fg.cg.asm, 4, 0)
@@ -6247,16 +7184,31 @@ fn kernel_layer_arguments(fg: mut FuncGen, name: Str) -> Unit {
         mov_imm(mut fg.cg.asm, 1, 0)
         mov_imm(mut fg.cg.asm, 2, LANDLOCK_CREATE_RULESET_VERSION)
     } else if name == "sys_landlock_create_ruleset" {
-        data_pointer(mut fg, 0)
+        sized_text_argument(mut fg, 0, 1)
         mov_imm(mut fg.cg.asm, 2, 0)
     } else if name == "sys_landlock_add_rule" {
-        data_pointer(mut fg, 2)
+        landlock_rule_argument(mut fg, refused)
         mov_imm(mut fg.cg.asm, 3, 0)
     } else if name == "sys_landlock_restrict_self" {
         mov_imm(mut fg.cg.asm, 1, 0)
     } else {
-        seccomp_filter_arguments(mut fg)
+        seccomp_filter_arguments(mut fg, refused)
     }
+}
+
+fn landlock_rule_argument(fg: mut FuncGen, refused: Int) -> Unit {
+    emit(mut fg.cg.asm, sub_imm(11, 1, 1))
+    emit(mut fg.cg.asm, cmp_imm(11, 1))
+    b_cond(mut fg.cg.asm, HI, refused)
+    box_inline(mut fg.cg.asm, 2, fg.cg.rt.box_a, 9, 10)
+    emit(mut fg.cg.asm, ldr(10, 2, 8))
+    mov_imm(mut fg.cg.asm, 11, LANDLOCK_PATH_RULE_BYTES)
+    mov_imm(mut fg.cg.asm, 12, LANDLOCK_PORT_RULE_BYTES)
+    emit(mut fg.cg.asm, cmp_imm(1, LANDLOCK_PORT_RULE))
+    emit(mut fg.cg.asm, csel(11, 12, 11, EQ))
+    emit(mut fg.cg.asm, cmp(10, 11))
+    b_cond(mut fg.cg.asm, LO, refused)
+    emit(mut fg.cg.asm, add_imm(2, 2, 16))
 }
 
 fn kernel_layer_code(fg: mut FuncGen, name: Str, args: List[Int], result: Int) -> Unit {
@@ -6268,11 +7220,13 @@ fn kernel_layer_code(fg: mut FuncGen, name: Str, args: List[Int], result: Int) -
     for index in range(0, args.len()) {
         ld(mut fg, index, args[index])
     }
-    kernel_layer_arguments(mut fg, name)
+    let refused = new_label(mut fg.cg.asm)
+    kernel_layer_arguments(mut fg, name, refused)
     syscall(mut fg.cg.asm, kernel_layer_syscall(name))
     if name == "sys_seccomp_filter" {
         emit(mut fg.cg.asm, add_imm(SP, SP, SOCK_FPROG_BYTES))
     }
+    answer_refused(mut fg, refused)
     st(mut fg, 0, result)
 }
 
@@ -6289,17 +7243,59 @@ fn seatbelt_code(fg: mut FuncGen, name: Str, args: List[Int], result: Int) -> Un
     for index in range(0, args.len()) {
         ld(mut fg, index, args[index])
     }
-    data_pointer(mut fg, 1)
+    let refused = new_label(mut fg.cg.asm)
+    written_record_argument(mut fg, 1, if name == "sys_fcntl_path" { FCNTL_PATH_RECORD_BYTES } else { SANDBOX_ERROR_SLOT_BYTES }, refused)
     emit(mut fg.cg.asm, mov(2, 1))
     if name == "sys_fcntl_path" {
         mov_imm(mut fg.cg.asm, 1, F_GETPATH)
         syscall(mut fg.cg.asm, SYS_FCNTL)
     } else {
-        data_pointer(mut fg, 0)
+        second_path_argument(mut fg, 0, refused)
         mov_imm(mut fg.cg.asm, 1, 0)
         darwin_call(mut fg.cg.asm, SANDBOX_INIT_SYMBOL)
     }
+    answer_refused(mut fg, refused)
     st(mut fg, 0, result)
+}
+
+fn smc_code(fg: mut FuncGen, args: List[Int], result: Int) -> Unit {
+    if !fg.cg.asm.darwin {
+        mov_imm(mut fg.cg.asm, 0, NO_SMC_SERVICE)
+        st(mut fg, 0, result)
+        return
+    }
+    for index in range(0, args.len()) {
+        ld(mut fg, index, args[index])
+    }
+    let refused = new_label(mut fg.cg.asm)
+    record_argument(mut fg, 0, SMC_RECORD_BYTES, refused)
+    written_record_argument(mut fg, 1, SMC_RECORD_BYTES, refused)
+    emit(mut fg.cg.asm, mov(SMC_RECORD_KEPT, 0))
+    task_port_into(mut fg, 2)
+    emit(mut fg.cg.asm, mov(0, SMC_RECORD_KEPT))
+    let threads = fg.cg.asm.threads
+    if threads {
+        adr_context(mut fg.cg.asm, SMC_TASK_REG, fg.cg.rt.task)
+        critical_enter(mut fg.cg.asm, SMC_TASK_REG)
+    }
+    darwin_call(mut fg.cg.asm, SMC_CALL_SYMBOL)
+    if threads {
+        critical_leave(fg.cg.rt, mut fg.cg.asm, SMC_TASK_REG)
+    }
+    answer_refused(mut fg, refused)
+    st(mut fg, 0, result)
+}
+
+fn task_port_into(fg: mut FuncGen, reg: Int) -> Unit {
+    let known = new_label(mut fg.cg.asm)
+    adr_bss(mut fg.cg.asm, 9, fg.cg.rt.mach_task)
+    emit(mut fg.cg.asm, ldr(0, 9, 0))
+    cbnz(mut fg.cg.asm, 0, known)
+    darwin_call(mut fg.cg.asm, "_task_self_trap")
+    adr_bss(mut fg.cg.asm, 9, fg.cg.rt.mach_task)
+    emit(mut fg.cg.asm, str(0, 9, 0))
+    fg_bind(mut fg, known)
+    emit(mut fg.cg.asm, mov(reg, 0))
 }
 
 fn openat2_code(fg: mut FuncGen, args: List[Int], result: Int) -> Unit {
@@ -6309,12 +7305,14 @@ fn openat2_code(fg: mut FuncGen, args: List[Int], result: Int) -> Unit {
         for index in range(0, args.len()) {
             ld(mut fg, index, args[index])
         }
-        data_pointer(mut fg, 2)
+        let refused = new_label(mut fg.cg.asm)
+        record_argument(mut fg, 2, OPEN_HOW_BYTES, refused)
         mov_imm(mut fg.cg.asm, 3, OPEN_HOW_BYTES)
-        data_pointer(mut fg, 1)
+        second_path_argument(mut fg, 1, refused)
         fd_enter(fg.cg.rt, mut fg.cg.asm)
         syscall(mut fg.cg.asm, SYS_OPENAT2)
         fd_owned(fg.cg.rt, mut fg.cg.asm)
+        answer_refused(mut fg, refused)
     }
     st(mut fg, 0, result)
 }
@@ -6324,7 +7322,7 @@ fn fs_syscall_code(fg: mut FuncGen, name: Str, args: List[Int], result: Int) -> 
         ld(mut fg, index, args[index])
     }
     if name == "sys_getdents" {
-        getdents_code(mut fg)
+        getdents_code(mut fg, args[1])
     } else {
         path_syscall_code(mut fg, name)
     }
@@ -6351,38 +7349,63 @@ fn task_syscall_code(fg: mut FuncGen, name: Str, args: List[Int], result: Int) -
     for index in range(0, args.len()) {
         ld(mut fg, index, args[index])
     }
+    let refused = new_label(mut fg.cg.asm)
     if name == "sys_pipe" {
-        data_pointer(mut fg, 0)
-        mov_imm(mut fg.cg.asm, 1, O_CLOEXEC)
-        if fg.cg.asm.threads {
-            owned_pipe_code(mut fg)
-            st(mut fg, 0, result)
-            return
-        }
-        if fg.cg.asm.darwin {
-            darwin_pipe_code(mut fg)
-            st(mut fg, 0, result)
-            return
-        }
-    } else if name == "sys_wait4" {
-        data_pointer(mut fg, 1)
-        mov_imm(mut fg.cg.asm, 3, 0)
+        pipe_code(mut fg, refused)
     } else if name == "sys_poll" {
-        data_pointer(mut fg, 0)
-        let answered = new_label(mut fg.cg.asm)
-        call_routine(mut fg.cg.asm, fg.cg.rt.idle_poll)
-        cbnz(mut fg.cg.asm, 9, answered)
-        if fg.cg.asm.darwin {
-            syscall(mut fg.cg.asm, SYS_PPOLL)
-        } else {
-            ppoll_code(mut fg)
+        poll_code(mut fg, refused)
+    } else {
+        if name == "sys_wait4" {
+            written_record_argument(mut fg, 1, WAIT_STATUS_BYTES, refused)
+            mov_imm(mut fg.cg.asm, 3, 0)
+        } else if name == "sys_fcntl" {
+            fcntl_command_test(mut fg, refused)
         }
-        fg_bind(mut fg, answered)
-        st(mut fg, 0, result)
-        return
+        syscall(mut fg.cg.asm, task_syscall(name))
     }
-    syscall(mut fg.cg.asm, task_syscall(name))
+    if name != "sys_kill" {
+        answer_refused(mut fg, refused)
+    }
     st(mut fg, 0, result)
+}
+
+fn pipe_code(fg: mut FuncGen, refused: Int) -> Unit {
+    written_record_argument(mut fg, 0, PIPE_RECORD_BYTES, refused)
+    mov_imm(mut fg.cg.asm, 1, O_CLOEXEC)
+    if fg.cg.asm.threads {
+        owned_pipe_code(mut fg)
+    } else if fg.cg.asm.darwin {
+        darwin_pipe_code(mut fg)
+    } else {
+        syscall(mut fg.cg.asm, SYS_PIPE2)
+    }
+}
+
+fn poll_code(fg: mut FuncGen, refused: Int) -> Unit {
+    let answered = new_label(mut fg.cg.asm)
+    poll_entries_argument(mut fg, refused)
+    call_routine(mut fg.cg.asm, fg.cg.rt.idle_poll)
+    cbnz(mut fg.cg.asm, 9, answered)
+    if fg.cg.asm.darwin {
+        syscall(mut fg.cg.asm, SYS_PPOLL)
+    } else {
+        ppoll_code(mut fg)
+    }
+    fg_bind(mut fg, answered)
+}
+
+fn poll_entries_argument(fg: mut FuncGen, refused: Int) -> Unit {
+    let some_entries = new_label(mut fg.cg.asm)
+    let placed = new_label(mut fg.cg.asm)
+    cbnz(mut fg.cg.asm, 1, some_entries)
+    mov_imm(mut fg.cg.asm, 0, 0)
+    b(mut fg.cg.asm, placed)
+    fg_bind(mut fg, some_entries)
+    emit(mut fg.cg.asm, lsr_imm(9, 1, POLL_COUNT_LIMIT_SHIFT))
+    cbnz(mut fg.cg.asm, 9, refused)
+    emit(mut fg.cg.asm, lsl_imm(RECORD_SIZE_REG, 1, POLL_ENTRY_SHIFT))
+    record_room_argument(mut fg, 0, refused)
+    fg_bind(mut fg, placed)
 }
 
 fn owned_pipe_code(fg: mut FuncGen) -> Unit {
@@ -6587,13 +7610,13 @@ fn shared_enter_code(fg: mut FuncGen, args: List[Int], result: Int) -> Unit {
         unreachable("a shared step passes at most ${REGISTER_ARGS - 1} captures")
     }
     for index in range(0, passed.len()) {
-        match passing_register(type_of(fg, passed[index]), index) {
+        match passing_register(fg.cg.machine, type_of(fg, passed[index]), index) {
             Some(register) => move_loc(mut fg, register, loc_of(fg, passed[index])),
             None => {}
         }
     }
     emit_shared_enter(fg.cg.rt, mut fg.cg.asm, 0, fg.cg.func_labels[fg.p][side])
-    match passing_register(type_of(fg, result), 0) {
+    match passing_register(fg.cg.machine, type_of(fg, result), 0) {
         Some(register) => move_loc(mut fg, loc_of(fg, result), register),
         None => {}
     }
@@ -6607,6 +7630,7 @@ fn task_builtin_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, re
         ld(mut fg, 0, args[0])
         mov_imm(mut fg.cg.asm, 1, trace.site)
         mov_imm(mut fg.cg.asm, 2, 0)
+        load_result_type(mut fg, spawned_result(type_of(fg, args[0])), 3)
         bl(mut fg.cg.asm, fg.cg.rt.task_spawn)
         st(mut fg, 0, result)
         let failed = message_stub(mut fg, "task_fork_problem", [result], [ArgVal(result)], site)
@@ -6625,7 +7649,7 @@ fn task_builtin_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, re
         lower_depth(mut fg, site, 0)
         st(mut fg, 0, result)
     } else if name == TASK_TAKE {
-        take_task_result(mut fg, args[0], result)
+        take_task_result(mut fg, args[0], site, result)
     } else if name == TASK_REPORT {
         ld(mut fg, 0, args[0])
         bl(mut fg.cg.asm, fg.cg.rt.task_report)
@@ -6732,8 +7756,33 @@ fn share_object_code(fg: mut FuncGen, value: Int, result: Int) -> Unit {
     st(mut fg, ZR, result)
 }
 
-fn take_task_result(fg: mut FuncGen, pid: Int, result: Int) -> Unit {
+fn spawned_result(closure: Ty) -> Ty {
+    match closure {
+        TyFn(_, result) => result,
+        _ => unreachable("spawn takes a function"),
+    }
+}
+
+fn load_result_type(fg: mut FuncGen, ty: Ty, reg: Int) -> Unit {
+    adr_code(mut fg.cg.asm, reg, box_stub(mut fg.cg, fg.p, ty).code)
+}
+
+fn check_result_type(fg: mut FuncGen, pid: Int, ty: Ty, site: Site) -> Unit {
+    let text = str_const(mut fg.cg, "task result type differs")
+    let trace = site_trace(mut fg, site)
+    let differs = stub_label(mut fg, StubStatic { text: text, site: trace })
+    ld(mut fg, 0, pid)
+    bl(mut fg.cg.asm, fg.cg.rt.task_record)
+    emit(mut fg.cg.asm, add_imm(9, 0, fg.cg.rt.task))
+    emit(mut fg.cg.asm, ldr(9, 9, TASK_RESULT_TYPE))
+    load_result_type(mut fg, ty, 10)
+    emit(mut fg.cg.asm, cmp(9, 10))
+    b_cond(mut fg.cg.asm, NE, differs)
+}
+
+fn take_task_result(fg: mut FuncGen, pid: Int, site: Site, result: Int) -> Unit {
     let ty = type_of(fg, result)
+    check_result_type(mut fg, pid, ty, site)
     ld(mut fg, 0, pid)
     if is_heap(ty) {
         let take = match walk_label(mut fg.cg, WALK_TAKE, fg.p, ty) {
@@ -6752,6 +7801,16 @@ fn take_task_result(fg: mut FuncGen, pid: Int, result: Int) -> Unit {
         st(mut fg, ZR, result)
     } else {
         st(mut fg, 0, result)
+    }
+}
+
+fn byte_buffer_twin(name: Str) -> Str {
+    if name == "sys_read_more_bytes" {
+        "sys_read_more"
+    } else if name == "sys_send_bytes" {
+        "sys_send"
+    } else {
+        name
     }
 }
 
@@ -6776,6 +7835,8 @@ fn builtin_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, result:
         st_unit_if_used(mut fg, result)
     } else if region_records().contains(name) {
         region_record_code(mut fg, name, args, result)
+    } else if name == REGION_START {
+        region_start_code(mut fg, args, result)
     } else if name == REGION_GATHER {
         region_gather_code(mut fg, args, result)
     } else if name == REGION_ADOPT {
@@ -6815,7 +7876,7 @@ fn builtin_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, result:
     } else if name == "bytes_slice" {
         bytes_slice_code(mut fg, args, site, result)
     } else if name == "bytes_from_list" {
-        if !literal_of_bytes(fg, args[0]) {
+        if !is_free(fg, result) {
             abort_on_problem(mut fg, "byte_range_problem", [ArgVal(args[0])], site)
         }
         runtime_into(mut fg, "bytes_of_list", [ArgVal(args[0])], result)
@@ -6840,7 +7901,7 @@ fn builtin_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, result:
     } else if name == "ascii_case" {
         rt_call(mut fg, fg.cg.rt.ascii_case, args, result)
     } else if crypto_kernels().contains(name) {
-        crypto_kernel_code(mut fg, name, args, result)
+        crypto_kernel_code(mut fg, name, args, site, result)
     } else if is_hash_kernel(name) {
         hash_kernel_code(mut fg, name, args, site, result)
     } else if is_gcm_kernel(name) {
@@ -6848,23 +7909,13 @@ fn builtin_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, result:
     } else if name == "crypto_kernels" {
         kernel_bits_code(mut fg, result)
     } else if name == "sys_getrandom" {
-        ld(mut fg, 9, args[0])
-        ld(mut fg, 10, args[1])
-        ld(mut fg, 1, args[2])
-        emit(mut fg.cg.asm, add_imm(0, 9, 16))
-        emit(mut fg.cg.asm, add(0, 0, 10))
-        mov_imm(mut fg.cg.asm, 2, 0)
-        syscall(mut fg.cg.asm, SYS_GETRANDOM)
-        st(mut fg, 0, result)
+        getrandom_code(mut fg, args, result)
     } else if name == "fail" {
         let trace = site_trace(mut fg, site)
         ld(mut fg, 1, args[0])
         abort_with_site(mut fg, trace)
-    } else if name == "set_byte_len" {
-        ld(mut fg, 9, args[0])
-        ld(mut fg, 10, args[1])
-        emit(mut fg.cg.asm, str(10, 9, 8))
-        st(mut fg, ZR, result)
+    } else if builder_builtins().contains(name) {
+        builder_code(mut fg, name, args, site, result)
     } else if name == "task_identity" {
         task_identity_code(mut fg, result)
     } else if name == "running_task" {
@@ -6876,6 +7927,7 @@ fn builtin_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, result:
         mov_imm(mut fg.cg.asm, 1, HIDDEN_SPAWN_SITE)
         ld(mut fg, 2, args[1])
         emit(mut fg.cg.asm, add_imm(2, 2, 1))
+        mov_imm(mut fg.cg.asm, 3, 0)
         bl(mut fg.cg.asm, fg.cg.rt.task_spawn)
         st(mut fg, 0, result)
     } else if name == "serve_reap" {
@@ -6955,7 +8007,7 @@ fn builtin_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, result:
         ld(mut fg, 0, args[0])
         bl(mut fg.cg.asm, fg.cg.rt.eprint)
         st(mut fg, ZR, result)
-    } else if name == "exit" {
+    } else if name == "exit" || name == "session_exit" {
         let outside = message_stub(mut fg, "exit_code_error", [args[0]], [ArgVal(args[0])], site)
         ld(mut fg, 0, args[0])
         emit(mut fg.cg.asm, cmp_imm(0, 255))
@@ -6978,23 +8030,10 @@ fn builtin_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, result:
         runtime_into(mut fg, file_runtime(name), vals(args), result)
     } else if file_offset_builtins().contains(name) {
         file_offset_builtin_code(mut fg, name, args, site, result)
-    } else if name == "file_table" {
-        adr_context(mut fg.cg.asm, 9, fg.cg.rt.open_files)
-        mov_imm(mut fg.cg.asm, 10, STATIC_RC)
-        emit(mut fg.cg.asm, str(10, 9, 0))
-        mov_imm(mut fg.cg.asm, 10, OPEN_FILE_SLOTS)
-        emit(mut fg.cg.asm, str(10, 9, 8))
-        st(mut fg, 9, result)
-    } else if name == "object_address" {
-        ld(mut fg, 9, args[0])
-        st(mut fg, 9, result)
-    } else if name == "object_at" {
-        ld(mut fg, 9, args[0])
-        inc_rc(mut fg.cg.asm, 9, 10)
-        st(mut fg, 9, result)
-    } else if name == "take_object" {
-        ld(mut fg, 9, args[0])
-        st(mut fg, 9, result)
+    } else if slot_builtins().contains(name) {
+        slot_code(mut fg, name, args, site, result)?
+    } else if box_builtins().contains(name) {
+        box_code(mut fg, name, args, result)?
     } else if name == "write_executable" {
         write_bytes_code(mut fg, "write_executable_result", args, site, result)
     } else if fs_env_routine(name) != "" {
@@ -7011,6 +8050,11 @@ fn builtin_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, result:
         kernel_layer_code(mut fg, name, args, result)
     } else if is_seatbelt_call(name) {
         seatbelt_code(mut fg, name, args, result)
+    } else if name == "sys_smc_call" {
+        smc_code(mut fg, args, result)
+    } else if name == "smc_reached" {
+        mov_imm(mut fg.cg.asm, 0, if fg.cg.asm.smc { 1 } else { 0 })
+        st(mut fg, 0, result)
     } else if name == "exec" {
         let trace = site_trace(mut fg, site)
         call_runtime(mut fg, "exec_problem", [ArgVal(args[0]), ArgVal(args[1])])
@@ -7022,17 +8066,6 @@ fn builtin_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, result:
         st(mut fg, 9, result)
     } else if name == "policy_text" {
         adr_data(mut fg.cg.asm, 9, fg.cg.asm.manifest)
-        st(mut fg, 9, result)
-    } else if name == "policy_table" {
-        adr_bss(mut fg.cg.asm, 9, fg.cg.policy_slots)
-        static_list_code(mut fg, POLICY_SLOT_COUNT, result)
-    } else if name == "tls_slots" {
-        tls_slots_code(mut fg, result)
-    } else if name == "web_slots" {
-        web_slots_code(mut fg, result)
-    } else if name == "keep_object" {
-        ld(mut fg, 9, args[0])
-        inc_rc(mut fg.cg.asm, 9, 10)
         st(mut fg, 9, result)
     } else if name == "share_object" {
         share_object_code(mut fg, args[0], result)
@@ -7078,6 +8111,8 @@ fn builtin_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, result:
         terminal_intrinsic_code(mut fg, name, args, result)
     } else if file_offset_intrinsics().contains(name) {
         file_offset_intrinsic_code(mut fg, name, args, result)
+    } else if desktop_intrinsics().contains(name) {
+        desktop_intrinsic_code(mut fg, name, args, result)
     } else if signal_routine(fg.cg.rt, name) != 0 {
         for index in range(0, args.len()) {
             ld(mut fg, index, args[index])
@@ -7135,24 +8170,17 @@ fn builtin_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, result:
         rt_call(mut fg, fg.cg.rt.arg_text, args, result)
     } else if name == "sys_open" {
         rt_call(mut fg, fg.cg.rt.open_path, args, result)
-    } else if name == "sys_read" || name == "sys_write" {
+    } else if name == "sys_write" {
         let again = interrupted_retry_point(mut fg)
+        let refused = new_label(mut fg.cg.asm)
         for index in range(0, args.len()) {
-            ld(mut fg, 9 + index, args[index])
+            ld(mut fg, index, args[index])
         }
-        box_inline(mut fg.cg.asm, 10, fg.cg.rt.box_a, 13, 14)
-        emit(mut fg.cg.asm, add_imm(1, 10, 16))
-        emit(mut fg.cg.asm, add(1, 1, 11))
-        emit(mut fg.cg.asm, mov(2, 12))
-        emit(mut fg.cg.asm, mov(0, 9))
-        let answered = new_label(mut fg.cg.asm)
-        if name == "sys_read" {
-            call_routine(mut fg.cg.asm, fg.cg.rt.idle_fd)
-            cbnz(mut fg.cg.asm, 9, answered)
-        }
-        syscall(mut fg.cg.asm, if name == "sys_read" { SYS_READ } else { SYS_WRITE })
-        fg_bind(mut fg, answered)
+        span_argument(mut fg, refused)
+        emit(mut fg.cg.asm, mov(2, SPAN_COUNT_REG))
+        syscall(mut fg.cg.asm, SYS_WRITE)
         retry_when_interrupted(mut fg, again)
+        answer_refused(mut fg, refused)
         st(mut fg, 0, result)
     } else if name == "sys_close" {
         ld(mut fg, 0, args[0])
@@ -7257,7 +8285,7 @@ fn builtin_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, result:
         let flag = element_flag(fg, args[0])
         ld(mut fg, 0, args[0])
         mov_imm(mut fg.cg.asm, 3, flag)
-        sort_mode_code(mut fg, name, args)
+        sort_mode_code(mut fg, name, args, result)
         bl(mut fg.cg.asm, routine)
         st(mut fg, 0, result)
     } else if (name == "map" || name == "sort_by") && on_list {
@@ -7271,7 +8299,7 @@ fn builtin_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, result:
         mov_imm(mut fg.cg.asm, 3, flag)
         if name == "sort_by" {
             mov_imm(mut fg.cg.asm, 4, if owned_args { 1 } else { 0 })
-            sort_mode_code(mut fg, name, args)
+            sort_mode_code(mut fg, name, args, result)
         }
         raise_depth(mut fg, site)
         bl(mut fg.cg.asm, routine)
@@ -7283,7 +8311,7 @@ fn builtin_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, result:
         let flag = element_flag(fg, args[0])
         ld(mut fg, 0, args[0])
         mov_imm(mut fg.cg.asm, 3, flag)
-        sort_mode_code(mut fg, name, args)
+        sort_mode_code(mut fg, name, args, result)
         bl(mut fg.cg.asm, routine)
         st(mut fg, 0, result)
     } else if (name == "max" || name == "min") && (first_ty == TyInt || first_ty == TyFloat) {
@@ -7363,23 +8391,8 @@ fn builtin_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, result:
         let out = def_x(fg, result, 11)
         emit(mut fg.cg.asm, if name == "crc32_word" { crc32x(out, crc, data) } else { crc32b(out, crc, data) })
         st(mut fg, out, result)
-    } else if name == "put_le16" {
-        ld(mut fg, 9, args[0])
-        ld(mut fg, 10, args[1])
-        ld(mut fg, 11, args[2])
-        emit(mut fg.cg.asm, add(9, 9, 10))
-        emit(mut fg.cg.asm, strh(11, 9, 16))
-        st(mut fg, ZR, result)
-    } else if name == "put_le64" || name == "put_be64" || name == "put_str_word" {
-        ld(mut fg, 9, args[0])
-        ld(mut fg, 10, args[1])
-        ld(mut fg, 11, args[2])
-        if name == "put_be64" {
-            emit(mut fg.cg.asm, rev(11, 11))
-        }
-        emit(mut fg.cg.asm, add(9, 9, 10))
-        emit(mut fg.cg.asm, str(11, 9, 16))
-        st(mut fg, ZR, result)
+    } else if put_width(name) > 0 {
+        put_code(mut fg, name, args, site, result)
     } else if name == "set_dit" || name == "clear_dit" {
         if fg.cg.target != LINUX_X86_64 {
             dit_code(mut fg.cg.asm, name == "set_dit")
@@ -7401,7 +8414,7 @@ fn builtin_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, result:
     } else if binary_int_names().contains(name) {
         let width = ArgImm(binary_int_width(name))
         let big = ArgImm(if name.starts_with("be") { 1 } else { 0 })
-        if !fits_int_bytes(fg, args[0], binary_int_width(name)) {
+        if !is_free(fg, result) {
             abort_on_problem(mut fg, "int_bytes_problem", [ArgStr(name), ArgVal(args[0]), width], site)
         }
         runtime_into(mut fg, "int_bytes", [ArgVal(args[0]), width, big], result)
@@ -7415,11 +8428,6 @@ fn builtin_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, result:
         emit(mut fg.cg.asm, mul(11, 9, 10))
         emit(mut fg.cg.asm, lsr_imm(10, 11, HASH_FOLD))
         emit(mut fg.cg.asm, eor(11, 11, 10))
-        st(mut fg, 11, result)
-    } else if name == "raw_byte_at" {
-        ld(mut fg, 9, args[0])
-        ld(mut fg, 10, args[1])
-        load_byte(mut fg, 11, 9, 10)
         st(mut fg, 11, result)
     } else if name == "str_word" {
         ld(mut fg, 9, args[0])
@@ -7446,6 +8454,7 @@ fn builtin_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, result:
         st(mut fg, 11, result)
     } else if name == "ascii_char" {
         ld(mut fg, 9, args[0])
+        refuse_outside_ascii(mut fg, args[0], 9, site, result)
         mov_imm(mut fg.cg.asm, 10, INLINE_CHAR_TAG)
         emit(mut fg.cg.asm, orr(11, 9, 10))
         st(mut fg, 11, result)
@@ -7456,12 +8465,22 @@ fn builtin_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, result:
         empty_unless_within(mut fg, 9, 10, 11)
         slice_loaded_bytes(mut fg, result)
     } else if name == "str_from_bytes" {
-        rt_call(mut fg, fg.cg.rt.str_from_words, args, result)
+        let refused = static_refusal(mut fg, "range outside the list", site)
+        for index in range(0, args.len()) {
+            ld(mut fg, index, args[index])
+        }
+        bl(mut fg.cg.asm, fg.cg.rt.str_from_words)
+        mark_inlined_callers(mut fg, site)
+        cbz(mut fg.cg.asm, 0, refused)
+        st(mut fg, 0, result)
     } else if name == "float_bits" {
         ld(mut fg, 9, args[0])
         st(mut fg, 9, result)
     } else if name == "new_list" {
-        rt_call(mut fg, fg.cg.rt.new_list, args, result)
+        ld(mut fg, 0, args[0])
+        bl(mut fg.cg.asm, fg.cg.rt.new_list)
+        mark_inlined_callers(mut fg, site)
+        st(mut fg, 0, result)
     } else if name == "reserved_texts" || name == "unfilled_list" {
         ld(mut fg, 9, args[0])
         words_to_bytes(mut fg.cg.asm, 0, 9, 2)
@@ -7473,67 +8492,112 @@ fn builtin_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, result:
             emit(mut fg.cg.asm, str(ZR, 0, 8))
         }
         st(mut fg, 0, result)
-    } else if name == "new_str" {
-        ld(mut fg, 0, args[0])
-        emit(mut fg.cg.asm, add_imm(0, 0, 16))
-        bl(mut fg.cg.asm, fg.cg.rt.alloc)
-        ld(mut fg, 9, args[0])
-        emit(mut fg.cg.asm, str(9, 0, 8))
-        st(mut fg, 0, result)
-    } else if name == "put_str" {
-        let boxed = new_label(mut fg.cg.asm)
-        let done = new_label(mut fg.cg.asm)
-        ld(mut fg, 9, args[0])
-        ld(mut fg, 11, args[2])
-        tbz(mut fg.cg.asm, 11, INLINE_BIT, boxed)
-        capacity_bytes(fg.cg.rt, mut fg.cg.asm, 12, 9)
-        ld(mut fg, 10, args[1])
-        emit(mut fg.cg.asm, add_imm(13, 10, 8))
-        emit(mut fg.cg.asm, cmp(13, 12))
-        b_cond(mut fg.cg.asm, HI, boxed)
-        inline_data(mut fg.cg.asm, 13, 11)
-        emit(mut fg.cg.asm, add_imm(14, 9, 16))
-        emit(mut fg.cg.asm, add(14, 14, 10))
-        emit(mut fg.cg.asm, str(13, 14, 0))
-        inline_len(mut fg.cg.asm, 12, 11)
-        emit(mut fg.cg.asm, add(12, 10, 12))
-        b(mut fg.cg.asm, done)
-        bind(mut fg.cg.asm, boxed)
-        ld(mut fg, 10, args[1])
-        box_inline(mut fg.cg.asm, 11, fg.cg.rt.box_a, 12, 13)
-        emit(mut fg.cg.asm, ldr(2, 11, 8))
-        emit(mut fg.cg.asm, add_imm(0, 9, 16))
-        emit(mut fg.cg.asm, add(0, 0, 10))
-        emit(mut fg.cg.asm, add_imm(1, 11, 16))
-        emit(mut fg.cg.asm, add(12, 10, 2))
-        bl(mut fg.cg.asm, fg.cg.rt.copy_bytes)
-        bind(mut fg.cg.asm, done)
-        st(mut fg, 12, result)
-    } else if name == "put_range" {
-        ld(mut fg, 9, args[0])
-        ld(mut fg, 10, args[1])
-        ld(mut fg, 11, args[2])
-        ld(mut fg, 14, args[3])
-        ld(mut fg, 2, args[4])
-        box_inline(mut fg.cg.asm, 11, fg.cg.rt.box_a, 12, 13)
-        emit(mut fg.cg.asm, add_imm(0, 9, 16))
-        emit(mut fg.cg.asm, add(0, 0, 10))
-        emit(mut fg.cg.asm, add_imm(1, 11, 16))
-        emit(mut fg.cg.asm, add(1, 1, 14))
-        bl(mut fg.cg.asm, fg.cg.rt.copy_bytes)
-        st(mut fg, ZR, result)
     } else if name == "poke" {
-        ld(mut fg, 9, args[0])
-        ld(mut fg, 10, args[1])
-        ld(mut fg, 11, args[2])
-        emit(mut fg.cg.asm, add_imm(9, 9, 16))
-        emit(mut fg.cg.asm, str_idx(11, 9, 10))
+        poke_code(mut fg, args, site)
         st(mut fg, ZR, result)
+    } else if name == "swap_item" {
+        swap_item_code(mut fg, args, site, result)?
     } else {
         let this = fg
         let types = args.map(fn(arg) { shown(this, arg) })
         return Err("builtin `${name}` on (${types.join(", ")})")
     }
+    Ok(())
+}
+
+fn poke_code(fg: mut FuncGen, args: List[Int], site: Site) -> Unit {
+    let index = args[1]
+    let list = checked_index(mut fg, args[0], index, site)
+    let value = use_x(mut fg, args[2], 12)
+    match item_offset(fg, index) {
+        Some(offset) => str_off(mut fg.cg.asm, value, list, offset),
+        None => {
+            let at = use_x(mut fg, index, 10)
+            items_address(mut fg, list)
+            emit(mut fg.cg.asm, str_idx(value, 11, at))
+        }
+    }
+}
+
+fn put_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, result: Int) -> Unit {
+    let span = checked_span(mut fg, name, args[0], args[1], site)
+    let bytes = span.first
+    let at = span.second
+    let value = use_x(mut fg, args[2], 11)
+    emit(mut fg.cg.asm, add(9, bytes, at))
+    if name == "put_le16" {
+        emit(mut fg.cg.asm, strh(value, 9, 16))
+    } else if name == "put_be64" {
+        emit(mut fg.cg.asm, rev(11, value))
+        emit(mut fg.cg.asm, str(11, 9, 16))
+    } else {
+        emit(mut fg.cg.asm, str(value, 9, 16))
+    }
+    if fg.use_counts[result] > 0 {
+        st(mut fg, ZR, result)
+    }
+}
+
+fn put_refusal(width: Int) -> Str {
+    if width == 2 { "put_half_error" } else { "put_word_error" }
+}
+
+fn checked_span(fg: mut FuncGen, name: Str, base: Int, at: Int, site: Site) -> RegPair {
+    let width = put_width(name)
+    match check_of(fg.func, asking_access(fg)) {
+        CheckKept => {
+            let bytes = use_x(mut fg, base, 9)
+            let start = use_x(mut fg, at, 10)
+            let outside = refusal_stub(mut fg, put_refusal(width), [at], start, bytes, site)
+            span_past_end(mut fg, bytes, start, width, outside)
+            RegPair { first: bytes, second: start }
+        }
+        CheckTestedAs { later } => {
+            let bytes = use_x(mut fg, base, 9)
+            let last = use_x(mut fg, later, 14)
+            let first_out = refusal_stub(mut fg, put_refusal(width), [at], 10, 9, site)
+            let second_out = refusal_stub(mut fg, put_refusal(width), [later], last, bytes, later_site(fg, true, later))
+            let shared = stub_label(mut fg, StubOrderedSpan { base: base, first: at, width: width, first_out: first_out, second_out: second_out })
+            span_past_end(mut fg, bytes, last, width, shared)
+            RegPair { first: bytes, second: use_x(mut fg, at, 10) }
+        }
+        _ if width > INLINE_MAX => RegPair { first: use_x(mut fg, base, 9), second: use_x(mut fg, at, 10) },
+        _ => {
+            let bytes = use_x(mut fg, base, 9)
+            let start = use_x(mut fg, at, 10)
+            let inline = refusal_stub(mut fg, put_refusal(width), [at], start, bytes, site)
+            emit(mut fg.cg.asm, cmp_imm(bytes, 0))
+            b_cond(mut fg.cg.asm, LT, inline)
+            RegPair { first: bytes, second: start }
+        }
+    }
+}
+
+fn span_past_end(fg: mut FuncGen, bytes: Int, start: Int, width: Int, outside: Int) -> Unit {
+    emit(mut fg.cg.asm, orr(13, bytes, start))
+    emit(mut fg.cg.asm, cmp_imm(13, 0))
+    b_cond(mut fg.cg.asm, LT, outside)
+    emit(mut fg.cg.asm, ldr(13, bytes, 8))
+    emit(mut fg.cg.asm, sub_imm(13, 13, width))
+    emit(mut fg.cg.asm, cmp(start, 13))
+    b_cond(mut fg.cg.asm, GT, outside)
+}
+
+fn swap_item_code(fg: mut FuncGen, args: List[Int], site: Site, result: Int) -> Result[Unit, Str] {
+    if item_words(fg, args[0]) > 0 || type_of(fg, args[2]) == TyFloat {
+        return Err("`swap_item` takes a list of one-word items that are not `Float`")
+    }
+    let checked = bounds_check(mut fg, args[0], args[1], site)
+    ld(mut fg, 11, args[2])
+    if heap_value(fg, args[2]) {
+        inc_rc(mut fg.cg.asm, 11, 12)
+    }
+    ld(mut fg, 9, args[0])
+    ld(mut fg, 10, args[1])
+    emit(mut fg.cg.asm, add_imm(9, 9, 16))
+    emit(mut fg.cg.asm, ldr_idx(12, 9, 10))
+    emit(mut fg.cg.asm, str_idx(11, 9, 10))
+    st(mut fg, 12, result)
     Ok(())
 }
 
@@ -7623,7 +8687,38 @@ fn crypto_kernels() -> List[Str] {
     ["hex_encode", "hex_decode", "base64_encode", "base64_decode", "equal_constant_time"]
 }
 
-fn crypto_kernel_code(fg: mut FuncGen, name: Str, args: List[Int], result: Int) -> Unit {
+const GETRANDOM_MOST_BYTES: Int = 256
+
+fn gcm_entry_name(name: Str) -> Str {
+    let kernel = gcm_written_kernel(name)
+    let form = if gcm_appends(name) { "_append" } else { "" }
+    if kernel == "gcm_kernel_seal" { "gcm_seal${form}_entry" } else if kernel == "gcm_kernel_open" { "gcm_open${form}_entry" } else { "gcm_check_entry" }
+}
+
+fn getrandom_code(fg: mut FuncGen, args: List[Int], result: Int) -> Unit {
+    let refused = new_label(mut fg.cg.asm)
+    ld(mut fg, SPAN_TEXT_REG, args[0])
+    ld(mut fg, SPAN_AT_REG, args[1])
+    ld(mut fg, SPAN_COUNT_REG, args[2])
+    compare_with(mut fg, SPAN_COUNT_REG, GETRANDOM_MOST_BYTES)
+    b_cond(mut fg.cg.asm, HI, refused)
+    bl(mut fg.cg.asm, kernel_label(mut fg.cg, "span_room"))
+    tbnz(mut fg.cg.asm, SPAN_TEXT_REG, 63, refused)
+    emit(mut fg.cg.asm, mov(0, SPAN_TEXT_REG))
+    emit(mut fg.cg.asm, mov(1, SPAN_COUNT_REG))
+    mov_imm(mut fg.cg.asm, 2, 0)
+    syscall(mut fg.cg.asm, SYS_GETRANDOM)
+    answer_refused(mut fg, refused)
+    st(mut fg, 0, result)
+}
+
+fn kernel_entry_check(fg: mut FuncGen, kernel: Str, entry: Str, site: Site) -> Unit {
+    bl(mut fg.cg.asm, kernel_label(mut fg.cg, entry))
+    let refusal = static_refusal(mut fg, "${kernel}: arguments outside their buffers", site)
+    cbnz(mut fg.cg.asm, KERNEL_VERDICT_REG, refusal)
+}
+
+fn crypto_kernel_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, result: Int) -> Unit {
     for index in range(0, args.len()) {
         ld(mut fg, index, args[index])
     }
@@ -7632,6 +8727,9 @@ fn crypto_kernel_code(fg: mut FuncGen, name: Str, args: List[Int], result: Int) 
         box_inline(mut fg.cg.asm, 0, rt.box_a, 12, 13)
     }
     box_inline(mut fg.cg.asm, 1, rt.box_b, 12, 13)
+    if name != "equal_constant_time" {
+        kernel_entry_check(mut fg, name, "${name}_entry", site)
+    }
     let routine = if name == "hex_encode" {
         rt.hex_encode
     } else if name == "hex_decode" {
@@ -7653,6 +8751,9 @@ fn is_wasm_engine_builtin(name: Str) -> Bool {
 
 fn wasm_engine_code(fg: mut FuncGen, name: Str, args: List[Int], result: Int) -> Unit {
     if name == "wasm_text" {
+        ld(mut fg, 0, args[0])
+        ld(mut fg, 1, args[1])
+        bl(mut fg.cg.asm, kernel_label(mut fg.cg, "wasm_text_span"))
         ld(mut fg, 0, args[1])
         emit(mut fg.cg.asm, add_imm(0, 0, 16))
         bl(mut fg.cg.asm, fg.cg.rt.alloc)
@@ -7717,6 +8818,13 @@ fn missing_kernel_abort(fg: mut FuncGen, name: Str, site: Site) -> Unit {
     abort_with_site(mut fg, trace)
 }
 
+const HASH_BLOCK_SHIFT: Int = 6
+const SHA512_BLOCK_SHIFT: Int = 7
+
+fn hash_state_bytes(name: Str) -> Int {
+    if name.starts_with("md5") { 16 } else if name.starts_with("sha1_") { 20 } else if name.starts_with("sha256") { 32 } else { 64 }
+}
+
 fn hash_kernel_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, result: Int) -> Unit {
     if fg.cg.target == LINUX_X86_64 {
         missing_kernel_abort(mut fg, name, site)
@@ -7727,6 +8835,12 @@ fn hash_kernel_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, res
         ld(mut fg, index, args[index])
     }
     box_inline(mut fg.cg.asm, 2, fg.cg.rt.box_b, 12, 13)
+    let blocks = name.ends_with("_blocks")
+    mov_imm(mut fg.cg.asm, HASH_STATE_SIZE_REG, hash_state_bytes(name))
+    if blocks {
+        mov_imm(mut fg.cg.asm, HASH_BLOCK_SHIFT_REG, if name.starts_with("sha512") { SHA512_BLOCK_SHIFT } else { HASH_BLOCK_SHIFT })
+    }
+    kernel_entry_check(mut fg, name, if blocks { "hash_blocks_entry" } else { "hash_final_entry" }, site)
     bl(mut fg.cg.asm, label)
     st(mut fg, ZR, result)
 }
@@ -7736,7 +8850,7 @@ fn gcm_kernel_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, resu
         missing_kernel_abort(mut fg, name, site)
         return
     }
-    let label = kernel_label(mut fg.cg, name)
+    let label = kernel_label(mut fg.cg, gcm_written_kernel(name))
     for index in range(0, args.len()) {
         ld(mut fg, FIRST_STAGING_REG + index, args[index])
     }
@@ -7748,6 +8862,7 @@ fn gcm_kernel_code(fg: mut FuncGen, name: Str, args: List[Int], site: Site, resu
     for at in range(0, inline.len()) {
         box_inline(mut fg.cg.asm, inline[at], slots[at], 12, 13)
     }
+    kernel_entry_check(mut fg, name, gcm_entry_name(name), site)
     bl(mut fg.cg.asm, label)
     if gcm_returns_int(name) {
         st(mut fg, 0, result)
@@ -7879,8 +8994,7 @@ fn int_or_default(fg: mut FuncGen, args: List[Int], result: Int) -> Unit {
     mov_imm(mut fg.cg.asm, value, 0)
     mov_imm(mut fg.cg.asm, ten, 10)
     let top = here(mut fg.cg.asm)
-    emit(mut fg.cg.asm, lsl_imm(digit, data, 56))
-    emit(mut fg.cg.asm, lsr_imm(digit, digit, 56))
+    emit(mut fg.cg.asm, low_byte(digit, data))
     emit(mut fg.cg.asm, sub_imm(digit, digit, 48))
     emit(mut fg.cg.asm, cmp_imm(digit, 9))
     b_cond(mut fg.cg.asm, HI, slow)
@@ -7942,11 +9056,17 @@ fn min_max(fg: mut FuncGen, is_max: Bool, args: List[Int], result: Int) -> Unit 
     st(mut fg, 11, result)
 }
 
-fn sort_mode_code(fg: mut FuncGen, name: Str, args: List[Int]) -> Unit {
+fn sort_mode_code(fg: mut FuncGen, name: Str, args: List[Int], result: Int) -> Unit {
     if fg.cg.sorts.is_none() {
         return
     }
-    let mode = if fg.p == USER { sort_mode(fg.program, fg.cg.sort_comparators, fg.func, name, args) } else { SORT_SEQUENTIAL }
+    let mode = if fg.p != USER {
+        SORT_SEQUENTIAL
+    } else if fg.func.witness.sorts.contains(result) {
+        SORT_GENERAL
+    } else {
+        sort_mode(fg.program, fg.cg.unlisted_comparators, fg.func, name, args)
+    }
     mov_imm(mut fg.cg.asm, 5, mode)
 }
 
@@ -7962,7 +9082,7 @@ fn inline_sort_code(fg: mut FuncGen, args: List[Int], site: Site, result: Int) -
     match keyed {
         Some(routine) => {
             mov_imm(mut fg.cg.asm, 3, flag)
-            sort_mode_code(mut fg, "sort_by", args)
+            sort_mode_code(mut fg, "sort_by", args, result)
             bl(mut fg.cg.asm, routine)
         }
         None => {
@@ -7971,7 +9091,7 @@ fn inline_sort_code(fg: mut FuncGen, args: List[Int], site: Site, result: Int) -
             mov_imm(mut fg.cg.asm, 2, trace.site)
             mov_imm(mut fg.cg.asm, 3, flag)
             mov_imm(mut fg.cg.asm, 4, flag)
-            sort_mode_code(mut fg, "sort_by", args)
+            sort_mode_code(mut fg, "sort_by", args, result)
             raise_depth(mut fg, site)
             bl(mut fg.cg.asm, fg.cg.rt.list_sort_by)
             mark_return_site(mut fg.cg, return_site_id(mut fg, site))
@@ -8019,7 +9139,7 @@ fn take_drop(fg: mut FuncGen, is_take: Bool, args: List[Int], result: Int) -> Re
 fn word_code(fg: mut FuncGen, name: Str, args: List[Int], result: Int) -> Unit {
     let a = use_x(mut fg, args[0], 9)
     let b = use_x(mut fg, args[1], 10)
-    let amount = if args.len() == 3 { fg.int_values.get(args[2]).unwrap_or(0) } else { 0 }
+    let amount = if name == FUNNEL_SHR || name == WORD_ROTR { constant_shift_amount(fg, name, args) } else { 0 }
     let out = def_x(fg, result, 11)
     if name == FUNNEL_SHR {
         emit(mut fg.cg.asm, extr(out, a, b, amount))
@@ -8029,6 +9149,15 @@ fn word_code(fg: mut FuncGen, name: Str, args: List[Int], result: Int) -> Unit {
         emit(mut fg.cg.asm, if name == WORD_ADD { add_w(out, a, b) } else if name == WORD_SUB { sub_w(out, a, b) } else { mul_w(out, a, b) })
     }
     st(mut fg, out, result)
+}
+
+fn constant_shift_amount(fg: FuncGen, name: Str, args: List[Int]) -> Int {
+    let widest = if name == FUNNEL_SHR { 63 } else { 31 }
+    let amount = fg.int_values.get(args[2]).unwrap_or(0)
+    if amount < 1 || amount > widest {
+        return unreachable("${name} in `${fg.func.name}` takes a constant amount in 1..${widest}, not v${args[2]}")
+    }
+    amount
 }
 
 fn carry_operand(fg: mut FuncGen, value: Int, scratch: Int) -> Int {
@@ -8211,36 +9340,13 @@ fn swar_count_ones(asm: mut Asm) -> Unit {
     emit(mut asm, lsr_imm(11, 11, 56))
 }
 
-fn literal_of_bytes(fg: FuncGen, list: Int) -> Bool {
-    for block in fg.func.blocks {
-        for inst in block.insts {
-            if inst.results.contains(list) {
-                return match inst.op {
-                    OList(items) => items.all(fn(item) { ranges_within(fg.checks.ranges, item, 0, 255) }),
-                    OConstList { words, .. } => words.all(fn(word) { word >= 0 && word <= 255 }),
-                    _ => false,
-                }
-            }
-        }
-    }
-    false
-}
-
-fn fits_int_bytes(fg: FuncGen, value: Int, width: Int) -> Bool {
-    if width == 8 {
-        return true
-    }
-    let bits = 8 * width
-    ranges_within(fg.checks.ranges, value, 0 - shl(1, bits - 1), shl(1, bits) - 1)
-}
-
 fn bytes_set_code(fg: mut FuncGen, args: List[Int], site: Site, result: Int) -> Unit {
     let text = args[0]
     let index = args[1]
     let value = args[2]
     let bytes = text_bounds_check(mut fg, "bytes_index_error", text, index, site)
     let byte = use_x(mut fg, value, 11)
-    if !ranges_within(fg.checks.ranges, value, 0, 255) {
+    if !is_free(fg, result) {
         let bad_value = message_stub(mut fg, "byte_set_error", [value], [ArgVal(index), ArgVal(value)], site)
         emit(mut fg.cg.asm, cmp_imm(byte, 255))
         b_cond(mut fg.cg.asm, HI, bad_value)
@@ -8354,6 +9460,19 @@ fn signed_magic(divisor: Int) -> Magic {
         }
     }
     unreachable("the magic search always ends")
+}
+
+test "a dead block's removal keeps each unshare with its block" {
+    let mut func = Func { name: "dead", module_index: 0, results: [], value_types: [TyInt, TyInt, TyInt], blocks: [
+        IrBlock { params: [], insts: [], term: TJump(Edge { target: 2, args: [] }) },
+        IrBlock { params: [], insts: [], term: TReturn([]) },
+        IrBlock { params: [], insts: [], term: TReturn([]) },
+    ], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
+    func.witness.unshares = [[0], [1], [2]]
+    let live = func_without_dead_blocks(func)
+    assert live.blocks.len() == 2
+    assert live.witness.unshares == [[0], [2]]
+    assert unshared_at_jump(live, 1) == [2]
 }
 
 test "claim mark sits just below the static bit and its masks encode" {

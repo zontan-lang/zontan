@@ -61,7 +61,9 @@ class CheckServer:
         return {"error": {"code": METHOD_NOT_FOUND, "message": f"unknown method {method}"}}
 
     def check(self, code: str) -> dict:
-        if self.project:
+        if harness.is_understand(self.task):
+            clean, report = self.language.check_workspace(self.project)
+        elif self.project:
             clean, report = harness.check_project(self.language, self.project)
         else:
             clean, report = harness.check_draft(self.language, self.task, code)
@@ -70,12 +72,20 @@ class CheckServer:
         return {"content": [{"type": "text", "text": report}], "isError": False}
 
     def doc(self, topic: str) -> dict:
-        command = [str(harness.ZONTAN_BIN), "doc"] + ([topic.strip()] if topic.strip() else [])
-        result = subprocess.run(command, capture_output=True, text=True)
         with self.doc_log.open("a") as sink:
             sink.write(json.dumps({"topic": topic.strip()}) + "\n")
-        text = result.stdout if result.returncode == 0 else result.stderr
+        try:
+            command = self.doc_command(topic.split())
+        except ValueError as refusal:
+            return {"content": [{"type": "text", "text": str(refusal)}], "isError": True}
+        result = subprocess.run([str(part) for part in command], cwd=self.project, capture_output=True, text=True)
+        text = result.stdout if result.returncode == 0 else result.stdout + result.stderr
         return {"content": [{"type": "text", "text": text}], "isError": result.returncode != 0}
+
+    def doc_command(self, words: list) -> list:
+        if harness.is_understand(self.task):
+            return self.language.doc_command(words, self.project)
+        return [harness.ZONTAN_BIN, "doc", *words]
 
     def serve(self, lines, out) -> None:
         for line in lines:
@@ -94,8 +104,12 @@ def main(argv: list) -> None:
     if argv[:1] == ["--doc-log"]:
         doc_log = Path(argv[1])
         argv = argv[2:]
+    doc_files = argv[:1] == ["--doc-files"]
+    if doc_files:
+        argv = argv[1:]
     language_name, task, log, *project = argv
-    server = CheckServer(harness.LANGUAGES[language_name], Path(task), Path(log),
+    language = harness.language_for(harness.LANGUAGES[language_name], Path(task), doc_files)
+    server = CheckServer(language, Path(task), Path(log),
                          Path(project[0]) if project else None, doc_log)
     server.serve(sys.stdin, sys.stdout)
 

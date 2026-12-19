@@ -1,0 +1,1059 @@
+module arm64_vectors
+
+import std.io (print, eprint)
+import std.env (args, exit)
+import std.fs (read_file, write_file)
+import std.process (run, command)
+
+const FORMS_PATH: Str = "tools/arm64_vectors/forms.txt"
+const OUTPUT_PATH: Str = "compiler/arm64_vectors.zt"
+const IMAGE: Str = "alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2"
+const LLVM_MAJOR: Str = "21"
+const PACKAGES: Str = "apk add -q llvm21 lld21\nexport PATH=/usr/lib/llvm21/bin:$PATH"
+const MC_FLAGS: Str = "-triple=aarch64 -mattr=+crc,+aes,+sha2,+sha3,+dit"
+const LINK_FLAGS: Str = "--no-relax"
+const NOP: Int = 3_573_751_839
+const GENERATOR: Str = "bin/zontan run tools/arm64_vectors.zt"
+const DOCKER_MILLIS: Int = 600_000
+const TEXT_ADDRESS: Int = 8_589_935_616
+const TEXT_PAGE: Int = 8_589_934_592
+const RELAX_TARGET: Int = 8_589_934_848
+const DATA_OFFSET: Int = 24
+const BSS_OFFSET: Int = 40
+const BSS_DATA_SIZE: Int = 4096
+const LOGICAL_IMMEDIATE_COUNT: Int = 5334
+const NOP_WORD: Int = 3_573_751_839
+const ADR_MASK: Int = 2_667_577_344
+const ADR_WORD: Int = 268_435_456
+
+enum RowKind {
+    WordRow,
+    EmitRow,
+    FixupRow,
+    ExhaustiveRow,
+}
+
+struct Row {
+    kind: RowKind,
+    name: Str,
+    classes: List[Str],
+    distinct: Bool,
+    template: Str,
+    line: Int,
+    extra: List[List[Int]],
+    texts: List[Str],
+}
+
+struct Case {
+    row: Int,
+    values: List[Int],
+    text: Str,
+}
+
+struct Tables {
+    register_values: List[Int],
+    register_bases: List[Int],
+    conditions: List[Str],
+    logical: List[Int],
+    chosen_logical: List[Int],
+}
+
+struct Shell {
+    script: Str,
+    origins: List[Str],
+    word_count: Int,
+    emit_counts: List[Int],
+    fixup_counts: List[Int],
+}
+
+struct Results {
+    version: Str,
+    words: List[Int],
+    emits: List[List[Int]],
+    fixups: List[List[Int]],
+}
+
+fn is_register(class: Str) -> Bool {
+    ["x", "xsp", "w", "wsp", "d", "s", "q", "v", "xn"].contains(class)
+}
+
+fn is_constant(class: Str) -> Bool {
+    class.starts_with("=")
+}
+
+fn is_target(class: Str) -> Bool {
+    ["br26", "br19", "br14", "code21", "data21", "bss21"].contains(class)
+}
+
+fn spread(low: Int, high: Int) -> List[Int] {
+    range(low, high + 1)
+}
+
+fn branch_values(bits: Int) -> List[Int] {
+    let limit = shl(1, bits - 1)
+    [0 - limit, 1 - limit, -1, 0, 1, limit - 2, limit - 1]
+}
+
+fn page_values() -> List[Int] {
+    let limit = shl(1, 20)
+    let pages = [0 - limit, 1 - limit, -1, 0, 1, limit - 2, limit - 1]
+    let lows = [0, 4088, 8, 2048, 4088, 0, 4088]
+    range(0, pages.len()).map(fn(i) { pages[i] * 4096 + lows[i] })
+}
+
+fn class_values(tables: Tables, class: Str) -> List[Int] {
+    if class == "xn" {
+        return tables.register_values.filter(fn(v) { v != 31 })
+    }
+    if is_register(class) {
+        return tables.register_values
+    }
+    match class {
+        "imm12" => [0, 1, 4094, 4095],
+        "off8" => [0, 8, 32752, 32760],
+        "off16" => [0, 16, 65504, 65520],
+        "off4" => [0, 4, 16376, 16380],
+        "off2" => [0, 2, 8188, 8190],
+        "off1" => [0, 1, 4094, 4095],
+        "simm9" => [-256, -255, 254, 255],
+        "pair8" => [-512, -504, 496, 504],
+        "pair4" => [-256, -252, 248, 252],
+        "sh6" => [0, 1, 62, 63],
+        "sh5" => [0, 1, 30, 31],
+        "ushr64" => [1, 2, 63, 64],
+        "bit6" => [0, 1, 31, 32, 62, 63],
+        "wbit" => [0, 1, 30, 31],
+        "cond16" => spread(0, 15),
+        "cond14" => spread(0, 13),
+        "lane2" => spread(0, 1),
+        "lane4" => spread(0, 3),
+        "lane8" => spread(0, 7),
+        "lane16" => spread(0, 15),
+        "byte16" => [0, 1, 14, 15],
+        "bool" => [0, 1],
+        "fimm8" => spread(0, 255),
+        "limm" => tables.chosen_logical,
+        "limm_all" => tables.logical,
+        "lsb6" => [0, 1, 62, 63],
+        "width6" => [1, 2, 63, 64],
+        "br26" => branch_values(26),
+        "br19" => branch_values(19),
+        "br14" => branch_values(14),
+        "code21" => page_values(),
+        "data21" => page_values(),
+        "bss21" => page_values(),
+        _ => unreachable("operand class ${class}"),
+    }
+}
+
+fn class_base(tables: Tables, class: Str, register_ordinal: Int) -> Int {
+    if is_register(class) {
+        return tables.register_bases[register_ordinal]
+    }
+    match class {
+        "imm12" => 1234,
+        "off8" => 2000,
+        "off16" => 4000,
+        "off4" => 2000,
+        "off2" => 2000,
+        "off1" => 1234,
+        "simm9" => 100,
+        "pair8" => 200,
+        "pair4" => 100,
+        "sh6" => 20,
+        "sh5" => 10,
+        "ushr64" => 20,
+        "bit6" => 20,
+        "wbit" => 8,
+        "cond16" => 12,
+        "cond14" => 12,
+        "lane2" => 1,
+        "lane4" => 2,
+        "lane8" => 5,
+        "lane16" => 10,
+        "byte16" => 8,
+        "bool" => 1,
+        "fimm8" => 112,
+        "limm" => 71_777_214_294_589_695,
+        "limm_all" => 71_777_214_294_589_695,
+        "lsb6" => 20,
+        "width6" => 10,
+        "br26" => 12345,
+        "br19" => 12345,
+        "br14" => 1234,
+        "code21" => 4660 * 4096 + 1000,
+        "data21" => 4660 * 4096 + 1000,
+        "bss21" => 4660 * 4096 + 1000,
+        _ => unreachable("operand class ${class}"),
+    }
+}
+
+fn low_ones(count: Int) -> Int {
+    if count == 64 { -1 } else { bxor(shl(-1, count), -1) }
+}
+
+fn rotated_right(element: Int, rotation: Int, size: Int) -> Int {
+    if rotation == 0 {
+        return element
+    }
+    band(bor(ushr(element, rotation), shl(element, size - rotation)), low_ones(size))
+}
+
+fn replicated(element: Int, size: Int) -> Int {
+    let mut value = element
+    let mut width = size
+    while width < 64 {
+        value = bor(value, shl(value, width))
+        width = width * 2
+    }
+    value
+}
+
+fn logical_immediates() -> List[Int] {
+    let mut values: List[Int] = []
+    let mut seen: Map[Int, Bool] = empty_map()
+    for size in [2, 4, 8, 16, 32, 64] {
+        for ones in range(1, size) {
+            for rotation in range(0, size) {
+                let value = replicated(rotated_right(low_ones(ones), rotation, size), size)
+                values = values.push(value)
+                seen[value] = true
+            }
+        }
+    }
+    assert values.len() == LOGICAL_IMMEDIATE_COUNT
+    assert seen.len() == LOGICAL_IMMEDIATE_COUNT
+    values
+}
+
+fn tables() -> Tables {
+    Tables {
+        register_values: [0, 1, 15, 28, 30, 31],
+        register_bases: [5, 10, 20, 25, 7],
+        conditions: ["eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al", "nv"],
+        logical: logical_immediates(),
+        chosen_logical: [6_148_914_691_236_517_205, 1, 9_223_372_036_854_775_807, 0 - 9_223_372_036_854_775_807 - 1, -2, 71_777_214_294_589_695, 4_294_967_295, -4_294_967_296, 1_085_102_592_571_150_095, 3, -8, 4_611_686_018_427_387_904],
+    }
+}
+
+fn hex_digits(value: Int, count: Int) -> Str {
+    let digits = "0123456789abcdef"
+    let mut text = ""
+    for index in range(0, count) {
+        let nibble = band(ushr(value, 4 * (count - 1 - index)), 15)
+        text = text + digits.slice(nibble, nibble + 1)
+    }
+    text
+}
+
+fn hex_word(value: Int) -> Str {
+    "0x" + hex_digits(value, 8)
+}
+
+fn hex_long(value: Int) -> Str {
+    "0x" + hex_digits(value, 16)
+}
+
+fn parse_hex(text: Str) -> Option[Int] {
+    if text == "" {
+        return None
+    }
+    let mut value = 0
+    for c in text.chars() {
+        let digit = "0123456789abcdef".index_of(c)?
+        value = bor(shl(value, 4), digit)
+    }
+    Some(value)
+}
+
+fn power_of_ten(count: Int) -> Int {
+    let mut value = 1
+    for _ in range(0, count) {
+        value = value * 10
+    }
+    value
+}
+
+fn float_scale(imm8: Int) -> Int {
+    let b = band(shr(imm8, 6), 1)
+    let cd = band(shr(imm8, 4), 3)
+    let n = if b == 0 { 1 + cd } else { cd - 3 }
+    4 - n
+}
+
+fn float_text(imm8: Int) -> Str {
+    let sign = if band(imm8, 128) != 0 { "-" } else { "" }
+    let scale = float_scale(imm8)
+    let numerator = 16 + band(imm8, 15)
+    let mut fives = 1
+    for _ in range(0, scale) {
+        fives = fives * 5
+    }
+    let scaled = numerator * fives
+    let unit = power_of_ten(scale)
+    let fraction = to_str(scaled % unit).pad_left(scale, "0")
+    let shown = if scale == 0 { "0" } else { fraction }
+    "${sign}${scaled / unit}.${shown}"
+}
+
+fn float_bits_for(imm8: Int) -> Int {
+    let sign = band(shr(imm8, 7), 1)
+    let n = 4 - float_scale(imm8)
+    bor(shl(sign, 63), bor(shl(1023 + n, 52), shl(band(imm8, 15), 48)))
+}
+
+fn register_text(class: Str, number: Int) -> Str {
+    match class {
+        "x" => if number == 31 { "xzr" } else { "x${number}" },
+        "xsp" => if number == 31 { "sp" } else { "x${number}" },
+        "xn" => "x${number}",
+        "w" => if number == 31 { "wzr" } else { "w${number}" },
+        "wsp" => if number == 31 { "wsp" } else { "w${number}" },
+        "d" => "d${number}",
+        "s" => "s${number}",
+        "q" => "q${number}",
+        _ => "v${number}",
+    }
+}
+
+fn operand_text(tables: Tables, class: Str, value: Int, plus: Int) -> Str {
+    if is_register(class) {
+        return register_text(class, (value + plus) % 32)
+    }
+    match class {
+        "cond16" => tables.conditions[value],
+        "cond14" => tables.conditions[value],
+        "wbit" => to_str(shl(1, value)),
+        "fimm8" => float_text(value),
+        "limm" => hex_long(value),
+        "limm_all" => hex_long(value),
+        _ => to_str(value),
+    }
+}
+
+fn digits_at(chars: List[Str], start: Int) -> Int {
+    let mut end = start
+    while end < chars.len() && chars[end].is_digit() {
+        end += 1
+    }
+    end
+}
+
+fn number_of(chars: List[Str], start: Int, end: Int) -> Int {
+    to_int(chars.slice(start, end).join("")).unwrap_or(0)
+}
+
+fn rendered(tables: Tables, template: Str, classes: List[Str], operands: List[Int]) -> Str {
+    let chars = template.chars()
+    let mut text = ""
+    let mut i = 0
+    while i < chars.len() {
+        if chars[i] != "$" {
+            text = text + chars[i]
+            i += 1
+            continue
+        }
+        let end = digits_at(chars, i + 1)
+        let index = number_of(chars, i + 1, end)
+        i = end
+        let mut plus = 0
+        if i + 1 < chars.len() && chars[i] == "+" && chars[i + 1].is_digit() {
+            let plus_end = digits_at(chars, i + 1)
+            plus = number_of(chars, i + 1, plus_end)
+            i = plus_end
+        }
+        let class = classes[index]
+        text = text + (if is_constant(class) { class.slice(1, class.len()) } else { operand_text(tables, class, operands[index], plus) })
+    }
+    text
+}
+
+fn variable_classes(row: Row) -> List[Str] {
+    row.classes.filter(fn(c) { !is_constant(c) })
+}
+
+fn operands_of(row: Row, values: List[Int]) -> List[Int] {
+    let mut operands: List[Int] = []
+    let mut next = 0
+    for class in row.classes {
+        if is_constant(class) {
+            operands = operands.push(0)
+        } else {
+            operands = operands.push(values[next])
+            next += 1
+        }
+    }
+    operands
+}
+
+fn base_case(tables: Tables, classes: List[Str]) -> List[Int] {
+    let mut values: List[Int] = []
+    let mut ordinal = 0
+    for class in classes {
+        values = values.push(class_base(tables, class, ordinal))
+        if is_register(class) {
+            ordinal += 1
+        }
+    }
+    values
+}
+
+fn keeps(row: Row, classes: List[Str], values: List[Int]) -> Bool {
+    if row.distinct {
+        for i in range(0, classes.len()) {
+            for j in range(i + 1, classes.len()) {
+                if is_register(classes[i]) && is_register(classes[j]) && values[i] == values[j] {
+                    return false
+                }
+            }
+        }
+    }
+    let lsb = classes.enumerate().find(fn(c) { c.item == "lsb6" })
+    let width = classes.enumerate().find(fn(c) { c.item == "width6" })
+    match lsb {
+        Some(l) => match width {
+            Some(w) => values[l.index] + values[w.index] <= 64,
+            None => true,
+        },
+        None => true,
+    }
+}
+
+fn row_cases(tables: Tables, row: Row) -> List[List[Int]] {
+    let classes = variable_classes(row)
+    let base = base_case(tables, classes)
+    let mut cases = [base]
+    for j in range(0, classes.len()) {
+        for value in class_values(tables, classes[j]) {
+            let mut varied = base
+            varied[j] = value
+            cases = cases.push(varied)
+        }
+    }
+    cases = cases.push(classes.map(fn(c) { class_values(tables, c).last().unwrap_or(0) }))
+    cases = cases + row.extra
+    let mut seen: Map[Str, Bool] = empty_map()
+    let mut kept: List[List[Int]] = []
+    for values in cases {
+        let key = to_str(values)
+        if seen.has_key(key) || !keeps(row, classes, values) {
+            continue
+        }
+        seen[key] = true
+        kept = kept.push(values)
+    }
+    kept
+}
+
+fn int_values(words: List[Str], line: Int) -> Result[List[Int], Str] {
+    let mut values: List[Int] = []
+    for word in words {
+        values = values.push(to_int(word).ok_or("forms.txt line ${line}: bad number ${word}")?)
+    }
+    Ok(values)
+}
+
+fn split_template(rest: Str) -> List[Str] {
+    match rest.index_of(" | ") {
+        Some(at) => [rest.slice(0, at), rest.slice(at + 3, rest.len())],
+        None => [rest, ""],
+    }
+}
+
+fn words_of(text: Str) -> List[Str] {
+    text.split(" ").filter(fn(w) { w != "" })
+}
+
+fn row_of(kind: RowKind, rest: Str, line: Int) -> Row {
+    let halves = split_template(rest)
+    let words = words_of(halves[0])
+    let distinct = words.contains("distinct")
+    let classes = words.drop(1).filter(fn(w) { w != "distinct" })
+    Row { kind: kind, name: words[0], classes: classes, distinct: distinct, template: halves[1], line: line, extra: [], texts: [] }
+}
+
+fn parse_forms(text: Str) -> Result[List[Row], Str] {
+    let mut rows: List[Row] = []
+    for entry in text.split("\n").enumerate() {
+        let line = entry.index + 1
+        let source = entry.item.trim()
+        if source == "" || source.starts_with("helpers:") {
+            continue
+        }
+        let words = words_of(source)
+        let rest = source.slice(words[0].len() + 1, source.len())
+        match words[0] {
+            "word" => rows = rows.push(row_of(WordRow, rest, line)),
+            "emit" => rows = rows.push(row_of(EmitRow, rest, line)),
+            "fixup" => rows = rows.push(row_of(FixupRow, rest, line)),
+            "exhaustive" => rows = rows.push(row_of(ExhaustiveRow, rest, line)),
+            "case" => {
+                if rows.len() == 0 {
+                    return Err("forms.txt line ${line}: a case before any row")
+                }
+                let last = rows.len() - 1
+                let halves = split_template(rest)
+                let fields = words_of(halves[0])
+                if fields[0] != rows[last].name {
+                    return Err("forms.txt line ${line}: case ${fields[0]} after row ${rows[last].name}")
+                }
+                let values = int_values(fields.drop(1), line)?
+                if values.len() != variable_classes(rows[last]).len() {
+                    return Err("forms.txt line ${line}: ${values.len()} values for ${variable_classes(rows[last]).len()} operands")
+                }
+                rows[last].extra = rows[last].extra.push(values)
+                rows[last].texts = rows[last].texts.push(halves[1])
+            },
+            _ => return Err("forms.txt line ${line}: unknown line kind ${words[0]}"),
+        }
+    }
+    Ok(rows)
+}
+
+fn statements(text: Str) -> List[Str] {
+    text.split(" ; ").map(fn(s) { s.trim() })
+}
+
+fn target_index(rows: List[Row], kind: RowKind) -> List[Int] {
+    range(0, rows.len()).filter(fn(i) { rows[i].kind == kind })
+}
+
+fn word_cases(tables: Tables, rows: List[Row]) -> List[Case] {
+    let mut cases: List[Case] = []
+    for r in target_index(rows, WordRow) {
+        for values in row_cases(tables, rows[r]) {
+            cases = cases.push(Case { row: r, values: values, text: rendered(tables, rows[r].template, rows[r].classes, operands_of(rows[r], values)) })
+        }
+    }
+    cases
+}
+
+fn emit_cases(rows: List[Row]) -> List[Case] {
+    let mut cases: List[Case] = []
+    for r in target_index(rows, EmitRow) {
+        for k in range(0, rows[r].extra.len()) {
+            cases = cases.push(Case { row: r, values: rows[r].extra[k], text: rows[r].texts[k] })
+        }
+    }
+    cases
+}
+
+fn target_class(row: Row) -> Str {
+    row.classes.find(fn(c) { is_target(c) }).unwrap_or("")
+}
+
+fn target_offset(row: Row, values: List[Int]) -> Int {
+    let classes = variable_classes(row)
+    values[range(0, classes.len()).find(fn(j) { is_target(classes[j]) }).unwrap_or(0)]
+}
+
+fn target_address(row: Row, values: List[Int]) -> Int {
+    let offset = target_offset(row, values)
+    if target_class(row).starts_with("br") { TEXT_ADDRESS + 4 * offset } else { TEXT_PAGE + offset }
+}
+
+fn fixup_cases(tables: Tables, rows: List[Row]) -> List[Case] {
+    let mut cases: List[Case] = []
+    for r in target_index(rows, FixupRow) {
+        for values in row_cases(tables, rows[r]) {
+            cases = cases.push(Case { row: r, values: values, text: rendered(tables, rows[r].template, rows[r].classes, operands_of(rows[r], values)) })
+        }
+    }
+    cases
+}
+
+fn origin(rows: List[Row], case: Case) -> Str {
+    "forms.txt line ${rows[case.row].line} ${rows[case.row].name} ${case.values}: ${case.text}"
+}
+
+fn heredoc(name: Str, lines: List[Str]) -> Str {
+    "cat > ${name} <<'EOF'\n" + lines.join("\n") + "\nEOF\n"
+}
+
+fn shell(rows: List[Row], words: List[Case], emits: List[Case], fixups: List[Case]) -> Shell {
+    let mut script = "set -e\n${PACKAGES}\necho '@@ version'\nllvm-mc --version\n"
+    let mut origins: List[Str] = []
+    script = script + heredoc("w.s", words.map(fn(c) { c.text }))
+    origins = origins + words.map(fn(c) { origin(rows, c) })
+    script = script + "echo '@@ words'\nllvm-mc ${MC_FLAGS} -show-encoding w.s\n"
+    let mut emit_lines: List[Str] = []
+    let mut emit_counts: List[Int] = []
+    for k in range(0, emits.len()) {
+        let parts = statements(emits[k].text)
+        emit_lines = emit_lines.push(".section .text.e${k},\"ax\"") + parts
+        emit_counts = emit_counts.push(parts.len())
+    }
+    script = script + heredoc("e.s", emit_lines)
+    script = script + "llvm-mc ${MC_FLAGS} -filetype=obj e.s -o e.o\necho '@@ emits'\nllvm-objdump -d e.o\n"
+    let mut fixup_counts: List[Int] = []
+    for k in range(0, fixups.len()) {
+        let parts = statements(fixups[k].text)
+        fixup_counts = fixup_counts.push(parts.len())
+        let target = target_address(rows[fixups[k].row], fixups[k].values)
+        script = script + heredoc("f.s", parts)
+        script = script + "llvm-mc ${MC_FLAGS} -filetype=obj f.s -o f.o\nld.lld -Ttext=${hex_long(TEXT_ADDRESS)} --defsym far=${hex_long(target)} ${LINK_FLAGS} f.o -o f\necho '@@ fixup ${k}'\nllvm-objdump -d f\n"
+    }
+    script = script + heredoc("r.s", ["adrp x1, far", "add x1, x1, :lo12:far"])
+    script = script + "llvm-mc ${MC_FLAGS} -filetype=obj r.s -o r.o\nld.lld -Ttext=${hex_long(TEXT_PAGE)} --defsym far=${hex_long(RELAX_TARGET)} r.o -o r\necho '@@ relax'\nllvm-objdump -d r\n"
+    Shell { script: script, origins: origins, word_count: words.len(), emit_counts: emit_counts, fixup_counts: fixup_counts }
+}
+
+fn encoding_byte(token: Str) -> Option[Int] {
+    let t = token.trim()
+    if t == "A" {
+        return Some(0)
+    }
+    if t.starts_with("0x") {
+        return parse_hex(t.slice(2, t.len()))
+    }
+    if t.starts_with("0b") {
+        let mut value = 0
+        for c in t.slice(2, t.len()).chars() {
+            value = value * 2 + (if c == "1" { 1 } else { 0 })
+        }
+        return Some(value)
+    }
+    None
+}
+
+fn encoding_word(line: Str) -> Option[Int] {
+    let at = line.index_of("encoding: [")?
+    let rest = line.slice(at + 11, line.len())
+    let end = rest.index_of("]")?
+    let tokens = rest.slice(0, end).split(",")
+    if tokens.len() != 4 {
+        return None
+    }
+    let mut word = 0
+    for k in range(0, 4) {
+        word = bor(word, shl(encoding_byte(tokens[k])?, 8 * k))
+    }
+    Some(word)
+}
+
+fn listing_word(line: Str) -> Option[Int] {
+    let t = line.trim()
+    let colon = t.index_of(":")?
+    let _address = parse_hex(t.slice(0, colon))?
+    let rest = t.slice(colon + 1, t.len()).trim()
+    if rest.len() < 8 {
+        return None
+    }
+    let word = parse_hex(rest.slice(0, 8))?
+    if rest.len() > 8 && !rest.slice(8, 9).is_space() {
+        return None
+    }
+    Some(word)
+}
+
+fn listing_words(lines: List[Str]) -> List[Int] {
+    let mut words: List[Int] = []
+    for line in lines {
+        match listing_word(line) {
+            Some(w) => words = words.push(w),
+            None => {},
+        }
+    }
+    words
+}
+
+fn sections(stdout: Str) -> Map[Str, List[Str]] {
+    let mut found: Map[Str, List[Str]] = empty_map()
+    let mut current = ""
+    for line in stdout.split("\n") {
+        if line.starts_with("@@ ") {
+            current = line.slice(3, line.len())
+            found[current] = []
+        } else if current != "" {
+            found[current] = found[current].push(line)
+        }
+    }
+    found
+}
+
+fn section(found: Map[Str, List[Str]], name: Str) -> Result[List[Str], Str] {
+    found.get(name).ok_or("the container printed no ${name} section")
+}
+
+fn emit_words(lines: List[Str]) -> Map[Int, List[Int]] {
+    let mut words: Map[Int, List[Int]] = empty_map()
+    let mut current = -1
+    let marker = "Disassembly of section .text.e"
+    for line in lines {
+        if line.starts_with(marker) {
+            current = to_int(line.slice(marker.len(), line.len()).replace(":", "")).unwrap_or(-1)
+            words[current] = []
+            continue
+        }
+        if current < 0 {
+            continue
+        }
+        match listing_word(line) {
+            Some(w) => words[current] = words[current].push(w),
+            None => {},
+        }
+    }
+    words
+}
+
+fn parse_results(shell: Shell, stdout: Str) -> Result[Results, Str] {
+    let found = sections(stdout)
+    let version = section(found, "version")?.filter(fn(l) { l.contains("LLVM version") })
+    if version.len() != 1 || !version[0].trim().starts_with("LLVM version ${LLVM_MAJOR}.") {
+        return Err("llvm-mc --version does not name LLVM ${LLVM_MAJOR}: ${version}")
+    }
+    let mut words: List[Int] = []
+    for line in section(found, "words")? {
+        if !line.contains("encoding:") {
+            continue
+        }
+        words = words.push(encoding_word(line).ok_or("cannot read the encoding in: ${line}")?)
+    }
+    if words.len() != shell.word_count {
+        return Err("llvm-mc printed ${words.len()} encodings for ${shell.word_count} word cases")
+    }
+    let by_section = emit_words(section(found, "emits")?)
+    let mut emits: List[List[Int]] = []
+    for k in range(0, shell.emit_counts.len()) {
+        let got = by_section.get(k).ok_or("llvm-objdump printed no section .text.e${k}")?
+        if got.len() != shell.emit_counts[k] {
+            return Err("section .text.e${k}: ${got.len()} words for ${shell.emit_counts[k]} statements")
+        }
+        emits = emits.push(got)
+    }
+    let mut fixups: List[List[Int]] = []
+    for k in range(0, shell.fixup_counts.len()) {
+        let got = listing_words(section(found, "fixup ${k}")?)
+        if got.len() != shell.fixup_counts[k] {
+            return Err("fixup case ${k}: ${got.len()} words for ${shell.fixup_counts[k]} statements")
+        }
+        fixups = fixups.push(got)
+    }
+    let relaxed = listing_words(section(found, "relax")?)
+    if relaxed.len() != 2 || relaxed[0] != NOP_WORD || band(relaxed[1], ADR_MASK) != ADR_WORD {
+        return Err("ld.lld no longer relaxes a near adrp and add pair (got ${relaxed.map(hex_word)}); the --no-relax reason is gone, revisit memory-safety §5.5.1")
+    }
+    Ok(Results { version: version[0].trim(), words: words, emits: emits, fixups: fixups })
+}
+
+fn error_report(shell: Shell, stderr: Str) -> Str {
+    let errors = stderr.split("\n").filter(fn(l) { l.contains("error:") })
+    let mut lines: List[Str] = []
+    for e in errors {
+        lines = lines.push(e)
+        if e.starts_with("w.s:") {
+            match to_int(e.split(":")[1]) {
+                Some(n) => if n >= 1 && n <= shell.origins.len() { lines = lines.push("    " + shell.origins[n - 1]) },
+                None => {},
+            }
+        }
+    }
+    if lines.len() == 0 { stderr } else { lines.join("\n") }
+}
+
+fn container(shell: Shell) -> Result[Results, Str] uses process {
+    let mut cmd = command("docker", ["run", "-i", "--rm", IMAGE, "sh", "-s"])
+    cmd.stdin = shell.script
+    cmd.timeout_millis = DOCKER_MILLIS
+    let out = run(cmd)?
+    if out.timed_out {
+        return Err("the container ran past ${DOCKER_MILLIS} ms")
+    }
+    if out.status != 0 || out.stderr.contains("error:") {
+        return Err("the container failed (status ${out.status}):\n" + error_report(shell, out.stderr))
+    }
+    parse_results(shell, out.stdout)
+}
+
+fn table_value(class: Str, value: Int) -> Str {
+    if class == "limm" || class == "limm_all" { hex_long(value) } else { to_str(value) }
+}
+
+fn element(offset: Int) -> Str {
+    if offset == 0 { "t[i]" } else { "t[i + ${offset}]" }
+}
+
+fn call_argument(class: Str, offset: Int) -> Str {
+    match class {
+        "bool" => element(offset) + " == 1",
+        "limm" => "fields_of(${element(offset)})",
+        "limm_all" => "fields_of(${element(offset)})",
+        _ => element(offset),
+    }
+}
+
+fn word_call(row: Row) -> Str {
+    let mut arguments: List[Str] = []
+    let mut next = 0
+    for class in row.classes {
+        if is_constant(class) {
+            arguments = arguments.push(class.slice(1, class.len()))
+        } else {
+            arguments = arguments.push(call_argument(class, next))
+            next += 1
+        }
+    }
+    "${row.name}(${arguments.join(", ")})"
+}
+
+fn word_test(row: Row, cases: List[Case], words: List[Int]) -> List[Str] {
+    let classes = variable_classes(row)
+    let width = classes.len()
+    let mut entries: List[Str] = []
+    for k in range(0, cases.len()) {
+        let values = range(0, width).map(fn(j) { table_value(classes[j], cases[k].values[j]) })
+        entries = entries.push("        " + values.push(hex_word(words[k])).join(", "))
+    }
+    [
+        "test \"${row.name} line ${row.line}\" {",
+        "    let t = [",
+        entries.join(",\n"),
+        "    ]",
+        "    let mut i = 0",
+        "    while i < t.len() {",
+        "        assert t.slice(i, i + ${width}).push(${word_call(row)}) == t.slice(i, i + ${width + 1})",
+        "        i += ${width + 1}",
+        "    }",
+        "}",
+    ]
+}
+
+fn word_list(words: List[Int]) -> Str {
+    "[" + words.map(hex_word).join(", ") + "]"
+}
+
+fn emit_test(row: Row, cases: List[Case], words: List[List[Int]]) -> List[Str] {
+    let mut lines = ["test \"${row.name} line ${row.line}\" {"]
+    for k in range(0, cases.len()) {
+        let arguments = cases[k].values.map(fn(v) { to_str(v) }).join(", ")
+        lines = lines.push("    let mut asm_${k} = new_asm()")
+        lines = lines.push("    ${row.name}(mut asm_${k}, ${arguments})")
+        lines = lines.push("    assert resolved(asm_${k}, 0, 0, 0) == ${word_list(words[k])}")
+    }
+    lines.push("}")
+}
+
+fn fixup_lines(row: Row, case: Case, k: Int, words: List[Int]) -> List[Str] {
+    let classes = variable_classes(row)
+    let class = target_class(row)
+    let target = target_address(row, case.values)
+    let mut lines = ["    let mut asm_${k} = new_asm()", "    emit(mut asm_${k}, ${hex_word(NOP)})"]
+    let mut arguments: List[Str] = []
+    for j in range(0, classes.len()) {
+        if !is_target(classes[j]) {
+            arguments = arguments.push(to_str(case.values[j]))
+        } else if class == "data21" {
+            arguments = arguments.push(to_str(DATA_OFFSET))
+        } else if class == "bss21" {
+            arguments = arguments.push(to_str(BSS_OFFSET))
+        } else {
+            let index = (target - TEXT_ADDRESS) / 4 + 1
+            lines = lines.push("    let far_${k} = far_label(mut asm_${k}, ${index})")
+            arguments = arguments.push("far_${k}")
+        }
+    }
+    lines = lines.push("    ${row.name}(mut asm_${k}, ${arguments.join(", ")})")
+    let data = if class == "data21" { target - DATA_OFFSET } else if class == "bss21" { target - BSS_OFFSET - BSS_DATA_SIZE } else { 0 }
+    let size = if class == "bss21" { BSS_DATA_SIZE } else { 0 }
+    lines.push("    assert resolved(asm_${k}, ${TEXT_ADDRESS - 4}, ${data}, ${size}) == ${word_list([NOP] + words)}")
+}
+
+fn fixup_test(row: Row, cases: List[Case], words: List[List[Int]]) -> List[Str] {
+    let mut lines = ["test \"${row.name} line ${row.line}\" {"]
+    for k in range(0, cases.len()) {
+        lines = lines + fixup_lines(row, cases[k], k, words[k])
+    }
+    lines.push("}")
+}
+
+fn exhaustive_test(tables: Tables, row: Row) -> List[Str] {
+    let head = "test \"${row.name} line ${row.line}\" {"
+    match row.name {
+        "logical_immediate" => [
+            head,
+            "    for value in LOGICAL_IMMEDIATES {",
+            "        assert [value, fields_of(value)] != [value, -1]",
+            "    }",
+            "    assert logical_immediate(0) == None",
+            "    assert logical_immediate(-1) == None",
+            "}",
+        ],
+        "logical_immediate_value" => [
+            head,
+            "    for value in LOGICAL_IMMEDIATES {",
+            "        assert [value, logical_immediate_value(fields_of(value))] == [value, value]",
+            "    }",
+            "}",
+        ],
+        "float_imm8" => {
+            let entries = range(0, 256).map(fn(imm8) { "        ${hex_long(float_bits_for(imm8))}, ${imm8}" })
+            [
+                head,
+                "    let t = [",
+                entries.join(",\n"),
+                "    ]",
+                "    let mut i = 0",
+                "    while i < t.len() {",
+                "        assert [t[i], float_imm8(t[i]).unwrap_or(-1)] == [t[i], t[i + 1]]",
+                "        assert [t[i], float_imm8(t[i] + 1).unwrap_or(-1)] == [t[i], -1]",
+                "        i += 2",
+                "    }",
+                "}",
+            ]
+        },
+        _ => unreachable("exhaustive row ${row.name}"),
+    }
+}
+
+fn of_row(cases: List[Case], r: Int) -> List[Int] {
+    range(0, cases.len()).filter(fn(k) { cases[k].row == r })
+}
+
+fn module_text(tables: Tables, rows: List[Row], cases: List[List[Case]], results: Results) -> Str {
+    let word_cases = cases[0]
+    let emit_cases = cases[1]
+    let fixup_cases = cases[2]
+    let used = rows.map(fn(r) { r.name }) + ["new_asm", "new_label", "resolve", "Layout", "Asm", "emit"]
+    let mut names: Map[Str, Bool] = empty_map()
+    for name in used {
+        names[name] = true
+    }
+    let mut lines = [
+        "module arm64_vectors",
+        "",
+        "import arm64 (${names.keys().join(", ")})",
+        "",
+        "const LLVM_IMAGE: Str = \"${IMAGE}\"",
+        "const LLVM_MAJOR: Str = \"${LLVM_MAJOR}\"",
+        "const LLVM_VERSION: Str = \"${results.version}\"",
+        "const LLVM_COMMAND: Str = \"llvm-mc ${MC_FLAGS} -show-encoding, or -filetype=obj and llvm-objdump -d; ld.lld -Ttext=${hex_long(TEXT_ADDRESS)} --defsym far=<target> ${LINK_FLAGS}\"",
+        "const GENERATOR: Str = \"${GENERATOR}\"",
+        "const LOGICAL_IMMEDIATES: List[Int] = [",
+        tables.logical.map(fn(v) { "    " + hex_long(v) }).join(",\n"),
+        "]",
+        "",
+        "test \"the header names the pinned llvm\" {",
+        "    assert LLVM_IMAGE.contains(\"@sha256:\")",
+        "    assert LLVM_VERSION.starts_with(\"LLVM version \" + LLVM_MAJOR + \".\")",
+        "    assert LLVM_COMMAND.contains(\"--no-relax\")",
+        "    assert GENERATOR.ends_with(\"tools/arm64_vectors.zt\")",
+        "}",
+        "",
+        "fn fields_of(value: Int) -> Int {",
+        "    logical_immediate(value).unwrap_or(-1)",
+        "}",
+        "",
+        "fn far_label(asm: mut Asm, index: Int) -> Int {",
+        "    let label = new_label(mut asm)",
+        "    asm.labels[label] = index",
+        "    label",
+        "}",
+        "",
+        "fn resolved(asm: Asm, text: Int, data: Int, size: Int) -> List[Int] {",
+        "    let mut done = asm",
+        "    resolve(mut done, Layout { text_addr: text, data_addr: data }, size)",
+        "    done.code",
+        "}",
+    ]
+    for r in range(0, rows.len()) {
+        let row = rows[r]
+        let body = match row.kind {
+            WordRow => {
+                let picked = of_row(word_cases, r)
+                word_test(row, picked.map(fn(k) { word_cases[k] }), picked.map(fn(k) { results.words[k] }))
+            },
+            EmitRow => {
+                let picked = of_row(emit_cases, r)
+                emit_test(row, picked.map(fn(k) { emit_cases[k] }), picked.map(fn(k) { results.emits[k] }))
+            },
+            FixupRow => {
+                let picked = of_row(fixup_cases, r)
+                fixup_test(row, picked.map(fn(k) { fixup_cases[k] }), picked.map(fn(k) { results.fixups[k] }))
+            },
+            ExhaustiveRow => exhaustive_test(tables, row),
+        }
+        lines = lines.push("") + body
+    }
+    lines.join("\n") + "\n"
+}
+
+fn generate() -> Result[Str, Str] uses fs, process, io {
+    let tables = tables()
+    let rows = parse_forms(read_file(FORMS_PATH).map_err(fn(_) { "cannot read ${FORMS_PATH}" })?)?
+    let words = word_cases(tables, rows)
+    let emits = emit_cases(rows)
+    let fixups = fixup_cases(tables, rows)
+    print("${rows.len()} rows: ${words.len()} word cases, ${emits.len()} emit cases, ${fixups.len()} fixup cases")
+    let shell = shell(rows, words, emits, fixups)
+    let results = container(shell)?
+    print("${results.version}; the relax check holds")
+    Ok(module_text(tables, rows, [words, emits, fixups], results))
+}
+
+fn main() -> Result[Unit, Str] uses io, fs, env, process {
+    let check_only = args().contains("--check")
+    let text = match generate() {
+        Ok(t) => t,
+        Err(why) => {
+            eprint(why)
+            exit(1)
+        },
+    }
+    if check_only {
+        let current = read_file(OUTPUT_PATH).unwrap_or("")
+        if current != text {
+            eprint("${OUTPUT_PATH} differs from what ${GENERATOR} generates")
+            exit(1)
+        }
+        print("${OUTPUT_PATH} is current")
+    } else {
+        write_file(OUTPUT_PATH, text).map_err(fn(_) { "cannot write ${OUTPUT_PATH}" })?
+        print("wrote ${OUTPUT_PATH}")
+    }
+    Ok(())
+}
+
+test "every 64-bit logical immediate is enumerated once" {
+    let values = logical_immediates()
+    assert values.contains(6_148_914_691_236_517_205)
+    assert values.contains(0 - 9_223_372_036_854_775_807 - 1)
+    assert !values.contains(0)
+    assert !values.contains(-1)
+}
+
+test "float immediates render exactly" {
+    assert float_text(112) == "1.0000"
+    assert float_text(96) == "0.50000"
+    assert float_text(127) == "1.9375"
+    assert float_text(240) == "-1.0000"
+    assert float_text(63) == "31.0"
+    assert float_text(64) == "0.1250000"
+    assert float_bits_for(112) == float_bits(1.0)
+    assert float_bits_for(64) == float_bits(0.125)
+    assert float_bits_for(63) == float_bits(31.0)
+    assert float_bits_for(224) == float_bits(-0.5)
+}
+
+test "templates render registers, constants and list offsets" {
+    let t = tables()
+    assert rendered(t, "ld1 { $0.16b, $0+1.16b }, [$2]", ["v", "=2", "xsp"], [31, 0, 31]) == "ld1 { v31.16b, v0.16b }, [sp]"
+    assert rendered(t, "b.$0 far", ["cond16", "br19"], [14, 0]) == "b.al far"
+    assert rendered(t, "tst $0, #$1", ["w", "wbit"], [31, 31]) == "tst wzr, #2147483648"
+}
+
+test "llvm encodings and listings read back as words" {
+    assert encoding_word("\tadd x1, x2, #3   // encoding: [0x41,0x0c,0x00,0x91]") == Some(2_432_699_457)
+    assert encoding_word("tbz w3, #2, .Ltmp0  // encoding: [0bAAA00011,A,0b00010AAA,0x36]") == Some(907_018_243)
+    assert listing_word("       c: b5ffffac     \tcbnz\tx12, 0x0 <.text.e0>") == Some(3_053_453_228)
+    assert listing_word("0000000000000000 <.text.e0>:") == None
+    assert listing_word("Disassembly of section .text.e0:") == None
+}
+
+test "cases vary one operand at a time and drop equal registers when asked" {
+    let t = tables()
+    let row = Row { kind: WordRow, name: "stlxr", classes: ["w", "x", "xsp"], distinct: true, template: "", line: 1, extra: [], texts: [] }
+    let cases = row_cases(t, row)
+    assert cases[0] == [5, 10, 20]
+    assert cases.len() == 1 + 18
+    assert !cases.contains([31, 31, 31])
+}

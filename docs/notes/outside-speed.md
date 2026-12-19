@@ -457,3 +457,13 @@ memory; `docker` takes the Docker lock, `host` copies the binaries to the Ubuntu
 `~/.cache/zontan-native/gate3-work` (not in git): `v3`, `vA`, `vH`, `vL`, `vN` library copies, `stdnc` and `stdplus`
 std copies for `ZONTAN_STD_DIR`; `prof/` holds the parse-only programs (`prof.zt <records> <plain|quoted> <repeats>`),
 the variants `vN`, `vS`, `vO`, `vR`, `vP`, `vQ`, the `stdx` std copy and `time.py`.
+
+## Sources read and not opened
+
+Read: this repository (its code, SPEC, byte-search, the pilot csv library and measurements made here), with these
+outside names: a Go oracle program for the csv library, 100,000 texts and 100,000 row lists (§1, §6.3), and `perf` as a
+profiler (§2.3). Loop-invariant code motion and loop unswitching are named as techniques without a source (§4, §6, §11).
+The note names no other source outside this repository.
+No record of what was not opened.
+Section added 2026-12-10 from the note's text and its commit messages; the sessions that wrote the note kept no reading
+list.

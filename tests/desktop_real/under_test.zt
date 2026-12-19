@@ -1,0 +1,179 @@
+module under_test
+
+import std.io (print, eprint)
+import std.env (args)
+import std.time (monotonic_nanos, sleep_millis)
+import std.desktop (Shell, ShellEvent, KeyEvent, KeyKind, KeyStroke, MenuEntry, MenuItem, open_shell, next_event_within, watch_keys, replace_key, press, front_app, set_status)
+
+const NANOS_PER_MILLI: Int = 1000000
+const POLL_MILLIS: Int = 50
+const X_CODE: Int = 7
+const BETWEEN_KEYS_MILLIS: Int = 2
+const SLOW_EVERY: Int = 10
+const REPLACEMENT: Str = "ạ"
+
+fn millis_arg(index: Int) -> Int uses env {
+    to_int(args()[index]).unwrap_or(0)
+}
+
+fn split_text() -> Str {
+    "xxxxxxxxxxxxxxxxxxx😀zzzzzzzzzzzzzzzzzzzzzzzzz"
+}
+
+fn plain_stroke(code: Int) -> KeyStroke {
+    KeyStroke { code: code, shift: false, control: false, option: false, command: false }
+}
+
+fn answered(shell: Shell, mode: Str, key: KeyEvent) -> Unit uses io, keys {
+    match key.kind {
+        Down => print("saw ${key.text}"),
+        _ => return,
+    }
+    if key.text != "a" {
+        return
+    }
+    if mode == "loopback" {
+        let _ = replace_key(shell, 0, "ạ")
+    } else if mode == "order" {
+        press(shell, plain_stroke(X_CODE))
+        let _ = replace_key(shell, 0, "y")
+    } else if mode == "split" {
+        let _ = replace_key(shell, 0, split_text())
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io, env, time, desktop, keys {
+    let mode = args()[0]
+    let quiet = millis_arg(1) * NANOS_PER_MILLI
+    let limit = millis_arg(2) * NANOS_PER_MILLI
+    let shell = open_shell()?
+    match watch_keys(shell) {
+        Ok(_) => eprint("ready"),
+        Err(problem) => {
+            eprint("skip: ${problem}")
+            return Ok(())
+        }
+    }
+    if mode == "silent" {
+        sleep_millis(limit / NANOS_PER_MILLI)
+        return Ok(())
+    }
+    if mode == "during_key" {
+        requests_during_keys(shell, quiet, limit)
+        return Ok(())
+    }
+    if mode == "late_request" {
+        requests_near_deadline(shell, quiet, limit)
+        return Ok(())
+    }
+    let start = monotonic_nanos()
+    let mut last = 0
+    while true {
+        let now = monotonic_nanos()
+        if now - start > limit || (last > 0 && now - last > quiet) {
+            break
+        }
+        match next_event_within(shell, POLL_MILLIS) {
+            Some(Key(key)) => {
+                answered(shell, mode, key)
+                last = monotonic_nanos()
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn typed_a(event: Option[ShellEvent]) -> Bool {
+    match event {
+        Some(Key(key)) => match key.kind {
+            Down => key.text == "a",
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn show_mode(shell: Shell, count: Int) -> Unit uses desktop {
+    let title = if count % 2 == 0 { "V" } else { "E" }
+    set_status(shell, title, [Item(MenuItem { title: "Telex", checked: count % 2 == 0 }), Item(MenuItem { title: "VNI", checked: count % 2 == 1 }), Separator, Item(MenuItem { title: "Settings", checked: false }), Item(MenuItem { title: "Quit", checked: false })])
+}
+
+fn named(name: Str) -> Str {
+    if byte_len(name) > 0 { "named" } else { "unnamed" }
+}
+
+fn shown(flag: Bool) -> Str {
+    if flag { "true" } else { "false" }
+}
+
+fn requests_during_keys(shell: Shell, quiet: Int, limit: Int) -> Unit uses io, time, desktop, keys {
+    let start = monotonic_nanos()
+    let mut last = 0
+    let mut keys = 0
+    let mut refused = 0
+    let mut unnamed = 0
+    let mut between = 0
+    let mut slowest = 0
+    while true {
+        let now = monotonic_nanos()
+        if now - start > limit || (last > 0 && now - last > quiet) {
+            break
+        }
+        let event = next_event_within(shell, BETWEEN_KEYS_MILLIS + between % 3)
+        if typed_a(event) {
+            let seen = monotonic_nanos()
+            show_mode(shell, keys)
+            if named(front_app(shell)) == "unnamed" {
+                unnamed = unnamed + 1
+            }
+            if !replace_key(shell, 0, REPLACEMENT) {
+                refused = refused + 1
+            }
+            slowest = max(slowest, monotonic_nanos() - seen)
+            if keys % 2 == 1 && named(front_app(shell)) == "unnamed" {
+                unnamed = unnamed + 1
+            }
+            keys = keys + 1
+            last = monotonic_nanos()
+        } else if event.is_none() {
+            if named(front_app(shell)) == "unnamed" {
+                unnamed = unnamed + 1
+            }
+            between = between + 1
+        }
+    }
+    print("keys ${keys} refused ${refused} unnamed ${unnamed} between ${between} slowest_ms ${slowest / NANOS_PER_MILLI}")
+}
+
+fn requests_near_deadline(shell: Shell, quiet: Int, limit: Int) -> Unit uses io, time, desktop, keys {
+    let sleeps = [45, 80, 50, 80, 55, 80]
+    let start = monotonic_nanos()
+    let mut last = 0
+    let mut keys = 0
+    let mut expected = ""
+    while true {
+        let now = monotonic_nanos()
+        if now - start > limit || (last > 0 && now - last > quiet) {
+            break
+        }
+        if typed_a(next_event_within(shell, POLL_MILLIS)) {
+            if keys % SLOW_EVERY == SLOW_EVERY - 1 {
+                let slow = sleeps[(keys / SLOW_EVERY) % sleeps.len()]
+                sleep_millis(slow)
+                show_mode(shell, keys)
+                let name = front_app(shell)
+                let replaced = replace_key(shell, 0, REPLACEMENT)
+                print("slow ${slow} ${shown(replaced)} ${named(name)}")
+                expected = expected + if replaced { REPLACEMENT } else { "a" }
+            } else {
+                let replaced = replace_key(shell, 0, REPLACEMENT)
+                print("fast ${shown(replaced)}")
+                expected = expected + if replaced { REPLACEMENT } else { "a" }
+            }
+            keys = keys + 1
+            last = monotonic_nanos()
+        }
+    }
+    print("expect ${expected}")
+}

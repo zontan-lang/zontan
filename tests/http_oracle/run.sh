@@ -9,7 +9,7 @@ trap 'rm -rf "$work"' EXIT
 
 if [ "${1:-}" = "--mutant" ]; then
     cp "$root/lib/runtime_math.zt" "$work/"
-    sed 's/put_str(incoming.buffer, 0, raw_byte_slice(incoming.buffer, from, incoming.size))/put_str(incoming.buffer, 0, raw_byte_slice(incoming.buffer, from + 1, incoming.size))/' \
+    sed 's/let tail = raw_byte_slice(incoming.buffer, from, incoming.size)/let tail = raw_byte_slice(incoming.buffer, from + 1, incoming.size)/' \
         "$root/lib/runtime.zt" > "$work/runtime.zt"
     if cmp -s "$root/lib/runtime.zt" "$work/runtime.zt"; then
         echo "mutant: the compaction line was not found in lib/runtime.zt" >&2

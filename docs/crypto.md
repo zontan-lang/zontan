@@ -27,7 +27,7 @@ from, what is promised about secrets, and how all of it is measured. Goal 2's po
 | Effects | none, except `rand` for `random_bytes`; hashing a stream needs nothing beyond what opened it |
 | Speed | kernels for the loops (SHA-1/256/512 instructions and MD5 on arm64, hex and base64 everywhere) at <= 1.2x Go; Zontan reference code for the hashes elsewhere (x86-64) |
 | Secrets in memory | never erased, said plainly (§4), as in Go and Python |
-| wasm | build error, like every program that uses `Bytes` |
+| wasm | hashes, HMAC, PBKDF2 build and run; the text kernels, `random_bytes` and the ciphers are a build error (since 2026-12-11) |
 | TLS primitives | AES-GCM, ChaCha20-Poly1305, HKDF, X25519, RSA and ECDSA verification in a module only the standard library can import; public only after a design of their own (§11) |
 | Order | 1 compiler support, encodings, compare, random; 2 hashes, HMAC, PBKDF2; 3 eval task; 4-5 TLS primitives |
 
@@ -137,8 +137,8 @@ was being decoded: `from_hex(field).map_err(fn(e) { "${name}: ${e}" })?`.
 - Everything except `random_bytes` is pure, so a `test` block checks hashes, encodings and HMACs without effects.
 - Aborts: `random_bytes` with a negative `n`, `pbkdf2_sha256` with `iterations` or `length` below 1. Nothing else
   aborts; a hash takes any input that fits in memory.
-- Building a program that uses std.crypto for wasm is an error, as for every program that mentions `Bytes`
-  (docs/bytes.md §7: wasm is frozen).
+- On wasm the hashes, HMAC and PBKDF2 build and run (since 2026-12-11); `hex`, `from_hex`, `base64`, `from_base64`,
+  `constant_time_equal`, `random_bytes` and the ciphers are a build error there.
 
 ## 3. What an agent writes
 
@@ -387,7 +387,8 @@ whitespace costs one pass.
 - Zontan versions of the five block functions: 32-bit words as `Int` masked with `0xffff_ffff`, 64-bit SHA-512 words
   with `wrapping_add`, rotations as `bor(ushr(x, n), shl(x, 64 - n))` (masked for 32 bits), message words through
   `be32`/`be64`/`le32`. They run on x86-64, on arm64 CPUs without the instructions and in the kernel tests.
-  `compiler/sha256.zt` stays (the compiler keeps its own copy; moving it needs a seed refresh, §10).
+  `compiler/sha256.zt` is gone since 2026-12-11: Mach-O signing calls `std.crypto`'s `sha256`, which the seeds already
+  carried, so no seed refresh was needed.
 - **Streams**: a running state, a pending tail shorter than one block and a total length; each chunk first completes
   the pending block, then hands all its whole blocks to the kernel in one call (no copy of the chunk), and keeps the
   rest as the new tail.
@@ -509,7 +510,8 @@ import, the `Bytes`/`Str` split, the digest printed without `.hex()`) and fixed 
 - **Generic code speed**: shifts by a constant compiled as immediate shifts without the range check, and rotation
   patterns as `ror`; both help the reference code and agents' own bit code. Measure on the reference SHA-256 (89-91
   MB/s today).
-- **The compiler's own SHA-256** (`compiler/sha256.zt`, Mach-O code signatures) on the kernel, with a seed refresh.
+- **The compiler's own SHA-256** (`compiler/sha256.zt`, Mach-O code signatures): done 2026-12-11, the compiler calls
+  `std.crypto`'s `sha256` and the file is deleted.
 
 ## 11. TLS primitives (stages 4-5)
 

@@ -1,0 +1,528 @@
+module builders
+
+import std.task (spawn, wait)
+import std.native (str_from_bytes, str_with_room, zeroed_str, append_text, room, shorten, put_str_word, sys_read_more, new_list, poke, ascii_char, sys_open, sys_write, sys_close, sys_unlink)
+
+const STATIC_TEXT: Str = "a static text, longer than seven bytes"
+const EINVAL_RESULT: Int = -22
+const ENOBUFS_RESULT: Int = -105
+const CLOSED_FD: Int = 999_999
+const OPEN_READ: Int = 0
+const OPEN_CREATE_TRUNCATE: Int = 577
+const READ_FILE: Str = "builders_read_more.tmp"
+const FILE_TEXT: Str = "hello, room buffer"
+
+pub fn buffer_with_room(n: Int) -> Str {
+    str_with_room(n)
+}
+
+pub fn append_to(buffer: Str, text: Str) -> Unit {
+    append_text(buffer, text)
+}
+
+pub fn shorten_to(buffer: Str, n: Int) -> Unit {
+    shorten(buffer, n)
+}
+
+pub fn room_left(buffer: Str) -> Int {
+    room(buffer)
+}
+
+pub fn append_past_room() -> Unit {
+    let buffer = str_with_room(8)
+    while room(buffer) > 0 {
+        append_text(buffer, "x")
+    }
+    append_text(buffer, "y")
+}
+
+pub fn append_to_static() -> Unit {
+    append_text(STATIC_TEXT, "")
+}
+
+pub fn append_to_inline() -> Unit {
+    append_text(ascii_char(97), "b")
+}
+
+pub fn shorten_past_length() -> Unit {
+    let buffer = str_with_room(8)
+    append_text(buffer, "abc")
+    shorten(buffer, 4)
+}
+
+pub fn shorten_below_zero() -> Unit {
+    let buffer = str_with_room(8)
+    append_text(buffer, "abc")
+    shorten(buffer, -1)
+}
+
+pub fn shorten_static() -> Unit {
+    shorten(STATIC_TEXT, 0)
+}
+
+pub fn owner_appends_around_task() -> Str uses task {
+    let buffer = str_with_room(64)
+    append_text(buffer, "before spawn, ")
+    let child = spawn(fn() { byte_len(buffer) >= 0 })
+    append_text(buffer, "after spawn, ")
+    let child_read = wait(child)
+    append_text(buffer, "after wait: ${child_read}")
+    buffer
+}
+
+pub fn child_appends_to_captured() -> Result[Bool, Str] uses task {
+    let buffer = str_with_room(64)
+    append_text(buffer, "owner")
+    let child = spawn(fn() {
+        append_text(buffer, ", child")
+        true
+    })
+    wait(child)
+}
+
+fn full_buffer() -> Str {
+    let buffer = str_with_room(20)
+    while room(buffer) > 0 {
+        append_text(buffer, "z")
+    }
+    buffer
+}
+
+fn freed_block_of_nonzero_bytes(n: Int) -> Unit {
+    let buffer = str_with_room(n)
+    while room(buffer) > 0 {
+        append_text(buffer, "z")
+    }
+}
+
+fn all_zero(text: Str) -> Bool {
+    for i in range(0, byte_len(text)) {
+        if byte_at(text, i) != 0 {
+            return false
+        }
+    }
+    true
+}
+
+fn written_file(text: Str) -> Int {
+    let out = sys_open(READ_FILE, OPEN_CREATE_TRUNCATE)
+    let written = sys_write(out, text, 0, byte_len(text))
+    let closed = sys_close(out)
+    sys_open(READ_FILE, OPEN_READ)
+}
+
+fn finish_file(fd: Int) -> Unit {
+    let closed = sys_close(fd)
+    let removed = sys_unlink(READ_FILE + ascii_char(0))
+}
+
+test "str_with_room starts empty with at least the room asked for" {
+    for n in [0, 1, 7, 8, 9, 100, 5000] {
+        let buffer = str_with_room(n)
+        assert byte_len(buffer) == 0
+        assert room(buffer) >= n
+    }
+}
+
+test "zeroed_str has the length asked for and every byte zero" {
+    for n in [0, 1, 7, 8, 9, 100, 5000] {
+        let text = zeroed_str(n)
+        assert byte_len(text) == n
+        assert all_zero(text)
+    }
+}
+
+test "zeroed_str over a freed block that held nonzero bytes reads zeros" {
+    for n in [7, 24, 100, 3000] {
+        freed_block_of_nonzero_bytes(n)
+        assert all_zero(zeroed_str(n))
+    }
+}
+
+test "append_text adds the bytes and takes the room" {
+    let buffer = str_with_room(40)
+    let before = room(buffer)
+    append_text(buffer, "ab")
+    append_text(buffer, "cdefghijk")
+    append_text(buffer, "")
+    append_text(buffer, "é")
+    assert buffer == "abcdefghijké"
+    assert byte_len(buffer) == 13
+    assert room(buffer) == before - 13
+}
+
+test "an inline piece is appended whole when fewer than eight bytes of room are left" {
+    let buffer = str_with_room(16)
+    while room(buffer) > 3 {
+        append_text(buffer, "-")
+    }
+    append_text(buffer, "xyz")
+    assert room(buffer) == 0
+    assert byte_slice(buffer, byte_len(buffer) - 4, byte_len(buffer)) == "-xyz"
+}
+
+test "a short heap text equals the inline text with the same bytes" {
+    let buffer = str_with_room(3)
+    append_text(buffer, "abc")
+    assert buffer == "abc"
+    assert "abc" == buffer
+    assert buffer + "d" == "abcd"
+    let mut seen: Map[Str, Int] = empty_map()
+    seen = seen.insert("abc", 1)
+    assert seen.get(buffer) == Some(1)
+}
+
+test "room is 0 for a static and an inline text" {
+    assert room(STATIC_TEXT) == 0
+    assert room("ab") == 0
+    assert room(ascii_char(97)) == 0
+}
+
+test "the character count follows appends and shortens" {
+    let buffer = str_with_room(100)
+    for _ in range(0, 70) {
+        append_text(buffer, "a")
+    }
+    assert buffer.chars().len() == 70
+    append_text(buffer, "é")
+    assert buffer.chars().len() == 71
+    assert slice(buffer, 70, 71) == "é"
+    shorten(buffer, 70)
+    assert buffer.chars().len() == 70
+}
+
+test "a shortened text appended back to its old length shows the new characters" {
+    let buffer = str_with_room(100)
+    for _ in range(0, 35) {
+        append_text(buffer, "é")
+    }
+    assert buffer.chars()[34] == "é"
+    shorten(buffer, 0)
+    for _ in range(0, 70) {
+        append_text(buffer, "b")
+    }
+    assert byte_len(buffer) == 70
+    assert buffer.chars()[69] == "b"
+    assert buffer.chars().len() == 70
+}
+
+test "shorten keeps the first bytes" {
+    let buffer = str_with_room(16)
+    append_text(buffer, "abcdef")
+    shorten(buffer, 6)
+    assert buffer == "abcdef"
+    shorten(buffer, 2)
+    assert buffer == "ab"
+    shorten(buffer, 0)
+    assert buffer == ""
+    append_text(buffer, "xy")
+    assert buffer == "xy"
+}
+
+test "a refused read makes no system call" {
+    let buffer = str_with_room(20)
+    assert sys_read_more(CLOSED_FD, buffer, -1) == EINVAL_RESULT
+    assert sys_read_more(CLOSED_FD, STATIC_TEXT, 4) == EINVAL_RESULT
+    assert sys_read_more(CLOSED_FD, "ab", 4) == EINVAL_RESULT
+    assert sys_read_more(CLOSED_FD, full_buffer(), 4) == ENOBUFS_RESULT
+    assert byte_len(buffer) == 0
+}
+
+test "a read appends what the kernel gave, at most count and at most the room" {
+    let fd = written_file(FILE_TEXT)
+    let buffer = str_with_room(4)
+    append_text(buffer, ">")
+    assert sys_read_more(fd, buffer, 3) == 3
+    assert buffer == ">hel"
+    let got = sys_read_more(fd, buffer, 1000)
+    assert got > 0
+    assert byte_len(buffer) == 4 + got
+    let rest = str_with_room(100)
+    let more = sys_read_more(fd, rest, 1000)
+    assert byte_len(rest) == more
+    assert buffer + rest == ">${FILE_TEXT}"
+    assert sys_read_more(fd, rest, 1000) == 0
+    assert byte_len(rest) == more
+    finish_file(fd)
+}
+
+test "a read into a full buffer is refused, not taken for the end of the input" {
+    let fd = written_file(FILE_TEXT)
+    let buffer = full_buffer()
+    assert sys_read_more(fd, buffer, 10) == ENOBUFS_RESULT
+    shorten(buffer, 0)
+    assert sys_read_more(fd, buffer, 5) == 5
+    assert buffer == "hello"
+    finish_file(fd)
+}
+
+test "a read of wide bytes into a text known to be ASCII is sliced by character" {
+    let fd = written_file("été")
+    let buffer = str_with_room(16)
+    append_text(buffer, "ab")
+    assert slice(buffer, 1, 2) == "b"
+    assert sys_read_more(fd, buffer, 100) == byte_len("été")
+    assert slice(buffer, 2, 3) == "é"
+    assert slice(buffer, 4, 5) == "é"
+    assert len(buffer) == 5
+    finish_file(fd)
+}
+
+pub fn append_heap_past_room() -> Unit {
+    let buffer = str_with_room(8)
+    while room(buffer) > 0 {
+        append_text(buffer, "x")
+    }
+    append_text(buffer, "a heap text of more than seven bytes")
+}
+
+pub fn with_room_negative() -> Unit {
+    let buffer = str_with_room(-1)
+    append_text(buffer, "x")
+}
+
+pub fn zeroed_negative() -> Unit {
+    let buffer = zeroed_str(-1)
+    shorten(buffer, 0)
+}
+
+fn free_two_texts_with_room(n: Int) -> Unit {
+    let first = str_with_room(n)
+    let second = str_with_room(n)
+    append_text(first, "a")
+    append_text(second, "b")
+}
+
+test "a text with room taken back from the free list starts empty" {
+    free_two_texts_with_room(40)
+    let buffer = str_with_room(40)
+    assert byte_len(buffer) == 0
+    assert buffer == ""
+    append_text(buffer, "c")
+    assert buffer == "c"
+}
+
+test "the character count follows an append of a long piece" {
+    let buffer = str_with_room(100)
+    append_text(buffer, "ab")
+    assert buffer.chars().len() == 2
+    append_text(buffer, "cdefghijklmnopqrstuvwxyz")
+    assert buffer.chars().len() == 26
+    append_text(buffer, "ééééééééééééééééé")
+    assert buffer.chars().len() == 43
+}
+
+pub fn word_past_length() -> Unit {
+    let buffer = zeroed_str(12)
+    put_str_word(buffer, 4, 0)
+    put_str_word(buffer, 5, 0)
+}
+
+pub fn word_below_zero() -> Unit {
+    let buffer = zeroed_str(16)
+    put_str_word(buffer, -1, 0)
+}
+
+pub fn word_into_room() -> Unit {
+    let buffer = str_with_room(16)
+    put_str_word(buffer, 0, 0)
+}
+
+pub fn word_into_static() -> Unit {
+    put_str_word(STATIC_TEXT, 0, 0)
+}
+
+pub fn word_into_inline() -> Unit {
+    put_str_word(ascii_char(97), 0, 0)
+}
+
+fn little_endian_word(text: Str) -> Int {
+    let mut word = 0
+    for i in range(0, 8) {
+        word = bor(word, shl(byte_at(text, i), 8 * i))
+    }
+    word
+}
+
+test "a word is written inside the length, up to the last whole word" {
+    let buffer = zeroed_str(9)
+    put_str_word(buffer, 1, little_endian_word("abcdefgh"))
+    assert byte_len(buffer) == 9
+    assert byte_at(buffer, 0) == 0
+    assert byte_at(buffer, 1) == 97
+    assert byte_at(buffer, 8) == 104
+    shorten(buffer, 0)
+    append_text(buffer, "x")
+    assert buffer == "x"
+}
+
+test "the character count follows a written word" {
+    let buffer = zeroed_str(16)
+    put_str_word(buffer, 0, little_endian_word("abcdefgh"))
+    put_str_word(buffer, 8, little_endian_word("abcdefgh"))
+    assert buffer.chars().len() == 16
+    put_str_word(buffer, 0, little_endian_word("éééé"))
+    assert buffer.chars().len() == 12
+    assert buffer.slice(0, 2) == "éé"
+}
+
+test "zeroed_str clears every word count from none to past two steps over a freed nonzero block" {
+    for n in range(0, 8 * 18 + 1) {
+        freed_block_of_nonzero_bytes(n)
+        assert all_zero(zeroed_str(n))
+    }
+}
+
+pub fn zeroed_text_sum_below(n: Int) -> Int {
+    let text = zeroed_str(n)
+    let mut total = 0
+    let mut i = 0
+    while i < n {
+        total += byte_at(text, i)
+        i += 1
+    }
+    total
+}
+
+pub fn zeroed_text_sum_one_past(n: Int) -> Int {
+    let text = zeroed_str(n)
+    let mut total = 0
+    let mut i = 0
+    while i < n + 1 {
+        total += byte_at(text, i)
+        i += 1
+    }
+    total
+}
+
+test "a walk below the size given to zeroed_str reads zeros" {
+    assert zeroed_text_sum_below(0) == 0
+    assert zeroed_text_sum_below(19) == 0
+}
+
+pub fn poke_walk(n: Int, past: Int) -> Int {
+    let words = new_list(n)
+    let mut i = 0
+    while i < n + past {
+        poke(words, i, i + 1)
+        i += 1
+    }
+    words.fold(0, fn(total, word) { total + word })
+}
+
+pub fn poke_one_past_constant() -> Unit {
+    let words = new_list(3)
+    poke(words, 2, 7)
+    poke(words, 3, 7)
+}
+
+pub fn poke_below_zero(at: Int) -> Unit {
+    let words = new_list(4)
+    poke(words, at, 7)
+}
+
+pub fn new_list_negative(n: Int) -> Unit {
+    let words = new_list(n)
+    poke(words, 3, 7)
+}
+
+pub fn hello_text(start: Int, end: Int) -> Str {
+    str_from_bytes([104, 101, 108, 108, 111, 44, 32, 119, 111, 114, 108, 100], start, end)
+}
+
+fn poked_through_alias(words: List[Int], at: Int, value: Int) -> Unit {
+    poke(words, at, value)
+}
+
+test "a poke inside the length writes the word through the alias" {
+    let words = new_list(4)
+    poked_through_alias(words, 0, 5)
+    poked_through_alias(words, 3, 9)
+    assert words == [5, 0, 0, 9]
+    assert poke_walk(5, 0) == 15
+}
+
+test "a poke at a constant index past the short store offset writes that word" {
+    let words = new_list(4096)
+    poke(words, 4093, 3)
+    poke(words, 4094, 4)
+    poke(words, 4095, 5)
+    assert words[4093] == 3 && words[4094] == 4 && words[4095] == 5
+    assert words.fold(0, fn(total, word) { total + word }) == 12
+}
+
+fn poke_far_into(n: Int) -> List[Int] {
+    let words = new_list(n)
+    poke(words, 4095, 9)
+    words
+}
+
+test "a checked poke at a constant index past the short store offset writes that word" {
+    let words = poke_far_into(4096)
+    assert words[4095] == 9 && words[4094] == 0
+    assert words.fold(0, fn(total, word) { total + word }) == 9
+}
+
+test "str_from_bytes takes a range inside the list, up to both ends" {
+    assert hello_text(0, 5) == "hello"
+    assert hello_text(7, 12) == "world"
+    assert hello_text(0, 12) == "hello, world"
+    assert hello_text(12, 12) == ""
+    assert hello_text(0, 0) == ""
+    assert hello_text(3, 4) == "l"
+}
+
+test "sys_write refuses a span outside the text and writes nothing" {
+    let text = "a text that lives on the heap"
+    let length = byte_len(text)
+    for span in [[0, length + 1], [length, 1], [1, length], [-1, 1], [0, -1], [9_223_372_036_854_775_807, 1], [1, 9_223_372_036_854_775_807], [length + 1, 0]] {
+        assert sys_write(1, text, span[0], span[1]) == -22
+    }
+    assert sys_write(1, text, length, 0) == 0
+    assert sys_write(1, text, 0, 0) == 0
+}
+
+pub fn ascii_char_of(byte: Int) -> Str {
+    ascii_char(byte)
+}
+
+test "ascii_char makes the one-byte text of every byte below 128" {
+    for byte in range(0, 128) {
+        let text = ascii_char_of(byte)
+        assert byte_len(text) == 1 && byte_at(text, 0) == byte
+    }
+}
+
+pub fn ascii_char_of_byte_below_129(text: Str, at: Int) -> Str {
+    let byte = byte_at(text, at)
+    if byte < 129 { ascii_char(byte) } else { "" }
+}
+
+pub fn ascii_char_below_128(byte: Int) -> Str {
+    if byte < 128 { ascii_char(byte) } else { "" }
+}
+
+test "ascii_char after a test of its byte makes the same text" {
+    let text = "az~\u{80}"
+    assert range(0, 3).map(fn(at) { ascii_char_of_byte_below_129(text, at) }) == ["a", "z", "~"]
+    assert ascii_char_of_byte_below_129(text, 3) == ""
+    assert range(0, 128).all(fn(byte) { ascii_char_below_128(byte) == ascii_char_of(byte) })
+}
+
+pub fn ascii_char_first_below_128(values: List[Int]) -> Str {
+    let byte = values[0]
+    if byte < 128 { ascii_char(byte) } else { "" }
+}
+
+pub fn ascii_char_first_masked_below_129(values: List[Int]) -> Str {
+    let byte = band(values[0], 255)
+    if byte < 129 { ascii_char(byte) } else { "" }
+}
+
+test "ascii_char after a test of a byte taken from a list makes the same text" {
+    assert ascii_char_first_below_128([97]) == "a"
+    assert ascii_char_first_below_128([200]) == ""
+    assert ascii_char_first_masked_below_129([97]) == "a"
+    assert ascii_char_first_masked_below_129([300]) == ","
+    assert ascii_char_first_masked_below_129([255]) == ""
+}

@@ -473,3 +473,13 @@ The scratch of the measurements is `~/.cache/zontan-native/bs-work` (not in git)
 `v1`..`v4` are csv library variants made by `edit.py`; `rebuild.sh <mac|linux-arm64> <dir>` builds the eleven
 programs of §1.2 and §1.3; `bin/measure2.py <rounds> <records> <dir> <variant...>` runs them interleaved and
 prints best and (median) ratios to the first variant.
+
+## Sources read and not opened
+
+Read: this repository (its code, SPEC, the pilot library, bench results and measurements made here), with these outside
+names: Go, as a measured baseline for reading a 98 MB log (§7 table; black box, no record of any source read); UTF-8's
+self-synchronizing property (§2.1) and an Arm NEON scan (§6, §11, proposed and not built), named without a document;
+"other languages" builder types (§5.1), named without a project. The note names no other source outside this repository.
+No record of what was not opened.
+Section added 2026-12-10 from the note's text and its commit messages; the sessions that wrote the note kept no reading
+list.

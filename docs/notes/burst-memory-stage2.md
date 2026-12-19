@@ -281,3 +281,20 @@ The wasm runtime is not touched.
 - The 256-byte cover unit: mid-size classes must stay multiples of 256.
 - The 1 MB `MADV_FREE_REUSE` step and the 64 KB release unit are constants, cheap to change, but users will
   measure them.
+
+## Sources read and not opened
+
+Read: this repository (compiler/rt.zt and the notes burst-memory, native-audit, direction §8). Behaviour of the
+operating system was measured as a black box with probe programs of this note: the macOS `MADV_FREE_REUSABLE` and
+`MADV_FREE_REUSE` semantics (§4.2, `reuse_probe.c`). `trim_sim.c` (§4.1) measures RSS after a simulated trim; the Linux
+zero-fill of a released page is only stated in §3.2 and §6 ("seen in the simulation"), with no probe of it named.
+Rust (musl), C (glibc) and Go builds of the burst program are measured baselines (§7), and wrk and strace were used on
+the servers. Named as prior art with no record of what was read of it: mimalloc, for the 64 KB release unit ("the same
+unit as stage 1's pages and mimalloc's", §3.5) and for "mid classes into pages or spans (mimalloc style) ... header
+waste 6-25%" (§5); the note does not say where the 6-25% figure or the mimalloc unit came from. No record of any
+implementation code of another project opened.
+No record of what was not opened.
+Section added 2026-12-10 from the note's text and its commit messages; the sessions that wrote the note kept no reading
+list.
+Decided by the user 2026-12-10 ([sources](../sources.md) §4.2): origin not recorded (mimalloc named as prior art);
+recorded as such.

@@ -62,5 +62,5 @@ try_mutant chacha-aad-untagged tls_cipher.zt \
     'seal_into(out, NONCE_SIZE, key, nonce, plaintext, aad)' 'seal_into(out, NONCE_SIZE, key, nonce, plaintext, b"")' \
     'open_range(key, sealed, sealed, NONCE_SIZE, sealed.len() - NONCE_SIZE, aad)' 'open_range(key, sealed, sealed, NONCE_SIZE, sealed.len() - NONCE_SIZE, b"")'
 try_mutant nonce-missing tls_cipher.zt \
-    'put_range(out, 0, nonce, 0, NONCE_SIZE)' 'put_range(out, 0, to_bytes(new_str(NONCE_SIZE)), 0, NONCE_SIZE)'
+    'put_range(out, 0, nonce, 0, NONCE_SIZE)' 'put_range(out, 0, to_bytes(zeroed_str(NONCE_SIZE)), 0, NONCE_SIZE)'
 exit $survived

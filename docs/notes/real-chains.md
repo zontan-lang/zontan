@@ -148,3 +148,15 @@ vectors cache not found, `third_party ok`, `vectors ok: 19 files`, golden 643/0 
   presumed to be the `paths-ignore` filter with no common ancestor, not confirmed. The checkout has depth 1, so the job
   saw the same files as for a root.
 - Not covered: main after f581870, including the run-limits changes under `compiler/`.
+
+## Sources read and not opened
+
+Read: ISRG CP/CPS v6.3 (2026-10-29) §9.5 and Sectigo TLS CP/CPS v6.3.0 (effective 2026-11-30) §9.17.3, quoted in §2
+under "Read today"; sources.md §8 repeats the quotes. The nine certificates are third-party data fetched from crt.sh
+by SHA-256 (§1) and committed under `tests/tls/real/` (§4); the crt.sh failures (404, 502, 429) and the Go 1.26.5
+cold-cache run are measurements (§1, §8). Named with no record of a reading: Certificate Transparency logs
+("retirement dates not looked up per log", §2), x509-limbo (§1), `actions/cache` and the staging repository's workflow
+(§1, §8). The note names no implementation code of another project. §2 says the terms were not read before this note:
+"S1 took the certificates out of the tree as third-party data without reading these terms". No record of what was not
+opened.
+Section added 2026-12-10 from the note's text and its commit messages.

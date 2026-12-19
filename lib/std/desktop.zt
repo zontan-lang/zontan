@@ -1,0 +1,607 @@
+module desktop
+
+import std.desktop_session (KeyLine, Happened, open_session, watch_session, next_happening, answer_key, show_press, show_status, front_session, open_session_window, send_session_page, close_session_window, KEY_UP, KEY_MODIFIERS)
+import std.native (desktop_native, desktop_open, desktop_watch, desktop_next, desktop_replace, desktop_press, desktop_who, desktop_status, desktop_front, desktop_text, desktop_window, desktop_page, desktop_close, running_task, zeroed_str, str_word, ascii_char, str_from_bytes, arg_text, fail)
+import std.fs (text_of_bytes)
+import std.unicode (code_point, from_code_point)
+
+const RECORD_BYTES: Int = 128
+const RECORD_CODE_AT: Int = 16
+const RECORD_FLAGS_AT: Int = 24
+const RECORD_UNIT_COUNT_AT: Int = 32
+const RECORD_UNITS_AT: Int = 40
+const RECORD_UNITS: Int = 20
+const RECORD_KEY_DOWN: Int = 1
+const RECORD_KEY_UP: Int = 2
+const RECORD_MODIFIERS: Int = 3
+const RECORD_CLICK: Int = 4
+const RECORD_KEYS_LOST: Int = 5
+const RECORD_FRONT_APP: Int = 6
+const RECORD_MENU_PICK: Int = 7
+const RECORD_PAGE_MESSAGE: Int = 8
+const RECORD_WINDOW_CLOSED: Int = 9
+const RECORD_PICK_AT: Int = 16
+const RECORD_LENGTH_AT: Int = 16
+const EVEN_BYTES: Int = 0x00FF00FF00FF00FF
+const EVEN_PAIRS: Int = 0x0000FFFF0000FFFF
+const NO_RECORD: Int = 0
+const NO_TIME_LIMIT: Int = -1
+const LONGEST_TIMED_WAIT_MILLIS: Int = 1_000_000_000
+
+const FLAG_REPEAT: Int = 0x1
+const FLAG_CAPS_LOCK: Int = 0x10000
+const FLAG_SHIFT: Int = 0x20000
+const FLAG_CONTROL: Int = 0x40000
+const FLAG_OPTION: Int = 0x80000
+const FLAG_COMMAND: Int = 0x100000
+
+const OPEN_ALREADY: Int = 1
+const WATCH_PERMISSION_MISSING: Int = 1
+const WATCH_TAP_REFUSED: Int = 2
+const UNDER_LAUNCHD: Int = 1
+
+const REPLACE_UNIT_LIMIT: Int = 2040
+const PRESS_NO_ROOM: Int = 1
+const PRESSES_PER_KEY: Int = 170
+const FIRST_NON_ASCII: Int = 0x80
+const FIRST_HIGH_SURROGATE: Int = 0xD800
+const FIRST_LOW_SURROGATE: Int = 0xDC00
+const AFTER_LOW_SURROGATE: Int = 0xE000
+const FIRST_SUPPLEMENTARY: Int = 0x10000
+const SURROGATE_PAYLOAD_BITS: Int = 10
+const SURROGATE_PAYLOAD_MASK: Int = 0x3FF
+const REPLACEMENT_CHARACTER: Str = "\u{FFFD}"
+
+const SHELL_OPEN_ALREADY: Str = "a program has one shell, and it is open already"
+const TAP_REFUSED: Str = "the system refused the key tap although the Accessibility permission is on"
+const WINDOW_OPENED: Int = 0
+const WINDOW_NO_RULE_LIST: Int = 1
+const WINDOW_NOT_MADE: Int = 2
+const WINDOW_SWITCH_MISSING: Int = 3
+const WINDOW_MACOS_TOO_OLD: Int = 4
+const PAGE_POLICY: Str = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">"
+const ONLY_MAIN: Str = "std.desktop is used only from main"
+const NUL: Str = "\u{0}"
+const ITEM_KIND: Str = "i"
+const CHECKED_KIND: Str = "c"
+const SEPARATOR_KIND: Str = "s"
+
+pub struct Shell {}
+
+pub enum ShellEvent {
+    Key(KeyEvent),
+    Click,
+    FrontApp(Str),
+    MenuPicked(Int),
+    PageMessage(Str),
+    WindowClosed,
+    KeysLost,
+}
+
+pub enum KeyKind { Down, Up, Modifiers }
+
+pub struct KeyEvent {
+    kind: KeyKind,
+    code: Int,
+    text: Str,
+    shift: Bool,
+    control: Bool,
+    option: Bool,
+    command: Bool,
+    caps_lock: Bool,
+    repeat: Bool,
+}
+
+pub struct KeyStroke {
+    code: Int,
+    shift: Bool,
+    control: Bool,
+    option: Bool,
+    command: Bool,
+}
+
+pub enum MenuEntry {
+    Item(MenuItem),
+    Separator,
+}
+
+pub struct MenuItem {
+    title: Str,
+    checked: Bool,
+}
+
+fn only_main() -> Unit {
+    if running_task() {
+        fail(ONLY_MAIN)
+    }
+}
+
+pub fn open_shell() -> Result[Shell, Str] uses desktop {
+    only_main()
+    if desktop_native() { open_native()? } else { open_session()? }
+    Ok(Shell {})
+}
+
+fn open_native() -> Result[Unit, Str] {
+    if desktop_open() == OPEN_ALREADY { Err(SHELL_OPEN_ALREADY) } else { Ok(()) }
+}
+
+pub fn next_event(shell: Shell) -> ShellEvent uses desktop {
+    only_main()
+    if desktop_native() {
+        next_native_event()
+    } else {
+        match next_happening(false) {
+            Some(happened) => shell_event(happened),
+            None => next_event(shell),
+        }
+    }
+}
+
+pub fn next_event_within(shell: Shell, millis: Int) -> Option[ShellEvent] uses desktop {
+    only_main()
+    if desktop_native() { native_event_within(wait_millis(millis)) } else { next_happening(true).map(shell_event) }
+}
+
+fn next_native_event() -> ShellEvent {
+    match native_event_within(NO_TIME_LIMIT) {
+        Some(event) => event,
+        None => next_native_event(),
+    }
+}
+
+fn wait_millis(millis: Int) -> Int {
+    if millis > LONGEST_TIMED_WAIT_MILLIS { NO_TIME_LIMIT } else { max(millis, 0) }
+}
+
+fn native_event_within(millis: Int) -> Option[ShellEvent] {
+    let record = zeroed_str(RECORD_BYTES)
+    let kind = desktop_next(record, millis)
+    if kind == NO_RECORD {
+        None
+    } else if kind == RECORD_FRONT_APP {
+        Some(FrontApp(native_front()))
+    } else if kind == RECORD_PAGE_MESSAGE {
+        Some(PageMessage(held_text(record_word(record, RECORD_LENGTH_AT))))
+    } else {
+        Some(record_event(kind, record))
+    }
+}
+
+fn record_event(kind: Int, record: Str) -> ShellEvent {
+    if kind == RECORD_CLICK {
+        Click
+    } else if kind == RECORD_KEYS_LOST {
+        KeysLost
+    } else if kind == RECORD_WINDOW_CLOSED {
+        WindowClosed
+    } else if kind == RECORD_MENU_PICK {
+        MenuPicked(record_word(record, RECORD_PICK_AT))
+    } else {
+        Key(record_key(kind, record))
+    }
+}
+
+fn record_key(kind: Int, record: Str) -> KeyEvent {
+    let flags = record_word(record, RECORD_FLAGS_AT)
+    let count = min(max(record_word(record, RECORD_UNIT_COUNT_AT), 0), RECORD_UNITS)
+    let key_kind = if kind == RECORD_KEY_UP { Up } else if kind == RECORD_MODIFIERS { Modifiers } else { Down }
+    KeyEvent { kind: key_kind, code: record_word(record, RECORD_CODE_AT), text: record_text(record, count), shift: has_flag(flags, FLAG_SHIFT), control: has_flag(flags, FLAG_CONTROL), option: has_flag(flags, FLAG_OPTION), command: has_flag(flags, FLAG_COMMAND), caps_lock: has_flag(flags, FLAG_CAPS_LOCK), repeat: has_flag(flags, FLAG_REPEAT) }
+}
+
+fn record_word(record: Str, at: Int) -> Int {
+    byte_swapped(str_word(record, at))
+}
+
+fn byte_swapped(word: Int) -> Int {
+    let pairs = bor(shl(band(word, EVEN_BYTES), 8), band(ushr(word, 8), EVEN_BYTES))
+    let quads = bor(shl(band(pairs, EVEN_PAIRS), 16), band(ushr(pairs, 16), EVEN_PAIRS))
+    bor(shl(quads, 32), ushr(quads, 32))
+}
+
+fn has_flag(flags: Int, flag: Int) -> Bool {
+    band(flags, flag) != 0
+}
+
+fn record_text(record: Str, count: Int) -> Str {
+    if count == 0 {
+        return ""
+    }
+    let first = record_unit(record, 0)
+    if count == 1 && first < FIRST_NON_ASCII { ascii_char(first) } else { utf16_text(range(0, count).map(fn(index) { record_unit(record, index) })) }
+}
+
+fn record_unit(record: Str, index: Int) -> Int {
+    let at = RECORD_UNITS_AT + 2 * index
+    bor(byte_at(record, at), shl(byte_at(record, at + 1), 8))
+}
+
+fn utf16_text(units: List[Int]) -> Str {
+    let mut text = ""
+    let mut index = 0
+    while index < units.len() {
+        let unit = units[index]
+        if is_high_surrogate(unit) && index + 1 < units.len() && is_low_surrogate(units[index + 1]) {
+            text = text + character(FIRST_SUPPLEMENTARY + shl(unit - FIRST_HIGH_SURROGATE, SURROGATE_PAYLOAD_BITS) + units[index + 1] - FIRST_LOW_SURROGATE)
+            index += 2
+        } else {
+            text = text + character(unit)
+            index += 1
+        }
+    }
+    text
+}
+
+fn is_high_surrogate(unit: Int) -> Bool {
+    unit >= FIRST_HIGH_SURROGATE && unit < FIRST_LOW_SURROGATE
+}
+
+fn is_low_surrogate(unit: Int) -> Bool {
+    unit >= FIRST_LOW_SURROGATE && unit < AFTER_LOW_SURROGATE
+}
+
+fn character(code: Int) -> Str {
+    from_code_point(code).unwrap_or(REPLACEMENT_CHARACTER)
+}
+
+fn utf16_units(text: Str) -> List[Int] {
+    let mut units: List[Int] = []
+    for c in text.chars() {
+        let code = code_point(c)
+        if code < FIRST_SUPPLEMENTARY {
+            units = units.push(code)
+        } else {
+            let payload = code - FIRST_SUPPLEMENTARY
+            units = units.push(FIRST_HIGH_SURROGATE + shr(payload, SURROGATE_PAYLOAD_BITS)).push(FIRST_LOW_SURROGATE + band(payload, SURROGATE_PAYLOAD_MASK))
+        }
+    }
+    units
+}
+
+fn units_text(units: List[Int]) -> Str {
+    let mut bytes: List[Int] = []
+    for unit in units {
+        bytes = bytes.push(band(unit, 0xFF)).push(shr(unit, 8))
+    }
+    str_from_bytes(bytes, 0, bytes.len())
+}
+
+fn shell_event(happened: Happened) -> ShellEvent {
+    match happened {
+        KeyHappened(key) => Key(key_event(key)),
+        Clicked => Click,
+        FrontChanged(id) => FrontApp(id),
+        Picked(index) => MenuPicked(index),
+        Messaged(text) => PageMessage(text),
+        Closed => WindowClosed,
+        Lost => KeysLost,
+    }
+}
+
+fn key_event(key: KeyLine) -> KeyEvent {
+    let kind = if key.kind == KEY_UP { Up } else if key.kind == KEY_MODIFIERS { Modifiers } else { Down }
+    KeyEvent { kind: kind, code: key.code, text: key.text, shift: key.shift, control: key.control, option: key.option, command: key.command, caps_lock: key.caps_lock, repeat: key.repeat }
+}
+
+pub fn set_status(shell: Shell, title: Str, menu: List[MenuEntry]) -> Unit uses desktop {
+    only_main()
+    let shown = without_nul(title)
+    let entries = menu.map(entry_without_nul)
+    if desktop_native() { set_native_status(shown, entries) } else { show_status(shown, entries.map(entry_text)) }
+}
+
+fn without_nul(text: Str) -> Str {
+    replace(text, NUL, "")
+}
+
+fn entry_without_nul(entry: MenuEntry) -> MenuEntry {
+    match entry {
+        Item(item) => Item(MenuItem { title: without_nul(item.title), checked: item.checked }),
+        Separator => Separator,
+    }
+}
+
+fn set_native_status(title: Str, menu: List[MenuEntry]) -> Unit {
+    let _ = desktop_status(status_text(title, menu))
+}
+
+fn status_text(title: Str, menu: List[MenuEntry]) -> Str {
+    let mut text = title
+    for entry in menu {
+        text = text + NUL + match entry {
+            Item(item) => (if item.checked { CHECKED_KIND } else { ITEM_KIND }) + item.title,
+            Separator => SEPARATOR_KIND,
+        }
+    }
+    text
+}
+
+fn entry_text(entry: MenuEntry) -> Str {
+    match entry {
+        Item(item) => if item.checked { "${item.title}*" } else { item.title },
+        Separator => "-",
+    }
+}
+
+pub fn front_app(shell: Shell) -> Str uses desktop {
+    only_main()
+    if desktop_native() { native_front() } else { front_session() }
+}
+
+fn native_front() -> Str {
+    held_text(desktop_front())
+}
+
+fn held_text(length: Int) -> Str {
+    if length <= 0 {
+        return ""
+    }
+    let buffer = zeroed_str(length)
+    if desktop_text(buffer) != length {
+        return ""
+    }
+    text_of_bytes(range(0, length).map(fn(index) { byte_at(buffer, index) })).unwrap_or("")
+}
+
+pub fn open_window(shell: Shell, title: Str, page: Str, width: Int, height: Int) -> Result[Unit, Str] uses desktop {
+    only_main()
+    if width <= 0 || height <= 0 {
+        return Err("a window needs a width and a height above 0, not ${width}x${height}")
+    }
+    let shown = without_nul(title)
+    if desktop_native() {
+        window_answer(desktop_window(window_packed(shown, page), width, height))
+    } else {
+        open_session_window(shown, width, height)
+        Ok(())
+    }
+}
+
+fn window_packed(title: Str, page: Str) -> Str {
+    title + NUL + window_document(page)
+}
+
+fn window_document(page: Str) -> Str {
+    PAGE_POLICY + page
+}
+
+fn window_answer(answer: Int) -> Result[Unit, Str] {
+    if answer == WINDOW_OPENED {
+        Ok(())
+    } else if answer == WINDOW_NO_RULE_LIST {
+        Err("the window's load rules did not compile")
+    } else if answer == WINDOW_SWITCH_MISSING {
+        Err("this macOS lacks a switch the window needs")
+    } else if answer == WINDOW_MACOS_TOO_OLD {
+        Err("a window needs macOS 26 or later")
+    } else {
+        Err("the window could not be made")
+    }
+}
+
+pub fn send_page(shell: Shell, text: Str) -> Unit uses desktop {
+    only_main()
+    if desktop_native() {
+        let _ = desktop_page(text)
+    } else {
+        send_session_page(text)
+    }
+}
+
+pub fn close_window(shell: Shell) -> Unit uses desktop {
+    only_main()
+    if desktop_native() {
+        let _ = desktop_close()
+    } else {
+        close_session_window()
+    }
+}
+
+pub fn watch_keys(shell: Shell) -> Result[Unit, Str] uses keys {
+    only_main()
+    if desktop_native() { watch_native() } else { watch_session() }
+}
+
+fn watch_native() -> Result[Unit, Str] {
+    let answer = desktop_watch()
+    if answer == WATCH_PERMISSION_MISSING {
+        Err(permission_missing(charged()))
+    } else if answer == WATCH_TAP_REFUSED {
+        Err(TAP_REFUSED)
+    } else {
+        Ok(())
+    }
+}
+
+fn charged() -> Str {
+    if desktop_who() == UNDER_LAUNCHD { "this program (${arg_text(-1)})" } else { "the terminal or application that started this program" }
+}
+
+fn permission_missing(who: Str) -> Str {
+    "keys need the Accessibility permission: turn it on in System Settings > Privacy & Security > Accessibility for ${who}, then call `watch_keys` again"
+}
+
+pub fn replace_key(shell: Shell, erase: Int, text: Str) -> Bool uses keys {
+    only_main()
+    if desktop_native() { replace_native(erase, text) } else { answer_key(erase, text) }
+}
+
+fn replace_native(erase: Int, text: Str) -> Bool {
+    let units = utf16_units(text)
+    if units.len() > REPLACE_UNIT_LIMIT {
+        return fail("replace_key: the text is ${units.len()} UTF-16 units, over the limit of ${REPLACE_UNIT_LIMIT}")
+    }
+    desktop_replace(max(erase, 0), units_text(units))
+}
+
+pub fn press(shell: Shell, stroke: KeyStroke) -> Unit uses keys {
+    only_main()
+    if desktop_native() { press_native(stroke) } else { show_press(stroke.code, stroke.shift, stroke.control, stroke.option, stroke.command) }
+}
+
+fn press_native(stroke: KeyStroke) -> Unit {
+    if desktop_press(stroke.code, stroke_flags(stroke)) == PRESS_NO_ROOM {
+        fail("press: over ${PRESSES_PER_KEY} presses wait for one key; answer it with `replace_key` or `next_event` first")
+    }
+}
+
+fn stroke_flags(stroke: KeyStroke) -> Int {
+    let mut flags = 0
+    if stroke.shift {
+        flags = bor(flags, FLAG_SHIFT)
+    }
+    if stroke.control {
+        flags = bor(flags, FLAG_CONTROL)
+    }
+    if stroke.option {
+        flags = bor(flags, FLAG_OPTION)
+    }
+    if stroke.command {
+        flags = bor(flags, FLAG_COMMAND)
+    }
+    flags
+}
+
+test "menu entries show checked items and separators" {
+    assert entry_text(Item(MenuItem { title: "Telex", checked: true })) == "Telex*"
+    assert entry_text(Item(MenuItem { title: "VNI", checked: false })) == "VNI"
+    assert entry_text(Separator) == "-"
+}
+
+test "key lines become key events of their kind" {
+    let line = KeyLine { kind: KEY_UP, code: 4, text: "", shift: true, control: false, option: false, command: false, caps_lock: false, repeat: false }
+    let event = key_event(line)
+    assert event.kind == Up && event.code == 4 && event.shift
+}
+
+test "UTF-16 units of text: one unit below U+10000, a surrogate pair above" {
+    assert utf16_units("aấ") == [0x61, 0x1EA5]
+    assert utf16_units("\u{1F600}") == [0xD83D, 0xDE00]
+    assert utf16_units("") == []
+}
+
+test "UTF-16 units decode to text, a lone surrogate becomes U+FFFD" {
+    assert utf16_text([0x61, 0x1EA5, 0xD83D, 0xDE00]) == "aấ\u{1F600}"
+    assert utf16_text([0xD800, 0x61]) == "\u{FFFD}a"
+    assert utf16_text([0x61, 0xDC00]) == "a\u{FFFD}"
+    assert utf16_text([0xD83D]) == "\u{FFFD}"
+    assert utf16_text(utf16_units("Tiếng Việt \u{1F600}")) == "Tiếng Việt \u{1F600}"
+}
+
+test "UTF-16 units travel as little-endian byte pairs" {
+    let text = units_text([0x1EA5, 0xD83D])
+    assert byte_len(text) == 4
+    assert byte_at(text, 0) == 0xA5 && byte_at(text, 1) == 0x1E && byte_at(text, 2) == 0x3D && byte_at(text, 3) == 0xD8
+}
+
+test "a key record becomes a key event of its kind, flags and text" {
+    let flags = bor(bor(FLAG_SHIFT, FLAG_COMMAND), FLAG_REPEAT)
+    let bytes = word_bytes(RECORD_KEY_UP) + word_bytes(0) + word_bytes(38) + word_bytes(flags) + word_bytes(3) + word_bytes(0xDE00D83D004A) + range(0, RECORD_BYTES - 48).map(fn(index) { 0 })
+    let event = record_key(RECORD_KEY_UP, str_from_bytes(bytes, 0, RECORD_BYTES))
+    assert event.kind == Up && event.code == 38 && event.text == "J\u{1F600}"
+    assert event.shift && event.command && event.repeat && !event.control && !event.option && !event.caps_lock
+}
+
+test "a key record carries the twenty units one system key event can hold" {
+    let unit_bytes = range(0, 2 * RECORD_UNITS).map(fn(index) { if index % 2 == 0 { 0x61 + index / 2 } else { 0 } })
+    let bytes = word_bytes(RECORD_KEY_DOWN) + word_bytes(0) + word_bytes(0) + word_bytes(0) + word_bytes(RECORD_UNITS) + unit_bytes + range(0, RECORD_BYTES - 40 - 2 * RECORD_UNITS).map(fn(index) { 0 })
+    assert record_key(RECORD_KEY_DOWN, str_from_bytes(bytes, 0, RECORD_BYTES)).text == "abcdefghijklmnopqrst"
+}
+
+test "a record word reads back little-endian words, negative ones too" {
+    for word in [0x0102030405060708, -2, 0x1F0001, 0, -0x7F00000000000000] {
+        assert record_word(str_from_bytes(word_bytes(word), 0, 8), 0) == word
+    }
+}
+
+test "a key record of one unit decodes ASCII and other text alike" {
+    let head = word_bytes(RECORD_KEY_DOWN) + word_bytes(0) + word_bytes(0) + word_bytes(0) + word_bytes(1)
+    let ascii = head + word_bytes(0x61) + range(0, RECORD_BYTES - 48).map(fn(index) { 0 })
+    let vietnamese = head + word_bytes(0x1EA5) + range(0, RECORD_BYTES - 48).map(fn(index) { 0 })
+    let lone = head + word_bytes(0xD83D) + range(0, RECORD_BYTES - 48).map(fn(index) { 0 })
+    let nul = head + word_bytes(0) + range(0, RECORD_BYTES - 48).map(fn(index) { 0 })
+    let first_non_ascii = head + word_bytes(0x80) + range(0, RECORD_BYTES - 48).map(fn(index) { 0 })
+    assert record_key(RECORD_KEY_DOWN, str_from_bytes(ascii, 0, RECORD_BYTES)).text == "a"
+    assert record_key(RECORD_KEY_DOWN, str_from_bytes(vietnamese, 0, RECORD_BYTES)).text == "ấ"
+    assert record_key(RECORD_KEY_DOWN, str_from_bytes(lone, 0, RECORD_BYTES)).text == "\u{FFFD}"
+    assert record_key(RECORD_KEY_DOWN, str_from_bytes(nul, 0, RECORD_BYTES)).text == "\u{0}"
+    assert record_key(RECORD_KEY_DOWN, str_from_bytes(first_non_ascii, 0, RECORD_BYTES)).text == "\u{80}"
+}
+
+test "a status text packs the title, then a NUL, a kind byte and the title of each entry" {
+    let menu = [Item(MenuItem { title: "a", checked: false }), Separator, Item(MenuItem { title: "b", checked: true })]
+    assert status_text("ZT", menu) == "ZT\u{0}ia\u{0}s\u{0}cb"
+    assert status_text("V", []) == "V"
+    assert status_text("", [Separator]) == "\u{0}s"
+    assert status_text("", [Item(MenuItem { title: "", checked: false })]) == "\u{0}i"
+}
+
+test "NUL characters leave titles before a status is set" {
+    assert without_nul("a\u{0}b\u{0}") == "ab"
+    assert entry_without_nul(Item(MenuItem { title: "\u{0}x", checked: true })) == Item(MenuItem { title: "x", checked: true })
+    assert entry_without_nul(Separator) == Separator
+    assert status_text(without_nul("Z\u{0}T"), [entry_without_nul(Item(MenuItem { title: "a\u{0}", checked: false }))]) == "ZT\u{0}ia"
+}
+
+test "a menu pick record carries the entry's index" {
+    let bytes = word_bytes(RECORD_MENU_PICK) + word_bytes(0) + word_bytes(2) + range(0, RECORD_BYTES - 24).map(fn(index) { 0 })
+    assert record_event(RECORD_MENU_PICK, str_from_bytes(bytes, 0, RECORD_BYTES)) == MenuPicked(2)
+}
+
+test "click and lost records carry no key" {
+    let record = zeroed_str(RECORD_BYTES)
+    assert record_event(RECORD_CLICK, record) == Click
+    assert record_event(RECORD_KEYS_LOST, record) == KeysLost
+    assert record_key(RECORD_KEY_DOWN, record).kind == Down
+    assert record_key(RECORD_MODIFIERS, record).kind == Modifiers
+}
+
+test "a window closed record is WindowClosed" {
+    assert record_event(RECORD_WINDOW_CLOSED, zeroed_str(RECORD_BYTES)) == WindowClosed
+}
+
+test "the window's document is the policy, then the page unchanged" {
+    let page = "<!doctype html><meta charset=\"utf-8\"><p>hi</p>"
+    let policy = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">"
+    assert window_document(page) == policy + page
+    let scripted = "<script>fetch('http://example.test/')</script><meta charset=\"utf-8\">"
+    assert window_document(scripted) == policy + scripted
+    assert window_document("") == policy
+}
+
+test "a window request packs the title, a NUL and the document" {
+    assert window_packed("ZT", "<p>") == "ZT\u{0}" + PAGE_POLICY + "<p>"
+    assert window_packed(without_nul("Z\u{0}T"), "a\u{0}b") == "ZT\u{0}" + PAGE_POLICY + "a\u{0}b"
+}
+
+test "the window's answers and record kinds are the numbers the compiler writes" {
+    assert [WINDOW_OPENED, WINDOW_NO_RULE_LIST, WINDOW_NOT_MADE, WINDOW_SWITCH_MISSING, WINDOW_MACOS_TOO_OLD] == [0, 1, 2, 3, 4]
+    assert [RECORD_CLICK, RECORD_KEYS_LOST, RECORD_FRONT_APP, RECORD_MENU_PICK, RECORD_PAGE_MESSAGE, RECORD_WINDOW_CLOSED] == [4, 5, 6, 7, 8, 9]
+}
+
+test "each window answer maps to its own result" {
+    assert window_answer(WINDOW_OPENED) == Ok(())
+    assert window_answer(WINDOW_NO_RULE_LIST) == Err("the window's load rules did not compile")
+    assert window_answer(WINDOW_NOT_MADE) == Err("the window could not be made")
+    assert window_answer(WINDOW_SWITCH_MISSING) == Err("this macOS lacks a switch the window needs")
+    assert window_answer(WINDOW_MACOS_TOO_OLD) == Err("a window needs macOS 26 or later")
+}
+
+test "a stroke packs its modifiers as the system's event flags" {
+    assert stroke_flags(KeyStroke { code: 0, shift: true, control: false, option: true, command: false }) == bor(FLAG_SHIFT, FLAG_OPTION)
+    assert stroke_flags(KeyStroke { code: 0, shift: false, control: true, option: false, command: true }) == bor(FLAG_CONTROL, FLAG_COMMAND)
+}
+
+test "the permission text names who is charged" {
+    assert permission_missing("the terminal or application that started this program").contains("Accessibility for the terminal")
+}
+
+fn word_bytes(word: Int) -> List[Int] {
+    range(0, 8).map(fn(index) { band(shr(word, 8 * index), 0xFF) })
+}
+
+test "a wait past the longest timed wait has no limit and a negative wait looks once" {
+    assert wait_millis(LONGEST_TIMED_WAIT_MILLIS + 1) == NO_TIME_LIMIT
+    assert wait_millis(LONGEST_TIMED_WAIT_MILLIS) == LONGEST_TIMED_WAIT_MILLIS
+    assert wait_millis(-5) == 0
+}

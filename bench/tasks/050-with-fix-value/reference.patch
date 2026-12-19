@@ -1,0 +1,348 @@
+diff --git a/compiler/body.zt b/compiler/body.zt
+index 8f3e2e5..b1b889b 100644
+--- a/compiler/body.zt
++++ b/compiler/body.zt
+@@ -1,6 +1,6 @@
+ module body
+ 
+-import diag (Span, Diagnostic, new_span, make_error, with_fix)
++import diag (Span, Diagnostic, Fix, new_span, make_error, with_fix)
+ import text (contains_text, bytes_literal)
+ import ast (Ast, Ident, FnDecl, TestDecl, ConstDecl, ContractKind, ExprKind, StrSegment, FieldInit, UnaryOp, BinaryOp, Lambda, MatchArm, Block, Stmt, StmtKind, Place, PlaceStep, AssignOp, PatternKind, FieldPattern, ListRest, is_comparison, binary_symbol, assign_symbol, loops_forever)
+ import types (Ty, Constraint, Need, follows_the_type_parameter, has_type_param, step_functions, holds_adt, FieldDef, Payload, AdtDef, TypeParam, FnSig, Origin, GlobalRef, Binding, Unifier, NO_EFFECTS, is_unknown, allows, describe, effect_list, effect_from_name, effects_without, payload_types, substitution, struct_fields, variants_of, substitute, new_unifier, fresh, shallow, resolve, unify)
+@@ -243,7 +243,7 @@ fn check_main_signature(b: mut BodyChecker, decl: FnDecl, sig: FnSig) -> Unit {
+     }
+     let diagnostic = make_error("E0241", decl.name.span, "`main` must be declared `fn main() -> Result[Unit, Str]` (§7)")
+     let reported = if sig.params.len() == 0 {
+-        with_fix(diagnostic, b.ctx.ast.types[decl.ret].span, "Result[Unit, Str]")
++        with_fix(diagnostic, Fix { span: b.ctx.ast.types[decl.ret].span, replacement: "Result[Unit, Str]" })
+     } else {
+         diagnostic
+     }
+@@ -415,7 +415,7 @@ fn report_missing_effects(b: mut BodyChecker) -> Int {
+         let effect = effect_list(missing.effect).join(", ")
+         let message = "`${missing.callee}` needs the `${effect}` effect; declare it with `uses ${effect}` (§7)"
+         let diagnostic = make_error("E0300", missing.at, message)
+-        b.diagnostics = b.diagnostics.push(if i == 0 { with_fix(diagnostic, fix.at, fix.replacement) } else { diagnostic })
++        b.diagnostics = b.diagnostics.push(if i == 0 { with_fix(diagnostic, Fix { span: fix.at, replacement: fix.replacement }) } else { diagnostic })
+     }
+     combined
+ }
+@@ -486,7 +486,7 @@ fn report(b: mut BodyChecker, code: Str, at: Span, message: Str) -> Unit {
+ }
+ 
+ fn report_fixed(b: mut BodyChecker, code: Str, at: Span, message: Str, fix: Edit) -> Unit {
+-    b.diagnostics = b.diagnostics.push(with_fix(make_error(code, at, message), fix.at, fix.replacement))
++    b.diagnostics = b.diagnostics.push(with_fix(make_error(code, at, message), Fix { span: fix.at, replacement: fix.replacement }))
+ }
+ 
+ fn resolve_annotation(b: mut BodyChecker, id: Int) -> Ty {
+diff --git a/compiler/check.zt b/compiler/check.zt
+index 3e8d491..100c6f5 100644
+--- a/compiler/check.zt
++++ b/compiler/check.zt
+@@ -1,7 +1,7 @@
+ module check
+ 
+ import std.fs (read_file, FsError)
+-import diag (Span, Diagnostic, new_span, make_error, with_fix, line_index, position, by_start, apply_fixes)
++import diag (Span, Diagnostic, Fix, new_span, make_error, with_fix, line_index, position, by_start, apply_fixes)
+ import ast (Ast, Module, Import, ItemKind, FnDecl, QualifiedVariant)
+ import types (Ty, AdtDef, FnSig, FnNeeds, GlobalRef, Origin)
+ import parser (parse, NO_MODULE_LINE)
+@@ -270,7 +270,7 @@ fn qualified_variant_error(found: QualifiedVariant, fixable: Bool) -> Diagnostic
+     let message = "enum variants are written by their bare name: `${variant.text}`, not `${qualifier.text}.${variant.text}` (§1)"
+     let error = make_error("E0101", new_span(qualifier.span.start, variant.span.end), message)
+     if fixable {
+-        with_fix(error, new_span(qualifier.span.start, variant.span.start), "")
++        with_fix(error, Fix { span: new_span(qualifier.span.start, variant.span.start), replacement: "" })
+     } else {
+         error
+     }
+@@ -596,7 +596,7 @@ fn missing_std_module(program: Program, dotted: Str, import_decl: Import, at: Sp
+     let message = "module `${dotted}` does not exist${hint}; the standard modules are ${STD_MODULE_LIST} (§9)${directory_hint}"
+     let diagnostic = make_error("E0204", at, message)
+     match common_std_module(program, import_decl.names.map(fn(name) { name.text })) {
+-        Some(path) if !mistakes_http_client_for_page(dotted, path) => with_fix(diagnostic, at, path),
++        Some(path) if !mistakes_http_client_for_page(dotted, path) => with_fix(diagnostic, Fix { span: at, replacement: path }),
+         _ => diagnostic,
+     }
+ }
+@@ -682,7 +682,7 @@ fn missing_module(loader: Loader, importer: Str, names: List[Str], at: Span) ->
+         Some(shorter) => {
+             let fixed = shorter.join(".")
+             let message = "${not_found(names)}; a path starts in this file's own directory, so this module is `${fixed}` (§1)"
+-            return with_fix(make_error("E0204", at, message), at, fixed)
++            return with_fix(make_error("E0204", at, message), Fix { span: at, replacement: fixed })
+         }
+         None => {}
+     }
+@@ -764,7 +764,7 @@ fn naming_the_module(missing: Diagnostic, path: Str, nothing_else_broken: Bool)
+         return missing
+     }
+     let named = make_error(missing.code, missing.span, "a file must start with `module ${stem}` (§1)")
+-    if nothing_else_broken { with_fix(named, new_span(0, 0), "module ${stem}\n\n") } else { named }
++    if nothing_else_broken { with_fix(named, Fix { span: new_span(0, 0), replacement: "module ${stem}\n\n" }) } else { named }
+ }
+ 
+ fn can_name_module(stem: Str) -> Bool {
+@@ -779,7 +779,7 @@ fn module_name_mismatch(path: Str, tree: Module) -> Option[Diagnostic] {
+     }
+     let message = "the module name must match the file name: `${header.text}` is declared in `${stem}.zt` (§1)"
+     let diagnostic = make_error("E0206", header.span, message)
+-    if can_name_module(stem) { Some(with_fix(diagnostic, header.span, stem)) } else { Some(diagnostic) }
++    if can_name_module(stem) { Some(with_fix(diagnostic, Fix { span: header.span, replacement: stem })) } else { Some(diagnostic) }
+ }
+ 
+ fn is_snake_case(name: Str) -> Bool {
+diff --git a/compiler/declare.zt b/compiler/declare.zt
+index a778a9e..fb125a7 100644
+--- a/compiler/declare.zt
++++ b/compiler/declare.zt
+@@ -1,6 +1,6 @@
+ module declare
+ 
+-import diag (Span, Diagnostic, make_error, with_fix, new_span)
++import diag (Span, Diagnostic, Fix, make_error, with_fix, new_span)
+ import ast (Ast, Module, Import, Ident, Item, ItemKind, FieldDecl, FnDecl, TypeExprKind, VariantPayload)
+ import types (Ty, Origin, Constraint, FieldDef, Payload, VariantDef, AdtKind, AdtDef, TypeParam, FnSig, NO_EFFECTS, effect_names, effect_from_name, constraint_for_builtin_param, variants_of)
+ import program (Symbol, Export, ModuleInfo, Program, Ctx, is_internal, is_stream_adt, is_function, overload_sigs, std_import_for, common_std_module, lookup, show_in, symbol_names)
+@@ -193,7 +193,7 @@ fn missing_regex_export(message: Str, name: Ident) -> Option[Diagnostic] {
+         return Some(make_error("E0205", name.span, "${message}; use `is_match` with the pattern inside `^(?:` and `)$` (§9)"))
+     }
+     let wanted = regex_name_for(name.text)?
+-    Some(with_fix(make_error("E0205", name.span, "${message}; use `${wanted}` (§9)"), name.span, wanted))
++    Some(with_fix(make_error("E0205", name.span, "${message}; use `${wanted}` (§9)"), Fix { span: name.span, replacement: wanted }))
+ }
+ 
+ fn missing_export(d: mut Declarer, import_decl: Import, info: ModuleInfo, name: Ident) -> Unit {
+@@ -214,7 +214,7 @@ fn missing_export(d: mut Declarer, import_decl: Import, info: ModuleInfo, name:
+                 let elsewhere = make_error("E0205", name.span, "${message}; it is in `${found.path}` (§9)")
+                 let path_span = new_span(import_decl.path[0].span.start, import_decl.path[import_decl.path.len() - 1].span.end)
+                 let listed = import_decl.names.map(fn(listed_name) { listed_name.text })
+-                let diagnostic = if common_std_module(d.ctx.program, listed) == Some(found.path) { with_fix(elsewhere, path_span, found.path) } else { elsewhere }
++                let diagnostic = if common_std_module(d.ctx.program, listed) == Some(found.path) { with_fix(elsewhere, Fix { span: path_span, replacement: found.path }) } else { elsewhere }
+                 d.diagnostics = d.diagnostics.push(diagnostic)
+                 return
+             }
+@@ -227,7 +227,7 @@ fn missing_export(d: mut Declarer, import_decl: Import, info: ModuleInfo, name:
+     }
+     let candidates = info.exports.entries().filter(fn(entry) { entry.value.is_pub }).map(fn(entry) { entry.key })
+     let diagnostic = match closest(name.text, candidates) {
+-        Some(close) => with_fix(make_error("E0205", name.span, "${message}; did you mean `${close}`? (§1)"), name.span, close),
++        Some(close) => with_fix(make_error("E0205", name.span, "${message}; did you mean `${close}`? (§1)"), Fix { span: name.span, replacement: close }),
+         None => make_error("E0205", name.span, "${message}${naming_near(name.text, candidates)} (§1)"),
+     }
+     d.diagnostics = d.diagnostics.push(diagnostic)
+@@ -247,9 +247,9 @@ fn variant_beside_enum(d: mut Declarer, adt: Int, name: Ident, import_decl: Impo
+     let beside_enum = import_decl.names.any(fn(other) { other.text == enum_name })
+     let diagnostic = if beside_enum {
+         let message = "`${name.text}` is a variant; importing its enum `${enum_name}` already brings it in, so delete it from the list (§1)"
+-        with_fix(make_error("E0205", name.span, message), listed_item_span(import_decl, name), "")
++        with_fix(make_error("E0205", name.span, message), Fix { span: listed_item_span(import_decl, name), replacement: "" })
+     } else {
+-        with_fix(make_error("E0205", name.span, "`${name.text}` is a variant; import its enum `${enum_name}` (§1)"), name.span, enum_name)
++        with_fix(make_error("E0205", name.span, "`${name.text}` is a variant; import its enum `${enum_name}` (§1)"), Fix { span: name.span, replacement: enum_name })
+     }
+     d.diagnostics = d.diagnostics.push(diagnostic)
+     beside_enum
+@@ -544,7 +544,7 @@ fn unknown_effect(effect: Ident) -> Diagnostic {
+     let known = effect_names().join(", ")
+     let diagnostic = make_error("E0301", effect.span, "unknown effect `${effect.text}`; the effects are ${known} (§7)")
+     match closest(effect.text, effect_names()) {
+-        Some(close) => with_fix(diagnostic, effect.span, close),
++        Some(close) => with_fix(diagnostic, Fix { span: effect.span, replacement: close }),
+         None => diagnostic,
+     }
+ }
+@@ -593,7 +593,7 @@ fn resolve_named(ctx: Ctx, named: NamedType, type_params: List[Str], diags: mut
+         Some(SymVariant(adt, _)) => {
+             let enum_name = ctx.program.adts[adt].name
+             let message = "`${text}` is a variant, not a type; use its enum `${enum_name}` (§3)"
+-            diags = diags.push(with_fix(make_error("E0201", named.name.span, message), named.name.span, enum_name))
++            diags = diags.push(with_fix(make_error("E0201", named.name.span, message), Fix { span: named.name.span, replacement: enum_name }))
+             TyError
+         }
+         Some(SymConst(_, _)) => {
+@@ -684,7 +684,7 @@ pub fn unknown_type(ctx: Ctx, name: Ident, type_params: List[Str]) -> Diagnostic
+     match local_name_of_import(ctx.tree, text) {
+         Some(local_name) => {
+             let message = "unknown type `${text}`; it is imported as `${local_name}` (§1)"
+-            return with_fix(make_error("E0201", name.span, message), name.span, local_name)
++            return with_fix(make_error("E0201", name.span, message), Fix { span: name.span, replacement: local_name })
+         }
+         None => {}
+     }
+@@ -692,17 +692,17 @@ pub fn unknown_type(ctx: Ctx, name: Ident, type_params: List[Str]) -> Diagnostic
+         Some(found) => {
+             let fix = import_fix(ctx.tree, found.path, found.name)
+             let message = "unknown type `${text}`; it is in `${found.path}`: import it (§9)"
+-            return with_fix(make_error("E0201", name.span, message), fix.at, fix.replacement)
++            return with_fix(make_error("E0201", name.span, message), Fix { span: fix.at, replacement: fix.replacement })
+         }
+         None => {}
+     }
+     if text == "Entry" {
+         let message = "unknown type `Entry`; the entries of a `Map` are `MapEntry[K, V]` (§9)"
+-        return with_fix(make_error("E0201", name.span, message), name.span, "MapEntry")
++        return with_fix(make_error("E0201", name.span, message), Fix { span: name.span, replacement: "MapEntry" })
+     }
+     let type_names = symbol_names(ctx, is_type_symbol).concat(reserved_type_names()).concat(type_params)
+     match closest(text, type_names) {
+-        Some(close) => with_fix(make_error("E0201", name.span, "unknown type `${text}`; did you mean `${close}`? (§3)"), name.span, close),
++        Some(close) => with_fix(make_error("E0201", name.span, "unknown type `${text}`; did you mean `${close}`? (§3)"), Fix { span: name.span, replacement: close }),
+         None => make_error("E0201", name.span, "unknown type `${text}` (§3)"),
+     }
+ }
+diff --git a/compiler/diag.zt b/compiler/diag.zt
+index 7971794..0c55ecd 100644
+--- a/compiler/diag.zt
++++ b/compiler/diag.zt
+@@ -35,12 +35,12 @@ pub fn make_error(code: Str, at: Span, message: Str) -> Diagnostic {
+     Diagnostic { code: code, message: message, span: at, fix: None }
+ }
+ 
+-pub fn with_fix(diagnostic: Diagnostic, at: Span, replacement: Str) -> Diagnostic {
++pub fn with_fix(diagnostic: Diagnostic, fix: Fix) -> Diagnostic {
+     Diagnostic {
+         code: diagnostic.code,
+         message: diagnostic.message,
+         span: diagnostic.span,
+-        fix: Some(Fix { span: at, replacement: replacement }),
++        fix: Some(fix),
+     }
+ }
+ 
+@@ -248,7 +248,7 @@ test "positions are one-based and count characters" {
+ }
+ 
+ fn fixing(start: Int, end: Int, replacement: Str) -> Diagnostic {
+-    with_fix(make_error("E0000", new_span(start, end), "m"), new_span(start, end), replacement)
++    with_fix(make_error("E0000", new_span(start, end), "m"), Fix { span: new_span(start, end), replacement: replacement })
+ }
+ 
+ test "apply_fixes applies every fix in source order and skips overlapping ones" {
+diff --git a/compiler/lexer.zt b/compiler/lexer.zt
+index febd40f..75760fc 100644
+--- a/compiler/lexer.zt
++++ b/compiler/lexer.zt
+@@ -371,7 +371,7 @@ fn block_comment(lx: mut Lexer) -> Unit {
+     let message = "block comments do not exist; start each comment line with `//`"
+     let text = byte_slice(lx.src, start + 2, if closed { end - 2 } else { end })
+     if closed && !contains_text(text, "\n") && blank_until_line_end(lx, end) {
+-        report(mut lx, with_fix(make_error("E0009", at, message), at, "// ${text.trim()}"))
++        report(mut lx, with_fix(make_error("E0009", at, message), Fix { span: at, replacement: "// ${text.trim()}" }))
+     } else {
+         report(mut lx, make_error("E0009", at, message))
+     }
+@@ -412,7 +412,7 @@ fn lex_lower_word(lx: mut Lexer) -> Unit {
+     if has_uppercase(word) {
+         let suggestion = to_snake_case(word)
+         let message = "value and function names must be snake_case: `${word}` should be `${suggestion}`"
+-        report(mut lx, with_fix(make_error("E0007", at, message), at, suggestion))
++        report(mut lx, with_fix(make_error("E0007", at, message), Fix { span: at, replacement: suggestion }))
+     }
+     push_token(mut lx, TkName(word), at)
+ }
+@@ -554,7 +554,7 @@ fn lex_number(lx: mut Lexer) -> Unit {
+     let digits = without_byte(text, 95)
+     if has_misplaced_separator(text) || (has_exponent && byte_at(lx.src, mantissa_end - 1) == 95) {
+         let message = "misplaced `_` in number literal `${text}`; `_` may only separate digits"
+-        report(mut lx, with_fix(make_error("E0006", at, message), at, digits))
++        report(mut lx, with_fix(make_error("E0006", at, message), Fix { span: at, replacement: digits }))
+     }
+     if has_fraction || has_exponent {
+         let value = decimal_value(digits)
+@@ -595,7 +595,7 @@ fn lex_string(lx: mut Lexer) -> Unit {
+             pieces = pieces.push(byte_slice(lx.src, run_start, lx.pos))
+             let message = "unterminated string literal; strings cannot span lines"
+             let at = new_span(lx.pos, lx.pos)
+-            report(mut lx, with_fix(make_error("E0002", new_span(start, lx.pos), message), at, "\""))
++            report(mut lx, with_fix(make_error("E0002", new_span(start, lx.pos), message), Fix { span: at, replacement: "\"" }))
+             open = false
+         } else if byte == 34 {
+             pieces = pieces.push(byte_slice(lx.src, run_start, lx.pos))
+@@ -628,7 +628,7 @@ fn lex_bytes(lx: mut Lexer) -> Unit {
+         if byte == -1 || byte == 10 {
+             let message = "unterminated byte literal; byte literals cannot span lines"
+             let at = new_span(lx.pos, lx.pos)
+-            report(mut lx, with_fix(make_error("E0002", new_span(start, lx.pos), message), at, "\""))
++            report(mut lx, with_fix(make_error("E0002", new_span(start, lx.pos), message), Fix { span: at, replacement: "\"" }))
+             break
+         }
+         lx.pos += 1
+@@ -729,7 +729,7 @@ fn lex_escape(lx: mut Lexer) -> Str {
+             let message = "unknown escape `\\${ch}`; valid escapes are ${VALID_ESCAPES}"
+             if regex_escapes().contains(ch) {
+                 let doubled = "\\\\${ch}"
+-                report(mut lx, with_fix(make_error("E0003", at, "${message}; in a regular expression write `${doubled}`"), at, doubled))
++                report(mut lx, with_fix(make_error("E0003", at, "${message}; in a regular expression write `${doubled}`"), Fix { span: at, replacement: doubled }))
+             } else {
+                 report(mut lx, make_error("E0003", at, message))
+             }
+@@ -752,7 +752,7 @@ fn lex_ascii_escape(lx: mut Lexer, start: Int) -> Str {
+         let at = new_span(start, lx.pos)
+         let replacement = "\\u{${digits}}"
+         let message = "`\\x${digits}` is above `\\x7f`: a Str holds UTF-8 text, so `\\x` stops at ASCII; write `${replacement}` for the character, or a Bytes literal `b\"\\x${digits}\"` for the raw byte"
+-        report(mut lx, with_fix(make_error("E0003", at, message), at, replacement))
++        report(mut lx, with_fix(make_error("E0003", at, message), Fix { span: at, replacement: replacement }))
+         return ""
+     }
+     from_code_point(value).unwrap_or("")
+@@ -803,7 +803,7 @@ fn report_unbraced_unicode(lx: mut Lexer, start: Int) -> Str {
+     lx.pos += 4
+     let at = new_span(start, lx.pos)
+     let replacement = "\\u{${byte_slice(lx.src, digits_start, lx.pos)}}"
+-    report(mut lx, with_fix(make_error("E0003", at, message), at, replacement))
++    report(mut lx, with_fix(make_error("E0003", at, message), Fix { span: at, replacement: replacement }))
+     ""
+ }
+ 
+@@ -823,7 +823,7 @@ fn lex_interpolation(lx: mut Lexer, parts: mut List[StrPart]) -> Bool {
+     if !scan_to_closing_brace(mut lx) {
+         let message = "unclosed `\${` in string interpolation; write `\\\${` for a literal `\${`"
+         let at = new_span(lx.pos, lx.pos)
+-        report(mut lx, with_fix(make_error("E0004", new_span(open, lx.pos), message), at, "}\""))
++        report(mut lx, with_fix(make_error("E0004", new_span(open, lx.pos), message), Fix { span: at, replacement: "}\"" }))
+         return false
+     }
+     let expr = new_span(expr_start, lx.pos)
+@@ -831,14 +831,14 @@ fn lex_interpolation(lx: mut Lexer, parts: mut List[StrPart]) -> Bool {
+     if is_blank(byte_slice(lx.src, expr.start, expr.end)) {
+         let at = new_span(open, lx.pos)
+         let message = "empty interpolation `\${}`; write `\\\${}` for literal text"
+-        report(mut lx, with_fix(make_error("E0008", at, message), at, "\\\${}"))
++        report(mut lx, with_fix(make_error("E0008", at, message), Fix { span: at, replacement: "\\\${}" }))
+         return true
+     }
+     let inside = byte_slice(lx.src, expr.start, expr.end).trim()
+     if is_integer_literal(inside) {
+         let at = new_span(open, lx.pos)
+         let message = "`\${${inside}}` interpolates the number ${inside}; write `${inside}` for the text, or `$${inside}` for group ${inside} in a std.regex template"
+-        report(mut lx, with_fix(make_error("E0008", at, message), at, "$${inside}"))
++        report(mut lx, with_fix(make_error("E0008", at, message), Fix { span: at, replacement: "$${inside}" }))
+         return true
+     }
+     parts = parts.push(PartInterp(expr))
+@@ -988,7 +988,7 @@ fn lex_punctuation(lx: mut Lexer) -> Unit {
+ 
+ fn unexpected_char(lx: mut Lexer, ch: Str, at: Span) -> Unit {
+     if ch == ";" {
+-        report(mut lx, with_fix(make_error("E0001", at, "semicolons are not used; end statements with a newline"), at, ""))
++        report(mut lx, with_fix(make_error("E0001", at, "semicolons are not used; end statements with a newline"), Fix { span: at, replacement: "" }))
+     } else if ch == "'" {
+         report(mut lx, make_error("E0001", at, "use double quotes for strings"))
+     } else {
+diff --git a/compiler/parser.zt b/compiler/parser.zt
+index 85ed6a9..b1fad2d 100644
+--- a/compiler/parser.zt
++++ b/compiler/parser.zt
+@@ -220,7 +220,7 @@ fn report_fix(p: mut Parser, code: Str, message: Str, at: Span, fix_at: Span, re
+     if p.abandoned {
+         return
+     }
+-    p.diagnostics = p.diagnostics.push(with_fix(make_error(code, at, message), fix_at, replacement))
++    p.diagnostics = p.diagnostics.push(with_fix(make_error(code, at, message), Fix { span: fix_at, replacement: replacement }))
+ }
+ 
+ fn fail_at_current[T](p: mut Parser, code: Str, message: Str) -> Result[T, Unit] {

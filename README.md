@@ -9,7 +9,7 @@ Zontan (`zontan`, files `.zt`) is a small, statically typed language written for
 compiles straight to native executables with its own backends and needs no other toolchain: no C compiler, linker,
 Node or Docker. The compiler is written in Zontan. Zontan was created by Hưng Quang Nguyễn.
 
-**Status: release 0.2.** The syntax is frozen and the prelude is closed; several measured bars are missed (see
+**Status: release 0.3.** The syntax is frozen and the prelude is closed; several measured bars are missed (see
 [Status](#status)). TLS and the cryptography have had no outside audit; report security problems through
 [private vulnerability reporting](https://github.com/zontan-lang/zontan/security/advisories/new).
 
@@ -25,6 +25,21 @@ Node or Docker. The compiler is written in Zontan. Zontan was created by Hưng Q
 ## Supported hosts
 
 Linux arm64, Linux x86-64 and macOS arm64. Any other host prints an error and exits non-zero.
+
+## Targets
+
+What `tools/verify.sh` and CI check per target (sources: [tools/verify.sh](tools/verify.sh),
+[ci.yml](.github/workflows/ci.yml), [Status](#status), [docs/goals.md](docs/goals.md)).
+
+| Target | Verified on | CI | Speed, release 0.2 (20 programs; bar 1.25x the best reference) | Not checked |
+|---|---|---|---|---|
+| Linux arm64 | Docker `linux/arm64` on an Apple Silicon Mac (golden, fuzz seeds 1-5, seed chain replay when the seeds changed) | `ubuntu-24.04-arm`, manual dispatch only | 1.07x | a real arm64 Linux machine in every verify |
+| Linux x86-64 | an Ubuntu x86-64 machine (`verify.sh --host`; fuzz only when `ZT_FUZZ_SEEDS` is set) | `ubuntu-24.04`, on pushes to main and pull requests (not for `docs/**` only) | 1.52x, bar missed and accepted; the code is the arm64 code translated ([docs/x86_64.md](docs/x86_64.md)) | |
+| macOS arm64 | `verify.sh --mac` (golden, `tests/desktop_real`) | `macos-15`, manual dispatch only | not measured as a whole | |
+| wasm | golden and the compiler's fixed point through the engine in every verify except `--quick`; browser check with `ZONTAN_WEB_BROWSER=1` only in `--mac` | the `--host` run on every CI push | no bar | the browser leg in CI |
+| Web page | `tests/web` in golden on every host; browser tests only in `--mac` | as wasm | table app 1.90x hand-written JavaScript against a 1.5x bar, missed; counter page 27.6 KB brotli against 20 KB, missed | the browser leg in CI |
+
+`std.desktop` runs on macOS only: `build`, `run` and `test` report E0305 elsewhere unless `--session` is given.
 
 ## Get the compiler
 
@@ -99,8 +114,8 @@ run against it; every other module is `preview` and its interface may still chan
 
 | Module | Status |
 |---|---|
-| `std.io`, `std.fs`, `std.env`, `std.time`, `std.net`, `std.task`, `std.process`, `std.crypto`, `std.regex`, `std.json`, `std.rand`, `std.unicode`, `std.text`, `std.csv`, `std.compress`, `std.archive` | stable |
-| `std.flags`, `std.web` | preview |
+| `std.io`, `std.fs`, `std.env`, `std.time`, `std.net`, `std.task`, `std.process`, `std.crypto`, `std.regex`, `std.json`, `std.rand`, `std.unicode`, `std.text`, `std.csv`, `std.compress`, `std.archive`, `std.flags` | stable |
+| `std.web`, `std.path`, `std.url`, `std.desktop`, `std.smc`, and `http_follow`, `http_follow_bytes` and `Followed` of `std.net` | preview |
 
 `zontan doc std.<name>` prints each one.
 
@@ -120,7 +135,7 @@ Libraries are copied into a program's directory: [zontan-csv](https://github.com
 
 ## Status
 
-Measured numbers, from [docs/goals.md](docs/goals.md). Speed and memory: main 82b3d5bf, 2026-12-05, best of 3, one
+Measured numbers, from [docs/goals.md](docs/goals.md). Speed and memory were not measured again for 0.3; they are release 0.2's: main 82b3d5bf, 2026-12-05, best of 3, one
 core, Linux containers (arm64 on an M4 Pro, x86-64 on an Ubuntu host); full tables in
 [bench/perf/README](bench/perf/README.md#goal-4-for-release-02-arm64-and-x86-64-2026-12-05-main-82b3d5bf).
 
@@ -132,7 +147,7 @@ core, Linux containers (arm64 on an M4 Pro, x86-64 on an Ubuntu host); full tabl
 | Peak memory, programs over 5 MB, geomean | 0.80x | 0.81x |
 
 x86-64 is slower because its code comes from the arm64 code through a translator; that miss is accepted for 0.2 and
-the arm64 fixes carry over. Hello starts in 0.085 ms (2026-12-02). Agent tasks (five program-shaped tasks, hidden tests,
+0.3, the arm64 fixes carry over, and selecting x86-64 code from the IR is planned after 0.3. Hello starts in 0.085 ms (2026-12-02). Agent tasks (five program-shaped tasks, hidden tests,
 against Go, 2026-12-02): pass rate equal to Go on the Small, Mid and Large model tiers ([bench](bench/README.md#agents)); output tokens per passed task 1.71x Go on
 Small, 1.10x on Mid, 0.77x on Large.
 

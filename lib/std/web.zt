@@ -1,8 +1,8 @@
 module web
 
-import std.native (object_address, object_at, new_str, sys_write, web_slots, web_print, keep_object, take_object, poke, stdin_lines, web_hosted, web_apply, web_park, web_fetch, web_timer, web_focus, web_listen, web_item_get, web_item_set, web_item_remove, web_path, web_go, web_title, web_read)
+import std.native (text_address, keep_boxed, box_holds, unboxed, closure_code, same_object, zeroed_str, sys_write, slot_full, slot_get, slot_take, slot_put, web_print, stdin_lines, web_hosted, web_apply, web_park, web_fetch, web_timer, web_focus, web_listen, web_item_get, web_item_set, web_item_remove, web_path, web_go, web_title, web_read, web_send)
 import std.net (HttpResponse, NetError)
-import std.web_dom (split_word, unescape, needs, whole_number, SCRIPT_COMMANDS, Dom, new_dom, apply, dom_html, element_html, select, listens, attr_of, has_flag, tag_of, set_attr, set_flag, text_content, escape_text, open_tag, is_void, live_count, CREATE_ELEMENT, CREATE_TEXT, SET_TEXT, SET_ATTR, REMOVE_ATTR, SET_FLAG, LISTEN, UNLISTEN, INSERT, REMOVE, CLEAR, MOUNT, APPEND)
+import std.web_dom (split_word, unescape, needs, whole_number, shown_text, SCRIPT_COMMANDS, SCRIPT_EVENT_PREFIX, Dom, new_dom, apply, dom_html, element_html, select, listens, attr_of, has_flag, tag_of, set_attr, set_flag, text_content, escape_text, open_tag, is_void, live_count, CREATE_ELEMENT, CREATE_TEXT, SET_TEXT, SET_ATTR, REMOVE_ATTR, SET_FLAG, LISTEN, UNLISTEN, INSERT, REMOVE, CLEAR, MOUNT, APPEND)
 
 pub struct Event {
     value: Str,
@@ -20,7 +20,7 @@ pub struct Event {
 enum Node[M] {
     TextNode { content: Str },
     ElementNode { tag: Str, attrs: List[Attr[M]], children: List[Html[M]] },
-    LazyNode { code: Int, address: Int, pick: fn(Int, Html[M], Html[M]) -> Html[M] },
+    LazyNode { code: Int, held: fn() -> Unit, render: fn() -> Html[M], same: fn(fn() -> Unit) -> Bool },
 }
 
 enum Prop[M] {
@@ -35,6 +35,7 @@ enum Command[M] {
     FetchCommand { method: Str, url: Str, headers: List[Str], body: Str, done: fn(Result[HttpResponse, NetError]) -> M },
     TimerCommand { millis: Int, msg: M },
     FocusCommand { id: Str },
+    SendCommand { name: Str, text: Str },
 }
 
 pub struct Html[M] {
@@ -110,10 +111,6 @@ struct Held[A] {
     arg: A,
 }
 
-struct ClosureWords {
-    code: Int,
-    drop: Int,
-}
 
 struct Kids {
     shapes: List[Shape],
@@ -135,6 +132,7 @@ pub struct Page[S, M] {
     timers: List[Timer[M]],
     clock: Int,
     issued: Int,
+    sent: List[Str],
 }
 
 struct Props[M] {
@@ -162,24 +160,18 @@ pub fn el[M](tag: Str, attrs: List[Attr[M]], children: List[Html[M]]) -> Html[M]
 }
 
 pub fn lazy[A, M](view: fn(A) -> Html[M], arg: A) -> Html[M] {
-    let words: ClosureWords = object_at(object_address(view))
     let held = Held { arg: arg }
     Html { node: LazyNode {
-        code: words.code,
-        address: object_address(held),
-        pick: fn(other, kept, otherwise) {
-            if other == 0 {
-                return view(held.arg)
-            }
-            let was: Held[A] = object_at(other)
-            if was.arg == held.arg { kept } else { otherwise }
-        },
+        code: closure_code(view),
+        held: keep_boxed(held),
+        render: fn() { view(held.arg) },
+        same: fn(other) { box_holds(other, held) && unboxed(other, held).arg == held.arg },
     } }
 }
 
 fn resolve[M](html: Html[M]) -> Html[M] {
     match html.node {
-        LazyNode { pick, .. } => resolve(pick(0, html, html)),
+        LazyNode { render, .. } => resolve(render()),
         _ => html,
     }
 }
@@ -193,8 +185,8 @@ fn is_lazy[M](html: Html[M]) -> Bool {
 
 fn same_lazy[M](before: Html[M], after: Html[M]) -> Bool {
     match after.node {
-        LazyNode { code, pick, .. } => match before.node {
-            LazyNode { code: was_code, address, .. } => code == was_code && object_address(pick(address, before, after)) == object_address(before),
+        LazyNode { code, same, .. } => match before.node {
+            LazyNode { code: was_code, held, .. } => code == was_code && same(held),
             _ => false,
         },
         _ => false,
@@ -312,22 +304,26 @@ pub fn focus[M](id: Str) -> Cmd[M] uses web {
     Cmd { command: FocusCommand { id: id } }
 }
 
-const ORIGIN_SLOT: Int = 0
-const NO_ORIGIN: Int = 0
+pub fn send_js[M](name: Str, text: Str) -> Cmd[M] uses js {
+    Cmd { command: SendCommand { name: name, text: text } }
+}
+
+pub fn listen_js[S, M](app: App[S, M], name: Str, handle: fn(Str) -> Option[M]) -> App[S, M] uses js {
+    listen(app, SCRIPT_EVENT_PREFIX + name, fn(event) { handle(event.value) })
+}
+
+const ORIGIN_SLOT: Str = "web_origin"
 const HOSTED_OPS_PER_APPLY: Int = 8192
 
 fn take_origin() -> Origin {
-    let slots = web_slots()
-    if slots[ORIGIN_SLOT] == NO_ORIGIN {
+    if !slot_full(ORIGIN_SLOT) {
         return Origin { keys: [], values: [], path: "/", title: "", session: false }
     }
-    let origin: Origin = take_object(slots[ORIGIN_SLOT])
-    poke(slots, ORIGIN_SLOT, NO_ORIGIN)
-    origin
+    slot_take(ORIGIN_SLOT)
 }
 
 fn put_origin(origin: Origin) -> Unit {
-    poke(web_slots(), ORIGIN_SLOT, keep_object(origin))
+    slot_put(ORIGIN_SLOT, origin)
 }
 
 fn announce(line: Str) -> Unit {
@@ -648,7 +644,11 @@ fn flush_long_ops[M](differ: mut Differ[M]) -> Unit {
 
 fn hold[M](differ: mut Differ[M], name: Str) -> Int {
     differ.held = differ.held.push(name)
-    object_address(name)
+    if web_hosted() { text_address(name) } else { differ.held.len() - 1 }
+}
+
+fn text_ref[M](differ: mut Differ[M], text: Str) -> Int {
+    if web_hosted() { text_address(text) } else { hold(mut differ, text) }
 }
 
 fn new_node_id[M](differ: mut Differ[M]) -> Int {
@@ -713,18 +713,23 @@ fn build[M](differ: mut Differ[M], html: Html[M]) -> Shape {
     match html.node {
         ElementNode { tag, attrs, children } => {
             let id = new_node_id(mut differ)
-            emit3(mut differ, CREATE_ELEMENT, id, object_address(tag))
+            let first_text = text_ref(mut differ, tag)
+            emit3(mut differ, CREATE_ELEMENT, id, first_text)
             let props = props_of(attrs)
             for i in range(0, props.names.len()) {
-                emit4(mut differ, SET_ATTR, id, object_address(props.names[i]), object_address(props.values[i]))
+                let first_text = text_ref(mut differ, props.names[i])
+                let second_text = text_ref(mut differ, props.values[i])
+                emit4(mut differ, SET_ATTR, id, first_text, second_text)
             }
             for name in props.flags {
-                emit4(mut differ, SET_FLAG, id, object_address(name), 1)
+                let first_text = text_ref(mut differ, name)
+                emit4(mut differ, SET_FLAG, id, first_text, 1)
             }
             let mut handlers: List[Int] = []
             for i in range(0, props.events.len()) {
                 let handler = new_handler_id(mut differ)
-                emit4(mut differ, LISTEN, id, handler, object_address(props.events[i]))
+                let first_text = text_ref(mut differ, props.events[i])
+                emit4(mut differ, LISTEN, id, handler, first_text)
                 handlers = handlers.push(handler)
             }
             let fresh = if any_lazy(children) { children.map(fn(child) { resolve(child) }) } else { children }
@@ -742,7 +747,8 @@ fn build[M](differ: mut Differ[M], html: Html[M]) -> Shape {
         }
         TextNode { content } => {
             let id = new_node_id(mut differ)
-            emit3(mut differ, CREATE_TEXT, id, object_address(content))
+            let first_text = text_ref(mut differ, content)
+            emit3(mut differ, CREATE_TEXT, id, first_text)
             Shape { id: id, children: [], events: [], handlers: [], keyed: false }
         }
         LazyNode { .. } => create(mut differ, html),
@@ -764,7 +770,7 @@ fn patch[M](differ: mut Differ[M], parent: Int, old: Shape, before: Html[M], aft
 
 fn patch_fresh[M](differ: mut Differ[M], parent: Int, old: Shape, before: Html[M], after: Html[M], now: Html[M]) -> Shape {
     let was = shown(differ.rendered, old, before)
-    if object_address(was) == object_address(now) && differ.typed.len() == 0 && differ.toggled.len() == 0 {
+    if same_object(was, now) && differ.typed.len() == 0 && differ.toggled.len() == 0 {
         return old
     }
     let shape = patch_plain(mut differ, parent, old, was, now)
@@ -779,7 +785,8 @@ fn patch_plain[M](differ: mut Differ[M], parent: Int, old: Shape, before: Html[M
         TextNode { content: was } => match after.node {
             TextNode { content: now } => {
                 if was != now {
-                    emit3(mut differ, SET_TEXT, old.id, object_address(now))
+                    let first_text = text_ref(mut differ, now)
+                    emit3(mut differ, SET_TEXT, old.id, first_text)
                 }
                 return old
             }
@@ -789,7 +796,7 @@ fn patch_plain[M](differ: mut Differ[M], parent: Int, old: Shape, before: Html[M
             ElementNode { tag, attrs, children } if tag == was_tag => {
                 if same_attrs(was_attrs, attrs) && !differ.typed.contains(old.id) && !differ.toggled.contains(old.id) {
                     let kids = patch_children(mut differ, old, was_children, children)
-                    if object_address(kids.shapes) == object_address(old.children) && kids.keyed == old.keyed {
+                    if same_object(kids.shapes, old.children) && kids.keyed == old.keyed {
                         return old
                     }
                     return Shape { id: old.id, children: kids.shapes, events: old.events, handlers: old.handlers, keyed: kids.keyed }
@@ -852,7 +859,9 @@ fn patch_props[M](differ: mut Differ[M], id: Int, was_attrs: List[Attr[M]], attr
         let name = now.names[i]
         let at = position(was.names, name)
         if at < 0 || was.values[at] != now.values[i] || (typed && name == "value") {
-            emit4(mut differ, SET_ATTR, id, object_address(name), object_address(now.values[i]))
+            let first_text = text_ref(mut differ, name)
+            let second_text = text_ref(mut differ, now.values[i])
+            emit4(mut differ, SET_ATTR, id, first_text, second_text)
         }
     }
     for name in was.names {
@@ -862,11 +871,13 @@ fn patch_props[M](differ: mut Differ[M], id: Int, was_attrs: List[Attr[M]], attr
         }
     }
     if typed && position(now.names, "value") < 0 && position(was.names, "value") < 0 {
-        emit3(mut differ, REMOVE_ATTR, id, object_address("value"))
+        let first_text = text_ref(mut differ, "value")
+        emit3(mut differ, REMOVE_ATTR, id, first_text)
     }
     for name in now.flags {
         if position(was.flags, name) < 0 {
-            emit4(mut differ, SET_FLAG, id, object_address(name), 1)
+            let first_text = text_ref(mut differ, name)
+            emit4(mut differ, SET_FLAG, id, first_text, 1)
         }
     }
     for name in was.flags {
@@ -876,7 +887,8 @@ fn patch_props[M](differ: mut Differ[M], id: Int, was_attrs: List[Attr[M]], attr
         }
     }
     if differ.toggled.contains(id) {
-        emit4(mut differ, SET_FLAG, id, object_address("checked"), if position(now.flags, "checked") >= 0 { 1 } else { 0 })
+        let first_text = text_ref(mut differ, "checked")
+        emit4(mut differ, SET_FLAG, id, first_text, if position(now.flags, "checked") >= 0 { 1 } else { 0 })
     }
 }
 
@@ -886,7 +898,8 @@ fn patch_events[M](differ: mut Differ[M], old: Shape, props: Props[M]) -> List[I
         let at = position(old.events, props.events[i])
         let handler = if at >= 0 { old.handlers[at] } else { new_handler_id(mut differ) }
         if at < 0 {
-            emit4(mut differ, LISTEN, old.id, handler, object_address(props.events[i]))
+            let first_text = text_ref(mut differ, props.events[i])
+            emit4(mut differ, LISTEN, old.id, handler, first_text)
         }
         handlers = handlers.push(handler)
     }
@@ -951,7 +964,7 @@ fn keys_of[M](children: List[Html[M]]) -> List[Str] {
 }
 
 fn same_shape(now: Shape, was: Shape) -> Bool {
-    now.id == was.id && now.keyed == was.keyed && object_address(now.children) == object_address(was.children) && object_address(now.events) == object_address(was.events) && object_address(now.handlers) == object_address(was.handlers)
+    now.id == was.id && now.keyed == was.keyed && same_object(now.children, was.children) && same_object(now.events, was.events) && same_object(now.handlers, was.handlers)
 }
 
 fn check_keys[M](children: List[Html[M]]) -> Unit {
@@ -998,7 +1011,7 @@ fn shown_keys[M](rendered: List[Html[M]], olds: List[Shape], was: List[Html[M]])
 }
 
 fn same_key[M](was: Html[M], now: Html[M]) -> Bool {
-    object_address(was) == object_address(now) || key_text(was) == key_text(now)
+    same_object(was, now) || key_text(was) == key_text(now)
 }
 
 fn patch_children[M](differ: mut Differ[M], owner: Shape, was: List[Html[M]], now: List[Html[M]]) -> Kids {
@@ -1156,7 +1169,7 @@ fn mount[M](tree: Html[M]) -> Screen[M] {
     let shape = create(mut differ, tree)
     emit4(mut differ, INSERT, MOUNT, shape.id, APPEND)
     let mut screen = Screen { dom: new_dom(), tree: tree, shape: shape, differ: differ }
-    apply(mut screen.dom, screen.differ.ops)
+    apply(mut screen.dom, screen.differ.ops, screen.differ.held)
     check_frame(screen)
     screen
 }
@@ -1171,7 +1184,7 @@ fn redraw[M](screen: mut Screen[M], tree: Html[M]) -> Unit {
     screen.differ.typed = []
     screen.differ.toggled = []
     screen.shape = shape
-    apply(mut screen.dom, screen.differ.ops)
+    apply(mut screen.dom, screen.differ.ops, screen.differ.held)
     check_frame(screen)
 }
 
@@ -1194,7 +1207,7 @@ fn event_at(dom: Dom, target: Int) -> Event {
 pub fn open[S, M](app: App[S, M]) -> Page[S, M] {
     let view = app.view
     let screen = mount(view(app.first.model))
-    let page = Page { model: app.first.model, app: app, screen: screen, waiting: [], timers: [], clock: 0, issued: 0 }
+    let page = Page { model: app.first.model, app: app, screen: screen, waiting: [], timers: [], clock: 0, issued: 0, sent: [] }
     issue(page, app.first.commands)
 }
 
@@ -1211,6 +1224,10 @@ fn issue[S, M](page: Page[S, M], commands: List[Cmd[M]]) -> Page[S, M] {
                 next.issued += 1
             },
             FocusCommand { .. } => {},
+            SendCommand { name, text } => {
+                next.sent = next.sent.push("${name} ${text}")
+                announce("send_js ${name} ${shown_text(text)}")
+            },
         }
     }
     next
@@ -1353,6 +1370,14 @@ pub fn window[S, M](page: Page[S, M], event: Str, data: Event) -> Page[S, M] {
     deliver(page, window_messages(page, event, data))
 }
 
+pub fn message_js[S, M](page: Page[S, M], name: Str, text: Str) -> Page[S, M] {
+    window(page, SCRIPT_EVENT_PREFIX + name, plain_event(text, false))
+}
+
+pub fn sent_js[S, M](page: Page[S, M]) -> List[Str] {
+    page.sent
+}
+
 pub fn visit[S, M](page: Page[S, M], path: Str) -> Page[S, M] uses web {
     let mut origin = take_origin()
     origin.path = path
@@ -1447,8 +1472,9 @@ fn start_session[S, M](app: App[S, M]) -> Result[Unit, Str] {
     Ok(())
 }
 
-const PAGE_SLOT: Int = 1
-const ENTRIES_SLOT: Int = 2
+const PAGE_SLOT: Str = "web_page"
+const ENTRIES_SLOT: Str = "web_entries"
+const INBOUND_SLOT: Str = "web_inbound"
 const CHECKED_BIT: Int = 1
 const SHIFT_BIT: Int = 2
 const CTRL_BIT: Int = 4
@@ -1494,7 +1520,7 @@ struct Entries {
 }
 
 fn answer_text(length: Int) -> Str {
-    let text = new_str(length)
+    let text = zeroed_str(length)
     web_read(text)
     text
 }
@@ -1505,14 +1531,11 @@ fn hosted_item(key: Str) -> Option[Str] {
 }
 
 fn take_hosted[S, M]() -> Hosted[S, M] {
-    let slots = web_slots()
-    let page: Hosted[S, M] = take_object(slots[PAGE_SLOT])
-    poke(slots, PAGE_SLOT, 0)
-    page
+    slot_take(PAGE_SLOT)
 }
 
 fn put_hosted[S, M](page: Hosted[S, M]) -> Unit {
-    poke(web_slots(), PAGE_SLOT, keep_object(page))
+    slot_put(PAGE_SLOT, page)
 }
 
 fn start_hosted[S, M](app: App[S, M]) -> Result[Unit, Str] {
@@ -1555,7 +1578,7 @@ fn start_hosted[S, M](app: App[S, M]) -> Result[Unit, Str] {
             flags
         },
     }
-    poke(web_slots(), ENTRIES_SLOT, keep_object(entries))
+    slot_put(ENTRIES_SLOT, entries)
     web_park()
     Ok(())
 }
@@ -1676,6 +1699,7 @@ fn issue_hosted[S, M](page: mut Hosted[S, M]) -> Unit {
                     web_focus(node)
                 }
             },
+            SendCommand { name, text } => web_send(name, text),
         }
     }
 }
@@ -1714,16 +1738,32 @@ fn int_position(items: List[Int], wanted: Int) -> Int {
 }
 
 fn host_entries() -> Entries {
-    object_at(web_slots()[ENTRIES_SLOT])
+    slot_get(ENTRIES_SLOT)
 }
 
 fn web_text_entry(length: Int) -> Int {
-    keep_object(new_str(length))
+    let text = zeroed_str(length)
+    let mut texts: List[Str] = if slot_full(INBOUND_SLOT) { slot_take(INBOUND_SLOT) } else { [] }
+    texts = texts.push(text)
+    slot_put(INBOUND_SLOT, texts)
+    text_address(text)
+}
+
+fn inbound_text(address: Int) -> Str {
+    let texts: List[Str] = if slot_full(INBOUND_SLOT) { slot_take(INBOUND_SLOT) } else { [] }
+    for at in range(0, texts.len()) {
+        if text_address(texts[at]) == address {
+            let text = texts[at]
+            slot_put(INBOUND_SLOT, texts.take(at) + texts.drop(at + 1))
+            return text
+        }
+    }
+    unreachable("the host passed a text this module did not make for it")
 }
 
 fn web_event_entry(target: Int, handler: Int, value: Int, key: Int, bits: Int, x: Float, y: Float) -> Int {
-    let value_text: Str = take_object(value)
-    let key_text: Str = take_object(key)
+    let value_text = inbound_text(value)
+    let key_text = inbound_text(key)
     let data = Event { value: value_text, checked: band(bits, CHECKED_BIT) != 0, key: key_text, shift: band(bits, SHIFT_BIT) != 0, ctrl: band(bits, CTRL_BIT) != 0, alt: band(bits, ALT_BIT) != 0, meta: band(bits, META_BIT) != 0, x: x, y: y, button: shr(bits, BUTTON_SHIFT) }
     let handle = host_entries().event
     handle(target, handler, bits, data)
@@ -1740,8 +1780,8 @@ fn web_timer_entry(id: Int) -> Int {
 }
 
 fn web_response_entry(id: Int, status: Int, headers: Int, body: Int, failure: Int) -> Int {
-    let header_text: Str = take_object(headers)
-    let body_text: Str = take_object(body)
+    let header_text = inbound_text(headers)
+    let body_text = inbound_text(body)
     let response = host_entries().response
     response(id, status, body_text, failure)
 }
@@ -1779,6 +1819,9 @@ fn play[S, M](page: Page[S, M], line: Str) -> Result[Played[S, M], Str] {
     }
     if word == "window" {
         return Ok(Played { page: window(page, needs(word, "an event name", args[0])?, key_event(args[1])), shown: false })
+    }
+    if word == "message_js" {
+        return Ok(Played { page: message_js(page, needs(word, "a name", args[0])?, unescape(args[1])?), shown: false })
     }
     if word == "visit" {
         return Ok(Played { page: visit(page, needs(word, "a path", rest)?), shown: false })
@@ -2021,6 +2064,49 @@ test "script lines: escapes and malformed lines" uses web {
         Ok(played) => assert played.page.model.count == 1 && !played.shown,
         Err(_) => assert false,
     }
+}
+
+enum Talk {
+    Heard(Str),
+}
+
+fn talk_update(model: List[Str], msg: Talk) -> Step[List[Str], Talk] {
+    match msg {
+        Heard(line) => Step { model: model.push(line), commands: [send_js("shell", "echo ${line}")] },
+    }
+}
+
+fn talk_view(model: List[Str]) -> Html[Talk] {
+    el("ul", [], model.map(fn(line) { el("li", [], [text(line)]) }))
+}
+
+fn talk_app() -> App[List[Str], Talk] {
+    let first = app(Step { model: [], commands: [send_js("shell", "ready")] }, talk_update, talk_view)
+    first.listen_js("shell", fn(line) { if line == "" { None } else { Some(Heard(line)) } })
+}
+
+test "script messages: ready in the first step, an echo, a name nobody listens to" uses js {
+    let page = open(talk_app())
+    assert page.sent_js() == ["shell ready"]
+    let page = page.message_js("shell", "a b\nc")
+    assert page.model == ["a b\nc"]
+    assert page.text_of("ul") == "a b\nc"
+    assert page.sent_js() == ["shell ready", "shell echo a b\nc"]
+    let page = page.message_js("other", "x").message_js("shell", "")
+    assert page.model == ["a b\nc"]
+    assert page.sent_js().len() == 2
+}
+
+test "script lines: message_js and the shown text of a send" uses js, web {
+    match play(open(talk_app()), "message_js shell one\\ntwo") {
+        Ok(played) => assert played.page.model == ["one\ntwo"] && played.page.sent_js() == ["shell ready", "shell echo one\ntwo"],
+        Err(_) => assert false,
+    }
+    match play(open(talk_app()), "message_js") {
+        Err(problem) => assert problem == "`message_js` needs a name",
+        Ok(_) => assert false,
+    }
+    assert shown_text("a\nb\\c\td") == "a\\nb\\\\c\\td"
 }
 
 fn row_view(ids: List[Int]) -> Html[Int] {

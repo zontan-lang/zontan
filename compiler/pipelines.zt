@@ -5,7 +5,7 @@ import types (Ty, AdtDef)
 import ir (Site, Target, Op, Edge, Term, Inst, Func, IrProgram, op_operands, term_uses, term_edges, inline_item_words)
 import legalize (Builder, no_site, deep_comparisons, new_builder, add_block, switch_to, add_inst, add_builtin, increment, finish)
 import closures (StateSlot, Walk, walk_from, count_up, step, add_to_sum, checked_sum, abort_sum_overflow)
-import parallel (UNIT_STORE, UNIT_RECORD, REGION_END, REGION_TOTAL, REGION_LOW, REGION_HIGH, pure_funcs)
+import parallel (UNIT_STORE, UNIT_RECORD, REGION_START, REGION_END, REGION_TOTAL, REGION_LOW, REGION_HIGH, pure_funcs)
 import rc (is_heap, REGION_GATHER, REGION_ADOPT, REGION_FILLED, UNIT_MOVE)
 
 fn pure_builtins() -> List[Str] {
@@ -555,7 +555,8 @@ fn filter_join(b: mut Builder, unit: Int, count: Int, start: Int, values: List[I
     let scan = count_up(mut b, slots, zero, [StateSlot { value: start, ty: result }, int_slot, int_slot])
     let end = b.add_builtin(REGION_END, [scan.index], TyInt)
     let kept_here = b.add_builtin(REGION_TOTAL, [scan.index], TyInt)
-    let moved = b.add_builtin(REGION_GATHER, [scan.state[0], scan.state[2], scan.state[1], kept_here], result)
+    let from = b.add_builtin(REGION_START, [scan.index], TyInt)
+    let moved = b.add_builtin(REGION_GATHER, [scan.state[0], from, scan.state[1], kept_here], result)
     let kept = b.add_builtin("wrapping_add", [scan.state[1], kept_here], TyInt)
     step(mut b, scan, [moved, kept, end])
     b.switch_to(scan.done)
@@ -575,17 +576,17 @@ fn filter_unit_func(types: List[Ty], stage: Stage, source: Source) -> Func {
     let captures = values.drop(source.values.len())
     let zero = b.add_inst(OInt(0), TyInt)
     let bounds = clamped_to_list(mut b, entry[0], entry[1], values[0])
-    let walked = count_up(mut b, bounds[1], bounds[0], [StateSlot { value: zero, ty: TyInt }])
+    let walked = count_up(mut b, bounds[1], bounds[0], [StateSlot { value: entry[0], ty: TyInt }])
     let item = stage_item(mut b, types, source, values, walked.index)
     let keep = b.add_inst(OCall { func: stage.callback.func, args: captures.push(item), site: stage.callback.site }, TyBool)
-    let at = b.add_builtin("wrapping_add", [entry[0], walked.state[0]], TyInt)
-    let stored = b.add_builtin(UNIT_STORE, [out, at, item], TyUnit)
+    let stored = b.add_builtin(UNIT_STORE, [out, walked.state[0], item], TyUnit)
     let one = b.add_inst(OInt(1), TyInt)
     let bump = b.add_inst(OSelect { cond: keep, then_value: one, else_value: zero }, TyInt)
-    let kept = b.add_builtin("wrapping_add", [walked.state[0], bump], TyInt)
-    step(mut b, walked, [kept])
+    let next_store = b.add_builtin("wrapping_add", [walked.state[0], bump], TyInt)
+    step(mut b, walked, [next_store])
     b.switch_to(walked.done)
-    let recorded = b.add_builtin(UNIT_RECORD, [entry[2], entry[1], walked.done_state[0], zero, zero], TyUnit)
+    let kept = b.add_builtin("wrapping_sub", [walked.done_state[0], entry[0]], TyInt)
+    let recorded = b.add_builtin(UNIT_RECORD, [entry[2], entry[1], kept, zero, zero], TyUnit)
     let unit = b.add_inst(OUnit, TyUnit)
     b.finish(TReturn([unit]))
     b.func
@@ -601,7 +602,20 @@ fn range_count(b: mut Builder, low: Int, high: Int) -> Int {
     let ascending = b.add_inst(OCompare { op: OpGt, lhs: high, rhs: low }, TyBool)
     let span = b.add_builtin("wrapping_sub", [high, low], TyInt)
     let empty = b.add_inst(OInt(0), TyInt)
-    b.add_inst(OSelect { cond: ascending, then_value: span, else_value: empty }, TyInt)
+    let count = b.add_inst(OSelect { cond: ascending, then_value: span, else_value: empty }, TyInt)
+    abort_when_wider_than_int(mut b, low, high, count, empty)
+    count
+}
+
+fn abort_when_wider_than_int(b: mut Builder, low: Int, high: Int, count: Int, zero: Int) -> Unit {
+    let wrapped = b.add_inst(OCompare { op: OpLt, lhs: count, rhs: zero }, TyBool)
+    let too_wide = b.add_block([])
+    let fits = b.add_block([])
+    b.finish(TBranch { cond: wrapped, then_edge: Edge { target: too_wide, args: [] }, else_edge: Edge { target: fits, args: [] } })
+    b.switch_to(too_wide)
+    let _ = b.add_builtin("range", [low, high], TyList(TyInt))
+    b.finish(TUnreachable)
+    b.switch_to(fits)
 }
 
 fn terminal_site(op: Op) -> Site {
@@ -932,4 +946,54 @@ fn fused_func(types: List[Ty], chain: Chain, risky_through: Int, unbranched: Boo
     b.switch_to(walked.done)
     b.finish(TReturn([walked.done_state[0]]))
     b.func
+}
+
+fn list_filter() -> Stage {
+    Stage { keeps: true, callback: Callback { func: 0, captures: [], closure: 1, site: no_site() }, result: 2 }
+}
+
+fn filter_types(item: Ty) -> List[Ty] {
+    [TyList(item), TyFn([item], TyBool), TyList(item)]
+}
+
+fn calls_to(func: Func, name: Str) -> List[Inst] {
+    let insts = func.blocks.fold([], fn(found: List[Inst], block) { found + block.insts })
+    insts.filter(fn(inst) {
+        match inst.op {
+            OBuiltin { name: called, .. } => called == name,
+            _ => false,
+        }
+    })
+}
+
+fn builtin_args(inst: Inst) -> List[Int] {
+    match inst.op {
+        OBuiltin { args, .. } => args,
+        _ => [],
+    }
+}
+
+test "the filter unit stores at its carried store index, which starts at lo, and records that index less lo" {
+    for item in [TyInt, TyStr] {
+        let unit = filter_unit_func(filter_types(item), list_filter(), Source { values: [0], range: None })
+        let lo = unit.blocks[0].params[0]
+        let entered_with = term_edges(unit.blocks[0].term)[0].args
+        let store_index = unit.blocks[1].params[1]
+        assert entered_with[1] == lo
+        assert calls_to(unit, UNIT_STORE).map(fn(store) { builtin_args(store)[1] }) == [store_index]
+        let totals = calls_to(unit, "wrapping_sub")
+        let done_index = unit.blocks[3].params[0]
+        assert totals.map(builtin_args) == [[done_index, lo]]
+        assert calls_to(unit, UNIT_RECORD).map(fn(record) { builtin_args(record)[2] }) == [totals[0].results[0]]
+    }
+}
+
+test "the gather of a filter reads from region_start of the slot its count comes from" {
+    for item in [TyInt, TyStr] {
+        let joined = lone_stage_func(filter_types(item), list_filter(), Source { values: [0], range: None }, Some(1))
+        let starts = calls_to(joined, REGION_START)
+        let totals = calls_to(joined, REGION_TOTAL)
+        assert starts.map(builtin_args) == totals.map(builtin_args)
+        assert calls_to(joined, REGION_GATHER).map(fn(gather) { [builtin_args(gather)[1], builtin_args(gather)[3]] }) == [[starts[0].results[0], totals[0].results[0]]]
+    }
 }

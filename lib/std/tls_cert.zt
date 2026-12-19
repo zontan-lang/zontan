@@ -9,6 +9,11 @@ import std.tls_rsa (SignatureHash, rsa_verify_pkcs1v15, rsa_verify_pss)
 import std.tls_ec (Curve, ecdsa_verify)
 import std.tls_roots (ROOTS)
 import std.tls_wire (mutated, mutation_count)
+import std.tls_store (Reader, reader_of, header_at, fail, expect_element, any_element, expect_whole, starts_with_tag, require, expect_bits)
+import std.tls_store (minimal_non_negative, minimal_positive, unsigned_value, same_bytes, same_range, equals_constant, table_kind, earlier_extension_has_oid)
+import std.tls_store (SubjectKey, read_subject_key, pem_blocks, store_entry, bundle_entry, parse_bundle_roots)
+import std.tls_store (TAG_BOOLEAN, TAG_INTEGER, TAG_BIT_STRING, TAG_OCTET_STRING, TAG_OID, TAG_SEQUENCE, TAG_VERSION, TAG_ISSUER_UNIQUE_ID, TAG_SUBJECT_UNIQUE_ID, TAG_EXTENSIONS)
+import std.tls_store (LONG_LENGTH, SIGN_BIT, MAX_VERSION_NUMBER, MIN_RSA_BITS, MAX_RSA_BITS, KEY_OTHER, KEY_RSA, KEY_P256, KEY_P384, KEY_P521, KEY_ALGORITHMS, GOOD, MALFORMED, NO_BLOCK)
 
 pub enum PublicKey {
     EcdsaPublicKey { curve: Curve, point: Bytes },
@@ -54,29 +59,9 @@ pub struct Certificate {
     ski_end: Int,
 }
 
-struct Reader {
-    der: Bytes,
-    length_octets: Int,
-    status: Int,
-    tag: Int,
-    start: Int,
-    content: Int,
-    end: Int,
-}
-
-const TAG_BOOLEAN: Int = 0x01
-const TAG_INTEGER: Int = 0x02
-const TAG_BIT_STRING: Int = 0x03
-const TAG_OCTET_STRING: Int = 0x04
-const TAG_OID: Int = 0x06
 const TAG_UTC_TIME: Int = 0x17
 const TAG_GENERALIZED_TIME: Int = 0x18
-const TAG_SEQUENCE: Int = 0x30
 const TAG_SET: Int = 0x31
-const TAG_VERSION: Int = 0xa0
-const TAG_ISSUER_UNIQUE_ID: Int = 0x81
-const TAG_SUBJECT_UNIQUE_ID: Int = 0x82
-const TAG_EXTENSIONS: Int = 0xa3
 const TAG_KEY_IDENTIFIER: Int = 0x80
 const TAG_AUTHORITY_ISSUER: Int = 0xa1
 const TAG_AUTHORITY_SERIAL: Int = 0x82
@@ -85,26 +70,16 @@ const TAG_EXCLUDED: Int = 0xa1
 const CONTEXT_CLASS: Int = 0x80
 const CLASS_MASK: Int = 0xc0
 const TAG_NUMBER_MASK: Int = 0x1f
-const HIGH_TAG_NUMBER: Int = 0x1f
 const LAST_GENERAL_NAME_FORM: Int = 8
 const IP_ADDRESS_FORM: Int = 7
-const LONG_LENGTH: Int = 0x80
 const STRICT_LENGTH_OCTETS: Int = 3
-const BUNDLE_LENGTH_OCTETS: Int = 4
 const DER_TRUE: Int = 0xff
 const DER_FALSE: Int = 0x00
-const SIGN_BIT: Int = 0x80
-const UNCOMPRESSED_POINT: Int = 0x04
 const MAX_UNUSED_BITS: Int = 7
 const MAX_PATH_LEN_OCTETS: Int = 4
-const MAX_EXPONENT_OCTETS: Int = 8
-const MIN_RSA_BITS: Int = 2048
-const MAX_RSA_BITS: Int = 8192
 const MAX_EXTENSIONS: Int = 256
-const MAX_STORE_FIELD: Int = 0xffff
 const VERSION_1: Int = 1
 const VERSION_3: Int = 3
-const MAX_VERSION_NUMBER: Int = 2
 
 pub const SIG_UNSUPPORTED: Int = 0
 pub const SIG_ECDSA_SHA256: Int = 1
@@ -118,14 +93,8 @@ pub const SIG_PSS_SHA384: Int = 8
 pub const SIG_PSS_SHA512: Int = 9
 pub const SIG_SHA1: Int = 10
 
-const KEY_OTHER: Int = 0
-const KEY_RSA: Int = 1
-const KEY_P256: Int = 2
-const KEY_P384: Int = 3
-const KEY_P521: Int = 4
 
 const SIGNATURE_ALGORITHMS: Bytes = b"\x01\x0c\x30\x0a\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02\x02\x0c\x30\x0a\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x03\x03\x0c\x30\x0a\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x04\x04\x0f\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b\x05\x00\x04\x0d\x30\x0b\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b\x05\x0f\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0c\x05\x00\x05\x0d\x30\x0b\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0c\x06\x0f\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0d\x05\x00\x06\x0d\x30\x0b\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0d\x07\x43\x30\x41\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0a\x30\x34\xa0\x0f\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00\xa1\x1c\x30\x1a\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x08\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00\xa2\x03\x02\x01\x20\x07\x3f\x30\x3d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0a\x30\x30\xa0\x0d\x30\x0b\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\xa1\x1a\x30\x18\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x08\x30\x0b\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\xa2\x03\x02\x01\x20\x08\x43\x30\x41\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0a\x30\x34\xa0\x0f\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x02\x05\x00\xa1\x1c\x30\x1a\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x08\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x02\x05\x00\xa2\x03\x02\x01\x30\x08\x3f\x30\x3d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0a\x30\x30\xa0\x0d\x30\x0b\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x02\xa1\x1a\x30\x18\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x08\x30\x0b\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x02\xa2\x03\x02\x01\x30\x09\x43\x30\x41\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0a\x30\x34\xa0\x0f\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x03\x05\x00\xa1\x1c\x30\x1a\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x08\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x03\x05\x00\xa2\x03\x02\x01\x40\x09\x3f\x30\x3d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0a\x30\x30\xa0\x0d\x30\x0b\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x03\xa1\x1a\x30\x18\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x08\x30\x0b\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x03\xa2\x03\x02\x01\x40\x0a\x0f\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x05\x05\x00\x0a\x0d\x30\x0b\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x05\x0a\x0b\x30\x09\x06\x07\x2a\x86\x48\xce\x3d\x04\x01"
-const KEY_ALGORITHMS: Bytes = b"\x01\x0f\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\x00\x02\x15\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07\x03\x12\x30\x10\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x05\x2b\x81\x04\x00\x22\x04\x12\x30\x10\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x05\x2b\x81\x04\x00\x23"
 const OID_SERVER_AUTH: Bytes = b"\x2b\x06\x01\x05\x05\x07\x03\x01"
 const OID_ANY_EXTENDED_KEY_USAGE: Bytes = b"\x55\x1d\x25\x00"
 const OID_AUTHORITY_INFO_ACCESS: Bytes = b"\x2b\x06\x01\x05\x05\x07\x01\x01"
@@ -154,13 +123,10 @@ pub const EKU_ANY: Int = 2
 pub const KEY_USAGE_CERT_SIGN: Int = 0x0400
 const KEY_USAGE_BITS: Int = 16
 
-const GOOD: Int = 0
-const MALFORMED: Int = 1
 const NEGATIVE_SERIAL: Int = 2
 const SIGNATURE_MISMATCH: Int = 3
 const EMPTY_ISSUER: Int = 4
 const BAD_TIME: Int = 5
-const BAD_PUBLIC_KEY: Int = 6
 const DUPLICATE_EXTENSION: Int = 7
 const CRITICAL_KEY_IDENTIFIER: Int = 8
 const TOO_MANY_EXTENSIONS: Int = 9
@@ -174,96 +140,15 @@ const DIGIT_ZERO: Int = 48
 const DIGIT_NINE: Int = 57
 const SECONDS_PER_DAY: Int = 86400
 
-const PEM_BEGIN_CERTIFICATE: Bytes = b"-----BEGIN CERTIFICATE-----"
-const PEM_END_CERTIFICATE: Bytes = b"-----END CERTIFICATE-----"
-const PEM_BOUNDARY: Bytes = b"-----"
 const NEWLINE: Int = 10
-const EQUALS: Int = 61
-const MAX_PADDING: Int = 2
-const NO_BLOCK: Str = "the text has no -----BEGIN CERTIFICATE----- block"
 const UNUSABLE_KEY: Str = "x509: unsupported public key (RSA 2048 to 8192 bits, ECDSA P-256, P-384 or P-521)"
 const FIELD_TOO_LONG: Str = "x509: a name or key is over 65,535 bytes"
-
-fn reader_of(der: Bytes, length_octets: Int) -> Reader {
-    Reader { der: der, length_octets: length_octets, status: GOOD, tag: 0, start: 0, content: 0, end: 0 }
-}
-
-fn header_at(r: mut Reader, at: Int, limit: Int) -> Bool {
-    if at < 0 || limit - at < 2 {
-        return false
-    }
-    let tag = r.der[at]
-    if band(tag, HIGH_TAG_NUMBER) == HIGH_TAG_NUMBER {
-        return false
-    }
-    let first = r.der[at + 1]
-    let mut content = at + 2
-    let mut length = first
-    if first >= LONG_LENGTH {
-        let count = first - LONG_LENGTH
-        if count == 0 || count > r.length_octets || limit - content < count || r.der[content] == 0 {
-            return false
-        }
-        length = 0
-        let mut i = 0
-        while i < count {
-            length = length * 256 + r.der[content + i]
-            i += 1
-        }
-        content += count
-        if length < LONG_LENGTH {
-            return false
-        }
-    }
-    if length > limit - content {
-        return false
-    }
-    r.tag = tag
-    r.start = at
-    r.content = content
-    r.end = content + length
-    true
-}
-
-fn fail(r: mut Reader, limit: Int, code: Int) -> Unit {
-    if r.status == GOOD {
-        r.status = code
-    }
-    r.start = limit
-    r.content = limit
-    r.end = limit
-}
-
-fn expect_element(r: mut Reader, at: Int, limit: Int, tag: Int) -> Unit {
-    if r.status == GOOD && header_at(mut r, at, limit) && r.tag == tag {
-        return
-    }
-    fail(mut r, limit, MALFORMED)
-}
-
-fn any_element(r: mut Reader, at: Int, limit: Int) -> Unit {
-    if r.status == GOOD && header_at(mut r, at, limit) {
-        return
-    }
-    fail(mut r, limit, MALFORMED)
-}
-
-fn expect_whole(r: mut Reader, at: Int, limit: Int, tag: Int, code: Int) -> Unit {
-    expect_element(mut r, at, limit, tag)
-    if r.end != limit {
-        fail(mut r, limit, code)
-    }
-}
 
 fn expect_list(r: mut Reader, at: Int, limit: Int, tag: Int, code: Int) -> Unit {
     expect_whole(mut r, at, limit, tag, code)
     if r.content == r.end {
         fail(mut r, limit, code)
     }
-}
-
-fn starts_with_tag(r: Reader, at: Int, limit: Int, tag: Int) -> Bool {
-    r.status == GOOD && at < limit && r.der[at] == tag
 }
 
 fn expect_oid(r: mut Reader, at: Int, limit: Int) -> Unit {
@@ -284,81 +169,12 @@ fn expect_oid(r: mut Reader, at: Int, limit: Int) -> Unit {
     }
 }
 
-fn expect_bits(r: mut Reader, at: Int, limit: Int) -> Unit {
-    expect_element(mut r, at, limit, TAG_BIT_STRING)
-    if r.content < r.end && r.der[r.content] == 0 {
-        r.content += 1
-        return
-    }
-    fail(mut r, limit, MALFORMED)
-}
-
 fn boolean_value(r: mut Reader, limit: Int) -> Bool {
     if r.end - r.content == 1 && (r.der[r.content] == DER_TRUE || r.der[r.content] == DER_FALSE) {
         return r.der[r.content] == DER_TRUE
     }
     fail(mut r, limit, MALFORMED)
     false
-}
-
-fn minimal_non_negative(der: Bytes, content: Int, end: Int) -> Bool {
-    let length = end - content
-    if length == 0 || der[content] >= SIGN_BIT {
-        return false
-    }
-    length == 1 || der[content] != 0 || der[content + 1] >= SIGN_BIT
-}
-
-fn minimal_positive(der: Bytes, content: Int, end: Int) -> Bool {
-    minimal_non_negative(der, content, end) && (end - content > 1 || der[content] != 0)
-}
-
-fn unsigned_value(der: Bytes, content: Int, end: Int) -> Int {
-    let mut value = 0
-    let mut i = content
-    while i < end {
-        value = value * 256 + der[i]
-        i += 1
-    }
-    value
-}
-
-fn same_bytes(a: Bytes, a_at: Int, b: Bytes, b_at: Int, n: Int) -> Bool {
-    let mut i = 0
-    while n - i >= 8 {
-        if le64(a, a_at + i) != le64(b, b_at + i) {
-            return false
-        }
-        i += 8
-    }
-    while i < n {
-        if a[a_at + i] != b[b_at + i] {
-            return false
-        }
-        i += 1
-    }
-    true
-}
-
-fn same_range(der: Bytes, a_start: Int, a_end: Int, b_start: Int, b_end: Int) -> Bool {
-    a_end - a_start == b_end - b_start && same_bytes(der, a_start, der, b_start, a_end - a_start)
-}
-
-fn equals_constant(der: Bytes, start: Int, end: Int, constant: Bytes) -> Bool {
-    end - start == constant.len() && same_bytes(der, start, constant, 0, constant.len())
-}
-
-fn table_kind(table: Bytes, der: Bytes, start: Int, end: Int) -> Int {
-    let length = end - start
-    let mut i = 0
-    while i < table.len() {
-        let entry_length = table[i + 1]
-        if entry_length == length && same_bytes(table, i + 2, der, start, length) {
-            return table[i]
-        }
-        i += 2 + entry_length
-    }
-    0
 }
 
 fn blank_certificate(der: Bytes) -> Certificate {
@@ -451,12 +267,6 @@ fn read_certificate(r: mut Reader, cert: mut Certificate) -> Unit {
     read_tbs(mut r, mut cert, tbs_content, algorithm_start, algorithm_end)
 }
 
-fn require(r: mut Reader, ok: Bool, limit: Int, code: Int) -> Unit {
-    if !ok {
-        fail(mut r, limit, code)
-    }
-}
-
 fn read_tbs(r: mut Reader, cert: mut Certificate, tbs_content: Int, outer_algorithm_start: Int, outer_algorithm_end: Int) -> Unit {
     let tbs_end = cert.tbs_end
     let mut at = tbs_content
@@ -539,58 +349,23 @@ fn check_name(r: mut Reader, content: Int, end: Int) -> Unit {
 }
 
 fn read_public_key(r: mut Reader, cert: mut Certificate, spki_content: Int) -> Unit {
-    let spki_end = cert.spki_end
-    expect_element(mut r, spki_content, spki_end, TAG_SEQUENCE)
-    let algorithm_start = r.start
-    let algorithm_end = r.end
-    expect_bits(mut r, algorithm_end, spki_end)
-    require(mut r, r.end == spki_end, spki_end, MALFORMED)
-    let key_start = r.content
-    let kind = table_kind(KEY_ALGORITHMS, r.der, algorithm_start, algorithm_end)
-    if r.status != GOOD || kind == KEY_OTHER {
-        return
-    }
-    if kind == KEY_RSA {
-        read_rsa_key(mut r, mut cert, key_start, spki_end)
+    let key = read_subject_key(mut r, spki_content, cert.spki_end)
+    cert.rsa_bits = key.bits
+    cert.public_key = public_key_of(r.der, key)
+}
+
+fn public_key_of(der: Bytes, key: SubjectKey) -> PublicKey {
+    if key.kind == KEY_OTHER {
+        NoPublicKey
+    } else if key.kind == KEY_RSA {
+        RsaPublicKey { modulus: der.slice(key.start, key.end), exponent: key.exponent }
     } else {
-        read_ec_key(mut r, mut cert, kind, key_start, spki_end)
+        EcdsaPublicKey { curve: curve_of(key.kind), point: der.slice(key.start, key.end) }
     }
-    if r.status != GOOD {
-        r.status = BAD_PUBLIC_KEY
-    }
-}
-
-fn read_rsa_key(r: mut Reader, cert: mut Certificate, key_start: Int, key_end: Int) -> Unit {
-    expect_whole(mut r, key_start, key_end, TAG_SEQUENCE, MALFORMED)
-    let sequence_end = r.end
-    expect_element(mut r, r.content, sequence_end, TAG_INTEGER)
-    let modulus_content = r.content
-    let modulus_end = r.end
-    require(mut r, minimal_positive(r.der, r.content, r.end), key_end, MALFORMED)
-    expect_whole(mut r, modulus_end, sequence_end, TAG_INTEGER, MALFORMED)
-    require(mut r, minimal_positive(r.der, r.content, r.end) && r.end - r.content <= MAX_EXPONENT_OCTETS, key_end, MALFORMED)
-    if r.status != GOOD {
-        return
-    }
-    let first = if r.der[modulus_content] == 0 { modulus_content + 1 } else { modulus_content }
-    cert.rsa_bits = 8 * (modulus_end - first - 1) + 64 - leading_zeros(r.der[first])
-    cert.public_key = RsaPublicKey { modulus: r.der.slice(first, modulus_end), exponent: unsigned_value(r.der, r.content, r.end) }
-}
-
-fn point_length(kind: Int) -> Int {
-    if kind == KEY_P256 { 65 } else if kind == KEY_P384 { 97 } else { 133 }
 }
 
 fn curve_of(kind: Int) -> Curve {
     if kind == KEY_P256 { P256 } else if kind == KEY_P384 { P384 } else { P521 }
-}
-
-fn read_ec_key(r: mut Reader, cert: mut Certificate, kind: Int, key_start: Int, key_end: Int) -> Unit {
-    if key_end - key_start != point_length(kind) || r.der[key_start] != UNCOMPRESSED_POINT {
-        fail(mut r, key_end, MALFORMED)
-        return
-    }
-    cert.public_key = EcdsaPublicKey { curve: curve_of(kind), point: r.der.slice(key_start, key_end) }
 }
 
 fn key_usable(cert: Certificate) -> Bool {
@@ -626,24 +401,6 @@ fn extension_id(der: Bytes, start: Int, end: Int) -> Int {
         return EXT_SCT_LIST
     }
     EXT_UNKNOWN
-}
-
-fn earlier_extension_has_oid(r: Reader, list_content: Int, before: Int, oid_start: Int, oid_end: Int) -> Bool {
-    let mut scan = reader_of(r.der, r.length_octets)
-    let mut at = list_content
-    while at < before {
-        expect_element(mut scan, at, before, TAG_SEQUENCE)
-        let extension_end = scan.end
-        expect_element(mut scan, scan.content, extension_end, TAG_OID)
-        if scan.status != GOOD {
-            return false
-        }
-        if same_range(r.der, scan.content, scan.end, oid_start, oid_end) {
-            return true
-        }
-        at = extension_end
-    }
-    false
 }
 
 fn read_extensions(r: mut Reader, cert: mut Certificate, list_content: Int, list_end: Int) -> Unit {
@@ -941,227 +698,6 @@ pub fn date_text(seconds: Int) -> Str {
         month -= 1
     }
     "${padded(year, 4)}-${padded(month, 2)}-${padded(day_of_year - days_before_month(year, month) + 1, 2)}"
-}
-
-fn is_blank(byte: Int) -> Bool {
-    byte == 32 || byte == 9 || byte == 13 || byte == 10
-}
-
-fn sextet(byte: Int) -> Int {
-    if byte >= 65 && byte <= 90 {
-        byte - 65
-    } else if byte >= 97 && byte <= 122 {
-        byte - 71
-    } else if byte >= 48 && byte <= 57 {
-        byte + 4
-    } else if byte == 43 || byte == 45 {
-        62
-    } else if byte == 47 || byte == 95 {
-        63
-    } else {
-        -1
-    }
-}
-
-fn base64_range(data: Bytes, start: Int, end: Int) -> Bytes {
-    let mut stop = end
-    let mut padding = 0
-    while stop > start && (is_blank(data[stop - 1]) || data[stop - 1] == EQUALS) {
-        if data[stop - 1] == EQUALS {
-            padding += 1
-        }
-        stop -= 1
-    }
-    if padding > MAX_PADDING {
-        return b""
-    }
-    let mut out = b""
-    let mut group = 0
-    let mut count = 0
-    let mut i = start
-    while i < stop {
-        let byte = data[i]
-        i += 1
-        if is_blank(byte) {
-            continue
-        }
-        let value = sextet(byte)
-        if value < 0 {
-            return b""
-        }
-        group = group * 64 + value
-        count += 1
-        if count == 4 {
-            out = out.push(group / 65536).push(group / 256 % 256).push(group % 256)
-            group = 0
-            count = 0
-        }
-    }
-    if count == 1 {
-        return b""
-    }
-    if count == 2 {
-        out = out.push(group / 16)
-    }
-    if count == 3 {
-        out = out.push(group / 1024).push(group / 4 % 256)
-    }
-    out
-}
-
-fn has_prefix(data: Bytes, start: Int, end: Int, prefix: Bytes) -> Bool {
-    end - start >= prefix.len() && same_bytes(data, start, prefix, 0, prefix.len())
-}
-
-fn pem_blocks(text: Str) -> List[Bytes] {
-    let data = to_bytes(text)
-    let mut found: List[Bytes] = []
-    let mut inside = false
-    let mut body_start = 0
-    let mut line_start = 0
-    while line_start <= data.len() {
-        let line_end = byte_index_of(data, b"\n", line_start).unwrap_or(data.len())
-        let mut trimmed_end = line_end
-        while trimmed_end > line_start && is_blank(data[trimmed_end - 1]) {
-            trimmed_end -= 1
-        }
-        if equals_constant(data, line_start, trimmed_end, PEM_BEGIN_CERTIFICATE) {
-            inside = true
-            body_start = line_end + 1
-        } else if inside && has_prefix(data, line_start, trimmed_end, PEM_BOUNDARY) {
-            inside = false
-            if equals_constant(data, line_start, trimmed_end, PEM_END_CERTIFICATE) {
-                let der = base64_range(data, body_start, line_start)
-                if der.len() > 0 {
-                    found = found.push(der)
-                }
-            }
-        }
-        line_start = line_end + 1
-    }
-    found
-}
-
-fn length_prefixed(der: Bytes, start: Int, end: Int) -> Bytes {
-    b"".push((end - start) / 256).push((end - start) % 256) + der.slice(start, end)
-}
-
-fn store_entry(der: Bytes, subject_start: Int, subject_end: Int, spki_start: Int, spki_end: Int, constraints_start: Int, constraints_end: Int) -> Bytes {
-    if subject_end - subject_start > MAX_STORE_FIELD || spki_end - spki_start > MAX_STORE_FIELD || constraints_end - constraints_start > MAX_STORE_FIELD {
-        return b""
-    }
-    length_prefixed(der, subject_start, subject_end) + length_prefixed(der, spki_start, spki_end) + length_prefixed(der, constraints_start, constraints_end)
-}
-
-fn bundle_entry(der: Bytes) -> Bytes {
-    let mut r = reader_of(der, BUNDLE_LENGTH_OCTETS)
-    expect_whole(mut r, 0, der.len(), TAG_SEQUENCE, MALFORMED)
-    let outer_end = r.end
-    expect_element(mut r, r.content, outer_end, TAG_SEQUENCE)
-    let tbs_content = r.content
-    let tbs_end = r.end
-    expect_element(mut r, tbs_end, outer_end, TAG_SEQUENCE)
-    let outer_algorithm_start = r.start
-    let outer_algorithm_end = r.end
-    expect_whole(mut r, outer_algorithm_end, outer_end, TAG_BIT_STRING, MALFORMED)
-    let mut at = tbs_content
-    let mut version = 0
-    if starts_with_tag(r, at, tbs_end, TAG_VERSION) {
-        expect_element(mut r, at, tbs_end, TAG_VERSION)
-        let version_end = r.end
-        expect_whole(mut r, r.content, version_end, TAG_INTEGER, MALFORMED)
-        require(mut r, r.end - r.content == 1 && r.der[r.content] <= MAX_VERSION_NUMBER, tbs_end, MALFORMED)
-        if r.status == GOOD {
-            version = r.der[r.content]
-        }
-        at = version_end
-    }
-    expect_element(mut r, at, tbs_end, TAG_INTEGER)
-    require(mut r, r.end > r.content && r.der[r.content] < SIGN_BIT, tbs_end, MALFORMED)
-    expect_element(mut r, r.end, tbs_end, TAG_SEQUENCE)
-    require(mut r, same_range(der, r.start, r.end, outer_algorithm_start, outer_algorithm_end), tbs_end, MALFORMED)
-    expect_element(mut r, r.end, tbs_end, TAG_SEQUENCE)
-    expect_element(mut r, r.end, tbs_end, TAG_SEQUENCE)
-    expect_element(mut r, r.end, tbs_end, TAG_SEQUENCE)
-    let subject_start = r.start
-    let subject_end = r.end
-    expect_element(mut r, subject_end, tbs_end, TAG_SEQUENCE)
-    let mut cert = blank_certificate(der)
-    cert.spki_start = r.start
-    cert.spki_end = r.end
-    let spki_content = r.content
-    at = r.end
-    if starts_with_tag(r, at, tbs_end, TAG_ISSUER_UNIQUE_ID) {
-        any_element(mut r, at, tbs_end)
-        at = r.end
-    }
-    if starts_with_tag(r, at, tbs_end, TAG_SUBJECT_UNIQUE_ID) {
-        any_element(mut r, at, tbs_end)
-        at = r.end
-    }
-    let mut constraints_start = 0
-    let mut constraints_end = 0
-    if r.status == GOOD && at < tbs_end {
-        expect_element(mut r, at, tbs_end, TAG_EXTENSIONS)
-        require(mut r, version == MAX_VERSION_NUMBER, tbs_end, MALFORMED)
-        let wrapper_end = r.end
-        expect_whole(mut r, r.content, wrapper_end, TAG_SEQUENCE, MALFORMED)
-        let list_content = r.content
-        let mut extension_at = list_content
-        while r.status == GOOD && extension_at < wrapper_end {
-            expect_element(mut r, extension_at, wrapper_end, TAG_SEQUENCE)
-            let extension_end = r.end
-            expect_element(mut r, r.content, extension_end, TAG_OID)
-            let oid_start = r.content
-            let oid_end = r.end
-            let mut value_at = r.end
-            if starts_with_tag(r, value_at, extension_end, TAG_BOOLEAN) {
-                expect_element(mut r, value_at, extension_end, TAG_BOOLEAN)
-                value_at = r.end
-            }
-            expect_whole(mut r, value_at, extension_end, TAG_OCTET_STRING, MALFORMED)
-            require(mut r, r.status != GOOD || !earlier_extension_has_oid(r, list_content, extension_at, oid_start, oid_end), wrapper_end, MALFORMED)
-            if r.status == GOOD && extension_id(der, oid_start, oid_end) == EXT_NAME_CONSTRAINTS {
-                expect_whole(mut r, r.content, r.end, TAG_SEQUENCE, MALFORMED)
-                constraints_start = r.start
-                constraints_end = r.end
-            }
-            extension_at = extension_end
-        }
-        at = wrapper_end
-    }
-    require(mut r, at == tbs_end, tbs_end, MALFORMED)
-    if r.status != GOOD {
-        return b""
-    }
-    read_public_key(mut r, mut cert, spki_content)
-    if r.status != GOOD || !key_usable(cert) {
-        return b""
-    }
-    store_entry(der, subject_start, subject_end, cert.spki_start, cert.spki_end, constraints_start, constraints_end)
-}
-
-pub fn parse_bundle_roots(text: Str) -> Result[Bytes, Str] {
-    let blocks = pem_blocks(text)
-    if blocks.len() == 0 {
-        return Err(NO_BLOCK)
-    }
-    let mut store = b""
-    let mut seen: List[Bytes] = []
-    for der in blocks {
-        if seen.contains(der) {
-            continue
-        }
-        let entry = bundle_entry(der)
-        if entry.len() > 0 {
-            seen = seen.push(der)
-            store = store + entry
-        }
-    }
-    if store.len() == 0 {
-        return Err("none of its ${blocks.len()} certificates is a usable root (RSA 2048 to 8192 bits, ECDSA P-256, P-384 or P-521)")
-    }
-    Ok(store)
 }
 
 pub fn parse_ca_certs(text: Str) -> Result[Bytes, Str] {
@@ -2672,13 +2208,6 @@ test "BOOLEAN takes 00 and FF only, OIDs refuse 80 starts, BIT STRINGs for keys 
     assert r.status == GOOD && r.content == 3 && r.end == 4
 }
 
-test "INTEGERs: minimal forms, sign, and unsigned values" {
-    assert minimal_non_negative(b"\x00", 0, 1) && !minimal_positive(b"\x00", 0, 1)
-    assert minimal_positive(b"\x00\x80", 0, 2) && !minimal_non_negative(b"\x00\x7f", 0, 2)
-    assert !minimal_non_negative(b"\x80", 0, 1) && !minimal_non_negative(b"", 0, 0)
-    assert unsigned_value(b"\x01\x00\x01", 0, 3) == 65537
-}
-
 test "times: exact UTCTime and GeneralizedTime forms, the 1950 pivot, leap days, and date texts" {
     assert time_of(TAG_UTC_TIME, "700101000000Z") == Some(0)
     assert time_of(TAG_GENERALIZED_TIME, "19700101000000Z") == Some(0)
@@ -2776,18 +2305,6 @@ test "bundle mode keeps what the build-time walk keeps; strict mode names the fa
     assert parse_ca_certs(root_text + file_text("${certs_dir()}/inter_rsa1024.pem")) == Err("certificate 2: ${UNUSABLE_KEY}")
     assert parse_ca_certs(file_text("${certs_dir()}/leaf_ed25519.pem")) == Err("certificate 1: ${UNUSABLE_KEY}")
     assert parse_bundle_roots(file_text("${certs_dir()}/inter_rsa1024.pem")) == Err("none of its 1 certificates is a usable root (RSA 2048 to 8192 bits, ECDSA P-256, P-384 or P-521)")
-}
-
-test "PEM: CRLF and trailing blanks, text around blocks, other labels and broken blocks" {
-    let block = "-----BEGIN CERTIFICATE-----\r\nAQID\r\nBA==  \r\n-----END CERTIFICATE-----\r\n"
-    assert pem_blocks(block) == [b"\x01\x02\x03\x04"]
-    assert pem_blocks("intro\n" + block + "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n" + block) == [b"\x01\x02\x03\x04", b"\x01\x02\x03\x04"]
-    assert pem_blocks("-----BEGIN CERTIFICATE-----\nAQID\n-----END X-----\n") == []
-    assert pem_blocks("-----BEGIN CERTIFICATE-----\nAQ===\n-----END CERTIFICATE-----\n") == []
-    assert pem_blocks("-----BEGIN CERTIFICATE-----\nA\n-----END CERTIFICATE-----\n") == []
-    assert pem_blocks("-----BEGIN CERTIFICATE-----\nAB=C\n-----END CERTIFICATE-----\n") == []
-    assert pem_blocks("-----BEGIN CERTIFICATE-----\n-_8\n-----END CERTIFICATE-----") == [b"\xfb\xff"]
-    assert pem_blocks("-----BEGIN CERTIFICATE-----\nAQID") == []
 }
 
 test "mutated certificates and bundle texts never abort the parsers" uses env, fs {

@@ -54,8 +54,8 @@ Input and output:
 
 `read_chunks` follows the rules of `read_lines` (`zontan doc std.fs`): the file opens and its first block is read
 before the call returns, a later read error aborts the loop, and the file closes when the stream is no longer used.
-Each chunk holds 1 to 65,536 bytes; where a chunk ends means nothing. Building a program that uses `Bytes` or
-`Chunks` for wasm is an error.
+Each chunk holds 1 to 65,536 bytes; where a chunk ends means nothing. `Bytes` builds and runs on
+wasm; a program that uses `Chunks` is a build error there.
 
 ## Cost
 

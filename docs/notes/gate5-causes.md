@@ -317,3 +317,22 @@ on arm64 because the depth counter lived in memory there.
 Fix: per-function homes (a register map per function instead of one per program) or a native x86-64 lowering of
 user functions; both are large (the backend's founding decision, [x86_64](../x86_64.md) "Decision"), and the arm64
 fixes of §2-§4 lower the x86-64 rows by the same factor.
+
+## Sources read and not opened
+
+Read: this repository (compiler, runtime, bench/perf programs and README, goals, direction §9, asm-speed, x86_64).
+Measured as black boxes (§1): clang -O2, rustc (also with `-C overflow-checks=on`, §3) and C++ builds of the bench/perf
+programs, with `/usr/bin/time -l`, gdb, `/proc/<pid>/status` and strace. The machine code those compilers emitted for
+the bench programs was read to name causes, and a fix was shaped on it: the compare-tree depth of pass 17 was matched to
+the code clang emitted for the same program (§2: probe row "nested `if` tree (depth 3-4, as clang's)" and "A jump table
+was not needed: depth 3-4 is what clang emits here"). The other readings: §2 ("clang's is about 20 ... dispatches
+through a compare tree of depth 3-4"), §3 ("what the machine code does": rustc and clang loop the second recursive call;
+Rust saves two callee-saved registers), §4 ("clang and rustc load it once"; Rust grows the `Vec` with `realloc`). Named
+with no record of what was read: C++ `std::string` keeping 15 bytes inline (§5), Rust's `to_string` and
+`extend_from_slice` (§4), the macOS `mach_vm_remap` call (§4). No record of any source code of another project opened.
+No record of what was not opened.
+Section added 2026-12-10 from the note's text and its commit messages; the sessions that wrote the note kept no reading
+list.
+Decided by the user 2026-12-10 ([sources](../sources.md) §4.2): no departure for the machine code, a black-box output of
+clang and rustc for this repository's programs; the depth of pass 17 is an idea taken from it, no instruction sequence.
+The C++ and Rust library internals of §4 and §5 have no recorded origin.

@@ -1,0 +1,748 @@
+module ir_mutants
+
+import types (Ty, AdtDef, AdtKind, Payload, VariantDef, variants_of)
+import ir (Op, Term, Edge, Inst, IrBlock, Func, Witness, Check, IntRange, Order, Write, IrProgram, SourceFile, Site, result_key, check_of, needs_test, check_text, write_key, op_operands, with_operands, term_edges, no_witness, bare_program, blank_site, arithmetic, comparison)
+import safe_builtins (ownership_row)
+
+const INT_MIN: Int = -9223372036854775807 - 1
+const INT_MAX: Int = 9223372036854775807
+const NO_POSITION: Int = -1
+const NO_VALUE: Int = -1
+const UP: Int = 0
+const DOWN: Int = 1
+
+pub const REGION_OWN: Str = "own"
+pub const REGION_STD: Str = "std"
+pub const REGION_RUNTIME: Str = "runtime"
+
+pub fn regions() -> List[Str] {
+    [REGION_OWN, REGION_STD, REGION_RUNTIME]
+}
+
+pub fn classes() -> List[Str] {
+    ["drop_order", "shift_range", "forge_check", "swap_index", "swap_count", "drop_dup", "early_drop", "other_variant", "drop_tag_test", "forge_unique"]
+}
+
+pub struct MutantSpot {
+    region: Str,
+    class: Str,
+    func: Int,
+    block: Int,
+    at: Int,
+    value: Int,
+    choice: Int,
+}
+
+pub struct Mutated {
+    program: IrProgram,
+    runtime: IrProgram,
+    line: Str,
+}
+
+struct Change {
+    func: Func,
+    what: Str,
+}
+
+struct Def {
+    value: Int,
+    block: Int,
+    at: Int,
+}
+
+pub fn mutant_spots(program: IrProgram, runtime: IrProgram) -> List[MutantSpot] {
+    let mut spots: List[MutantSpot] = []
+    for region in regions() {
+        let source = if region == REGION_RUNTIME { runtime } else { program }
+        for class in classes() {
+            for f in range(0, source.funcs.len()) {
+                if region_of(source, f, region == REGION_RUNTIME) == region {
+                    spots = spots + func_spots(source, f, class).map(fn(spot) { in_region(spot, region) })
+                }
+            }
+        }
+    }
+    spots
+}
+
+fn in_region(spot: MutantSpot, region: Str) -> MutantSpot {
+    let mut placed = spot
+    placed.region = region
+    placed
+}
+
+fn region_of(program: IrProgram, f: Int, runtime: Bool) -> Str {
+    if runtime {
+        return REGION_RUNTIME
+    }
+    let file = program.funcs[f].module_index
+    if file >= 0 && file < program.files.len() && program.files[file].std { REGION_STD } else { REGION_OWN }
+}
+
+pub fn mutant_listing(spots: List[MutantSpot]) -> List[Str] {
+    let mut lines: List[Str] = []
+    let mut first = 0
+    for region in regions() {
+        for class in classes() {
+            let count = spots.filter(fn(spot) { spot.region == region && spot.class == class }).len()
+            lines = lines.push("ir-mutant: ${region} ${class} ${first} ${count}")
+            first += count
+        }
+    }
+    lines
+}
+
+pub fn apply_mutant(program: IrProgram, runtime: IrProgram, n: Int) -> Result[Mutated, Str] {
+    mutated_with(program, runtime, n, false)
+}
+
+pub fn apply_mutant_kept(program: IrProgram, runtime: IrProgram, n: Int) -> Result[Mutated, Str] {
+    mutated_with(program, runtime, n, true)
+}
+
+fn mutated_with(program: IrProgram, runtime: IrProgram, n: Int, keep_check: Bool) -> Result[Mutated, Str] {
+    let spots = mutant_spots(program, runtime)
+    if n < 0 || n >= spots.len() {
+        return Err("ir-mutant: ${n} is past the end: the enumeration has ${spots.len()} mutants (0 to ${spots.len() - 1})")
+    }
+    let spot = spots[n]
+    let on_runtime = spot.region == REGION_RUNTIME
+    let source = if on_runtime { runtime } else { program }
+    let change = mutate(source, spot)
+    let mut changed = source
+    changed.funcs[spot.func] = if keep_check { with_check_kept(source, change.func, spot)? } else { change.func }
+    let kept_note = if keep_check { ", check kept" } else { "" }
+    let line = "ir-mutant: ${n} ${spot.region} ${spot.class} f${spot.func} ${source.funcs[spot.func].name} b${spot.block} v${spot.value}: ${change.what}${kept_note}"
+    if on_runtime {
+        Ok(Mutated { program: program, runtime: changed, line: line })
+    } else {
+        Ok(Mutated { program: changed, runtime: runtime, line: line })
+    }
+}
+
+fn with_check_kept(program: IrProgram, func: Func, spot: MutantSpot) -> Result[Func, Str] {
+    let inst = func.blocks[spot.block].insts[spot.at]
+    let key = result_key(inst)
+    if spot.class != "swap_index" || access_slot(program, inst) == NO_POSITION || key < 0 || key >= func.witness.checks.len() {
+        return Err("ir-mutant: only a swap_index on a proven access has a check to keep")
+    }
+    let mut kept = func
+    kept.witness.checks[key] = CheckKept
+    Ok(kept)
+}
+
+fn func_spots(program: IrProgram, f: Int, class: Str) -> List[MutantSpot] {
+    let func = program.funcs[f]
+    match class {
+        "drop_order" => order_spots(func, f),
+        "shift_range" => range_spots(func, f),
+        "forge_check" => inst_spots(func, f, class, fn(block, at, inst) { forgeable_check(program, func, inst) }),
+        "swap_index" => swap_spots(func, f, class, fn(inst) { index_slot(program, func, inst) }),
+        "swap_count" => swap_spots(func, f, class, count_slot),
+        "drop_dup" => inst_spots(func, f, class, fn(block, at, inst) { is_bare_dup(inst) }),
+        "early_drop" => inst_spots(func, f, class, fn(block, at, inst) { earlier_use(func, block, at) != NO_POSITION }),
+        "other_variant" => inst_spots(func, f, class, fn(block, at, inst) { other_variant_of(program, func, inst) != None }),
+        "drop_tag_test" => tag_test_spots(func, f),
+        _ => inst_spots(func, f, class, fn(block, at, inst) { forgeable_write(func, inst) }),
+    }
+}
+
+fn spot(class: Str, f: Int, block: Int, at: Int, value: Int, choice: Int) -> MutantSpot {
+    MutantSpot { region: "", class: class, func: f, block: block, at: at, value: value, choice: choice }
+}
+
+fn inst_spots(func: Func, f: Int, class: Str, applies: fn(Int, Int, Inst) -> Bool) -> List[MutantSpot] {
+    let mut spots: List[MutantSpot] = []
+    for block in range(0, func.blocks.len()) {
+        let insts = func.blocks[block].insts
+        for at in range(0, insts.len()) {
+            if applies(block, at, insts[at]) {
+                spots = spots.push(spot(class, f, block, at, inst_value(insts[at]), 0))
+            }
+        }
+    }
+    spots
+}
+
+fn inst_value(inst: Inst) -> Int {
+    match inst.op {
+        ODup(value) => value,
+        ODrop(value) => value,
+        _ => result_key(inst),
+    }
+}
+
+fn defs_in_order(func: Func) -> List[Def] {
+    let mut defs: List[Def] = []
+    for block in range(0, func.blocks.len()) {
+        for param in func.blocks[block].params {
+            defs = defs.push(Def { value: param, block: block, at: NO_POSITION })
+        }
+        let insts = func.blocks[block].insts
+        for at in range(0, insts.len()) {
+            for value in insts[at].results {
+                defs = defs.push(Def { value: value, block: block, at: at })
+            }
+        }
+    }
+    defs
+}
+
+fn order_spots(func: Func, f: Int) -> List[MutantSpot] {
+    let mut spots: List[MutantSpot] = []
+    for block in range(0, func.witness.orders.len()) {
+        let orders = func.witness.orders[block]
+        for at in range(0, orders.len()) {
+            spots = spots.push(spot("drop_order", f, block, at, orders[at].high, 0))
+        }
+    }
+    spots
+}
+
+fn range_spots(func: Func, f: Int) -> List[MutantSpot] {
+    let mut spots: List[MutantSpot] = []
+    for def in defs_in_order(func) {
+        if def.value < 0 || def.value >= func.witness.ranges.len() {
+            continue
+        }
+        let claimed = func.witness.ranges[def.value]
+        if claimed.lo == INT_MIN && claimed.hi == INT_MAX {
+            continue
+        }
+        for choice in [UP, DOWN] {
+            if shifted(claimed, choice) != claimed {
+                spots = spots.push(spot("shift_range", f, def.block, def.at, def.value, choice))
+            }
+        }
+    }
+    spots
+}
+
+fn shifted(claimed: IntRange, choice: Int) -> IntRange {
+    if choice == UP {
+        IntRange { lo: if claimed.lo == INT_MAX { claimed.lo } else { claimed.lo + 1 }, hi: if claimed.hi == INT_MAX { claimed.hi } else { claimed.hi + 1 } }
+    } else {
+        IntRange { lo: if claimed.lo == INT_MIN { claimed.lo } else { claimed.lo - 1 }, hi: if claimed.hi == INT_MIN { claimed.hi } else { claimed.hi - 1 } }
+    }
+}
+
+fn is_proven(func: Func, inst: Inst) -> Bool {
+    let key = result_key(inst)
+    key >= 0 && !needs_test(check_of(func, key))
+}
+
+fn is_int(func: Func, value: Int) -> Bool {
+    if value < 0 || value >= func.value_types.len() {
+        return false
+    }
+    match func.value_types[value] {
+        TyInt => true,
+        _ => false,
+    }
+}
+
+fn access_slot(program: IrProgram, inst: Inst) -> Int {
+    match inst.op {
+        OIndex { .. } => 1,
+        OSetIndex { .. } => 1,
+        OTake { .. } => 2,
+        OSetItemFields { .. } => 1,
+        OBuiltin { name, args, .. } => match ownership_row(program.builtin_table, name, args.len()).access {
+            Some(access) => access.start,
+            None => NO_POSITION,
+        },
+        _ => NO_POSITION,
+    }
+}
+
+fn forgeable_check(program: IrProgram, func: Func, inst: Inst) -> Bool {
+    let key = result_key(inst)
+    if key < 0 || key >= func.witness.checks.len() || !needs_test(func.witness.checks[key]) {
+        return false
+    }
+    match inst.op {
+        OArith { .. } => is_int(func, key),
+        _ => access_slot(program, inst) != NO_POSITION,
+    }
+}
+
+fn unchecked_index_builtin(name: Str, arity: Int) -> Bool {
+    name == "push_at" && arity == 4 || (name == "unit_store" || name == "unit_move") && arity == 3
+}
+
+fn index_slot(program: IrProgram, func: Func, inst: Inst) -> Int {
+    match inst.op {
+        OBuiltin { name, args, .. } if unchecked_index_builtin(name, args.len()) => 1,
+        _ => if is_proven(func, inst) { access_slot(program, inst) } else { NO_POSITION },
+    }
+}
+
+fn count_slot(inst: Inst) -> Int {
+    match inst.op {
+        OBuiltin { name, args, .. } if (name == "unfilled_list" || name == "reserved_texts") && args.len() == 1 => 0,
+        _ => NO_POSITION,
+    }
+}
+
+fn counted_builtin(inst: Inst) -> Str {
+    match inst.op {
+        OBuiltin { name, .. } => name,
+        _ => "",
+    }
+}
+
+fn swap_spots(func: Func, f: Int, class: Str, slot_of: fn(Inst) -> Int) -> List[MutantSpot] {
+    let mut spots: List[MutantSpot] = []
+    for block in range(0, func.blocks.len()) {
+        let insts = func.blocks[block].insts
+        for at in range(0, insts.len()) {
+            let slot = slot_of(insts[at])
+            if slot == NO_POSITION {
+                continue
+            }
+            let old = op_operands(insts[at].op)[slot]
+            if swap_value(func, block, at, old) != NO_VALUE {
+                spots = spots.push(spot(class, f, block, at, old, slot))
+            }
+        }
+    }
+    spots
+}
+
+fn swap_value(func: Func, block: Int, at: Int, old: Int) -> Int {
+    let insts = func.blocks[block].insts
+    let mut i = at - 1
+    while i >= 0 {
+        for value in insts[i].results {
+            if value != old && is_int(func, value) {
+                return value
+            }
+        }
+        i -= 1
+    }
+    for param in func.blocks[block].params {
+        if param != old && is_int(func, param) {
+            return param
+        }
+    }
+    NO_VALUE
+}
+
+fn is_bare_dup(inst: Inst) -> Bool {
+    match inst.op {
+        ODup(_) => inst.results.len() == 0,
+        _ => false,
+    }
+}
+
+fn earlier_use(func: Func, block: Int, at: Int) -> Int {
+    let insts = func.blocks[block].insts
+    let dropped = match insts[at].op {
+        ODrop(value) if insts[at].results.len() == 0 => value,
+        _ => return NO_POSITION,
+    }
+    let mut i = at - 1
+    while i >= 0 {
+        if op_operands(insts[i].op).contains(dropped) {
+            return i
+        }
+        i -= 1
+    }
+    NO_POSITION
+}
+
+fn other_variant_of(program: IrProgram, func: Func, inst: Inst) -> Option[Int] {
+    match inst.op {
+        OVariantField { base, variant, .. } => {
+            if base < 0 || base >= func.value_types.len() {
+                return None
+            }
+            match func.value_types[base] {
+                TyAdt(adt, _) if adt >= 0 && adt < program.adts.len() => {
+                    let count = variants_of(program.adts[adt]).len()
+                    if count >= 2 { Some((variant + 1) % count) } else { None }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn value_ops(func: Func) -> Map[Int, Op] {
+    let mut ops: Map[Int, Op] = empty_map()
+    for block in func.blocks {
+        for inst in block.insts {
+            for value in inst.results {
+                ops = ops.insert(value, inst.op)
+            }
+        }
+    }
+    ops
+}
+
+fn tagged_value(ops: Map[Int, Op], cond: Int) -> Int {
+    match ops.get(cond) {
+        Some(ONot(inner)) => tagged_value(ops, inner),
+        Some(OCompare { lhs, rhs, .. }) => {
+            let left = tag_operand(ops, lhs)
+            if left != NO_VALUE { left } else { tag_operand(ops, rhs) }
+        }
+        _ => NO_VALUE,
+    }
+}
+
+fn tag_operand(ops: Map[Int, Op], value: Int) -> Int {
+    match ops.get(value) {
+        Some(OTag(tested)) => tested,
+        _ => NO_VALUE,
+    }
+}
+
+fn reads_variant_of(func: Func, edge: Edge, tested: Int) -> Bool {
+    let target = func.blocks[edge.target]
+    let mut names = [tested]
+    for i in range(0, edge.args.len()) {
+        if edge.args[i] == tested && i < target.params.len() {
+            names = names.push(target.params[i])
+        }
+    }
+    target.insts.any(fn(inst) {
+        match inst.op {
+            OVariantField { base, .. } => names.contains(base),
+            _ => false,
+        }
+    })
+}
+
+fn tag_test_spots(func: Func, f: Int) -> List[MutantSpot] {
+    let ops = value_ops(func)
+    let mut spots: List[MutantSpot] = []
+    for block in range(0, func.blocks.len()) {
+        let tested = match func.blocks[block].term {
+            TBranch { cond, .. } => tagged_value(ops, cond),
+            _ => NO_VALUE,
+        }
+        if tested == NO_VALUE {
+            continue
+        }
+        let edges = term_edges(func.blocks[block].term)
+        for choice in range(0, edges.len()) {
+            if reads_variant_of(func, edges[choice], tested) {
+                spots = spots.push(spot("drop_tag_test", f, block, NO_POSITION, tested, choice))
+            }
+        }
+    }
+    spots
+}
+
+fn is_write(op: Op) -> Bool {
+    match op {
+        OSetIndex { .. } => true,
+        OSetField { .. } => true,
+        OTake { .. } => true,
+        OTakeField { .. } => true,
+        OSetItemFields { .. } => true,
+        _ => false,
+    }
+}
+
+fn forgeable_write(func: Func, inst: Inst) -> Bool {
+    let key = write_key(inst)
+    is_write(inst.op) && key >= 0 && key < func.witness.writes.len() && func.witness.writes[key] == WriteTested
+}
+
+fn mutate(program: IrProgram, spot: MutantSpot) -> Change {
+    let func = program.funcs[spot.func]
+    match spot.class {
+        "drop_order" => drop_order(func, spot),
+        "shift_range" => shift_range(func, spot),
+        "forge_check" => forge_check(func, spot),
+        "swap_index" => swap_operand(func, spot, "index"),
+        "swap_count" => swap_operand(func, spot, "${counted_builtin(func.blocks[spot.block].insts[spot.at])} count"),
+        "drop_dup" => drop_dup(func, spot),
+        "early_drop" => early_drop(func, spot),
+        "other_variant" => other_variant(program, func, spot),
+        "drop_tag_test" => drop_tag_test(func, spot),
+        _ => forge_unique(func, spot),
+    }
+}
+
+fn drop_order(func: Func, spot: MutantSpot) -> Change {
+    let mut changed = func
+    let orders = func.witness.orders[spot.block]
+    let order = orders[spot.at]
+    changed.witness.orders[spot.block] = orders.take(spot.at) + orders.drop(spot.at + 1)
+    Change { func: changed, what: "order v${order.low} ${if order.strict { "<" } else { "<=" }} v${order.high} removed" }
+}
+
+fn shift_range(func: Func, spot: MutantSpot) -> Change {
+    let mut changed = func
+    let claimed = func.witness.ranges[spot.value]
+    let moved = shifted(claimed, spot.choice)
+    changed.witness.ranges[spot.value] = moved
+    Change { func: changed, what: "range ${claimed.lo}..${claimed.hi} -> ${moved.lo}..${moved.hi}" }
+}
+
+fn forge_check(func: Func, spot: MutantSpot) -> Change {
+    let mut changed = func
+    let before = func.witness.checks[spot.value]
+    changed.witness.checks[spot.value] = CheckFree
+    Change { func: changed, what: "check ${check_text(before)} -> free" }
+}
+
+fn swap_operand(func: Func, spot: MutantSpot, role: Str) -> Change {
+    let mut changed = func
+    let inst = func.blocks[spot.block].insts[spot.at]
+    let replacement = swap_value(func, spot.block, spot.at, spot.value)
+    let mut operands = op_operands(inst.op)
+    operands[spot.choice] = replacement
+    changed.blocks[spot.block].insts[spot.at] = Inst { results: inst.results, op: with_operands(inst.op, operands) }
+    Change { func: changed, what: "${role} v${spot.value} -> v${replacement}" }
+}
+
+fn without_inst(insts: List[Inst], at: Int) -> List[Inst] {
+    insts.take(at) + insts.drop(at + 1)
+}
+
+fn drop_dup(func: Func, spot: MutantSpot) -> Change {
+    let mut changed = func
+    changed.blocks[spot.block].insts = without_inst(func.blocks[spot.block].insts, spot.at)
+    Change { func: changed, what: "dup v${spot.value} removed" }
+}
+
+fn early_drop(func: Func, spot: MutantSpot) -> Change {
+    let mut changed = func
+    let insts = func.blocks[spot.block].insts
+    let use_at = earlier_use(func, spot.block, spot.at)
+    let rest = without_inst(insts, spot.at)
+    changed.blocks[spot.block].insts = rest.take(use_at).push(insts[spot.at]) + rest.drop(use_at)
+    Change { func: changed, what: "drop v${spot.value} moved from i${spot.at} to before i${use_at}" }
+}
+
+fn other_variant(program: IrProgram, func: Func, spot: MutantSpot) -> Change {
+    let mut changed = func
+    let inst = func.blocks[spot.block].insts[spot.at]
+    let next = match other_variant_of(program, func, inst) {
+        Some(found) => found,
+        None => unreachable("other_variant spot without a variant read"),
+    }
+    match inst.op {
+        OVariantField { base, variant, index } => {
+            changed.blocks[spot.block].insts[spot.at] = Inst { results: inst.results, op: OVariantField { base: base, variant: next, index: index } }
+            Change { func: changed, what: "variant ${variant_name(program, func, base, variant)} -> ${variant_name(program, func, base, next)}" }
+        }
+        _ => unreachable("other_variant spot without a variant read"),
+    }
+}
+
+fn variant_name(program: IrProgram, func: Func, base: Int, variant: Int) -> Str {
+    match func.value_types[base] {
+        TyAdt(adt, _) => variants_of(program.adts[adt])[variant].name,
+        _ => "${variant}",
+    }
+}
+
+fn drop_tag_test(func: Func, spot: MutantSpot) -> Change {
+    let mut changed = func
+    let edge = term_edges(func.blocks[spot.block].term)[spot.choice]
+    changed.blocks[spot.block].term = TJump(edge)
+    let side = if spot.choice == 0 { "then" } else { "else" }
+    Change { func: changed, what: "tag test of v${spot.value} replaced by a jump along the ${side} edge to b${edge.target}" }
+}
+
+fn forge_unique(func: Func, spot: MutantSpot) -> Change {
+    let mut changed = func
+    let key = write_key(func.blocks[spot.block].insts[spot.at])
+    changed.witness.writes[key] = WriteUnique
+    Change { func: changed, what: "write v${key} tested -> unique" }
+}
+
+fn test_func(value_types: List[Ty], blocks: List[IrBlock], witness: Witness) -> Func {
+    Func { name: "f", module_index: 0, results: [], value_types: value_types, blocks: blocks, transparent: false, borrowed_params: [], effects: 0, witness: witness }
+}
+
+fn test_program(funcs: List[Func], adts: List[AdtDef]) -> IrProgram {
+    let mut program = bare_program(funcs, adts, [])
+    program.files = [SourceFile { name: "main.zt", source: "", std: false }]
+    program
+}
+
+fn just(op: Op, result: Int) -> Inst {
+    Inst { results: [result], op: op }
+}
+
+fn bare(op: Op) -> Inst {
+    Inst { results: [], op: op }
+}
+
+fn list_func() -> Func {
+    let mut witness = no_witness()
+    witness.checks = [CheckKept, CheckKept, CheckKept, CheckFree, CheckKept, CheckKept, CheckKept]
+    witness.ranges = [IntRange { lo: INT_MIN, hi: INT_MAX }, IntRange { lo: 0, hi: 9 }, IntRange { lo: 0, hi: INT_MAX }, IntRange { lo: INT_MIN, hi: INT_MAX }]
+    witness.orders = [[Order { low: 1, high: 2, strict: true }]]
+    witness.writes = [WriteTested, WriteTested, WriteTested, WriteTested, WriteTested, WriteTested, WriteTested]
+    let insts = [
+        just(OInt(3), 1),
+        just(arithmetic("+", 1, 1), 2),
+        just(OIndex { base: 0, index: 1, site: blank_site() }, 3),
+        bare(ODup(0)),
+        just(OSetIndex { base: 0, index: 2, value: 1, site: blank_site() }, 4),
+        bare(ODrop(0)),
+        just(OBuiltin { name: "unfilled_list", args: [2], site: blank_site() }, 5),
+    ]
+    test_func([TyList(TyInt), TyInt, TyInt, TyInt, TyList(TyInt), TyList(TyInt)], [IrBlock { params: [0], insts: insts, term: TReturn([]) }], witness)
+}
+
+fn option_adt() -> AdtDef {
+    AdtDef { name: "Option", params: [], kind: AdtEnum([VariantDef { name: "Some", payload: DefTuple([TyInt]) }, VariantDef { name: "None", payload: DefUnit }]) }
+}
+
+fn variant_func() -> Func {
+    let entry = IrBlock { params: [0], insts: [just(OTag(0), 1), just(OInt(0), 2), just(comparison("==", 1, 2), 3)], term: TBranch { cond: 3, then_edge: Edge { target: 1, args: [0] }, else_edge: Edge { target: 2, args: [] } } }
+    let some = IrBlock { params: [4], insts: [just(OVariantField { base: 4, variant: 0, index: 0 }, 5)], term: TReturn([5]) }
+    let none = IrBlock { params: [], insts: [just(OInt(0), 6)], term: TReturn([6]) }
+    test_func([TyAdt(0, []), TyInt, TyInt, TyBool, TyAdt(0, []), TyInt, TyInt], [entry, some, none], no_witness())
+}
+
+fn classes_found(program: IrProgram) -> List[Str] {
+    mutant_spots(program, test_program([], [])).map(fn(spot) { spot.class })
+}
+
+fn mutated_func(program: IrProgram, n: Int) -> Func {
+    match apply_mutant(program, test_program([], []), n) {
+        Ok(found) => found.program.funcs[0],
+        Err(problem) => unreachable(problem),
+    }
+}
+
+fn first_of(program: IrProgram, class: Str) -> Int {
+    let spots = mutant_spots(program, test_program([], []))
+    let mut n = 0
+    while spots[n].class != class {
+        n += 1
+    }
+    n
+}
+
+test "each class finds its sites in a list function, region-major and class-ordered" {
+    let found = classes_found(test_program([list_func()], []))
+    assert found == ["drop_order", "shift_range", "shift_range", "shift_range", "shift_range", "forge_check", "forge_check", "swap_index", "swap_count", "drop_dup", "early_drop", "forge_unique"]
+}
+
+test "variant reads give other_variant and drop_tag_test sites" {
+    let found = classes_found(test_program([variant_func()], [option_adt()]))
+    assert found == ["other_variant", "drop_tag_test"]
+}
+
+test "drop_order removes the order" {
+    let program = test_program([list_func()], [])
+    let func = mutated_func(program, first_of(program, "drop_order"))
+    assert func.witness.orders == [[]]
+}
+
+test "shift_range moves a range up and down, and keeps an end at the Int limit" {
+    let program = test_program([list_func()], [])
+    let n = first_of(program, "shift_range")
+    assert mutated_func(program, n).witness.ranges[1] == IntRange { lo: 1, hi: 10 }
+    assert mutated_func(program, n + 1).witness.ranges[1] == IntRange { lo: -1, hi: 8 }
+    assert mutated_func(program, n + 2).witness.ranges[2] == IntRange { lo: 1, hi: INT_MAX }
+    assert mutated_func(program, n + 3).witness.ranges[2] == IntRange { lo: -1, hi: INT_MAX - 1 }
+}
+
+test "forge_check frees a kept check on arithmetic and on an index" {
+    let program = test_program([list_func()], [])
+    let n = first_of(program, "forge_check")
+    assert mutated_func(program, n).witness.checks[2] == CheckFree
+    assert mutated_func(program, n + 1).witness.checks[4] == CheckFree
+}
+
+test "swap_index takes the nearest earlier Int value of the block" {
+    let program = test_program([list_func()], [])
+    let func = mutated_func(program, first_of(program, "swap_index"))
+    assert func.blocks[0].insts[2].op == OIndex { base: 0, index: 2, site: blank_site() }
+}
+
+test "swap_count replaces the count of an unfilled list by the nearest earlier Int value" {
+    let program = test_program([list_func()], [])
+    let func = mutated_func(program, first_of(program, "swap_count"))
+    assert func.blocks[0].insts[6].op == OBuiltin { name: "unfilled_list", args: [3], site: blank_site() }
+    match apply_mutant(program, test_program([], []), first_of(program, "swap_count")) {
+        Ok(found) => assert found.line.ends_with(": unfilled_list count v2 -> v3"),
+        Err(problem) => unreachable(problem),
+    }
+}
+
+test "drop_dup removes the dup and early_drop moves the drop before the last earlier use" {
+    let program = test_program([list_func()], [])
+    let without = mutated_func(program, first_of(program, "drop_dup"))
+    assert without.blocks[0].insts.len() == 6 && without.blocks[0].insts[3].results == [4]
+    let moved = mutated_func(program, first_of(program, "early_drop"))
+    assert moved.blocks[0].insts[4].op == ODrop(0)
+    assert moved.blocks[0].insts[5].results == [4]
+}
+
+test "forge_unique marks a tested write unique" {
+    let program = test_program([list_func()], [])
+    let func = mutated_func(program, first_of(program, "forge_unique"))
+    assert func.witness.writes[4] == WriteUnique
+}
+
+test "other_variant reads the next variant and drop_tag_test jumps to the reading block" {
+    let program = test_program([variant_func()], [option_adt()])
+    let read = mutated_func(program, 0)
+    assert read.blocks[1].insts[0].op == OVariantField { base: 4, variant: 1, index: 0 }
+    let jumped = mutated_func(program, 1)
+    assert jumped.blocks[0].term == TJump(Edge { target: 1, args: [0] })
+}
+
+test "a mutant past the end is an error that names the count" {
+    let program = test_program([list_func()], [])
+    match apply_mutant(program, test_program([], []), 12) {
+        Ok(_) => assert false,
+        Err(problem) => assert problem.contains("has 12 mutants"),
+    }
+}
+
+test "the enumeration is the same twice and the listing counts each region and class" {
+    let program = test_program([list_func(), variant_func()], [option_adt()])
+    assert mutant_spots(program, program) == mutant_spots(program, program)
+    let lines = mutant_listing(mutant_spots(program, program))
+    assert lines.len() == regions().len() * classes().len()
+    assert lines[0] == "ir-mutant: own drop_order 0 1"
+    assert lines[10] == "ir-mutant: std drop_order 14 0"
+    assert lines[20] == "ir-mutant: runtime drop_order 14 1"
+}
+
+test "std functions fall in the std region" {
+    let mut program = test_program([list_func()], [])
+    program.files = [SourceFile { name: "json.zt", source: "", std: true }]
+    let spots = mutant_spots(program, test_program([], []))
+    assert spots.len() == 12 && spots.all(fn(found) { found.region == REGION_STD })
+}
+
+test "a mutation description names the site and the change" {
+    let program = test_program([list_func()], [])
+    match apply_mutant(program, test_program([], []), first_of(program, "swap_index")) {
+        Ok(found) => assert found.line == "ir-mutant: 7 own swap_index f0 f b0 v1: index v1 -> v2",
+        Err(_) => assert false,
+    }
+}
+
+test "the kept twin of a swap_index swaps the index and keeps the access's check" {
+    let program = test_program([list_func()], [])
+    match apply_mutant_kept(program, test_program([], []), first_of(program, "swap_index")) {
+        Ok(found) => {
+            let func = found.program.funcs[0]
+            assert func.blocks[0].insts[2].op == OIndex { base: 0, index: 2, site: blank_site() }
+            assert func.witness.checks[3] == CheckKept
+            assert found.line == "ir-mutant: 7 own swap_index f0 f b0 v1: index v1 -> v2, check kept"
+        },
+        Err(_) => assert false,
+    }
+}
+
+test "only a swap_index has a kept twin" {
+    let program = test_program([list_func()], [])
+    assert apply_mutant_kept(program, test_program([], []), first_of(program, "forge_check")).is_err()
+}

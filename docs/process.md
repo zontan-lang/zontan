@@ -255,8 +255,12 @@ Status of a killed child:
 Writing stdin without dying. A write to a pipe whose reader has gone raises `SIGPIPE`, whose default action kills
 this program (`yes`-style children and `head -1` stop reading early):
 
-1. **Ignore `SIGPIPE` while `run` writes stdin, restore the default afterwards (chosen).** The child is already
-   started with the default disposition, the write gets `EPIPE`, and writing stops quietly.
+1. **Hold `SIGPIPE` away from the writing thread while `run` writes stdin (chosen).** The child is already started
+   with the default disposition, the write gets `EPIPE`, and writing stops quietly. Linux blocks `SIGPIPE` in the
+   writing thread only (`rt_sigprocmask`), then drains the one the write made pending (`rt_sigtimedwait` with a zero
+   timeout) and unblocks it; macOS sets `F_SETNOSIGPIPE` on the parent's stdin end, so its writes never raise the
+   signal. A process-wide ignore (the first version) let one task restore the default while another task still wrote,
+   and the program died with 141.
 2. **Ignore it for the whole program** (Rust, Python): `zontan-program | head` would get `EPIPE` on stdout, which the
    runtime would have to turn back into a quiet exit, and every child would need the default restored.
 3. **A socket pair as stdin** (`MSG_NOSIGNAL`): children see a socket instead of a pipe.
@@ -319,12 +323,12 @@ Live output and streaming:
    - Parent: close the child's ends, then read the error pipe to its end. A word means the start failed: reap the child
      and return the §2 message. End of file means `execve` succeeded (the close-on-exec write end closed).
 6. **I/O loop.** The deadline is `monotonic_nanos()` at the start plus the timeout (the runtime function declares
-   `uses time`, as `http_request_result` does). Make the stdin write end non-blocking. If `stdin` is not empty, ignore
-   `SIGPIPE`. Poll the stdin
+   `uses time`, as `http_request_result` does). Make the stdin write end non-blocking. If `stdin` is not empty, hold
+   `SIGPIPE` (above). Poll the stdin
    end for `POLLOUT` and stdout and stderr for `POLLIN`, with the time left until the deadline (or forever):
    write up to 64 KiB of `stdin` when writable; on `EPIPE` or `POLLERR`/`POLLHUP`, or once all is written, close it.
    Read 64 KiB at a time into each output's growing buffer when `POLLIN`, `POLLHUP` or `POLLERR` is set; a read of 0
-   ends that output. Restore the default `SIGPIPE` when the loop ends.
+   ends that output. Release `SIGPIPE` when the loop ends.
 7. **Exit.** Without a deadline `wait4(pid, 0)`. With one, `wait4` with `WNOHANG` and `sys_poll` on no descriptors as
    a sleep (1 ms, doubling to 50 ms) until it exits or the deadline passes. With `show_output` and an empty `stdin`
    this is the whole wait.
@@ -342,7 +346,7 @@ start errors it lacks: 7 `Argument list too long`, 26 `Text file busy`.
 | Intrinsic | Linux arm64 | x86-64 | macOS (libSystem) |
 |---|---|---|---|
 | `sys_spawn(blob, argc, envc, input, output, errors, report)` | `clone` 220 with `CLONE_VM \| CLONE_VFORK \| SIGCHLD`, then in the child `dup3` 24, `chdir` 49, `execve` 221, `write` 64, `exit_group` 94; the blob holds `dir` (empty: stay), the path, then `argc` arguments, then `envc` environment entries, each NUL-terminated; `argv` and `envp` are built on the stack from it as `rt_emit_exec` builds `argv`; `envc == -1` passes the startup `envp` (`argv_base + (argc + 2) * 8`) | the same code; the translator gives the child its own register area (`CLONE_SETTLS`), so a vfork too | `_posix_spawn` with file actions (shim `_posix_spawn_with_actions`) |
-| `sys_sigpipe(ignore: Bool)` | `rt_sigaction` 134: signal 13, a 32-byte `{handler, flags, restorer, mask}` (handler 1 ignores, 0 restores the default), old NULL, sigsetsize 8 | 13, new (same struct) | `_signal(13, 1 or 0)`, new |
+| `sys_sigpipe(hold: Bool)` | `true`: `rt_sigprocmask` 135 `SIG_BLOCK` of `{1 << 12}`, old NULL, sigsetsize 8; `false`: `rt_sigtimedwait` 137 of the same set with a zero `{sec, nsec}`, then `rt_sigprocmask` `SIG_UNBLOCK`; this thread only | 14 and 128 | `_signal(13, 1 or 0)`, process-wide; `std.process` does not call it on macOS (`F_SETNOSIGPIPE` 73 on the pipe instead, the one `sys_fcntl` command allowed on macOS only) |
 | `sys_poll(fds, count, millis)` | gains `millis`, `-1` = forever: `ppoll` 73 with a `{sec, nsec}` on the stack, or NULL | 271 | `_poll(fds, count, millis)` |
 | `sys_pipe(buffer)` | `pipe2` with `O_CLOEXEC` (0x80000) | 293 | `_pipe`, then `fcntl(F_SETFD, FD_CLOEXEC)` on both ends |
 | `sys_open(path, flags)` | adds `O_CLOEXEC` | | the open shim maps it to Darwin's `0x1000000` |

@@ -1,0 +1,660 @@
+module writes
+
+import types (Ty)
+import ir (Edge, Func, Inst, IrBlock, IrProgram, Op, Term, Write, bare_program, blank_site, no_witness, func_params, term_edges, write_key, scalar_constant_words, static_enum_words, static_constant_lists)
+import regalloc (liveness)
+import rc (is_heap)
+import parallel (SORT_GENERAL, sort_comparators, sort_mode)
+import safe_builtins (RunsCode, ownership_row, result_aliases_or_parts)
+
+struct Uniqueness {
+    at_entry: List[Map[Int, Bool]],
+    unshared_before_jump: List[List[Int]],
+}
+
+struct Striking {
+    program: IrProgram,
+    clean: List[Map[Int, Bool]],
+}
+
+struct Lend {
+    callee: Int,
+    param: Int,
+}
+
+struct PositionUse {
+    func: Int,
+    param: Int,
+    blocked: Bool,
+    lends: List[Lend],
+}
+
+struct Excluded {
+    block: Int,
+    param: Int,
+}
+
+struct EntryJump {
+    source: Int,
+    arg: Int,
+}
+
+fn after_block(striking: Striking, func: Func, block: Int, entry: Map[Int, Bool], unshared: List[Int]) -> Map[Int, Bool] {
+    let mut known = entry
+    for inst in func.blocks[block].insts {
+        match inst.op {
+            ODup(value) => known = known.remove(value),
+            OSetIndex { .. } => known = known.insert(inst.results[0], true),
+            OSetItemFields { .. } => known = known.insert(inst.results[0], true),
+            OCopyItem(_) => known = known.insert(inst.results[0], true),
+            OSetField { .. } => known = known.insert(inst.results[0], true),
+            OTake { base, .. } => known = known.insert(base, true),
+            OTakeField { base, .. } => known = known.insert(base, true),
+            _ => {
+                for value in struck(striking, func, inst) {
+                    known = known.remove(value)
+                }
+            }
+        }
+    }
+    for value in unshared {
+        known = known.insert(value, true)
+    }
+    known
+}
+
+fn across_edge(func: Func, target: Int, args: List[Int], out: Map[Int, Bool], excluded: Option[Excluded]) -> Map[Int, Bool] {
+    let params = func.blocks[target].params
+    let mut carried: Map[Int, Bool] = empty_map()
+    for entry in out {
+        if !params.contains(entry.key) {
+            carried = carried.insert(entry.key, true)
+        }
+    }
+    for i in range(0, min(params.len(), args.len())) {
+        if out.has_key(args[i]) {
+            carried = carried.insert(params[i], true)
+        }
+    }
+    match excluded {
+        Some(skipped) if skipped.block == target => carried = carried.remove(skipped.param),
+        _ => {}
+    }
+    carried
+}
+
+fn intersection(old: Map[Int, Bool], carried: Map[Int, Bool]) -> Map[Int, Bool] {
+    let mut kept: Map[Int, Bool] = empty_map()
+    for entry in old {
+        if carried.has_key(entry.key) {
+            kept = kept.insert(entry.key, true)
+        }
+    }
+    kept
+}
+
+fn exits(striking: Striking, func: Func, unshared: List[List[Int]], excluded: Option[Excluded]) -> List[Option[Map[Int, Bool]]] {
+    let blocks = func.blocks.len()
+    let mut entry: List[Option[Map[Int, Bool]]] = range(0, blocks).map(fn(_) { None })
+    entry[0] = Some(empty_map())
+    let mut exit: List[Option[Map[Int, Bool]]] = range(0, blocks).map(fn(_) { None })
+    let mut queued = range(0, blocks).map(fn(block) { block == 0 })
+    let mut changed = true
+    while changed {
+        changed = false
+        for block in range(0, blocks) {
+            if !queued[block] {
+                continue
+            }
+            queued[block] = false
+            let known = match entry[block] {
+                Some(found) => found,
+                None => continue,
+            }
+            let out = after_block(striking, func, block, known, unshared[block])
+            for edge in term_edges(func.blocks[block].term) {
+                let carried = across_edge(func, edge.target, edge.args, out, excluded)
+                let merged = match entry[edge.target] {
+                    Some(old) => intersection(old, carried),
+                    None => carried,
+                }
+                if entry[edge.target] != Some(merged) {
+                    entry[edge.target] = Some(merged)
+                    queued[edge.target] = true
+                    changed = true
+                }
+            }
+            exit[block] = Some(out)
+        }
+    }
+    exit
+}
+
+fn entry_sets(func: Func, exit: List[Option[Map[Int, Bool]]]) -> List[Map[Int, Bool]] {
+    let mut entry: List[Option[Map[Int, Bool]]] = func.blocks.map(fn(_) { None })
+    entry[0] = Some(empty_map())
+    for block in range(0, exit.len()) {
+        let out = match exit[block] {
+            Some(found) => found,
+            None => continue,
+        }
+        for edge in term_edges(func.blocks[block].term) {
+            let carried = across_edge(func, edge.target, edge.args, out, None)
+            entry[edge.target] = match entry[edge.target] {
+                Some(old) => Some(intersection(old, carried)),
+                None => Some(carried),
+            }
+        }
+    }
+    entry.map(fn(found) { found.unwrap_or(empty_map()) })
+}
+
+fn dies_at_jump(edge: Edge, index: Int, live_into_header: Map[Int, Bool]) -> Bool {
+    let arg = edge.args[index]
+    !live_into_header.has_key(arg) && edge.args.filter(fn(other) { other == arg }).len() == 1
+}
+
+fn entry_jumps(func: Func, header: Int, index: Int, live_in: List[Map[Int, Bool]]) -> Option[List[EntryJump]] {
+    let mut jumps: List[EntryJump] = []
+    for source in range(0, min(header, func.blocks.len())) {
+        let term = func.blocks[source].term
+        match term {
+            TJump(edge) if edge.target == header && dies_at_jump(edge, index, live_in[header]) => {
+                jumps = jumps.push(EntryJump { source: source, arg: edge.args[index] })
+                continue
+            }
+            _ => {}
+        }
+        if term_edges(term).any(fn(edge) { edge.target == header }) {
+            return None
+        }
+    }
+    Some(jumps)
+}
+
+fn always_unique_on_back_edges(striking: Striking, func: Func, header: Int, index: Int, unshared: List[List[Int]]) -> Bool {
+    let param = func.blocks[header].params[index]
+    let exit = exits(striking, func, unshared, Some(Excluded { block: header, param: param }))
+    let mut back_edges = 0
+    for source in range(header, func.blocks.len()) {
+        for edge in term_edges(func.blocks[source].term) {
+            if edge.target != header {
+                continue
+            }
+            back_edges += 1
+            let unique_there = match exit[source] {
+                Some(out) => out.has_key(edge.args[index]),
+                None => false,
+            }
+            if !unique_there {
+                return false
+            }
+        }
+    }
+    back_edges > 0
+}
+
+fn is_list(ty: Ty) -> Bool {
+    match ty {
+        TyList(_) => true,
+        _ => false,
+    }
+}
+
+fn next_unshare(striking: Striking, func: Func, unshared: List[List[Int]], entry: List[Map[Int, Bool]], live_in: List[Map[Int, Bool]]) -> Option[List[EntryJump]] {
+    for header in range(1, func.blocks.len()) {
+        let params = func.blocks[header].params
+        for index in range(0, params.len()) {
+            let param = params[index]
+            if !is_list(func.value_types[param]) || entry[header].has_key(param) {
+                continue
+            }
+            match entry_jumps(func, header, index, live_in) {
+                Some(jumps) => {
+                    if jumps.len() > 0 && always_unique_on_back_edges(striking, func, header, index, unshared) {
+                        return Some(jumps)
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    None
+}
+
+fn has_list_block_params(func: Func) -> Bool {
+    range(1, func.blocks.len()).any(fn(block) { func.blocks[block].params.any(fn(param) { is_list(func.value_types[param]) }) })
+}
+
+fn uniqueness(striking: Striking, func: Func) -> Uniqueness {
+    let mut unshared: List[List[Int]] = func.blocks.map(fn(_) { [] })
+    let mut entry = entry_sets(func, exits(striking, func, unshared, None))
+    if !has_list_block_params(func) {
+        return Uniqueness { at_entry: entry, unshared_before_jump: unshared }
+    }
+    let live_in = liveness(func).live_in
+    let mut searching = true
+    while searching {
+        match next_unshare(striking, func, unshared, entry, live_in) {
+            Some(jumps) => {
+                for jump in jumps {
+                    unshared[jump.source] = unshared[jump.source].push(jump.arg)
+                }
+                entry = entry_sets(func, exits(striking, func, unshared, None))
+            }
+            None => searching = false,
+        }
+    }
+    Uniqueness { at_entry: entry, unshared_before_jump: unshared }
+}
+
+struct BlockFacts {
+    striking: Striking,
+    native: Bool,
+    scalar_words: Map[Int, Int],
+    static_lists: Map[Int, Bool],
+}
+
+pub fn decide_writes(program: IrProgram, native: Bool, user: Bool) -> IrProgram {
+    let comparators = if native && user { sort_comparators(program) } else { [] }
+    let striking = Striking { program: program, clean: clean_positions(program) }
+    let mut decided = program
+    decided.funcs = program.funcs.map(fn(func) { with_writes(striking, func, native, comparators) })
+    decided
+}
+
+fn with_writes(striking: Striking, func: Func, native: Bool, comparators: List[Bool]) -> Func {
+    let program = striking.program
+    let found = uniqueness(striking, func)
+    let facts = BlockFacts { striking: striking, native: native, scalar_words: scalar_constant_words(func), static_lists: static_constant_lists(func) }
+    let mut writes: List[Write] = func.value_types.map(fn(_) { WriteTested })
+    let mut tested: Map[Int, Bool] = empty_map()
+    let mut unshares: List[List[Int]] = []
+    for block in range(0, func.blocks.len()) {
+        let mut known = found.at_entry[block]
+        for inst in func.blocks[block].insts {
+            match written_base(inst.op) {
+                Some(base) => {
+                    let key = write_key(inst)
+                    if known.has_key(base) && !tested.has_key(key) {
+                        writes[key] = WriteUnique
+                    } else {
+                        writes[key] = WriteTested
+                        tested = tested.insert(key, true)
+                    }
+                }
+                None => {}
+            }
+            known = after_inst(facts, func, inst, known)
+        }
+        let mut listed: List[Int] = []
+        for value in found.unshared_before_jump[block] {
+            if !known.has_key(value) {
+                listed = listed.push(value)
+                known = known.insert(value, true)
+            }
+        }
+        unshares = unshares.push(listed)
+    }
+    let mut decided = func
+    decided.witness.writes = writes
+    decided.witness.unshares = unshares
+    decided.witness.sorts = if comparators.len() > 0 { general_sorts(program, comparators, func) } else { [] }
+    decided
+}
+
+fn written_base(op: Op) -> Option[Int] {
+    match op {
+        OSetField { base, .. } => Some(base),
+        OSetIndex { base, .. } => Some(base),
+        OSetItemFields { base, .. } => Some(base),
+        OTake { base, .. } => Some(base),
+        OTakeField { base, .. } => Some(base),
+        _ => None,
+    }
+}
+
+fn after_inst(facts: BlockFacts, func: Func, inst: Inst, entry: Map[Int, Bool]) -> Map[Int, Bool] {
+    let mut known = entry
+    for value in struck(facts.striking, func, inst) {
+        known = known.remove(value)
+    }
+    match inst.op {
+        OTake { base, .. } => known.insert(base, true),
+        OTakeField { base, .. } => known.insert(base, true),
+        other => if is_fresh_unique(facts, other, inst.results) { known.insert(inst.results[0], true) } else { known },
+    }
+}
+
+fn struck(striking: Striking, func: Func, inst: Inst) -> List[Int] {
+    match inst.op {
+        ODup(value) => [value],
+        OCall { func: callee, args, .. } => struck_lends(striking, callee, args, 0, 0),
+        OParallel { unit, args, .. } => struck_lends(striking, unit, args, 1, func_params(striking.program.funcs[unit]).len() - args.len()),
+        ODropKeeping { kept, .. } => kept,
+        OBuiltin { name, args, .. } => alias_operands(striking.program, name, args, func.value_types).concat(retained_operands(striking.program, name, args, inst.results, func.value_types)),
+        _ => [],
+    }
+}
+
+fn struck_lends(striking: Striking, callee: Int, args: List[Int], first: Int, shift: Int) -> List[Int] {
+    let mut found: List[Int] = []
+    for k in range(first, args.len()) {
+        match lent_param(striking.program, callee, shift + k) {
+            Some(param) if !striking.clean[callee].has_key(param) => found = found.push(args[k]),
+            _ => {}
+        }
+    }
+    found
+}
+
+fn lent_param(program: IrProgram, callee: Int, position: Int) -> Option[Int] {
+    let target = program.funcs[callee]
+    if target.borrowed_params.len() == 0 {
+        return None
+    }
+    let params = func_params(target)
+    if position < 0 || position >= params.len() || !target.borrowed_params.contains(params[position]) {
+        return None
+    }
+    Some(params[position])
+}
+
+fn clean_positions(program: IrProgram) -> List[Map[Int, Bool]] {
+    let mut clean: List[Map[Int, Bool]] = program.funcs.map(fn(func) { as_set(func.borrowed_params) })
+    let mut position_uses: List[PositionUse] = []
+    for f in range(0, program.funcs.len()) {
+        for param in program.funcs[f].borrowed_params {
+            position_uses = position_uses.push(position_use(program, f, param))
+        }
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        for position in position_uses {
+            if clean[position.func].has_key(position.param) && (position.blocked || lends_to_struck(clean, position.lends)) {
+                clean[position.func] = clean[position.func].remove(position.param)
+                changed = true
+            }
+        }
+    }
+    clean
+}
+
+fn lends_to_struck(clean: List[Map[Int, Bool]], lends: List[Lend]) -> Bool {
+    for lend in lends {
+        if !clean[lend.callee].has_key(lend.param) {
+            return true
+        }
+    }
+    false
+}
+
+fn as_set(values: List[Int]) -> Map[Int, Bool] {
+    let mut set: Map[Int, Bool] = empty_map()
+    for value in values {
+        set = set.insert(value, true)
+    }
+    set
+}
+
+fn any_in(values: List[Int], set: Map[Int, Bool]) -> Bool {
+    values.any(fn(value) { set.has_key(value) })
+}
+
+fn identity_aliases(program: IrProgram, func: Func, param: Int) -> Map[Int, Bool] {
+    let lent = as_set(func.witness.lent)
+    let mut aliases = as_set([param])
+    let mut changed = true
+    while changed {
+        changed = false
+        for block in func.blocks {
+            for inst in block.insts {
+                let over_alias = match inst.op {
+                    OBuiltin { name, args, .. } => inst.results.len() > 0 && any_in(alias_operands(program, name, args, func.value_types), aliases),
+                    _ => false,
+                }
+                if over_alias && !aliases.has_key(inst.results[0]) {
+                    aliases = aliases.insert(inst.results[0], true)
+                    changed = true
+                }
+            }
+            for edge in term_edges(block.term) {
+                let params = func.blocks[edge.target].params
+                for i in range(0, min(params.len(), edge.args.len())) {
+                    if aliases.has_key(edge.args[i]) && lent.has_key(params[i]) && !aliases.has_key(params[i]) {
+                        aliases = aliases.insert(params[i], true)
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    aliases
+}
+
+fn position_use(program: IrProgram, f: Int, param: Int) -> PositionUse {
+    let func = program.funcs[f]
+    let aliases = identity_aliases(program, func, param)
+    let mut blocked = false
+    let mut lends: List[Lend] = []
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                ODup(value) => blocked = blocked || aliases.has_key(value),
+                OCall { func: callee, args, .. } => {
+                    for k in range(0, args.len()) {
+                        if aliases.has_key(args[k]) {
+                            match lent_param(program, callee, k) {
+                                Some(lent) => lends = lends.push(Lend { callee: callee, param: lent }),
+                                None => blocked = true,
+                            }
+                        }
+                    }
+                }
+                OParallel { unit, args, .. } => {
+                    let shift = func_params(program.funcs[unit]).len() - args.len()
+                    for k in range(1, args.len()) {
+                        if aliases.has_key(args[k]) {
+                            match lent_param(program, unit, shift + k) {
+                                Some(lent) => lends = lends.push(Lend { callee: unit, param: lent }),
+                                None => blocked = true,
+                            }
+                        }
+                    }
+                }
+                OCallClosure { callee, args, .. } => blocked = blocked || aliases.has_key(callee) || any_in(args, aliases),
+                OClosure { captures, .. } => blocked = blocked || any_in(captures, aliases),
+                OBuiltin { name, args, .. } => blocked = blocked || any_in(retained_operands(program, name, args, inst.results, func.value_types), aliases),
+                _ => {}
+            }
+        }
+    }
+    PositionUse { func: f, param: param, blocked: blocked, lends: lends }
+}
+
+fn alias_operands(program: IrProgram, name: Str, args: List[Int], types: List[Ty]) -> List[Int] {
+    result_aliases_or_parts(program.builtin_table, name, args.map(fn(arg) { types[arg] }), program.adts).map(fn(position) { args[position] })
+}
+
+fn retained_operands(program: IrProgram, name: Str, args: List[Int], results: List[Int], types: List[Ty]) -> List[Int] {
+    let heap_args = args.filter(fn(arg) { is_heap(types[arg]) })
+    let row = ownership_row(program.builtin_table, name, args.len())
+    if row.runs == RunsRuntime || row.runs == RunsOther {
+        return heap_args
+    }
+    match row.retains {
+        Some(positions) => return positions.map(fn(position) { args[position] }).filter(fn(arg) { is_heap(types[arg]) }),
+        None => {}
+    }
+    if alias_operands(program, name, args, types).len() > 0 {
+        return []
+    }
+    if results.len() > 0 && is_heap(types[results[0]]) {
+        return heap_args
+    }
+    []
+}
+
+fn is_fresh_unique(facts: BlockFacts, op: Op, results: List[Int]) -> Bool {
+    if results.len() == 0 {
+        return false
+    }
+    match op {
+        OSetField { .. } => true,
+        OSetIndex { .. } => true,
+        OSetItemFields { .. } => true,
+        OCopyItem(_) => true,
+        OMake { adt, fields, .. } => static_enum_words(facts.striking.program, facts.scalar_words, adt, fields) == None,
+        OTuple(_) => true,
+        OList(_) => true,
+        OConstList { .. } => !facts.static_lists.has_key(results[0]),
+        OBuiltin { name, .. } => facts.native && (name == "push_at" || name == "reserve"),
+        _ => false,
+    }
+}
+
+fn general_sorts(program: IrProgram, comparators: List[Bool], func: Func) -> List[Int] {
+    let mut sorts: List[Int] = []
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OBuiltin { name, args, .. } if name == "sort_by" && inst.results.len() > 0 => {
+                    if sort_mode(program, comparators, func, name, args) == SORT_GENERAL {
+                        sorts = sorts.push(inst.results[0])
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    sorts
+}
+
+fn set_at(base: Int, result: Int) -> Inst {
+    Inst { results: [result], op: OSetIndex { base: base, index: 1, value: 2, site: blank_site() } }
+}
+
+fn unique_writes(func: Func) -> List[Int] {
+    range(0, func.witness.writes.len()).filter(fn(value) { func.witness.writes[value] == WriteUnique })
+}
+
+fn writes_sample() -> IrProgram {
+    let list = TyList(TyInt)
+    let push_at = Inst { results: [8], op: OBuiltin { name: "push_at", args: [5, 1, 2, 1], site: blank_site() } }
+    let entry = IrBlock { params: [0], insts: [
+        Inst { results: [1], op: OInt(0) },
+        Inst { results: [2], op: OInt(7) },
+        set_at(0, 3),
+        set_at(3, 4),
+        Inst { results: [], op: ODup(4) },
+        set_at(4, 5),
+        Inst { results: [6], op: OList([2]) },
+        set_at(6, 7),
+        push_at,
+        set_at(8, 9),
+    ], term: TJump(Edge { target: 1, args: [7] }) }
+    let next = IrBlock { params: [10], insts: [set_at(10, 11)], term: TReturn([4, 5, 9, 11]) }
+    let types = [list, TyInt, TyInt, list, list, list, list, list, list, list, list, list]
+    let func = Func { name: "writes", module_index: 0, results: [list, list, list, list], value_types: types, blocks: [entry, next], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
+    bare_program([func], [], [])
+}
+
+test "a write is unique after a write or a fresh list until a dup, across a jump too; push_at's result only on native" {
+    assert unique_writes(decide_writes(writes_sample(), true, true).funcs[0]) == [4, 7, 9, 11]
+    assert unique_writes(decide_writes(writes_sample(), false, true).funcs[0]) == [4, 7, 11]
+}
+
+fn retains_sample() -> IrProgram {
+    let list = TyList(TyInt)
+    let entry = IrBlock { params: [], insts: [
+        Inst { results: [1], op: OInt(0) },
+        Inst { results: [2], op: OInt(7) },
+        Inst { results: [0], op: OList([2]) },
+        Inst { results: [3], op: OBuiltin { name: "len", args: [0], site: blank_site() } },
+        set_at(0, 4),
+        Inst { results: [5], op: OBuiltin { name: "sort", args: [4], site: blank_site() } },
+        set_at(4, 6),
+    ], term: TReturn([6, 5]) }
+    let types = [list, TyInt, TyInt, TyInt, list, list, list]
+    let func = Func { name: "retains", module_index: 0, results: [list, list], value_types: types, blocks: [entry], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
+    bare_program([func], [], [])
+}
+
+test "a builtin with a heap result may keep its heap operands, one with a scalar result does not" {
+    assert unique_writes(decide_writes(retains_sample(), true, true).funcs[0]) == [4]
+}
+
+fn lending_func(name: Str, insts: List[Inst], result: Int, types: List[Ty]) -> Func {
+    let entry = IrBlock { params: [0], insts: insts, term: TReturn([result]) }
+    Func { name: name, module_index: 0, results: [types[result]], value_types: types, blocks: [entry], transparent: false, borrowed_params: [0], effects: 0, witness: no_witness() }
+}
+
+fn call_of(callee: Int, arg: Int, result: Int) -> Inst {
+    Inst { results: [result], op: OCall { func: callee, args: [arg], site: blank_site() } }
+}
+
+fn lending_sample() -> IrProgram {
+    let list = TyList(TyInt)
+    let entry = IrBlock { params: [], insts: [
+        Inst { results: [1], op: OInt(0) },
+        Inst { results: [2], op: OInt(7) },
+        Inst { results: [0], op: OList([2]) },
+        call_of(1, 0, 3),
+        set_at(0, 4),
+        call_of(3, 4, 5),
+        set_at(4, 6),
+        call_of(2, 6, 7),
+        set_at(6, 8),
+    ], term: TReturn([8, 5, 7]) }
+    let caller = Func { name: "caller", module_index: 0, results: [list, list, list], value_types: [list, TyInt, TyInt, TyInt, list, list, list, list, list], blocks: [entry], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
+    let reads = lending_func("reads", [Inst { results: [1], op: OBuiltin { name: "len", args: [0], site: blank_site() } }], 1, [list, TyInt])
+    let keeps = lending_func("keeps", [Inst { results: [], op: ODup(0) }], 0, [list])
+    let forwards = lending_func("forwards", [call_of(2, 0, 1)], 1, [list, list])
+    bare_program([caller, reads, keeps, forwards], [], [])
+}
+
+test "a lend keeps a list unique only at a clean position: one that dups its parameter, or lends it on to such a position, is not clean" {
+    assert unique_writes(decide_writes(lending_sample(), true, true).funcs[0]) == [4]
+}
+
+fn handed_over_sample(handover: Inst, handover_ty: Ty, others: List[Func]) -> IrProgram {
+    let list = TyList(TyInt)
+    let entry = IrBlock { params: [], insts: [
+        Inst { results: [1], op: OInt(0) },
+        Inst { results: [2], op: OInt(7) },
+        Inst { results: [5], op: OStr("slot") },
+        Inst { results: [0], op: OList([2]) },
+        handover,
+        set_at(0, 4),
+    ], term: TReturn([4]) }
+    let types = [list, TyInt, TyInt, handover_ty, list, TyStr]
+    let func = Func { name: "hands_over", module_index: 0, results: [list], value_types: types, blocks: [entry], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
+    bare_program([func] + others, [], [])
+}
+
+fn handed_to_builtin(name: Str, args: List[Int]) -> List[Int] {
+    let handover = Inst { results: [3], op: OBuiltin { name: name, args: args, site: blank_site() } }
+    unique_writes(decide_writes(handed_over_sample(handover, TyUnit, []), true, true).funcs[0])
+}
+
+test "a list handed to a builtin that runs other code, or that its row says retains it, is not unique after it" {
+    assert handed_to_builtin("len", [0]) == [4]
+    assert handed_to_builtin("shared_enter", [1, 2, 0]) == []
+    assert handed_to_builtin("slot_put", [5, 0]) == []
+}
+
+fn unit_of(body: List[Inst]) -> Func {
+    let entry = IrBlock { params: [0, 1, 2], insts: body, term: TReturn([]) }
+    Func { name: "unit", module_index: 0, results: [], value_types: [TyInt, TyInt, TyList(TyInt), TyInt], blocks: [entry], transparent: false, borrowed_params: [2], effects: 0, witness: no_witness() }
+}
+
+fn handed_to_unit(body: List[Inst]) -> List[Int] {
+    let handover = Inst { results: [3], op: OParallel { unit: 1, args: [1, 0], site: blank_site() } }
+    unique_writes(decide_writes(handed_over_sample(handover, TyInt, [unit_of(body)]), true, true).funcs[0])
+}
+
+test "a list lent to a unit stays unique only when the unit's position is clean" {
+    assert handed_to_unit([Inst { results: [3], op: OBuiltin { name: "len", args: [2], site: blank_site() } }]) == [4]
+    assert handed_to_unit([Inst { results: [], op: ODup(2) }]) == []
+}

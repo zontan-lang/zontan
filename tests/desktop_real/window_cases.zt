@@ -1,0 +1,310 @@
+module window_cases
+
+import std.io (print, eprint, read_line)
+import std.env (args)
+import std.time (monotonic_nanos)
+import std.desktop (Shell, ShellEvent, open_shell, next_event_within, open_window, close_window, send_page)
+
+const NANOS_PER_MILLI: Int = 1000000
+const NANOS_PER_MICRO: Int = 1000
+const WIDTH: Int = 480
+const HEIGHT: Int = 320
+const PAGE_END: Str = "zt-page-end"
+const MAIN_CASE_MILLIS: Int = 10000
+const CASE_MILLIS: Int = 4000
+const HOLD_MILLIS: Int = 2000
+const CLOSE_MILLIS: Int = 5000
+const ECHO_MILLIS: Int = 10000
+const MIRROR_MILLIS: Int = 20000
+const KEY_MILLIS: Int = 20000
+const RED_MILLIS: Int = 30000
+const MEGABYTE: Int = 1000000
+const COST_PAGE_BYTES: Int = 151000
+const SENDS: Int = 1000
+const FEW_ROUNDS: Int = 20
+const MANY_ROUNDS: Int = 200
+
+fn main() -> Result[Unit, Str] uses io, env, time, desktop {
+    let given = args()
+    let mode = given[0]
+    let shell = open_shell()?
+    if mode == "reach" {
+        reach(shell, page_from_input(), given)
+    } else if mode == "window" {
+        window(shell, page_from_input())
+    } else if mode == "page" {
+        web_page(shell, page_from_input())
+    } else if mode == "rules" {
+        rules(shell)
+    } else if mode == "costs" {
+        costs(shell)
+    } else {
+        return Err("usage: window_cases reach|window|page|rules|costs ...")
+    }
+    Ok(())
+}
+
+fn page_from_input() -> Str uses io {
+    let mut lines: List[Str] = []
+    while true {
+        match read_line() {
+            Some(line) => if line == PAGE_END { break } else { lines = lines.push(line) },
+            None => break,
+        }
+    }
+    lines.join("\n")
+}
+
+fn go_on(marker: Str) -> Unit uses io {
+    eprint(marker)
+    let _ = read_line()
+}
+
+fn message_within(shell: Shell, millis: Int) -> Option[Str] uses time, desktop {
+    let deadline = monotonic_nanos() + millis * NANOS_PER_MILLI
+    while true {
+        let left = (deadline - monotonic_nanos()) / NANOS_PER_MILLI
+        if left <= 0 {
+            return None
+        }
+        match next_event_within(shell, left) {
+            Some(PageMessage(text)) => return Some(text),
+            Some(WindowClosed) => return Some("<closed>"),
+            Some(_) => {},
+            None => return None,
+        }
+    }
+    None
+}
+
+fn closed_within(shell: Shell, millis: Int) -> Bool uses time, desktop {
+    let deadline = monotonic_nanos() + millis * NANOS_PER_MILLI
+    while monotonic_nanos() < deadline {
+        match message_within(shell, (deadline - monotonic_nanos()) / NANOS_PER_MILLI) {
+            Some(text) => if text == "<closed>" { return true },
+            None => return false,
+        }
+    }
+    false
+}
+
+fn opened(answer: Result[Unit, Str]) -> Str {
+    match answer {
+        Ok(_) => "Ok",
+        Err(problem) => "Err ${problem}",
+    }
+}
+
+fn reach_config(given: List[Str], kase: Str) -> Str {
+    "<script>window.ZT={run:\"${given[1]}\",kase:\"${kase}\",lan:\"${given[2]}\",port:${given[3]},udp:${given[4]}}</script>"
+}
+
+fn reach_page(page: Str, given: List[Str], kase: Str) -> Str {
+    let config = reach_config(given, kase)
+    let back = "http://127.0.0.1:${given[3]}/${given[1]}"
+    if kase == "refresh" {
+        "${config}<meta http-equiv=\"refresh\" content=\"1;url=${back}/refresh/zt-reach-lo\">${page}"
+    } else if kase == "prefetchon" {
+        "${config}<meta http-equiv=\"x-dns-prefetch-control\" content=\"on\">${page}<a href=\"${back}/prefetchon-static/zt-reach-lo\">never clicked</a>"
+    } else {
+        config + page
+    }
+}
+
+fn reach(shell: Shell, page: Str, given: List[Str]) -> Unit uses io, time, desktop {
+    for kase in given.slice(5, given.len()) {
+        reach_case(shell, reach_page(page, given, kase), kase)
+    }
+    eprint("reach end")
+}
+
+fn reach_case(shell: Shell, page: Str, kase: Str) -> Unit uses io, time, desktop {
+    let answer = opened(open_window(shell, "zontan reach", page, WIDTH, HEIGHT))
+    if answer != "Ok" {
+        eprint("page ${kase} open ${answer}")
+        return
+    }
+    let wait = if kase == "main" { MAIN_CASE_MILLIS } else { CASE_MILLIS }
+    let mut done = false
+    let deadline = monotonic_nanos() + wait * NANOS_PER_MILLI
+    while !done && monotonic_nanos() < deadline {
+        match message_within(shell, (deadline - monotonic_nanos()) / NANOS_PER_MILLI) {
+            Some(batch) => {
+                for text in batch.split("\n") {
+                    eprint("page ${kase} ${text}")
+                    done = done || text == "done ${kase}"
+                }
+            },
+            None => break,
+        }
+    }
+    let hold = monotonic_nanos() + HOLD_MILLIS * NANOS_PER_MILLI
+    while monotonic_nanos() < hold {
+        match message_within(shell, (hold - monotonic_nanos()) / NANOS_PER_MILLI) {
+            Some(batch) => {
+                for text in batch.split("\n") {
+                    eprint("page ${kase} ${text}")
+                }
+            },
+            None => break,
+        }
+    }
+    close_window(shell)
+    if !closed_within(shell, CLOSE_MILLIS) {
+        eprint("page ${kase} no WindowClosed")
+    }
+}
+
+fn fact(text: Str) -> Unit uses io {
+    eprint("window: ${text}")
+}
+
+fn until_first_nul(text: Str) -> Str {
+    match text.index_of("\u{0}") {
+        Some(at) => text.slice(0, at),
+        None => text,
+    }
+}
+
+fn echo_texts() -> List[List[Str]] {
+    [["quotes", "a \"quoted\" 'text' and `ticks`"], ["newline", "two\nlines\r\n"], ["separator", "line\u{2028}separator\u{2029}"], ["emoji", "emoji \u{1F600} and e\u{301}"], ["nul", "before\u{0}after"], ["megabyte", range(0, MEGABYTE / 10).map(fn(index) { "0123456789" }).join("")]]
+}
+
+fn echoed(shell: Shell, text: Str) -> Bool uses time, desktop {
+    send_page(shell, text)
+    match message_within(shell, ECHO_MILLIS) {
+        Some(echo) => echo == until_first_nul(text),
+        None => false,
+    }
+}
+
+fn length_seen_by_page(shell: Shell, text: Str) -> Str uses time, desktop {
+    send_page(shell, "length?${text}")
+    message_within(shell, ECHO_MILLIS).unwrap_or("no length")
+}
+
+fn mirrored(shell: Shell) -> Str uses time, desktop {
+    send_page(shell, "mirror")
+    let deadline = monotonic_nanos() + MIRROR_MILLIS * NANOS_PER_MILLI
+    while monotonic_nanos() < deadline {
+        match message_within(shell, (deadline - monotonic_nanos()) / NANOS_PER_MILLI) {
+            Some(text) => if text.starts_with("mirrored ") { return text } else { send_page(shell, text) },
+            None => return "mirror missing",
+        }
+    }
+    "mirror missing"
+}
+
+fn first_message(shell: Shell, millis: Int) -> Str uses time, desktop {
+    message_within(shell, millis).unwrap_or("nothing")
+}
+
+fn typed(shell: Shell) -> Str uses time, desktop {
+    let deadline = monotonic_nanos() + KEY_MILLIS * NANOS_PER_MILLI
+    while monotonic_nanos() < deadline {
+        match message_within(shell, (deadline - monotonic_nanos()) / NANOS_PER_MILLI) {
+            Some(text) => if text.starts_with("typed ") { return text },
+            None => return "no typed text",
+        }
+    }
+    "no typed text"
+}
+
+fn window(shell: Shell, page: Str) -> Unit uses io, time, desktop {
+    fact("open ${opened(open_window(shell, "zontan window", page, WIDTH, HEIGHT))}")
+    fact("first ${first_message(shell, ECHO_MILLIS)}")
+    for pair in echo_texts() {
+        fact("echo ${pair[0]} ${echoed(shell, pair[1])}")
+    }
+    fact("nul to the page ${length_seen_by_page(shell, "before\u{0}after")}")
+    fact(mirrored(shell))
+    fact("second open ${opened(open_window(shell, "zontan window", page, WIDTH, HEIGHT))}")
+    fact("still echoes ${echoed(shell, "still")}")
+    close_window(shell)
+    fact("closed by the program ${closed_within(shell, CLOSE_MILLIS)}")
+    fact("open again ${opened(open_window(shell, "zontan window", page, WIDTH, HEIGHT))}")
+    fact("first ${first_message(shell, ECHO_MILLIS)}")
+    go_on("await key")
+    fact(typed(shell))
+    eprint("await red")
+    fact("closed by the red button ${closed_within(shell, RED_MILLIS)}")
+}
+
+fn web_page_echo(shell: Shell, text: Str) -> Str uses time, desktop {
+    send_page(shell, text)
+    message_within(shell, ECHO_MILLIS).unwrap_or("nothing")
+}
+
+fn web_page(shell: Shell, page: Str) -> Unit uses io, time, desktop {
+    fact("open ${opened(open_window(shell, "zontan web page", page, WIDTH, HEIGHT))}")
+    fact("first ${first_message(shell, ECHO_MILLIS)}")
+    fact(web_page_echo(shell, "one"))
+    fact(web_page_echo(shell, "two words \u{1F600}"))
+    close_window(shell)
+    fact("closed by the program ${closed_within(shell, CLOSE_MILLIS)}")
+}
+
+fn rules(shell: Shell) -> Unit uses io, desktop {
+    eprint("rules ${opened(open_window(shell, "zontan rules", "<p>rules</p>", WIDTH, HEIGHT))}")
+}
+
+fn cost_page() -> Str {
+    let filler = range(0, COST_PAGE_BYTES / 50).map(fn(index) { "<p>zontan filler text for the cost page ${index % 10}</p>\n" }).join("")
+    "<!doctype html><meta charset=\"utf-8\"><title>cost</title><body>${filler}<script>webkit.messageHandlers.shell.postMessage(\"ready\")</script>"
+}
+
+fn small_page() -> Str {
+    "<!doctype html><meta charset=\"utf-8\"><body><script>webkit.messageHandlers.shell.postMessage(\"ready\")</script>"
+}
+
+fn open_to_ready_millis(shell: Shell, page: Str) -> Int uses time, desktop {
+    let began = monotonic_nanos()
+    if open_window(shell, "zontan costs", page, WIDTH, HEIGHT).is_err() {
+        return -1
+    }
+    match message_within(shell, ECHO_MILLIS) {
+        Some(text) => if text == "ready" { (monotonic_nanos() - began) / NANOS_PER_MILLI } else { -1 },
+        None => -1,
+    }
+}
+
+fn closed_round(shell: Shell) -> Bool uses time, desktop {
+    close_window(shell)
+    closed_within(shell, CLOSE_MILLIS)
+}
+
+fn send_micros(shell: Shell, index: Int) -> Int uses time, desktop {
+    let began = monotonic_nanos()
+    send_page(shell, "n ${index}")
+    (monotonic_nanos() - began) / NANOS_PER_MICRO
+}
+
+fn median(values: List[Int]) -> Int {
+    values.sort()[values.len() / 2]
+}
+
+fn rounds(shell: Shell, count: Int) -> Int uses time, desktop {
+    let mut failed = 0
+    for index in range(0, count) {
+        if open_to_ready_millis(shell, small_page()) < 0 || !closed_round(shell) {
+            failed += 1
+        }
+    }
+    failed
+}
+
+fn costs(shell: Shell) -> Unit uses io, time, desktop {
+    let page = cost_page()
+    print("page_bytes ${byte_len(page)}")
+    print("cold_ms ${open_to_ready_millis(shell, page)}")
+    let first_closed = closed_round(shell)
+    print("warm_ms ${open_to_ready_millis(shell, page)}")
+    let times = range(0, SENDS).map(fn(index) { send_micros(shell, index) })
+    print("send_page_median_us ${median(times)}")
+    let second_closed = closed_round(shell)
+    print("closed ${first_closed} ${second_closed}")
+    print("failed_rounds_20 ${rounds(shell, FEW_ROUNDS)}")
+    go_on("at rounds 20")
+    print("failed_rounds_21_to_200 ${rounds(shell, MANY_ROUNDS - FEW_ROUNDS)}")
+    go_on("at rounds 200")
+}

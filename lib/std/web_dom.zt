@@ -1,6 +1,5 @@
 module web_dom
 
-import std.native (object_at, object_address)
 
 pub const CREATE_ELEMENT: Int = 1
 pub const CREATE_TEXT: Int = 2
@@ -47,8 +46,11 @@ pub fn new_dom() -> Dom {
     Dom { nodes: [blank(ROOT, "body")] }
 }
 
-fn text_at(address: Int) -> Str {
-    object_at(address)
+fn text_at(texts: List[Str], at: Int) -> Str {
+    if at < 0 || at >= texts.len() {
+        unreachable("patch names text ${at}, which was not sent")
+    }
+    texts[at]
 }
 
 fn live(dom: Dom, id: Int) -> Int {
@@ -65,37 +67,37 @@ fn element(dom: Dom, id: Int) -> Int {
     id
 }
 
-pub fn apply(dom: mut Dom, ops: List[Int]) -> Unit {
+pub fn apply(dom: mut Dom, ops: List[Int], texts: List[Str]) -> Unit {
     let mut at = 0
     while at < ops.len() {
         let op = ops[at]
         if op == CREATE_ELEMENT {
-            create(mut dom, ops[at + 1], blank(ELEMENT, text_at(ops[at + 2])))
+            create(mut dom, ops[at + 1], blank(ELEMENT, text_at(texts, ops[at + 2])))
             at += 3
         } else if op == CREATE_TEXT {
-            create(mut dom, ops[at + 1], blank(TEXT, text_at(ops[at + 2])))
+            create(mut dom, ops[at + 1], blank(TEXT, text_at(texts, ops[at + 2])))
             at += 3
         } else if op == SET_TEXT {
             let id = live(dom, ops[at + 1])
             if dom.nodes[id].kind != TEXT {
                 unreachable("SET_TEXT on element ${id}")
             }
-            dom.nodes[id].name = text_at(ops[at + 2])
+            dom.nodes[id].name = text_at(texts, ops[at + 2])
             at += 3
         } else if op == SET_ATTR {
-            set_attr(mut dom, element(dom, ops[at + 1]), text_at(ops[at + 2]), text_at(ops[at + 3]))
+            set_attr(mut dom, element(dom, ops[at + 1]), text_at(texts, ops[at + 2]), text_at(texts, ops[at + 3]))
             at += 4
         } else if op == REMOVE_ATTR {
-            remove_attr(mut dom, element(dom, ops[at + 1]), text_at(ops[at + 2]))
+            remove_attr(mut dom, element(dom, ops[at + 1]), text_at(texts, ops[at + 2]))
             at += 3
         } else if op == SET_FLAG {
-            set_flag(mut dom, element(dom, ops[at + 1]), text_at(ops[at + 2]), ops[at + 3] != 0)
+            set_flag(mut dom, element(dom, ops[at + 1]), text_at(texts, ops[at + 2]), ops[at + 3] != 0)
             at += 4
         } else if op == LISTEN {
-            listen(mut dom, element(dom, ops[at + 1]), ops[at + 2], text_at(ops[at + 3]))
+            listen(mut dom, element(dom, ops[at + 1]), ops[at + 2], text_at(texts, ops[at + 3]))
             at += 4
         } else if op == UNLISTEN {
-            unlisten(mut dom, element(dom, ops[at + 1]), ops[at + 2], text_at(ops[at + 3]))
+            unlisten(mut dom, element(dom, ops[at + 1]), ops[at + 2], text_at(texts, ops[at + 3]))
             at += 4
         } else if op == INSERT {
             insert_node(mut dom, ops[at + 1], live(dom, ops[at + 2]), ops[at + 3])
@@ -347,7 +349,8 @@ pub fn handler_of(dom: Dom, id: Int, event: Str) -> Int {
     if at < 0 { 0 } else { dom.nodes[id].handlers[at] }
 }
 
-pub const SCRIPT_COMMANDS: Str = "click, input, submit, key, fire, window, visit, respond, drop, wait, item or show"
+pub const SCRIPT_EVENT_PREFIX: Str = "js:"
+pub const SCRIPT_COMMANDS: Str = "click, input, submit, key, fire, window, message_js, visit, respond, drop, wait, item or show"
 
 pub fn split_word(text: Str) -> List[Str] {
     let at = text.index_of(" ")
@@ -384,6 +387,10 @@ pub fn unescape(text: Str) -> Result[Str, Str] {
         at += 2
     }
     Ok(out)
+}
+
+pub fn shown_text(text: Str) -> Str {
+    text.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t")
 }
 
 pub fn needs(word: Str, what: Str, value: Str) -> Result[Str, Str] {
@@ -507,26 +514,23 @@ pub fn live_count(dom: Dom) -> Int {
 
 test "a patch list builds, moves and removes nodes" {
     let mut dom = new_dom()
-    let ul = "ul"
-    let li = "li"
-    let a = "first item"
-    let b = "second"
+    let texts = ["ul", "li", "first item", "second"]
     apply(mut dom, [
-        CREATE_ELEMENT, 1, object_address(ul),
-        CREATE_ELEMENT, 2, object_address(li),
-        CREATE_TEXT, 3, object_address(a),
+        CREATE_ELEMENT, 1, 0,
+        CREATE_ELEMENT, 2, 1,
+        CREATE_TEXT, 3, 2,
         INSERT, 2, 3, APPEND,
-        CREATE_ELEMENT, 4, object_address(li),
-        CREATE_TEXT, 5, object_address(b),
+        CREATE_ELEMENT, 4, 1,
+        CREATE_TEXT, 5, 3,
         INSERT, 4, 5, APPEND,
         INSERT, 1, 2, APPEND,
         INSERT, 1, 4, APPEND,
         INSERT, MOUNT, 1, APPEND,
-    ])
+    ], texts)
     assert dom_html(dom) == "<ul><li>first item</li><li>second</li></ul>"
-    apply(mut dom, [INSERT, 1, 4, 2])
+    apply(mut dom, [INSERT, 1, 4, 2], [])
     assert dom_html(dom) == "<ul><li>second</li><li>first item</li></ul>"
-    apply(mut dom, [REMOVE, 2])
+    apply(mut dom, [REMOVE, 2], [])
     assert dom_html(dom) == "<ul><li>second</li></ul>"
     assert live_count(dom) == 4
 }

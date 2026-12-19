@@ -3,10 +3,10 @@ module body
 import diag (Span, Diagnostic, new_span, make_error, with_fix)
 import text (contains_text, bytes_literal)
 import ast (Ast, Ident, FnDecl, TestDecl, ConstDecl, ContractKind, ExprKind, StrSegment, FieldInit, UnaryOp, BinaryOp, Lambda, MatchArm, Block, Stmt, StmtKind, Place, PlaceStep, AssignOp, PatternKind, FieldPattern, ListRest, is_comparison, binary_symbol, assign_symbol, loops_forever)
-import types (Ty, Constraint, sendable, step_functions, holds_adt, FieldDef, Payload, AdtDef, TypeParam, FnSig, Origin, GlobalRef, Binding, Unifier, NO_EFFECTS, is_unknown, allows, describe, effect_list, effect_from_name, effects_without, payload_types, substitution, struct_fields, variants_of, substitute, new_unifier, fresh, shallow, resolve, unify)
-import program (Symbol, Ctx, NO_ADT, is_internal, is_stream_adt, is_opaque_adt, is_handle_adt, holds_stream, is_function, overload_sigs, std_import_for, std_sigs, std_body_fits, result_of, option_of, lookup, text_at, show_in, visible_names, symbol_names)
-import suggest (Edit, alias, closest, import_fix, identity_methods)
-import declare (reserved_type_names, resolve_type, effects_of, unknown_type, opener, source_of, item_word)
+import types (Ty, Constraint, Need, follows_the_type_parameter, has_type_param, step_functions, holds_adt, FieldDef, Payload, AdtDef, TypeParam, FnSig, Origin, GlobalRef, Binding, Unifier, NO_EFFECTS, is_unknown, allows, describe, effect_list, effect_from_name, effects_without, payload_types, substitution, struct_fields, variants_of, substitute, new_unifier, fresh, shallow, resolve, unify)
+import program (Symbol, Ctx, NO_ADT, meets, is_internal, is_stream_adt, is_opaque_adt, is_handle_adt, holds_stream, is_function, overload_sigs, StdImport, ParsedStd, ONE_OR_MORE, takes_arity, std_import_for, parse_std_bodies, parse_std_bodies_naming, std_body_params, std_module_imports, std_body_imports, std_sigs_in, std_body_fn_in, std_fn_names, std_body_fits, ANY_TYPE, result_of, option_of, lookup, text_at, show_in, visible_names, symbol_names)
+import suggest (Edit, alias, closest, word_match, holds_every_word, import_fix, identity_methods)
+import declare (local_name_of_import, reserved_type_names, resolve_type, effects_of, unknown_type, opener, source_of, item_word)
 import exhaustive (Ctor, Pat, already_matched, missing_patterns, show_pattern, wildcards)
 
 enum LocalKind {
@@ -129,8 +129,15 @@ struct BodyChecker {
     inferred_lets: List[InferredLet],
 }
 
+pub struct Carried {
+    need: Need,
+    ty: Ty,
+    at: Span,
+}
+
 pub struct BodyFacts {
     diagnostics: List[Diagnostic],
+    carried: List[Carried],
     unsolved_lets: List[Diagnostic],
     missing_effects: Int,
     float_sums: List[Span],
@@ -258,41 +265,68 @@ fn is_compile_time(b: mut BodyChecker, id: Int) -> Bool {
         }),
         EName(name) => match lookup(b.ctx, name) {
             Some(SymConst(_, _)) => true,
+            Some(SymVariant(_, _)) => true,
             Some(SymUnknown) => true,
             _ => false,
         },
+        EList(items) => return all_compile_time(mut b, items),
+        EStructLit { fields, .. } => return all_compile_time(mut b, fields.map(fn(field) { field.value })),
+        ECall { callee, args } if names_variant(b, callee) => return all_compile_time(mut b, args),
         EParen(inner) => return is_compile_time(mut b, inner),
         EUnary { operand, .. } => return is_compile_time(mut b, operand),
         EBinary { lhs, rhs, .. } => return is_compile_time(mut b, lhs) && is_compile_time(mut b, rhs),
         _ => false,
     }
     if !constant {
-        let message = "a constant must be computable at compile time: use literals, other constants and operators (§4)"
+        let message = "a constant must be computable at compile time: use literals, other constants, operators, and lists, structs and variants of those (§4)"
         report(mut b, "E0235", b.ctx.ast.exprs[id].span, message)
     }
     constant
 }
 
+fn all_compile_time(b: mut BodyChecker, ids: List[Int]) -> Bool {
+    let mut constant = true
+    for id in ids {
+        constant = is_compile_time(mut b, id) && constant
+    }
+    constant
+}
+
+fn names_variant(b: BodyChecker, callee: Int) -> Bool {
+    match b.ctx.ast.exprs[callee].kind {
+        EName(name) => match lookup(b.ctx, name) {
+            Some(SymVariant(_, _)) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn finish(b: mut BodyChecker) -> BodyFacts {
     let pending = b.pending
     b.pending = []
-    let builtins = b.ctx.program.builtins
-    let unsendable = [builtins.file, builtins.conn, builtins.listener, builtins.shared, builtins.child, builtins.udp]
-    let not_plain = unsendable + [builtins.task, builtins.lines, builtins.chunks]
+    let mut carried: List[Carried] = []
     for item in pending {
         let ty = resolve(b.unifier, item.ty)
-        if is_unknown(ty) || (allows(item.constraint, ty) && (item.constraint != SendableType || sendable(b.ctx.program.adts, unsendable, ty)) && (item.constraint != PlainType || sendable(b.ctx.program.adts, not_plain, ty)) && (item.constraint != ComparableType || sendable(b.ctx.program.adts, [], ty))) {
+        if is_unknown(ty) {
+            continue
+        }
+        if meets(b.ctx.program, item.constraint, ty) {
+            if follows_the_type_parameter(item.constraint) && has_type_param(ty) {
+                carried = carried.push(Carried { need: NeedKind(item.constraint, item.what), ty: ty, at: item.at })
+            }
             continue
         }
         let holding = if item.constraint == ComparableType && allows(item.constraint, ty) { ", which holds a function" } else { "" }
         let message = "${item.what} works on ${describe(item.constraint)}, found `${show_in(b.ctx, ty)}`${holding} (§3)"
         report(mut b, "E0224", item.at, message)
     }
-    report_stream_uses(mut b)
+    carried = carried.concat(report_stream_uses(mut b))
     let missing = report_missing_effects(mut b)
     let u = b.unifier
     BodyFacts {
         diagnostics: b.diagnostics,
+        carried: carried,
         unsolved_lets: unsolved_lets(b),
         missing_effects: missing,
         float_sums: b.sum_elements.filter(fn(sum) { resolve(u, sum.element) == TyFloat }).map(fn(sum) { sum.at }),
@@ -302,14 +336,18 @@ fn finish(b: mut BodyChecker) -> BodyFacts {
     }
 }
 
-fn report_stream_uses(b: mut BodyChecker) -> Unit {
-    let builtins = b.ctx.program.builtins
+fn report_stream_uses(b: mut BodyChecker) -> List[Carried] {
+    let mut carried: List[Carried] = []
     for use in b.stream_uses {
         let ty = resolve(b.unifier, use.ty)
-        if (use.adt == NO_ADT && holds_stream(builtins, ty)) || (use.adt != NO_ADT && holds_adt(ty, use.adt)) {
+        let held = if use.adt == NO_ADT { holds_stream(b.ctx.program.builtins, ty) } else { holds_adt(ty, use.adt) }
+        if held {
             report(mut b, "E0247", use.at, use.message)
+        } else if use.adt != NO_ADT && has_type_param(ty) {
+            carried = carried.push(Carried { need: NeedNoHandle(use.adt, use.message), ty: ty, at: use.at })
         }
     }
+    carried
 }
 
 fn watch_stream(b: mut BodyChecker, ty: Ty, at: Span, message: Str) -> Unit {
@@ -328,6 +366,12 @@ fn watch_handle_text(b: mut BodyChecker, ty: Ty, at: Span) -> Unit {
     watch_handle(mut b, ty, at, b.ctx.program.builtins.file, FILE_TEXT)
     watch_handle(mut b, ty, at, b.ctx.program.builtins.conn, CONN_TEXT)
     watch_handle(mut b, ty, at, regex_adt(b), REGEX_TEXT)
+}
+
+fn watch_handle_comparison(b: mut BodyChecker, ty: Ty, at: Span, operation: Str) -> Unit {
+    watch_handle(mut b, ty, at, b.ctx.program.builtins.file, "a `File` cannot be compared with `${operation}`; compare the paths you opened (§9)")
+    watch_handle(mut b, ty, at, b.ctx.program.builtins.conn, "a `Conn` cannot be compared with `${operation}`; compare `conn.peer` (§9)")
+    watch_handle(mut b, ty, at, regex_adt(b), "a `Regex` cannot be compared with `${operation}`; compare the patterns you compiled (§9)")
 }
 
 fn regex_adt(b: BodyChecker) -> Int {
@@ -720,7 +764,7 @@ fn place_type(b: mut BodyChecker, root: Ty, place: Place) -> Ty {
         ty = match step {
             StepField(field) => {
                 reject_handle_field(mut b, ty, new_span(place.span.start, field.span.end))
-                field_of(mut b, ty, field)
+                field_of(mut b, ty, field, Assigning)
             }
             StepIndex(index) => indexed(mut b, ty, place.span, index),
         }
@@ -1061,7 +1105,7 @@ fn expr_kind(b: mut BodyChecker, id: Int, expected: Option[Ty]) -> Ty {
         EMethodCall { receiver, method, args } => method_call(mut b, id, receiver, method, args, expected),
         EField { base, field } => {
             let base_ty = infer_expr(mut b, base, None)
-            field_of(mut b, base_ty, field)
+            field_of(mut b, base_ty, field, Reading)
         }
         EIndex { base, index } => index_expr(mut b, base, index),
         ETry(inner) => try_expr(mut b, inner, at),
@@ -1278,17 +1322,43 @@ fn unknown_name(b: mut BodyChecker, name: Str, at: Span, call: Option[CallShape]
         report(mut b, "E0200", at, SLEEP_MESSAGE)
         return
     }
-    match std_import_for(b.ctx.program, name) {
-        Some(found) => {
-            let message = "unknown name `${name}`; it is in `${found.path}`: import it (§9)"
-            report_fixed(mut b, "E0200", at, message, import_fix(b.ctx.tree, found.path, found.name))
+    match local_name_of_import(b.ctx.tree, name) {
+        Some(local_name) => {
+            let message = "unknown name `${name}`; it is imported as `${local_name}` (§1)"
+            report_fixed(mut b, "E0200", at, message, Edit { at: at, replacement: local_name })
             return
         }
         None => {}
     }
-    match fitting_alias(b, name, call) {
+    let candidates = b.locals.map(fn(local) { local.name }).concat(visible_names(b.ctx))
+    report_unknown(mut b, at, Unknown { problem: "unknown name `${name}`", missing: "unknown name `${name}`", section: "§4" }, Guess { name: name, among: candidates, call: call })
+}
+
+struct Unknown {
+    problem: Str,
+    missing: Str,
+    section: Str,
+}
+
+struct Guess {
+    name: Str,
+    among: List[Str],
+    call: Option[CallShape],
+}
+
+fn report_unknown(b: mut BodyChecker, at: Span, unknown: Unknown, guess: Guess) -> Unit {
+    let answer = std_answer(b, guess.name, guess.call)
+    match answer {
+        StdOffers(found) => {
+            let message = "${unknown.problem}; it is in `${found.path}`: import it (§9)"
+            report_fixed(mut b, "E0200", at, message, import_fix(b.ctx.tree, found.path, found.name))
+            return
+        }
+        _ => {}
+    }
+    match fitting_alias(b, guess.name, guess.call) {
         Some(target) => {
-            match alias_message(b, "unknown name `${name}`", target) {
+            match alias_message(b, unknown.missing, target, guess.call) {
                 Some(message) => {
                     report_fixed(mut b, "E0200", at, message, Edit { at: at, replacement: target })
                     return
@@ -1298,19 +1368,124 @@ fn unknown_name(b: mut BodyChecker, name: Str, at: Span, call: Option[CallShape]
         }
         None => {}
     }
-    let candidates = b.locals.map(fn(local) { local.name }).concat(visible_names(b.ctx))
-    report_closest(mut b, at, "unknown name `${name}`", "§4", closest_fitting(b, name, candidates, call))
+    match answer {
+        StdMisfits(found, takes) => {
+            let given = match known_first_argument(b, guess.call) {
+                Some(first) => ", found `${show_ty(b, first)}`",
+                None => "",
+            }
+            let listed = takes.map(fn(params) { "`(${params})`" }).join(" or ")
+            report(mut b, "E0200", at, "${unknown.problem}; `${guess.name}` in `${found.path}` takes ${listed}${given} (§9)")
+            return
+        }
+        _ => {}
+    }
+    report_closest(mut b, at, unknown, guess)
 }
 
-fn report_closest(b: mut BodyChecker, at: Span, problem: Str, section: Str, guess: Option[Str]) -> Unit {
-    match guess {
-        Some(close) => report_fixed(mut b, "E0200", at, "${problem}; did you mean `${close}`? (${section})", Edit { at: at, replacement: close }),
+fn report_closest(b: mut BodyChecker, at: Span, unknown: Unknown, guess: Guess) -> Unit {
+    let problem = unknown.problem
+    let section = unknown.section
+    let fitting = guess.among.filter(fn(candidate) { fits_call(b, candidate, guess.call) })
+    match closest(guess.name, fitting) {
+        Some(close) => {
+            report_fixed(mut b, "E0200", at, "${problem}; did you mean `${close}`? (${section})", Edit { at: at, replacement: close })
+            return
+        }
+        None => {}
+    }
+    match word_match(guess.name, fitting) {
+        Some(close) => {
+            report(mut b, "E0200", at, "${problem}; did you mean `${close}`? (${section})")
+            return
+        }
+        None => {}
+    }
+    match closest_std_fn(b, guess) {
+        Some(found) => report(mut b, "E0200", at, "${problem}; did you mean `${found.name}` from `${found.path}`? (${section})"),
         None => report(mut b, "E0200", at, "${problem} (${section})"),
     }
 }
 
-fn closest_fitting(b: BodyChecker, name: Str, candidates: List[Str], call: Option[CallShape]) -> Option[Str] {
-    closest(name, candidates.filter(fn(candidate) { fits_call(b, candidate, call) }))
+fn closest_std_fn(b: BodyChecker, guess: Guess) -> Option[StdImport] {
+    let shape = guess.call?
+    let bodies = parse_std_bodies()
+    let names = std_fn_names(b.ctx.program, bodies)
+    let takes = fn(name: Str) -> Bool { std_fn_taking(b, bodies, name, shape).is_some() }
+    let close = match closest_taking(guess.name, names, takes) {
+        Some(found) => found,
+        None => word_match(guess.name, names.filter(fn(name) { holds_every_word(guess.name, name) }).filter(takes))?,
+    }
+    std_fn_taking(b, bodies, close, shape)
+}
+
+fn closest_taking(name: Str, names: List[Str], takes: fn(Str) -> Bool) -> Option[Str] {
+    let mut left = names
+    while true {
+        let close = closest(name, left)?
+        if takes(close) {
+            return Some(close)
+        }
+        left = left.filter(fn(other) { other != close })
+    }
+}
+
+fn std_fn_taking(b: BodyChecker, bodies: List[ParsedStd], name: Str, shape: CallShape) -> Option[StdImport] {
+    match std_module_imports(b.ctx.program, name).find(fn(found) { module_takes(b, found.path, name, shape) }) {
+        Some(found) => Some(found),
+        None => std_body_imports(bodies, name).find(fn(found) { body_takes(b, bodies, found.path, name, shape) }),
+    }
+}
+
+enum StdAnswer {
+    StdOffers(StdImport),
+    StdMisfits(StdImport, List[Str]),
+    StdLacks,
+}
+
+fn std_answer(b: BodyChecker, name: Str, call: Option[CallShape]) -> StdAnswer {
+    let taking_arguments = match call {
+        Some(shape) if shape.arity != 0 => Some(CallShape { arity: ONE_OR_MORE, first: known_first_argument(b, call) }),
+        _ => None,
+    }
+    let fns = b.ctx.program.fns
+    let in_modules = std_module_imports(b.ctx.program, name)
+    let module_offers = fn(found: StdImport) -> Bool {
+        let sigs = std_sigs_in(b.ctx.program, found.path, name)
+        match taking_arguments {
+            Some(shape) => sigs.len() == 0 || sigs.any(fn(sig) { sig_fits(b, fns[sig], shape) }),
+            None => true,
+        }
+    }
+    match in_modules.find(module_offers) {
+        Some(found) => return StdOffers(found),
+        None => {}
+    }
+    let bodies = parse_std_bodies_naming(name)
+    let in_bodies = std_body_imports(bodies, name)
+    let body_offers = fn(found: StdImport) -> Bool {
+        match taking_arguments {
+            Some(shape) => !std_body_fn_in(bodies, found.path, name) || body_takes(b, bodies, found.path, name, shape),
+            None => true,
+        }
+    }
+    match in_bodies.find(body_offers) {
+        Some(found) => return StdOffers(found),
+        None => {}
+    }
+    match in_modules.get(0) {
+        Some(found) => return StdMisfits(found, std_sigs_in(b.ctx.program, found.path, name).map(fn(sig) { fns[sig].params.map(fn(param) { show_ty(b, param) }).join(", ") })),
+        None => {}
+    }
+    match in_bodies.get(0) {
+        Some(found) => StdMisfits(found, std_body_params(bodies, found.path, name)),
+        None => StdLacks,
+    }
+}
+
+fn known_first_argument(b: BodyChecker, call: Option[CallShape]) -> Option[Ty] {
+    let first = shallow(b.unifier, call?.first?)
+    if is_unknown(first) { None } else { Some(first) }
 }
 
 fn fitting_alias(b: BodyChecker, name: Str, call: Option[CallShape]) -> Option[Str] {
@@ -1349,7 +1524,7 @@ fn variant_arity(b: BodyChecker, adt: Int, index: Int) -> Int {
 }
 
 fn sig_fits(b: BodyChecker, sig: FnSig, shape: CallShape) -> Bool {
-    if sig.params.len() != shape.arity {
+    if !takes_arity(sig.params.len(), shape.arity) {
         return false
     }
     let first = match shape.first {
@@ -1366,19 +1541,32 @@ fn sig_fits(b: BodyChecker, sig: FnSig, shape: CallShape) -> Bool {
 }
 
 fn std_takes(b: BodyChecker, name: Str, shape: CallShape) -> Bool {
-    let fns = b.ctx.program.fns
-    if std_sigs(b.ctx.program, name).any(fn(sig) { sig_fits(b, fns[sig], shape) }) {
+    if std_module_imports(b.ctx.program, name).any(fn(found) { module_takes(b, found.path, name, shape) }) {
         return true
     }
-    let first = match shape.first {
-        Some(ty) => resolve(b.unifier, ty),
-        None => return std_body_fits(name, shape.arity, ""),
+    let bodies = parse_std_bodies_naming(name)
+    std_body_imports(bodies, name).any(fn(found) { body_takes(b, bodies, found.path, name, shape) })
+}
+
+fn module_takes(b: BodyChecker, path: Str, name: Str, shape: CallShape) -> Bool {
+    let fns = b.ctx.program.fns
+    std_sigs_in(b.ctx.program, path, name).any(fn(sig) { sig_fits(b, fns[sig], shape) })
+}
+
+fn body_takes(b: BodyChecker, bodies: List[ParsedStd], path: Str, name: Str, shape: CallShape) -> Bool {
+    let first_type = match known_first_argument(b, Some(shape)) {
+        Some(ty) => declared_head_name(b, resolve(b.unifier, ty)),
+        None => ANY_TYPE,
     }
-    let head_name = match first {
+    std_body_fits(bodies, path, name, shape.arity, first_type)
+}
+
+fn declared_head_name(b: BodyChecker, ty: Ty) -> Str {
+    match ty {
         TyAdt(adt, _) => b.ctx.program.adts[adt].name,
+        TyFn(_, _) => "fn",
         other => show_ty(b, other).split("[")[0],
     }
-    std_body_fits(name, shape.arity, head_name)
 }
 
 fn call_shape(b: mut BodyChecker, args: List[Arg]) -> CallShape {
@@ -1394,11 +1582,14 @@ fn call_shape(b: mut BodyChecker, args: List[Arg]) -> CallShape {
     CallShape { arity: args.len(), first: Some(first) }
 }
 
-fn alias_message(b: BodyChecker, problem: Str, target: Str) -> Option[Str] {
+fn alias_message(b: BodyChecker, problem: Str, target: Str, call: Option[CallShape]) -> Option[Str] {
     if lookup(b.ctx, target).is_some() {
         return Some("${problem}; use `${target}` (§9)")
     }
-    let found = std_import_for(b.ctx.program, target)?
+    let found = match std_answer(b, target, call) {
+        StdOffers(offered) => offered,
+        _ => return None,
+    }
     let what = if found.name == target { "it" } else { "`${found.name}`" }
     Some("${problem}; use `${target}` from `${found.path}` and import ${what} (§9)")
 }
@@ -1564,9 +1755,7 @@ fn binary_expr(b: mut BodyChecker, op: BinaryOp, lhs: Int, rhs: Int, at: Span, e
     require_constraint(mut b, operand, operator_constraint(op), at, "`${binary_symbol(op)}`")
     if op == OpEq || op == OpNotEq {
         watch_stream(mut b, operand, at, "streams cannot be compared with `${binary_symbol(op)}` (§9)")
-        watch_handle(mut b, operand, at, b.ctx.program.builtins.file, "a `File` cannot be compared with `${binary_symbol(op)}`; compare the paths you opened (§9)")
-        watch_handle(mut b, operand, at, b.ctx.program.builtins.conn, "a `Conn` cannot be compared with `${binary_symbol(op)}`; compare `conn.peer` (§9)")
-        watch_handle(mut b, operand, at, regex_adt(b), "a `Regex` cannot be compared with `${binary_symbol(op)}`; compare the patterns you compiled (§9)")
+        watch_handle_comparison(mut b, operand, at, binary_symbol(op))
     }
     if is_comparison(op) { TyBool } else { operand }
 }
@@ -1626,7 +1815,12 @@ fn visible_fields(b: BodyChecker, adt: Int, fields: List[FieldDef]) -> List[Fiel
     fields
 }
 
-fn field_of(b: mut BodyChecker, base: Ty, field: Ident) -> Ty {
+enum FieldUse {
+    Reading,
+    Assigning,
+}
+
+fn field_of(b: mut BodyChecker, base: Ty, field: Ident, use_of_field: FieldUse) -> Ty {
     match shallow(b.unifier, base) {
         TyAdt(adt, _) if is_stream_adt(b.ctx.program.builtins, adt) && !is_internal(b.ctx) => {
             report(mut b, "E0230", field.span, "a stream has no fields; read it with a `for` loop (§9)")
@@ -1661,18 +1855,33 @@ fn field_of(b: mut BodyChecker, base: Ty, field: Ident) -> Ty {
         TyError => TyError,
         TyNever => TyError,
         other => {
-            let names_function = match lookup(b.ctx, field.text) {
-                Some(symbol) => is_function(symbol),
-                None => false,
-            }
-            if names_function {
-                let message = "`${field.text}` is a function; call it with `.${field.text}()` (§5)"
-                report_fixed(mut b, "E0230", field.span, message, Edit { at: new_span(field.span.end, field.span.end), replacement: "()" })
-            } else {
-                report(mut b, "E0230", field.span, "`${show_ty(b, other)}` has no fields (§3)")
+            match use_of_field {
+                Reading => read_without_fields(mut b, other, field),
+                Assigning => report(mut b, "E0230", field.span, "`${show_ty(b, other)}` has no fields (§3)"),
             }
             TyError
         }
+    }
+}
+
+const LENGTH: Str = "len"
+
+fn read_without_fields(b: mut BodyChecker, base: Ty, field: Ident) -> Unit {
+    let names_function = match lookup(b.ctx, field.text) {
+        Some(symbol) => is_function(symbol),
+        None => false,
+    }
+    if names_function {
+        let message = "`${field.text}` is a function; call it with `.${field.text}()` (§5)"
+        report_fixed(mut b, "E0230", field.span, message, Edit { at: new_span(field.span.end, field.span.end), replacement: "()" })
+        return
+    }
+    let problem = "`${show_ty(b, base)}` has no fields"
+    match fitting_alias(b, field.text, Some(CallShape { arity: 1, first: Some(base) })) {
+        Some(target) if target == LENGTH && lookup(b.ctx, target).is_some() => {
+            report_fixed(mut b, "E0230", field.span, "${problem}; call `.${target}()` (§9)", Edit { at: field.span, replacement: "${target}()" })
+        }
+        _ => report(mut b, "E0230", field.span, "${problem} (§3)"),
     }
 }
 
@@ -2290,6 +2499,9 @@ fn call_sig(b: mut BodyChecker, id: Int, sig: FnSig, callee_span: Span, args: Li
     }
     check_mut_args(mut b, args, sig.mut_params, "`${sig.name}`")
     watch_stream_args(mut b, sig, args, instance.params)
+    if sig.origin == OriginBuiltin && sig.name == "contains" && instance.type_args.len() == 1 {
+        watch_handle_comparison(mut b, instance.type_args[0], at, "contains")
+    }
     instance.ret
 }
 
@@ -2491,6 +2703,10 @@ fn unknown_method(b: mut BodyChecker, id: Int, receiver: Int, method: Ident, sha
     let call_span = span_of(b, id)
     let receiver_span = span_of(b, receiver)
     let receiver_ty = shape.first.unwrap_or(TyError)
+    match shallow(b.unifier, receiver_ty) {
+        TyError => return TyError,
+        _ => {}
+    }
     if identity_methods().contains(name) && !std_takes(b, name, shape) {
         let message = "`.${name}()` does not exist and is not needed: use the value directly (§9)"
         report_fixed(mut b, "E0200", at, message, Edit { at: new_span(receiver_span.end, call_span.end), replacement: "" })
@@ -2513,27 +2729,8 @@ fn unknown_method(b: mut BodyChecker, id: Int, receiver: Int, method: Ident, sha
         report(mut b, "E0200", at, SLEEP_MESSAGE)
         return TyError
     }
-    match std_import_for(b.ctx.program, name) {
-        Some(found) => {
-            let message = "unknown function `${name}`; it is in `${found.path}`: import it (§9)"
-            report_fixed(mut b, "E0200", at, message, import_fix(b.ctx.tree, found.path, found.name))
-            return TyError
-        }
-        None => {}
-    }
-    match fitting_alias(b, name, Some(shape)) {
-        Some(target) => {
-            match alias_message(b, "`${name}` does not exist", target) {
-                Some(message) => {
-                    report_fixed(mut b, "E0200", at, message, Edit { at: at, replacement: target })
-                    return TyError
-                }
-                None => {}
-            }
-        }
-        None => {}
-    }
-    report_closest(mut b, at, "unknown function `${name}`", "§5", closest_fitting(b, name, symbol_names(b.ctx, is_function), Some(shape)))
+    let unknown = Unknown { problem: "unknown function `${name}`", missing: "`${name}` does not exist", section: "§5" }
+    report_unknown(mut b, at, unknown, Guess { name: name, among: symbol_names(b.ctx, is_function), call: Some(shape) })
     TyError
 }
 
@@ -2706,7 +2903,7 @@ fn unknown_variant(b: mut BodyChecker, name: Ident) -> Unit {
         None => {}
     }
     match alias(name.text) {
-        Some(target) => match alias_message(b, "unknown variant `${name.text}`", target) {
+        Some(target) => match alias_message(b, "unknown variant `${name.text}`", target, None) {
             Some(message) => {
                 report_fixed(mut b, "E0200", name.span, message, Edit { at: name.span, replacement: target })
                 return

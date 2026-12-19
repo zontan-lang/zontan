@@ -1,7 +1,8 @@
 module threads
 
 import arm64 (Asm, ldaxr, stlxr, mul, msub, udiv, StopHandler, cmp_imm_lsl12, CONTEXT_SPAN, CONTEXT_LIMIT, SP, ZR, FP, EQ, NE, HS, LO, LE, lsl_imm, new_label, bind, here, emit, b, bl, b_cond, cbz, cbnz, tbz, tbnz, adr_code, adr_bss, adr_data, data_words, mov_imm, add_imm, sub_imm, cmp_imm, add, add_lsl, sub, subs, cmp, mov, mov_sp, and_imm, orr, orr_imm, logical_immediate, lsr_imm, ldr, str, ldar, stlr, ldr_idx, str_idx, stp, blr, ret, brk, context_base, adr_context, cmn_imm, stp_pre, ldp_post, LR)
-import rt (Rt, STATIC_BIT, SHARED_BIT, ZERO_COUNT_IGNORING_SHARED_SHIFT, RegPair, TASK_TID, TASK_STATE, TASK_RESULT, TASK_CLOSURE, TASK_SITE, TASK_STOP, TASK_CRITICAL, TASK_PENDING, TASK_ENDING, TASK_NEXT_FREE, TASK_CACHE, TASK_SNAPSHOT_COUNT, TASK_KEPT_STORE, TASK_LARGE, TASK_FD_HIGH, TASK_SPAWNS, TASK_SPAWN_INDEX, TASK_PENDING_CLOSES, TASK_NOTIFY, TASK_THREAD, SHARED_OWNER, SHARED_STACK_TOP, SHARED_WAITERS, EVERYONE_WAITS_SITE, NO_CALLER, SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, SAVED_DEPTH, THREAD_START_SYMBOL, OWNED_FD_LIMIT, SYS_CLOSE, SYS_WRITE, STATE_ABORTED, STATE_DONE, STATE_EXITED, STATE_STOPPED, DEPTH_BASE, DEPTH_CEILING, HEAP_CHUNK, REGION_LINK, LARGE_LINKED_PREFIX, LARGE_NEXT, GUARD_BYTES, SYS_MMAP, SYS_MUNMAP, SYS_MPROTECT, PROT_READ_WRITE, PROT_NONE, MAP_PRIVATE_ANONYMOUS, MAP_NORESERVE, SYS_CLONE, SYS_GETPID, SYS_RT_SIGACTION, BUFFER_SIZE, STREAM_STATE_WORDS, SYSTEM_SCRATCH_BYTES, TLS_SLOT_COUNT, YOUNG_UNSTARTED, enter, leave, syscall, darwin_call, saved_pairs, class_bytes, unmap_cached_blocks, uncharge_discarded_heap, uncharge_record_stack, set_base_depth, shift_word, record_shift_word, start_empty_span, REQUIRED_AFTER_SHIFT, rearm_depth, move_adopted_charge, unmap_large, link_large, unlink_large_for, branch_unless_own, flush_open_files, trace_capacity, branch_unless_spare, trim_if_always, save_idle_registers, restore_idle_registers, call_routine, IDLE_NANOS, IDLE_SAVED_X0, IDLE_WAIT_AGAIN)
+import rt (Rt, STATIC_BIT, SHARED_BIT, ZERO_COUNT_IGNORING_SHARED_SHIFT, RegPair, TASK_TID, TASK_STATE, TASK_RESULT, TASK_CLOSURE, TASK_SITE, TASK_STOP, TASK_CRITICAL, TASK_PENDING, TASK_ENDING, TASK_NEXT_FREE, TASK_CACHE, TASK_SNAPSHOT_COUNT, TASK_KEPT_STORE, TASK_LARGE, TASK_FD_HIGH, TASK_SPAWNS, TASK_SPAWN_INDEX, TASK_PENDING_CLOSES, TASK_NOTIFY, TASK_THREAD, TASK_RESULT_TYPE, SHARED_OWNER, SHARED_STACK_TOP, SHARED_WAITERS, EVERYONE_WAITS_SITE, NO_CALLER, SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, SAVED_DEPTH, THREAD_START_SYMBOL, OWNED_FD_LIMIT, SYS_CLOSE, SYS_WRITE, STATE_ABORTED, STATE_DONE, STATE_EXITED, STATE_STOPPED, DEPTH_BASE, DEPTH_CEILING, HEAP_CHUNK, REGION_LINK, LARGE_LINKED_PREFIX, LARGE_NEXT, GUARD_BYTES, SYS_MMAP, SYS_MUNMAP, SYS_MPROTECT, PROT_READ_WRITE, PROT_NONE, MAP_PRIVATE_ANONYMOUS, MAP_NORESERVE, SYS_CLONE, SYS_GETPID, SYS_RT_SIGACTION, BUFFER_SIZE, STREAM_STATE_WORDS, SYSTEM_SCRATCH_BYTES, YOUNG_UNSTARTED, enter, leave, syscall, darwin_call, saved_pairs, class_bytes, unmap_cached_blocks, uncharge_discarded_heap, uncharge_record_stack, set_base_depth, shift_word, record_shift_word, start_empty_span, REQUIRED_AFTER_SHIFT, rearm_depth, move_adopted_charge, unmap_large, link_large, unlink_large_for, branch_unless_own, flush_open_files, trace_capacity, branch_unless_spare, trim_if_always, save_idle_registers, restore_idle_registers, call_routine, IDLE_NANOS, IDLE_SAVED_X0, IDLE_WAIT_AGAIN)
+import slots (task_slots_in_table, task_slot_index)
 
 const SYS_FUTEX: Int = 98
 const WAITER_NEXT: Int = 0
@@ -57,7 +58,6 @@ const TABLE_COUNT: Int = 16
 const TABLE_PAIRS: Int = 32
 const TABLE_OWN_FD: Int = 24
 const PAIR_RECORD: Int = 8
-const LIST_COUNT: Int = 16
 const STREAM_START_AT: Int = 24
 const STREAM_END_AT: Int = 32
 const LIST_ITEMS: Int = 16
@@ -452,7 +452,6 @@ pub fn reset_child_context(rt: Rt, asm: mut Asm, child: Int) -> Unit {
     emit(mut asm, cmp(0, 1))
     b_cond(mut asm, LO, zero)
     let tasks_clear = new_label(mut asm)
-    let files_clear = new_label(mut asm)
     offset_from(mut asm, 0, child, rt.tasks)
     emit(mut asm, ldr(9, 0, TABLE_COUNT))
     emit(mut asm, ldr(10, 0, TABLE_COUNT + 8))
@@ -460,11 +459,6 @@ pub fn reset_child_context(rt: Rt, asm: mut Asm, child: Int) -> Unit {
     cbz(mut asm, 9, tasks_clear)
     emit(mut asm, stp(ZR, ZR, 0, TABLE_COUNT))
     bind(mut asm, tasks_clear)
-    offset_from(mut asm, 0, child, rt.open_files)
-    emit(mut asm, ldr(9, 0, LIST_COUNT))
-    cbz(mut asm, 9, files_clear)
-    emit(mut asm, str(ZR, 0, LIST_COUNT))
-    bind(mut asm, files_clear)
     mov_imm(mut asm, 9, YOUNG_UNSTARTED)
     emit(mut asm, str(9, child, rt.young))
     if asm.shares {
@@ -475,26 +469,50 @@ pub fn reset_child_context(rt: Rt, asm: mut Asm, child: Int) -> Unit {
 
 fn copy_inherited_state(rt: Rt, asm: mut Asm, child: Int, parent: Int) -> Unit {
     copy_context_words(mut asm, child, parent, rt.system_scratch, SYSTEM_SCRATCH_BYTES / 8)
-    copy_context_words(mut asm, child, parent, rt.tls_slots, 2 + TLS_SLOT_COUNT)
+    for slot in task_slots_in_table() {
+        if slot.inherited {
+            copy_context_words(mut asm, child, parent, slot_word(rt, slot.name), 1)
+        }
+    }
     copy_context_words(mut asm, child, parent, rt.stdin_state, 2 + STREAM_STATE_WORDS)
     let copied = new_label(mut asm)
     emit(mut asm, ldr(10, parent, rt.stdin_state + STREAM_START_AT))
     emit(mut asm, ldr(11, parent, rt.stdin_state + STREAM_END_AT))
     emit(mut asm, subs(2, 11, 10))
     b_cond(mut asm, LE, copied)
-    offset_from(mut asm, 0, child, rt.stdin_buffer + LIST_ITEMS)
+    offset_from(mut asm, 0, child, rt.stdin_inherited)
     emit(mut asm, add(0, 0, 10))
-    offset_from(mut asm, 1, parent, rt.stdin_buffer + LIST_ITEMS)
+    emit(mut asm, ldr(1, parent, rt.stdin_buffer))
+    emit(mut asm, add_imm(1, 1, LIST_ITEMS))
     emit(mut asm, add(1, 1, 10))
     bl(mut asm, rt.copy_bytes)
     bind(mut asm, copied)
 }
 
+pub fn take_inherited_stdin(rt: Rt, asm: mut Asm, buffer: Int) -> Unit {
+    let none = new_label(mut asm)
+    adr_context(mut asm, 1, rt.stdin_state)
+    emit(mut asm, ldr(10, 1, STREAM_START_AT))
+    emit(mut asm, ldr(11, 1, STREAM_END_AT))
+    emit(mut asm, subs(2, 11, 10))
+    b_cond(mut asm, LE, none)
+    emit(mut asm, add_imm(0, buffer, LIST_ITEMS))
+    emit(mut asm, add(0, 0, 10))
+    adr_context(mut asm, 1, rt.stdin_inherited)
+    emit(mut asm, add(1, 1, 10))
+    bl(mut asm, rt.copy_bytes)
+    bind(mut asm, none)
+}
+
+
+fn slot_word(rt: Rt, name: Str) -> Int {
+    rt.slot_words + 8 * task_slot_index(name)
+}
 
 fn share_kept_store(rt: Rt, asm: mut Asm, child: Int) -> Unit {
     let done = new_label(mut asm)
     let marked = new_label(mut asm)
-    emit(mut asm, ldr(0, child, rt.tls_slots + LIST_ITEMS + 8))
+    emit(mut asm, ldr(0, child, slot_word(rt, "tls_roots_store")))
     cbz(mut asm, 0, done)
     tbnz(mut asm, 0, INLINE_BIT, done)
     emit(mut asm, ldr(9, 0, 0))
@@ -507,7 +525,7 @@ fn share_kept_store(rt: Rt, asm: mut Asm, child: Int) -> Unit {
 
 fn keep_store_for_child(rt: Rt, asm: mut Asm, child: Int) -> Unit {
     let done = new_label(mut asm)
-    emit(mut asm, ldr(0, child, rt.tls_slots + LIST_ITEMS + 8))
+    emit(mut asm, ldr(0, child, slot_word(rt, "tls_roots_store")))
     cbz(mut asm, 0, done)
     tbnz(mut asm, 0, INLINE_BIT, done)
     bl(mut asm, rt.shared_inc)
@@ -580,6 +598,7 @@ fn emit_task_spawn(rt: Rt, asm: mut Asm, running: Option[Int]) -> Unit {
     let child = 23
     let parent = 24
     let notify = 25
+    let result_type = 26
     let full = new_label(mut asm)
     let fresh = new_label(mut asm)
     let have = new_label(mut asm)
@@ -592,6 +611,7 @@ fn emit_task_spawn(rt: Rt, asm: mut Asm, running: Option[Int]) -> Unit {
     emit(mut asm, mov(closure, 0))
     emit(mut asm, mov(site, 1))
     emit(mut asm, mov(notify, 2))
+    emit(mut asm, mov(result_type, 3))
     adr_context(mut asm, task, rt.task)
     critical_enter(mut asm, task)
     adr_context(mut asm, table, rt.tasks)
@@ -624,6 +644,7 @@ fn emit_task_spawn(rt: Rt, asm: mut Asm, running: Option[Int]) -> Unit {
     emit(mut asm, str(closure, 9, TASK_CLOSURE))
     emit(mut asm, str(site, 9, TASK_SITE))
     emit(mut asm, str(notify, 9, TASK_NOTIFY))
+    emit(mut asm, str(result_type, 9, TASK_RESULT_TYPE))
     emit(mut asm, ldr(10, task, TASK_SPAWNS))
     emit(mut asm, str(10, 9, TASK_SPAWN_INDEX))
     emit(mut asm, add_imm(10, 10, 1))

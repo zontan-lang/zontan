@@ -1,0 +1,118 @@
+module slots
+
+import ir (Func, Op)
+
+pub struct Slot {
+    name: Str,
+    ty: Str,
+    process_wide: Bool,
+    inherited: Bool,
+}
+
+pub fn slot_table() -> List[Slot] {
+    [
+        Slot { name: "policy", ty: "Policy", process_wide: true, inherited: false },
+        Slot { name: "tls_roots_state", ty: "Int", process_wide: false, inherited: true },
+        Slot { name: "tls_roots_store", ty: "Str", process_wide: false, inherited: true },
+        Slot { name: "open_files", ty: "List[OpenFile]", process_wide: false, inherited: false },
+        Slot { name: "web_host", ty: "WebHost", process_wide: false, inherited: false },
+        Slot { name: "web_origin", ty: "Origin", process_wide: false, inherited: false },
+        Slot { name: "web_page", ty: "Hosted[_, _]", process_wide: false, inherited: false },
+        Slot { name: "web_entries", ty: "Entries", process_wide: false, inherited: false },
+        Slot { name: "web_inbound", ty: "List[Str]", process_wide: false, inherited: false },
+        Slot { name: "child_io", ty: "List[Option[ChildIo]]", process_wide: false, inherited: false },
+        Slot { name: "tls_pending", ty: "List[Option[Str]]", process_wide: false, inherited: false },
+        Slot { name: "tls_sessions", ty: "List[Option[Session]]", process_wide: false, inherited: false },
+        Slot { name: "desktop_session", ty: "Session", process_wide: false, inherited: false },
+    ]
+}
+
+pub fn task_slots_in_table() -> List[Slot] {
+    slot_table().filter(fn(slot) { !slot.process_wide })
+}
+
+pub fn task_slot_index(name: Str) -> Int {
+    let slots = task_slots_in_table()
+    for index in range(0, slots.len()) {
+        if slots[index].name == name {
+            return index
+        }
+    }
+    -1
+}
+
+pub fn find_slot(name: Str) -> Option[Slot] {
+    for slot in slot_table() {
+        if slot.name == name {
+            return Some(slot)
+        }
+    }
+    None
+}
+
+pub fn constant_text(func: Func, value: Int) -> Option[Str] {
+    for block in func.blocks {
+        for inst in block.insts {
+            if inst.results.len() > 0 && inst.results[0] == value {
+                return match inst.op {
+                    OStr(text) => Some(text),
+                    _ => None,
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn holds_plain_word(slot: Slot) -> Bool {
+    slot.ty == "Int"
+}
+
+pub fn type_fits(written: Str, shown: Str) -> Bool {
+    let open = written.index_of("[")
+    match open {
+        Some(at) if only_holes(written.slice(at, written.len())) => shown.starts_with(written.slice(0, at + 1)),
+        _ => written == shown,
+    }
+}
+
+fn only_holes(args: Str) -> Bool {
+    args.replace("_", "").replace(", ", "") == "[]"
+}
+
+pub fn slot_problem(name: Str, shown: Str, operation: Str) -> Option[Str] {
+    let slot = match find_slot(name) {
+        Some(slot) => slot,
+        None => return Some("`${operation}` names no slot `${name}` of compiler/slots.zt"),
+    }
+    if !type_fits(slot.ty, shown) {
+        return Some("`${operation}(\"${name}\")` is used at `${shown}`; the slot holds `${slot.ty}`")
+    }
+    if operation == "slot_take" && (slot.process_wide || holds_plain_word(slot)) {
+        return Some("`slot_take(\"${name}\")`: only a per-task slot holding an object can be taken")
+    }
+    None
+}
+
+test "a written type with holes fits every instance of its type" {
+    assert type_fits("Hosted[_, _]", "Hosted[Int, Msg]")
+    assert !type_fits("Hosted[_, _]", "Hostess[Int, Msg]")
+    assert type_fits("List[OpenFile]", "List[OpenFile]")
+    assert !type_fits("List[OpenFile]", "List[Str]")
+    assert !type_fits("Str", "Int")
+}
+
+test "slot problems name the slot and the type" {
+    assert slot_problem("policy", "Policy", "slot_get") == None
+    assert slot_problem("nowhere", "Int", "slot_get") != None
+    assert slot_problem("policy", "Str", "slot_get") != None
+    assert slot_problem("policy", "Policy", "slot_take") != None
+    assert slot_problem("tls_roots_state", "Int", "slot_take") != None
+    assert slot_problem("open_files", "List[OpenFile]", "slot_take") == None
+}
+
+test "task slot indexes skip the process-wide slots" {
+    assert task_slot_index("tls_roots_state") == 0
+    assert task_slot_index("policy") == -1
+    assert task_slots_in_table().len() + 1 == slot_table().len()
+}

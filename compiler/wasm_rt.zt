@@ -2,11 +2,11 @@ module wasm_rt
 
 import diag (Span, LineIndex, line_index, position)
 import types (Ty, type_key)
-import ir (IrProgram, Site, InlineSite, called_builtins, product_field)
+import ir (IrProgram, Site, InlineSite, called_builtins, product_field, widest_undef)
 import stdlib (runtime_roots)
 import sort_keys (SortKey, KeyKind)
 import rt (exact_class, ALLOCATION_TOO_LARGE, OUT_OF_MEMORY, HASH_FOLD, HASH_MULTIPLIER, MAX_DEPTH, STACK_OVERFLOW, trace_capacity)
-import wasm_encode (I32, I64, F64, ELSE, END, RETURN, SELECT, UNREACHABLE, I32_EQZ, I32_EQ, I32_LE_S, I32_GE_U, I32_ADD, I32_AND, I32_OR, I32_SHL, I64_EQZ, I64_EQ, I64_NE, I64_LT_S, I64_LT_U, I64_GT_S, I64_GT_U, I64_LE_U, I64_GE_U, I64_CLZ, I64_POPCNT, I64_ADD, I64_SUB, I64_MUL, I64_AND, I64_OR, I64_XOR, I64_SHL, I64_SHR_U, I64_ROTL, I32_WRAP_I64, I64_EXTEND_I32_U, FuncType, Body, WasmModule, new_module, func_type, type_of, import_func, reserve, le_bytes, text_bytes, local_get, local_set, local_tee, global_get, global_set, call, call_indirect, i32_const, i64_const, load, store, load8, store8, load_as, store_as, addr, memory_grow, memory_copy, memory_fill, begin_block, begin_loop, begin_if, begin_if_result, br, br_if, new_body, new_local, emit, FuncName, Global, Segment, export_memory, export_func, finish)
+import wasm_encode (I32, I64, F64, ELSE, END, RETURN, SELECT, UNREACHABLE, I32_EQZ, I32_EQ, I32_LE_S, I32_GE_U, I32_ADD, I32_AND, I32_OR, I32_SHL, I64_EQZ, I64_EQ, I64_NE, I64_LT_S, I64_LT_U, I64_GT_S, I64_GE_S, I64_GT_U, I64_LE_U, I64_GE_U, I64_CLZ, I64_POPCNT, I64_ADD, I64_SUB, I64_MUL, I64_AND, I64_OR, I64_XOR, I64_SHL, I64_SHR_U, I64_ROTL, I32_WRAP_I64, I64_EXTEND_I32_U, I64_EXTEND_I32_S, FuncType, Body, WasmModule, new_module, func_type, type_of, import_func, reserve, le_bytes, text_bytes, local_get, local_set, local_tee, global_get, global_set, call, call_indirect, i32_const, i64_const, load, store, load8, store8, load_as, store_as, addr, memory_grow, memory_copy, memory_fill, begin_block, begin_loop, begin_if, begin_if_result, br, br_if, new_body, new_local, emit, FuncName, Global, Segment, export_memory, export_func, finish)
 
 pub const USER: Int = 0
 pub const RUNTIME: Int = 1
@@ -61,7 +61,7 @@ const MEMORY_SITE: Int = 0
 const GROW_PAGES: Int = 256
 const PAGE_SHIFT: Int = 16
 const UNDEF_WORDS: Int = 16
-const ASCII_CHARS: Int = 128
+pub const ASCII_CHARS: Int = 128
 const SHORT_COPY: Int = 16
 const LOW_BITS: Int = 72_340_172_838_076_673
 const BYTE_PAIRS: Int = 71_777_214_294_589_695
@@ -99,6 +99,14 @@ pub enum Routine {
     RViewsOf,
     RBoxesOf,
     RGather,
+    RStrWithRoom,
+    RZeroedStr,
+    RAppendText,
+    RRoom,
+    RShorten,
+    RPutStrWord,
+    RReadMore,
+    RFillDents,
 }
 
 pub enum SortOrder {
@@ -111,6 +119,8 @@ pub enum Key {
     KeyDrop { p: Int, ty: Ty },
     KeyThunk { p: Int, f: Int, captures: Int },
     KeyThunkDrop { p: Int, f: Int, captures: Int },
+    KeyBox { p: Int, ty: Ty },
+    KeyBoxDrop { p: Int, ty: Ty },
     KeyMap { element: Int, result: Int },
     KeySort(SortOrder),
     KeyKeyedSort(List[SortKey]),
@@ -150,14 +160,14 @@ pub struct Codegen {
     funcs: Map[Str, Int],
     queue: List[Queued],
     slots: Map[Int, Int],
-    known_lengths: List[List[Map[Int, Int]]],
     testing: Bool,
     web_imports: Int,
-    web_slots: Int,
+    slot_words: Map[Str, Int],
+    slot_types: Map[Str, Str],
 }
 
 pub const NO_WEB: Int = -1
-pub const WEB_SLOT_COUNT: Int = 3
+const WEB_SEND: Str = "web_send"
 
 pub struct WebImport {
     field: Str,
@@ -180,6 +190,7 @@ pub fn web_import_list() -> List[WebImport] {
         WebImport { field: "web_go", params: 1, answers: false },
         WebImport { field: "web_title", params: 1, answers: false },
         WebImport { field: "web_read", params: 1, answers: false },
+        WebImport { field: WEB_SEND, params: 2, answers: false },
     ]
 }
 
@@ -221,6 +232,14 @@ fn routine_name(routine: Routine) -> Str {
         RViewsOf => "ViewsOf",
         RBoxesOf => "BoxesOf",
         RGather => "Gather",
+        RStrWithRoom => "StrWithRoom",
+        RZeroedStr => "ZeroedStr",
+        RAppendText => "AppendText",
+        RRoom => "Room",
+        RShorten => "Shorten",
+        RPutStrWord => "PutStrWord",
+        RReadMore => "ReadMore",
+        RFillDents => "FillDents",
     }
 }
 
@@ -244,6 +263,11 @@ fn routine_params(routine: Routine) -> List[Int] {
         RFlush => [],
         RReadLine => [],
         RAbort => [I64, I64, I64, I32],
+        RStrWithRoom => [I64],
+        RZeroedStr => [I64],
+        RRoom => [I64],
+        RReadMore => [I64, I64, I64],
+        RPutStrWord => [I64, I64, I64],
         _ => [I64, I64],
     }
 }
@@ -284,6 +308,8 @@ fn key_text(key: Key) -> Str {
         KeyDrop { p, ty } => "d${p}:${type_key(ty)}",
         KeyThunk { p, f, captures } => "t${p}:${f}:${captures}",
         KeyThunkDrop { p, f, captures } => "u${p}:${f}:${captures}",
+        KeyBox { p, ty } => "b${p}:${type_key(ty)}",
+        KeyBoxDrop { p, ty } => "v${p}:${type_key(ty)}",
         KeyMap { element, result } => "m${element}:${result}",
         KeySort(order) => "s${sort_order_text(order)}",
         KeyKeyedSort(sort_keys) => "k${sort_keys.map(sort_key_text).join(",")}",
@@ -297,6 +323,8 @@ fn key_name(cg: Codegen, key: Key) -> Str {
         KeyDrop { .. } => "drop",
         KeyThunk { p, f, .. } => "thunk ${cg.programs[p].funcs[f].name}",
         KeyThunkDrop { p, f, .. } => "thunk drop ${cg.programs[p].funcs[f].name}",
+        KeyBox { ty, .. } => "box ${type_key(ty)}",
+        KeyBoxDrop { ty, .. } => "box drop ${type_key(ty)}",
         KeyMap { .. } => "map",
         KeySort(_) => "sort",
         KeyKeyedSort(_) => "keyed sort",
@@ -335,8 +363,59 @@ fn data_str(data: mut Data, text: Str) -> Int {
     at
 }
 
-fn env_import(m: mut WasmModule, field: Str, params: List[Int], results: List[Int]) -> Unit {
-    let _ = import_func(mut m, "env", field, func_type(params, results))
+pub struct HostImport {
+    field: Str,
+    ty: FuncType,
+}
+
+fn host_import(field: Str, params: List[Int], results: List[Int]) -> HostImport {
+    HostImport { field: field, ty: func_type(params, results) }
+}
+
+fn basic_host_imports() -> List[HostImport] {
+    [
+        host_import("write", [I32, I32, I32], []),
+        host_import("read", [I32, I32], [I32]),
+        host_import("exit", [I32], []),
+        host_import("trace", [I32, I32], [I32]),
+        host_import("arg_count", [], [I32]),
+        host_import("arg_len", [I32], [I32]),
+        host_import("arg_copy", [I32, I32], []),
+        host_import("open", [I32, I32, I32], [I32]),
+        host_import("read_fd", [I32, I32, I32], [I32]),
+        host_import("write_fd", [I32, I32, I32], [I32]),
+        host_import("close", [I32], [I32]),
+    ]
+}
+
+fn system_host_imports() -> List[HostImport] {
+    [
+        host_import("fchmod", [I32, I32], [I32]),
+        host_import("exec", [I32, I32, I32, I32, I32], [I32]),
+        host_import("spawn_test", [I32], [I32]),
+        host_import("wait_test", [], [I32]),
+        host_import("clock", [I32], [I64]),
+        host_import("entropy", [], [I64]),
+        host_import("access", [I32, I32, I32], [I32]),
+        host_import("mkdir", [I32, I32, I32], [I32]),
+        host_import("unlink", [I32, I32], [I32]),
+        host_import("rmdir", [I32, I32], [I32]),
+        host_import("getdents", [I32, I32, I32], [I32]),
+        host_import("sleep", [I64], []),
+    ]
+}
+
+fn web_host_imports() -> List[HostImport] {
+    web_import_list().map(fn(entry) { host_import(entry.field, range(0, entry.params).map(fn(_) { I32 }), if entry.answers { [I32] } else { [] }) })
+}
+
+pub fn engine_host_imports(web: Bool) -> List[HostImport] {
+    let fixed = basic_host_imports() + system_host_imports()
+    if web { fixed + web_host_imports() } else { fixed }
+}
+
+fn env_import(m: mut WasmModule, host: HostImport) -> Unit {
+    let _ = import_func(mut m, "env", host.field, host.ty)
 }
 
 fn host_builtins() -> List[Str] {
@@ -344,42 +423,29 @@ fn host_builtins() -> List[Str] {
         "sys_getdents", "sleep_millis"]
 }
 
-pub fn new_codegen(user: IrProgram, runtime: IrProgram, roots: List[Int], user_lengths: List[Map[Int, Int]]) -> Codegen {
+pub fn new_codegen(user: IrProgram, runtime: IrProgram, roots: List[Int]) -> Codegen {
     let mut m = new_module()
-    env_import(mut m, "write", [I32, I32, I32], [])
-    env_import(mut m, "read", [I32, I32], [I32])
-    env_import(mut m, "exit", [I32], [])
-    env_import(mut m, "trace", [I32, I32], [I32])
-    env_import(mut m, "arg_count", [], [I32])
-    env_import(mut m, "arg_len", [I32], [I32])
-    env_import(mut m, "arg_copy", [I32, I32], [])
-    env_import(mut m, "open", [I32, I32, I32], [I32])
-    env_import(mut m, "read_fd", [I32, I32, I32], [I32])
-    env_import(mut m, "write_fd", [I32, I32, I32], [I32])
-    env_import(mut m, "close", [I32], [I32])
+    for host in basic_host_imports() {
+        env_import(mut m, host)
+    }
     if (called_builtins(user) + called_builtins(runtime)).any(fn(name) { host_builtins().contains(name) }) {
-        env_import(mut m, "fchmod", [I32, I32], [I32])
-        env_import(mut m, "exec", [I32, I32, I32, I32, I32], [I32])
-        env_import(mut m, "spawn_test", [I32], [I32])
-        env_import(mut m, "wait_test", [], [I32])
-        env_import(mut m, "clock", [I32], [I64])
-        env_import(mut m, "entropy", [], [I64])
-        env_import(mut m, "access", [I32, I32, I32], [I32])
-        env_import(mut m, "mkdir", [I32, I32, I32], [I32])
-        env_import(mut m, "unlink", [I32, I32], [I32])
-        env_import(mut m, "rmdir", [I32, I32], [I32])
-        env_import(mut m, "getdents", [I32, I32, I32], [I32])
-        env_import(mut m, "sleep", [I64], [])
+        for host in system_host_imports() {
+            env_import(mut m, host)
+        }
     }
     let mut web_base = NO_WEB
     if user.web_entries.len() > 0 {
         web_base = m.imports.len()
-        for entry in web_import_list() {
-            env_import(mut m, entry.field, range(0, entry.params).map(fn(_) { I32 }), if entry.answers { [I32] } else { [] })
+        let sends = called_builtins(user).contains(WEB_SEND)
+        for host in web_host_imports() {
+            if host.field == WEB_SEND && !sends {
+                continue
+            }
+            env_import(mut m, host)
         }
     }
     let mut data = Data { bytes: [], strs: empty_map() }
-    let mut undef = range(0, UNDEF_WORDS).map(fn(_) { 0 })
+    let mut undef = range(0, max(UNDEF_WORDS, 1 + widest_undef(user, runtime))).map(fn(_) { 0 })
     undef[0] = STATIC_RC
     let mut ascii: List[Int] = []
     for byte in range(0, ASCII_CHARS) {
@@ -395,7 +461,6 @@ pub fn new_codegen(user: IrProgram, runtime: IrProgram, roots: List[Int], user_l
     let too_large = data_str(mut data, ALLOCATION_TOO_LARGE)
     let testing = user.main == None
     let memory_site = if testing { "1:1:${OUT_OF_MEMORY}:1:1" } else { OUT_OF_MEMORY }
-    let runtime_unknown: List[Map[Int, Int]] = runtime.funcs.map(fn(_) { empty_map() })
     Codegen {
         programs: [user, runtime],
         roots: roots,
@@ -417,10 +482,10 @@ pub fn new_codegen(user: IrProgram, runtime: IrProgram, roots: List[Int], user_l
         funcs: empty_map(),
         queue: [],
         slots: empty_map(),
-        known_lengths: [user_lengths, runtime_unknown],
         testing: testing,
         web_imports: web_base,
-        web_slots: NO_WEB,
+        slot_words: empty_map(),
+        slot_types: empty_map(),
     }
 }
 
@@ -469,6 +534,10 @@ pub fn static_object(cg: mut Codegen, words: List[Int]) -> Int {
 
 pub fn str_const(cg: mut Codegen, text: Str) -> Int {
     data_str(mut cg.data, text)
+}
+
+pub fn bytes_const(cg: mut Codegen, bytes: List[Int]) -> Int {
+    data_bytes(mut cg.data, words_bytes([STATIC_RC, bytes.len()]) + bytes)
 }
 
 pub fn site_id(cg: mut Codegen, p: Int, module_index: Int, span: Span) -> Int {
@@ -647,7 +716,7 @@ fn words_to_bytes(words: Int, extra: Int) -> List[Int] {
 
 pub fn count_to_bytes(count: List[Int], extra: Int) -> List[Int] {
     let words = count + i64_const(extra) + [I64_ADD]
-    words + i64_const(3) + [I64_SHL] + i64_const(0) + words + i64_const(SATURATED_WORD_SHIFT) + [I64_SHR_U, I64_EQZ, SELECT]
+    words + i64_const(3) + [I64_SHL] + i64_const(0) + count + i64_const(SATURATED_WORD_SHIFT) + [I64_SHR_U, I64_EQZ, SELECT]
 }
 
 fn unique_with_room(object: Int, needed: List[Int], words: Bool) -> List[Int] {
@@ -755,6 +824,14 @@ pub fn routine(cg: mut Codegen, r: Routine) -> Generated {
         RViewsOf => views_of(mut cg, mut b),
         RBoxesOf => boxes_of(mut cg, mut b),
         RGather => gather(mut cg, mut b),
+        RStrWithRoom => str_with_room(mut cg, mut b, false),
+        RZeroedStr => str_with_room(mut cg, mut b, true),
+        RAppendText => append_text(mut b),
+        RRoom => room(mut b),
+        RShorten => shorten(mut b),
+        RPutStrWord => put_str_word(mut b),
+        RReadMore => read_more(mut b),
+        RFillDents => fill_dents(mut b),
     }
     Generated { ty: func_type(params, routine_results(r)), body: b }
 }
@@ -1085,6 +1162,90 @@ fn new_list(cg: mut Codegen, b: mut Body) -> Unit {
     emit(mut b, local_get(list))
 }
 
+const BUILDER_REFUSED: Int = 1
+const EINVAL_RESULT: Int = -22
+const ENOBUFS_RESULT: Int = -105
+
+fn writable(object: Int) -> List[Int] {
+    addr(object) + load(0) + i64_const(53) + [I64_SHR_U] + i64_const(7) + [I64_AND, I64_EQZ]
+}
+
+fn refuse_if(refused: List[Int], result: Int) -> List[Int] {
+    refused + begin_if() + i64_const(result) + [RETURN, END]
+}
+
+fn str_with_room(cg: mut Codegen, b: mut Body, zeroed: Bool) -> Unit {
+    let n = 0
+    let alloc_func = rt_func(mut cg, RAlloc)
+    let text = new_local(mut b, I64)
+    let bytes = local_get(n) + i64_const(16) + [I64_ADD] + i64_const(0) + local_get(n) + i64_const(SATURATED_WORD_SHIFT) + [I64_SHR_U, I64_EQZ, SELECT]
+    emit(mut b, bytes + call(alloc_func) + local_set(text))
+    if zeroed {
+        emit(mut b, addr(text) + local_get(n) + store(8))
+        emit(mut b, at(text, 16) + i32_const(0) + addr(n) + memory_fill())
+    } else {
+        emit(mut b, addr(text) + i64_const(0) + store(8))
+    }
+    emit(mut b, local_get(text))
+}
+
+fn append_text(b: mut Body) -> Unit {
+    let dst = 0
+    let text = 1
+    let length = new_local(mut b, I64)
+    let end = new_local(mut b, I64)
+    emit(mut b, refuse_if(writable(dst) + [I32_EQZ], BUILDER_REFUSED))
+    let past_capacity = addr(dst) + load(8) + local_tee(length) + addr(text) + load(8) + [I64_ADD] + local_tee(end) + capacity_bytes(dst) + [I64_GT_U]
+    emit(mut b, refuse_if(past_capacity, BUILDER_REFUSED))
+    emit(mut b, local_get(dst) + i64_const(16) + [I64_ADD] + local_get(length) + [I64_ADD, I32_WRAP_I64] + at(text, 16) + addr(text) + load(8) + [I32_WRAP_I64] + memory_copy())
+    emit(mut b, addr(dst) + local_get(end) + store(8) + i64_const(0))
+}
+
+fn room(b: mut Body) -> Unit {
+    let text = 0
+    emit(mut b, writable(text) + begin_if_result(I64) + capacity_bytes(text) + addr(text) + load(8) + [I64_SUB, ELSE] + i64_const(0) + [END])
+}
+
+fn shorten(b: mut Body) -> Unit {
+    let text = 0
+    let n = 1
+    emit(mut b, refuse_if(writable(text) + [I32_EQZ] + local_get(n) + addr(text) + load(8) + [I64_GT_U, I32_OR], BUILDER_REFUSED))
+    emit(mut b, addr(text) + local_get(n) + store(8) + i64_const(0))
+}
+
+fn put_str_word(b: mut Body) -> Unit {
+    let text = 0
+    let at = 1
+    let word = 2
+    let outside = local_get(at) + i64_const(0) + [I64_LT_S] + local_get(at) + i64_const(8) + [I64_ADD] + addr(text) + load(8) + [I64_GT_U, I32_OR]
+    emit(mut b, refuse_if(writable(text) + [I32_EQZ] + outside + [I32_OR], BUILDER_REFUSED))
+    emit(mut b, local_get(text) + local_get(at) + [I64_ADD, I32_WRAP_I64] + local_get(word) + store(16) + i64_const(0))
+}
+
+fn read_more(b: mut Body) -> Unit {
+    let fd = 0
+    let buffer = 1
+    let count = 2
+    let space = new_local(mut b, I64)
+    let got = new_local(mut b, I64)
+    emit(mut b, refuse_if(local_get(count) + i64_const(0) + [I64_LT_S] + writable(buffer) + [I32_EQZ, I32_OR], EINVAL_RESULT))
+    emit(mut b, refuse_if(capacity_bytes(buffer) + addr(buffer) + load(8) + [I64_SUB] + local_tee(space) + [I64_EQZ], ENOBUFS_RESULT))
+    emit(mut b, local_get(fd) + [I32_WRAP_I64] + local_get(buffer) + i64_const(16) + [I64_ADD] + addr(buffer) + load(8) + [I64_ADD, I32_WRAP_I64])
+    emit(mut b, local_get(count) + local_get(space) + local_get(count) + local_get(space) + [I64_LT_U, SELECT, I32_WRAP_I64] + call(READ_FD) + [I64_EXTEND_I32_S] + local_tee(got))
+    emit(mut b, i64_const(0) + [I64_GT_S] + begin_if() + addr(buffer) + addr(buffer) + load(8) + local_get(got) + [I64_ADD] + store(8) + [END])
+    emit(mut b, local_get(got))
+}
+
+fn fill_dents(b: mut Body) -> Unit {
+    let fd = 0
+    let buffer = 1
+    let got = new_local(mut b, I64)
+    emit(mut b, refuse_if(writable(buffer) + [I32_EQZ], EINVAL_RESULT))
+    emit(mut b, local_get(fd) + [I32_WRAP_I64] + local_get(buffer) + i64_const(16) + [I64_ADD, I32_WRAP_I64] + capacity_bytes(buffer) + [I32_WRAP_I64])
+    emit(mut b, call(GETDENTS) + [I64_EXTEND_I32_S] + local_tee(got) + i64_const(0) + [I64_GE_S] + begin_if() + addr(buffer) + local_get(got) + store(8) + [END])
+    emit(mut b, local_get(got))
+}
+
 fn str_from(cg: mut Codegen, b: mut Body) -> Unit {
     let bytes = 0
     let len = 1
@@ -1104,6 +1265,9 @@ fn str_from_words(cg: mut Codegen, b: mut Body) -> Unit {
     let count = new_local(mut b, I64)
     let text = new_local(mut b, I64)
     let index = new_local(mut b, I64)
+    let past_list = local_get(end) + addr(list) + load(8) + [I64_GT_U]
+    let start_after_end = local_get(start) + local_get(end) + [I64_GT_U]
+    emit(mut b, past_list + start_after_end + [I32_OR] + begin_if() + i64_const(0) + [RETURN, END])
     emit(mut b, local_get(end) + local_get(start) + [I64_SUB] + local_set(count))
     emit(mut b, local_get(count) + i64_const(16) + [I64_ADD] + call(alloc_func) + local_set(text))
     emit(mut b, addr(text) + local_get(count) + store(8))

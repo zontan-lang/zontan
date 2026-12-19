@@ -5,11 +5,14 @@ Usage: python3 bench/perf/run.py [program ...] [--runs N] [--size program=N ...]
 """
 import argparse
 import math
+import os
 import re
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+os.environ["ZONTAN_SAFE_IR"] = "strict"
 
 PERF_DIR = Path(__file__).resolve().parent
 ROOT = PERF_DIR.parent.parent

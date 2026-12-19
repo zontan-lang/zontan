@@ -40,7 +40,7 @@ Each design point was decided for agents (the user delegated them); the reason f
    row names a probe in a directory starting with `lib-` that has a `libs` file, one line `<directory> <repository>
    <revision>` per library: the meter clones the repository, checks out the revision, copies the directory next to
    the probe's `main.zt` and runs it, so the probe fails when the library, its pinned revision or subdir-import
-   breaks. A gap row names its missing std items in order. Why: a probe turns a claim into a test that fails when std regresses;
+   breaks. `tools/verify.sh` also takes the pinned revisions through `check`, `test` and `build` (`tools/verify/outside.sh`). A gap row names its missing std items in order. Why: a probe turns a claim into a test that fails when std regresses;
    gap rows need no probe until their item lands, and the stage that adds an item writes the probes of the shapes it
    closes and re-tags them (part of that stage's definition of done).
 6. **The number.** Weighted coverage = covered weight / total weight, given three ways: `std` (the headline),
@@ -52,7 +52,7 @@ Each design point was decided for agents (the user delegated them); the reason f
 7. **Gap items are std stages**, each what one session builds (`stat and rename` is one item, not two), ordered by the
    weight of the shapes they close alone, then by the total weight of the shapes that need them, then by estimated
    cost, smallest first. Why: a stage that closes shapes by itself pays off at once; one that is only part of what a
-   shape misses (`url` for S23 and S28) pays off with its partner, so it is scheduled with that partner.
+   shape misses (`url` was one, for S23 and S28) pays off with its partner, so it is scheduled with that partner.
 8. **No new eval task now.** Probes prove the language can; the eval proves agents do. Each step-4 stage adds one
    eval task for the heaviest shape it closes. Binary formats stay probe-proven (S14) until `deflate` lands, whose
    archive task covers them; programs of several thousand lines are proven by the compiler (S39), and the agent side
@@ -100,12 +100,12 @@ The meter reads this table; keep one row per line and the column order. `Missing
 | S20 | Parse and run or translate a small language (calculator, interpreter, assembler, Markdown to HTML) | A R | 2 | std | - | - | eval 012, eval 015, eval 028, bench/rewrite/commonmark |
 | S21 | Apply business rules to records (ledger, inventory, rejected commands with reasons) | A R S | 3 | std | - | - | eval 004, eval 009 |
 | S22 | Call an HTTP JSON API with headers, retries and pagination, over HTTPS | L R S | 3 | std | - | - | eval 021, eval 026 |
-| S23 | Fetch web pages and follow their links (relative URLs, redirects, HTML) | L S | 2 | gap | url; html | own ~100 | - |
+| S23 | Fetch web pages and follow their links (relative URLs, redirects, HTML) | L S | 2 | gap | html | own ~100 | - |
 | S24 | Query a database server or a key-value store over the network (PostgreSQL, Redis) and act on the rows | L R S | 3 | lib | - | - | eval 036, bench/shapes/lib-postgres |
 | S25 | Send an email notification over SMTP | L S | 2 | std | - | - | tests/tls/starttls.zt |
 | S26 | Poll endpoints on an interval, time them, log lines with timestamps, alert on failure | T S | 2 | std | - | - | doc std.time |
 | S27 | Serve an HTTP JSON API with routing, query parameters and shared state | L T R S | 3 | std | - | - | eval 022, eval 030, doc http-server |
-| S28 | Serve the files of a directory with content types and path-traversal safety | T S | 2 | gap | path; url | own ~35 | - |
+| S28 | Serve the files of a directory with content types and path-traversal safety | T S | 2 | std | - | - | bench/shapes/s28-static-files, eval 045 |
 | S29 | A line-protocol TCP service with many clients (chat, pub/sub) | L R | 2 | std | - | - | eval 029, doc chat-hub |
 | S30 | Run many jobs or downloads in parallel with a limit, results in input order | L S | 2 | std | - | - | eval 023, eval 030, doc parallel |
 | S31 | Run a job on a schedule (every N minutes, at a time of day) and log with timestamps | T S | 2 | gap | time zones | own ~40 | - |
@@ -123,6 +123,7 @@ The meter reads this table; keep one row per line and the column order. `Missing
 | S43 | Read or query a SQLite database file | L T S | 3 | gap | sqlite | beyond | - |
 | S44 | Download files over HTTP or HTTPS (images, archives, any binary body) and save or hash them | L T S | 3 | std | - | - | bench/shapes/s44-download |
 | S45 | Read a YAML file (config, manifests) | R S | 2 | gap | yaml | own ~150 | - |
+| S46 | A utility that reads or sets a hardware control of the machine (charge limit, sensors) | S | 1 | std | - | - | doc std.smc |
 
 Notes on rows whose tag is not obvious:
 
@@ -155,7 +156,10 @@ Notes on rows whose tag is not obvious:
   on the open connection with `start_tls` (`tests/tls/starttls.zt`, an SMTP listener in the fixture).
 - S31: UTC schedules work with `std.time` (`utc`, `to_nanos`); "at 02:00 local time" needs the host's time zone, so the row stays a gap for `time zones`.
 - S28: a binary body is sent with `write` (the head) and `write_bytes` (the file), about 3 lines, so `http bytes` is
-  not among its missing items.
+  not among its missing items. Covered since `std.path` and `std.url` (2026-12-17): `join_under` and `decode_component`
+  answer `/../secret` and its encoded forms with 404, probe `bench/shapes/s28-static-files`.
+- S46: on Apple silicon Macs through the SMC keys of `std.smc` (2026-12-18); other machines' controls (Linux
+  `sysfs` files) are files, reached with `std.fs`. Its proof is the doc's example, a real read of the charge band.
 - S44: covered since `http bytes` (2026-11-29): `http_get_bytes` returns any body as `Bytes`, probe
   `bench/shapes/s44-download`, eval task 033. Before it, `http_get` answered a body that is not UTF-8 (a PNG) with
   `BadResponse`.
@@ -232,8 +236,8 @@ oracle Go and eval 007's cases. `regex`: an RE2-style engine (no backtracking, l
 `regexp`, oracle Go's `regexp` on generated patterns. `database`: a design of its own first (which wire protocol,
 authentication, results as rows of `Json` or of typed values).
 
-**`url` (weight 4, none alone: S23 with `html`, S28 with `path`).** URL parsing and resolution (`parse_url`, `resolve(base, ref)`), percent-encoding and
-decoding of paths and queries, and redirects in `http_get` (or a `Location` helper). Bar: within 1.0x Go's
+**`url` (weight 4, done 2026-12-17: S28 closed by stage U1, redirects by stage U2; S23 waits for `html` alone).** URL parsing and resolution (`parse_url`, `resolve(base, ref)`), percent-encoding and
+decoding of paths and queries, and redirects (`http_follow`; `http_get` keeps returning the 3xx). Bar: within 1.0x Go's
 `net/url`. Oracle: RFC 3986 §5.4's resolution examples and Go's `net/url` on a corpus the test generates.
 
 `aead` (weight 2) is the cheapest item of all: the code is in `std.tls_crypto` and needs a public home in

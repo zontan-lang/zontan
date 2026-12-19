@@ -1,4 +1,4 @@
-const COMMANDS = "click, input, submit, key, fire, window, visit, respond, drop, wait, item or show";
+const COMMANDS = "click, input, submit, key, fire, window, message_js, visit, respond, drop, wait, item or show";
 const VOID_TAGS = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"]);
 
 const caseName = new URLSearchParams(location.search).get("case");
@@ -141,6 +141,16 @@ function unescape(text) {
   return out;
 }
 
+function shownText(text) {
+  return text.replaceAll("\\", "\\\\").replaceAll("\n", "\\n").replaceAll("\t", "\\t");
+}
+
+const printSend = (name) => (text) => say(`send_js ${name} ${shownText(text)}`);
+const handlers = new Proxy({}, {
+  getOwnPropertyDescriptor: (_, name) => ({ value: printSend(name), configurable: true }),
+  get: (_, name) => printSend(name),
+});
+
 function needs(word, what, value) {
   if (value === "") throw new ScriptError(`\`${word}\` needs ${what}`);
   return value;
@@ -196,6 +206,8 @@ async function playLine(line) {
     element.dispatchEvent(new Event(needs(word, "an event name", args[1]), { bubbles: true }));
   } else if (word === "window") {
     window.dispatchEvent(new KeyboardEvent(needs(word, "an event name", args[0]), { key: args[1] }));
+  } else if (word === "message_js") {
+    page.send(needs(word, "a name", args[0]), unescape(args[1]));
   } else if (word === "visit") {
     realPushState(null, "", needs(word, "a path", rest));
     window.dispatchEvent(new PopStateEvent("popstate"));
@@ -218,10 +230,12 @@ async function playLine(line) {
   return false;
 }
 
+let page = null;
+
 async function play() {
   const { mount } = await import(`/${caseName}.js`);
   document.body.replaceChildren();
-  await mount(document.body);
+  page = await mount(document.body, handlers);
   await settled();
   const script = await (await realFetch(`/${caseName}.script`)).text();
   const lines = script.split("\n");

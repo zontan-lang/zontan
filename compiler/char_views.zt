@@ -2,7 +2,7 @@ module char_views
 
 import ast (BinaryOp)
 import types (Ty, AdtDef, AdtKind, FieldDef, holds_adt, struct_fields, payload_types)
-import ir (Site, Op, Edge, Term, Inst, IrBlock, Func, IrProgram, term_edges, with_edges, term_uses, op_operands, map_operands, map_term_uses, new_value)
+import ir (Site, Target, Op, Edge, Term, Inst, IrBlock, Func, IrProgram, term_edges, with_edges, term_uses, op_operands, map_operands, map_term_uses, new_value)
 import unroll (predecessors)
 import dominance (dominators_of, dominates)
 import version (EdgeAt, edge_arg, SimpleLoop, Scope, Linear, scope_of, linear, simple_loops, loop_contains, clone_blocks, loop_size)
@@ -39,6 +39,11 @@ struct CharField {
     index: Int,
     text: Int,
     count: Int,
+}
+
+struct TextWriters {
+    funcs: List[Bool],
+    closures: Bool,
 }
 
 struct FieldView {
@@ -139,6 +144,7 @@ fn func_keeps_field_viewable(func: Func, field: CharField, holding: List[Int]) -
                 OField { base, index } if is_char_field(func, field, base, index) => read_only_by_len_and_index(func, inst.results[0]),
                 OSetField { base, index, .. } if is_char_field(func, field, base, index) => false,
                 OMake { adt, fields, .. } if adt == field.adt => calls.has_key(fields[field.index]) && use_count(func, all_blocks, fields[field.index]) == 1,
+                OBuiltin { name, .. } if inst.results.any(carries_field) => name == "fail" || name == "unreachable" || name == "exit",
                 op => passes_values_through(op) || !op_operands(op).any(carries_field),
             }
             if !keeps {
@@ -230,14 +236,143 @@ fn view_field_reads(start: Func, field: CharField) -> Func {
 }
 
 pub fn view_ascii_chars(program: mut IrProgram) -> Unit {
-    program.funcs = program.funcs.map(view_in_func)
+    let writers = foreign_text_writers(program.funcs)
+    program.funcs = program.funcs.map(fn(func) { view_in_func(func, writers) })
 }
 
-fn view_in_func(start: Func) -> Func {
+fn written_text_position(name: Str) -> Option[Int] {
+    if ["append_text", "shorten", "put_str_word", "poke"].contains(name) {
+        Some(0)
+    } else if ["sys_read_more", "sys_read_more_bytes", "sys_pread_more", "sys_recvfrom", "sys_getdents"].contains(name) {
+        Some(1)
+    } else if name == "sys_readlinkat" {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+fn text_written_at(inst: Inst) -> Option[Int] {
+    match inst.op {
+        OBuiltin { name, args, .. } => match written_text_position(name) {
+            Some(position) => Some(args[position]),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+fn makes_fresh_text(inst: Inst) -> Bool {
+    match inst.op {
+        OBuiltin { name, .. } => name == "str_with_room" || name == "zeroed_str",
+        _ => false,
+    }
+}
+
+fn is_scalar(ty: Ty) -> Bool {
+    ty == TyInt || ty == TyBool || ty == TyFloat
+}
+
+fn passes_heap_value(func: Func, args: List[Int]) -> Bool {
+    args.any(fn(arg) { !is_scalar(func.value_types[arg]) })
+}
+
+fn writes_foreign_text_itself(func: Func) -> Bool {
+    let mut fresh: List[Int] = []
+    for block in func.blocks {
+        for inst in block.insts {
+            if makes_fresh_text(inst) {
+                fresh = fresh + inst.results
+            }
+        }
+    }
+    func.blocks.any(fn(block) {
+        block.insts.any(fn(inst) {
+            match text_written_at(inst) {
+                Some(target) => !fresh.contains(target),
+                None => false,
+            }
+        })
+    })
+}
+
+fn any_inst(func: Func, wanted: fn(Inst) -> Bool) -> Bool {
+    func.blocks.any(fn(block) { block.insts.any(wanted) })
+}
+
+fn calls_closure(inst: Inst) -> Bool {
+    match inst.op {
+        OCallClosure { .. } => true,
+        _ => false,
+    }
+}
+
+fn runs_in_parallel(inst: Inst) -> Bool {
+    match inst.op {
+        OParallel { .. } => true,
+        _ => false,
+    }
+}
+
+fn closure_of_writer(inst: Inst, writes: List[Bool]) -> Bool {
+    match inst.op {
+        OClosure { target: TargetFunc(f), .. } => writes[f],
+        OClosure { target: TargetBuiltin(name), .. } => written_text_position(name).is_some(),
+        _ => false,
+    }
+}
+
+fn foreign_text_writers(funcs: List[Func]) -> TextWriters {
+    let mut writes = funcs.map(fn(func) { writes_foreign_text_itself(func) || any_inst(func, runs_in_parallel) })
+    let mut closures = false
+    let mut changed = true
+    while changed {
+        changed = false
+        if !closures && funcs.any(fn(func) { any_inst(func, fn(inst) { closure_of_writer(inst, writes) }) }) {
+            closures = true
+            changed = true
+        }
+        for f in range(0, funcs.len()) {
+            if !writes[f] && (calls_any(funcs[f], writes) || closures && any_inst(funcs[f], calls_closure)) {
+                writes[f] = true
+                changed = true
+            }
+        }
+    }
+    TextWriters { funcs: writes, closures: closures }
+}
+
+fn calls_any(func: Func, chosen: List[Bool]) -> Bool {
+    any_inst(func, fn(inst) {
+        match inst.op {
+            OCall { func, .. } => chosen[func],
+            _ => false,
+        }
+    })
+}
+
+fn may_write_text(func: Func, inst: Inst, writers: TextWriters) -> Bool {
+    match inst.op {
+        OCall { func: callee, args, .. } => writers.funcs[callee] && passes_heap_value(func, args),
+        OCallClosure { .. } => writers.closures,
+        OParallel { .. } => true,
+        _ => text_written_at(inst).is_some(),
+    }
+}
+
+fn text_may_change_after(func: Func, found: InstAt, writers: TextWriters) -> Bool {
+    let successors = term_edges(func.blocks[found.block].term).map(fn(edge) { edge.target })
+    let tail = func.blocks[found.block].insts.drop(found.at + 1)
+    tail.any(fn(inst) { may_write_text(func, inst, writers) }) || reachable_from(func, successors).any(fn(block) {
+        func.blocks[block].insts.any(fn(inst) { may_write_text(func, inst, writers) })
+    })
+}
+
+fn view_in_func(start: Func, writers: TextWriters) -> Func {
     let mut func = start
     let mut working = true
     while working {
-        match next_viewable_chars(func) {
+        match next_viewable_chars(func, writers) {
             Some(at) => func = view_chars(func, at),
             None => working = false,
         }
@@ -266,7 +401,7 @@ fn view_in_func(start: Func) -> Func {
             None => working = false,
         }
     }
-    match versionable_view(func) {
+    match versionable_view(func, writers) {
         Some(found) => version_on_ascii(func, found),
         None => func,
     }
@@ -293,7 +428,7 @@ fn reachable_from(func: Func, starts: List[Int]) -> List[Int] {
     range(0, seen.len()).filter(fn(block) { seen[block] })
 }
 
-fn versionable_view(func: Func) -> Option[InstAt] {
+fn versionable_view(func: Func, writers: TextWriters) -> Option[InstAt] {
     for block in range(0, func.blocks.len()) {
         let insts = func.blocks[block].insts
         for at in range(0, insts.len()) {
@@ -301,7 +436,8 @@ fn versionable_view(func: Func) -> Option[InstAt] {
                 let successors = term_edges(func.blocks[block].term).map(fn(edge) { edge.target })
                 let region = reachable_from(func, successors)
                 let size = insts.len() - at + loop_size(func, region)
-                return if !region.contains(block) && size <= ASCII_COPY_LIMIT { Some(InstAt { block: block, at: at }) } else { None }
+                let found = InstAt { block: block, at: at }
+                return if !region.contains(block) && size <= ASCII_COPY_LIMIT && !text_may_change_after(func, found, writers) { Some(found) } else { None }
             }
         }
     }
@@ -418,12 +554,13 @@ fn read_only_by_len_and_index(func: Func, list: Int) -> Bool {
     true
 }
 
-fn next_viewable_chars(func: Func) -> Option[InstAt] {
+fn next_viewable_chars(func: Func, writers: TextWriters) -> Option[InstAt] {
     for block in range(0, func.blocks.len()) {
         let insts = func.blocks[block].insts
         for at in range(0, insts.len()) {
-            if chars_call(func, insts[at]).is_some() && read_only_by_len_and_index(func, insts[at].results[0]) {
-                return Some(InstAt { block: block, at: at })
+            let found = InstAt { block: block, at: at }
+            if chars_call(func, insts[at]).is_some() && read_only_by_len_and_index(func, insts[at].results[0]) && !text_may_change_after(func, found, writers) {
+                return Some(found)
             }
         }
     }

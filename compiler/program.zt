@@ -1,8 +1,8 @@
 module program
 
 import diag (Span)
-import ast (Ast, Module, ItemKind, TypeExprKind)
-import types (Ty, AdtDef, FnSig, Origin, show, holds_adt)
+import ast (Ast, Module, Item, ItemKind, TypeExprKind, type_text)
+import types (Ty, Constraint, Need, FnNeeds, AdtDef, FnSig, Origin, show, holds_adt, allows, sendable, is_unknown)
 import parser (parse)
 import stdlib (StdSource, std_bodies)
 
@@ -62,6 +62,7 @@ pub struct Program {
     builtins: Builtins,
     adt_files: Map[Int, Str],
     const_ints: Map[Str, Int],
+    fn_needs: Map[Str, FnNeeds],
 }
 
 pub struct Ctx {
@@ -82,6 +83,29 @@ pub fn empty_program() -> Program {
         builtins: Builtins { option: 0, result: 0, entry: 0, lines: 0, chunks: 0, file: NO_ADT, conn: NO_ADT, listener: NO_ADT, task: NO_ADT, shared: NO_ADT, child: NO_ADT, udp: NO_ADT, web: [] },
         adt_files: empty_map(),
         const_ints: empty_map(),
+        fn_needs: empty_map(),
+    }
+}
+
+pub fn item_key(module_index: Int, item: Int) -> Str {
+    "${module_index}:${item}"
+}
+
+pub fn meets(program: Program, constraint: Constraint, ty: Ty) -> Bool {
+    let builtins = program.builtins
+    let unsendable = [builtins.file, builtins.conn, builtins.listener, builtins.shared, builtins.child, builtins.udp]
+    allows(constraint, ty) && match constraint {
+        SendableType => sendable(program.adts, unsendable, ty),
+        PlainType => sendable(program.adts, unsendable + [builtins.task, builtins.lines, builtins.chunks], ty),
+        ComparableType => sendable(program.adts, [], ty),
+        _ => true,
+    }
+}
+
+pub fn satisfies(program: Program, need: Need, ty: Ty) -> Bool {
+    match need {
+        NeedKind(constraint, _) => is_unknown(ty) || meets(program, constraint, ty),
+        NeedNoHandle(adt, _) => !holds_adt(ty, adt),
     }
 }
 
@@ -130,19 +154,16 @@ pub fn std_module(program: Program, path: Str) -> Option[ModuleInfo] {
 
 pub fn std_import_for(program: Program, name: Str) -> Option[StdImport] {
     for module_entry in program.std_modules {
-        match module_entry.info.exports.get(name) {
-            Some(export) => {
-                let import_name = match export.symbol {
-                    SymVariant(adt, _) => program.adts[adt].name,
-                    _ => name,
-                }
-                return Some(StdImport { path: module_entry.path, name: import_name })
-            }
+        match module_import(program, module_entry, name) {
+            Some(found) => return Some(found),
             None => {}
         }
     }
     for body in importable_std_bodies() {
-        match body_export(body, name) {
+        if !body.source.contains(name) {
+            continue
+        }
+        match body_export(parse(body.source).tree.items, name) {
             Some(import_name) => return Some(StdImport { path: body.path, name: import_name }),
             None => {}
         }
@@ -150,9 +171,78 @@ pub fn std_import_for(program: Program, name: Str) -> Option[StdImport] {
     None
 }
 
-pub fn std_sigs(program: Program, name: Str) -> List[Int] {
+pub struct ParsedStd {
+    path: Str,
+    tree: Module,
+    ast: Ast,
+}
+
+pub fn parse_std_bodies() -> List[ParsedStd] {
+    importable_std_bodies().map(parse_std)
+}
+
+pub fn parse_std_bodies_naming(name: Str) -> List[ParsedStd] {
+    importable_std_bodies().filter(fn(body) { body.source.contains(name) }).map(parse_std)
+}
+
+fn parse_std(body: StdSource) -> ParsedStd {
+    let parsed = parse(body.source)
+    ParsedStd { path: body.path, tree: parsed.tree, ast: parsed.ast }
+}
+
+pub fn std_body_params(bodies: List[ParsedStd], path: Str, name: Str) -> List[Str] {
+    let mut found: List[Str] = []
+    for body in bodies {
+        if body.path != path {
+            continue
+        }
+        for item in body.tree.items {
+            match item.kind {
+                IFn(decl) if item.is_pub && decl.name.text == name => found = found.push(decl.params.map(fn(param) { type_text(body.ast, param.ty) }).join(", ")),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+pub fn std_module_imports(program: Program, name: Str) -> List[StdImport] {
+    let mut found: List[StdImport] = []
+    for module_entry in program.std_modules {
+        match module_import(program, module_entry, name) {
+            Some(one) => found = found.push(one),
+            None => {}
+        }
+    }
+    found
+}
+
+pub fn std_body_imports(bodies: List[ParsedStd], name: Str) -> List[StdImport] {
+    let mut found: List[StdImport] = []
+    for body in bodies {
+        match body_export(body.tree.items, name) {
+            Some(import_name) => found = found.push(StdImport { path: body.path, name: import_name }),
+            None => {}
+        }
+    }
+    found
+}
+
+fn module_import(program: Program, module_entry: StdModule, name: Str) -> Option[StdImport] {
+    let export = module_entry.info.exports.get(name)?
+    let import_name = match export.symbol {
+        SymVariant(adt, _) => program.adts[adt].name,
+        _ => name,
+    }
+    Some(StdImport { path: module_entry.path, name: import_name })
+}
+
+pub fn std_sigs_in(program: Program, path: Str, name: Str) -> List[Int] {
     let mut sigs: List[Int] = []
     for module_entry in program.std_modules {
+        if module_entry.path != path {
+            continue
+        }
         match module_entry.info.exports.get(name) {
             Some(export) => sigs = sigs.concat(overload_sigs(export.symbol)),
             None => {}
@@ -161,16 +251,57 @@ pub fn std_sigs(program: Program, name: Str) -> List[Int] {
     sigs
 }
 
-pub fn std_body_fits(name: Str, arity: Int, first_type: Str) -> Bool {
-    for body in importable_std_bodies() {
-        let parsed = parse(body.source)
-        for item in parsed.tree.items {
+pub fn std_body_fn_in(bodies: List[ParsedStd], path: Str, name: Str) -> Bool {
+    bodies.any(fn(body) { body.path == path && body.tree.items.any(fn(item) { item.is_pub && declares_fn(item, name) }) })
+}
+
+fn declares_fn(item: Item, name: Str) -> Bool {
+    match item.kind {
+        IFn(decl) => decl.name.text == name,
+        _ => false,
+    }
+}
+
+pub const ONE_OR_MORE: Int = -1
+
+pub fn takes_arity(param_count: Int, arity: Int) -> Bool {
+    if arity == ONE_OR_MORE { param_count > 0 } else { param_count == arity }
+}
+
+pub fn std_fn_names(program: Program, bodies: List[ParsedStd]) -> List[Str] {
+    let mut names: Map[Str, Bool] = empty_map()
+    for module_entry in program.std_modules {
+        for entry in module_entry.info.exports.entries() {
+            if entry.value.is_pub && is_function(entry.value.symbol) {
+                names = names.insert(entry.key, true)
+            }
+        }
+    }
+    for body in bodies {
+        for item in body.tree.items {
             match item.kind {
-                IFn(decl) if item.is_pub && decl.name.text == name && decl.params.len() == arity => {
-                    if arity == 0 {
+                IFn(decl) if item.is_pub => names = names.insert(decl.name.text, true),
+                _ => {}
+            }
+        }
+    }
+    names.keys()
+}
+
+pub const ANY_TYPE: Str = ""
+
+pub fn std_body_fits(bodies: List[ParsedStd], path: Str, name: Str, arity: Int, first_type: Str) -> Bool {
+    for body in bodies {
+        if body.path != path {
+            continue
+        }
+        for item in body.tree.items {
+            match item.kind {
+                IFn(decl) if item.is_pub && decl.name.text == name && takes_arity(decl.params.len(), arity) => {
+                    if decl.params.len() == 0 || first_type == ANY_TYPE {
                         return true
                     }
-                    let param_type = declared_type_name(parsed.ast, decl.params[0].ty)
+                    let param_type = declared_type_name(body.ast, decl.params[0].ty)
                     if param_type == first_type || decl.type_params.any(fn(param) { param.text == param_type }) {
                         return true
                     }
@@ -197,8 +328,8 @@ pub fn common_std_module(program: Program, names: List[Str]) -> Option[Str] {
     if names.all(fn(name) { std_import_for(program, name).map(fn(found) { found.path }) == Some(first.path) }) { Some(first.path) } else { None }
 }
 
-fn body_export(body: StdSource, name: Str) -> Option[Str] {
-    for item in parse(body.source).tree.items {
+fn body_export(items: List[Item], name: Str) -> Option[Str] {
+    for item in items {
         if !item.is_pub {
             continue
         }
@@ -254,20 +385,34 @@ pub fn symbol_names(ctx: Ctx, wanted: fn(Symbol) -> Bool) -> List[Str] {
     names
 }
 
-pub const CALENDAR_MODULE: Str = "std.calendar"
-pub const TIME_MODULE: Str = "std.time"
+struct PublishedBody {
+    body: Str,
+    under: Str,
+}
+
+fn published_bodies() -> List[PublishedBody] {
+    [PublishedBody { body: "std.calendar", under: "std.time" }, PublishedBody { body: "std.net_follow", under: "std.net" }]
+}
+
+pub fn body_published_under(module_path: Str) -> Option[Str] {
+    published_bodies().find(fn(published) { published.under == module_path }).map(fn(published) { published.body })
+}
+
+fn publishing_module(body_path: Str) -> Option[Str] {
+    published_bodies().find(fn(published) { published.body == body_path }).map(fn(published) { published.under })
+}
 
 pub fn is_internal_std(dotted: Str) -> Bool {
-    dotted.starts_with("std.tls") || dotted == "std.sandbox" || dotted == "std.web_dom" || dotted == CALENDAR_MODULE
+    dotted.starts_with("std.tls") || dotted == "std.sandbox" || dotted == "std.web_dom" || dotted == "std.desktop_session" || publishing_module(dotted).is_some()
 }
 
 fn importable_std_bodies() -> List[StdSource] {
     let mut found: List[StdSource] = []
     for body in std_bodies() {
-        if body.path == CALENDAR_MODULE {
-            found = found.push(StdSource { path: TIME_MODULE, source: body.source })
-        } else if !is_internal_std(body.path) {
-            found = found.push(body)
+        match publishing_module(body.path) {
+            Some(module_path) => found = found.push(StdSource { path: module_path, source: body.source }),
+            None if !is_internal_std(body.path) => found = found.push(body),
+            None => {}
         }
     }
     found

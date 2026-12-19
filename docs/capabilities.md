@@ -28,8 +28,8 @@ Linux arm64 container, hyperfine 30 runs): no policy 57.3 ms, bare `--allow-read
 without a policy. No-policy A/B against 660d02e (14 benches, scoped_reads, copy): all within noise (0.94x-1.03x).
 Stage 3 done: every image carries the manifest (§5) as the first item of its data, ELF section `zontan.manifest`,
 Mach-O `__DATA,__zt_manifest`, wasm custom section `zontan.manifest`; `policy_text()` returns that same constant;
-`zontan effects <binary>` reads the section through the internal `read_executable` and `text_of_bytes` (the compiler
-also builds itself for wasm, which has no `Bytes`). One change from the plan: the Mach-O section is in `__DATA`, not
+`zontan effects <binary>` reads the section through the internal `read_executable` and `text_of_bytes` (written when
+wasm had no `Bytes`, which it has since 2026-12-11). One change from the plan: the Mach-O section is in `__DATA`, not
 `__TEXT`, because the runtime takes and drops references to the manifest string, which writes its reference count.
 Stage 4 done: eval task 027-order-prices (the harness runs a task's `POLICY` through `zontan run`), 8 runs: zontan 8/8, 8/8 first
 attempt, 0.72x Go output tokens, no policy friction; numbers in goals.md. SPEC core unchanged, so no 019-023 rerun.
@@ -55,13 +55,13 @@ the port in the container and on macOS, `--allow-read=.` 0.89x on macOS; code +1
 | Always allowed under a policy | `io`, `time`, `rand`, `task`, `args()`, `exit()`: they reach nothing outside the program's own process tree |
 | Static gate | under a policy, `main` (or a test being run) that declares `fs`, `net` or `process` with no grant of that kind is diagnostic E0302 before anything runs |
 | Built programs | `build --allow-*` embeds the policy; the binary always enforces it, and nothing at run time loosens it |
-| Visibility | `zontan effects <file.zt or binary>`; a binary carries a `zontan.manifest` section that is also the runtime's policy input, so what is shown is what is enforced |
+| Visibility | `zontan effects <file.zt or binary>`; a binary carries a `zontan.manifest` section that is also the runtime's policy input, so what is shown is what is enforced (except which desktop profile, [sandbox](sandbox.md) §3.6) |
 | Denials | the call fails with the existing error variant, whose payload names the flag to add, and the runtime prints one `zontan: denied ...` line to stderr; `exists`, `is_dir` and `getenv` give `false` / `None` plus that line; never an abort |
 | Files | paths resolve beneath each granted root by an `openat` walk (§4.3): `..` and symlinks cannot leave a root |
 | Network | checked on the host as the program wrote it, before any DNS query; the TLS server name is that host; listening needs a grant too |
 | Programs | denied unless granted; matched against the grants without searching `PATH`; a granted program the policy lets the program write is a usage error; the child sees only the variables the program may read; `LD_*` and `DYLD_*` are refused; an allowed program and its children are bound by the kernel layer ([sandbox](sandbox.md) §1) |
 | Tasks, `serve` | forks inherit the policy; a task's result cannot hold a `File`, `Conn` or `Listener` (H4); captured handles stay valid, since `fork` copies descriptors |
-| wasm, web | `--sandbox` and `--allow-*` are a usage error with `--target wasm` and `--target web`; a web page instead must not declare `fs`, `env`, `task` or `process` on `main` (E0303) nor call a blocking function (E0304) ([web](notes/web.md) §3.7) |
+| wasm, web | `--sandbox` and `--allow-*` are a usage error with `--target wasm` and `--target web`; a web page instead must not declare `fs`, `env`, `task` or `process` on `main` (E0303) nor call a blocking function (E0304) ([web](notes/web.md) §3.7); a wasm program must not reach a `std.net` socket call (E0304) |
 
 ## 1. Claim and threat model
 
@@ -71,12 +71,21 @@ holds for the worst program the checker accepts.
 **Runner.** A harness, an agent or a user compiles the source with a Zontan toolchain it trusts (`zontan run`,
 `zontan test`, or `zontan build` then the binary) and runs it.
 
-**Trusted base.** The compiler and its seed lineage, the std runtime and std bodies (`lib/`), and the kernel. The
-in-process checks bind the program because the program cannot reach a system call except through the runtime:
-`std.native` is importable only by the embedded std bodies (H1), handles cannot be forged (H3, H4), and memory safety
-(bounds checks, no `unsafe`, no FFI) keeps the program from writing the runtime's memory. A compiler bug that breaks
-memory safety breaks the claim; the defences are those of [port-limits](port-limits.md) §5 (bootstrap fixed point,
-golden native and `--no-opt`, the opt/no-opt fuzzer, vector suites)). The std bodies' own unchecked calls were audited call site by call site in [native-audit](notes/native-audit.md).
+**Trusted base.** For memory safety, the list of [memory-safety](notes/memory-safety.md) §8, which is where the lines
+are counted: the hardware and the kernel (on macOS libSystem's syscall, pthread and sandbox entry points); the seed
+lineage, each seed tied to the one before it by `bootstrap/chain.sh`; the checker of the final IR (`safe_ir.zt` and its
+operand table), which decides memory safety on the IR the code generator reads and never compares it with the
+source; the code generator's templates, the encoders, the object writers and the x86-64 translator, with register
+allocation validated and the rest tested; and the assembly runtime and kernels, tested under the guard-page heap.
+The frontend, the optimizing passes, the analyses that remove checks, reference-count insertion and the std bodies
+(`lib/`) are not in the list: a bug there is caught by the checker, or the check stays. For the capabilities of this
+document the base adds the effect checker and the policy code in `lib/runtime.zt`: the in-process checks bind the
+program because it cannot reach a system call except through the runtime (`std.native` is importable only by the
+embedded std bodies (H1), handles cannot be forged (H3, H4)), and a std body that misuses a capability is an
+effect-checker or policy bug, not a memory-safety one. Not covered: side channels, resource exhaustion, and the
+fail-stop of memory-safety §3's walks. The std bodies' own unchecked calls, audited call site by call site in
+[native-audit](notes/native-audit.md), are history for the memory-safety claim and still the record of what each
+primitive may do.
 
 **Protected.** Host files outside the granted paths, for reading and for writing. The network: which endpoints the
 program connects to or listens on, and which names it resolves (a DNS query is itself a channel out). Environment
@@ -100,7 +109,7 @@ policy, and `stop` only reaches the program's own tasks); `args()` and `exit()`.
   (domain fronting over a `Host` header works on some CDNs): the policy bounds endpoints, not content.
 - What an allowed program does with what the kernel layer lets it reach (`--allow-run`): since stage 5 it and
   everything it starts are bound to the read and write grants, the system set (programs, libraries, `/etc`, four
-  devices) and the network of [sandbox](sandbox.md) §3.5, so steering it into running others
+  devices) and the network of [sandbox](sandbox.md) §3.5 (a desktop build adds the rules of §3.6), so steering it into running others
   (`git -c alias.x='!sh'`, `find -exec`, `sort --compress-program`) gains no authority. Host names, environment
   variables and the program list stay runtime-only: the kernel layer cannot scope them.
 
@@ -140,7 +149,7 @@ at e65ea09:
 | `unreachable("pure code reports: ${secret}")` in a pure function | by design: stderr and exit 1 (§1, always allowed) |
 | `run("sh", ["-c", "echo $SECRET; ls /dev/fd"])` with a descriptor 3 inherited from the runner | by design ([process](process.md) §2): the child gets the whole environment; the runtime's own descriptors are close-on-exec, but descriptors inherited from the runner reach the child (stage 1 marks them close-on-exec under a policy) |
 | wasm host imports (`write read exit trace arg_* open read_fd write_fd close fchmod exec spawn_test wait_test clock entropy access mkdir unlink rmdir getdents`) | reached only through builtins carrying the same effects; wasm has no `net` or `task`, and of `process` only `exec`, which `lib/wasm_host.zt` implements (H2 applies there too) |
-| web host imports (`web_apply web_park web_fetch web_timer web_focus web_listen web_item_* web_path web_go web_title web_read`) | reached only through `std.web` (effects `web`, `net`, `time`); the engine's host (`lib/wasm_host.zt`) plays a script against a reference DOM and touches no file, socket or variable; a browser host (stage 4) gives the page only what the browser gives any page |
+| web host imports (`web_apply web_park web_fetch web_timer web_focus web_listen web_item_* web_path web_go web_title web_read web_send`) | reached only through `std.web` (effects `web`, `net`, `time`, `js`); the engine's host (`lib/wasm_host.zt`) plays a script against a reference DOM and touches no file, socket or variable; a browser host (stage 4) gives the page only what the browser gives any page |
 | A field of a real `Conn` passed as `mut` (`zero(mut c.fd)`) | **H3**: accepted, a second way to rewrite a descriptor number (found by the design review) |
 
 Further findings, not holes:
@@ -187,7 +196,8 @@ Further findings, not holes:
 
 ```
 zontan run   [--sandbox] [--allow-read[=<paths>]] [--allow-write[=<paths>]] [--allow-net[=<hosts>]]
-             [--allow-env[=<names>]] [--allow-run[=<programs>]] [--no-opt] <file> [args...]
+             [--allow-env[=<names>]] [--allow-run[=<programs>]] [--allow-desktop] [--allow-keys]
+             [--allow-smc[=<keys>]] [--no-opt] [--session] <file> [args...]
 zontan test  (the same flags) <file> [--json]
 zontan build (the same flags) <file> [-o <out>] [--target ...] [--no-opt] [--test]
 ```
@@ -212,6 +222,32 @@ zontan build (the same flags) <file> [-o <out>] [--target ...] [--no-opt] [--tes
   beneath an `--allow-write` grant is a usage error (the program could put another socket in its place).
 - `--allow-env=<names>`: `getenv` of each name (exact, case-sensitive).
 - `--allow-run=<programs>`: `run` of each program: a name looked up in the start `PATH`, or a path.
+- `--allow-desktop`: the menu bar item, the window and its page messages, `front_app` (`std.desktop`).
+  `--allow-keys`: `watch_keys`, `replace_key`, `press`, so the keys typed into every application. Neither takes a
+  list (`--allow-keys=x` is a usage error), and one does not imply the other: a program with a menu bar item and a
+  window is not let read the keyboard. `std.desktop` runs for real on `macos-arm64` (keys, the menu bar item, the front
+  application and the window) and against the reference session (`--session`) on every host; the window's network limit
+  is a userland one, see [sandbox](sandbox.md) §3.6. Through the user's hands a window's page reaches the pasteboard (a
+  copy made inside a click) and, without `--sandbox`, the system's `Services` menu, which can hand selected text or a
+  link to any installed service, also one that opens an address (its entries were not probed). So "cannot send what is
+  typed anywhere" holds for what the program and its page do by themselves, not for what the user chooses from that menu.
+  Under `--sandbox` a program that reaches `open_window` carries one IOKit rule more, and its `run` children inherit
+  it: with `--allow-run`, any child, a stock interpreter included, can open the surface client (measured), through
+  which native code reads other processes' global surfaces (measured with a C probe; [sandbox](sandbox.md) §3.6).
+  The children also inherit the window's WebKit service lookups, so one that loads WebKit could reach the network
+  through WebKit's networking process without `--allow-net` (argued, not tested). Programs that never reach
+  `open_window` carry neither.
+- `--allow-smc=<keys>`: `read_smc_key` and `write_smc_key` (`std.smc`) of each key, four printable ASCII bytes
+  compared exactly; a listed key may be read and written, a bare flag means every key. An item of another shape is a
+  usage error (`zontan: --allow-smc=bfD: an SMC key is four characters, each a printable ASCII byte`, exit 2), so a
+  key that holds a comma is reached by the bare flag only. With root, `smc` over every key changes how the machine
+  charges, cools and powers itself: list the keys. `--allow-smc` with `--allow-run` is a usage error (`zontan:
+  --allow-smc with --allow-run: a child keeps the SMC rule of the sandbox and no key list binds it`): a child keeps
+  the profile's SMC rule and no key list binds it ([sandbox](sandbox.md) §3.7). Only `macos-arm64` has an SMC; on
+  every other target both functions return `Err(SmcUnavailable)`, policy or not.
+- The effect `js` has no flag: a web page has no policy, and a session only prints. It bounds what a page sends to
+  its script; what comes in is not bounded (`listen` on a `js:` name hears the same texts), `listen_js` is the
+  declared way.
 - A policy for a wasm program (`build --target wasm` or `--target web`, or `run` and `test` where the host has no
   native target) is a usage error, exit 2: wasm is frozen and its host imports have no checks; a web page is bounded
   by the web gate (E0303, E0304) and by the browser instead.
@@ -230,7 +266,7 @@ zontan build --allow-read=/srv/data --allow-net=127.0.0.1:8080 server.zt -o serv
 
 Under a policy, `zontan run`, `test` and `build` check the declared effects against the grants before compiling
 anything to run: `main` (for `test`, each test that runs) declaring `fs` with neither `--allow-read` nor
-`--allow-write`, `net` without `--allow-net`, or `process` without `--allow-run`, is an error at the `uses` clause:
+`--allow-write`, `net` without `--allow-net`, `process` without `--allow-run`, or `smc` without `--allow-smc`, is an error at the `uses` clause:
 
 ```
 main.zt:12:42: error[E0302]: `main` uses `net`, which this run does not allow: add `--allow-net=<host>` to the command, or remove the `net` calls (§7)
@@ -321,7 +357,9 @@ or the program sets them in `Command.env`.
   same check on `host` (`checked_connect_tls`, `checked_http_request`), and the handshake uses that same
   `host` as the server name and for certificate verification, so a granted name reaches only a server holding a
   certificate for it. `set_ca_certs` only changes whom this process trusts and needs no grant.
-- HTTP redirects are not followed ([net](net.md)), so every hop is a new checked request.
+- `http_get`, `http_post`, `http_request` and their twins do not follow redirects. `http_follow` and
+  `http_follow_bytes` do ([net](net.md) "Redirects"), and make each hop a new checked request: a hop to a host that is
+  not granted is denied like a direct call, and nothing is sent to it or to a resolver.
 
 ### 4.6 Programs
 
@@ -345,7 +383,8 @@ or the program sets them in `Command.env`.
   `next_event`, `write`, `close_input`, `wait`, `stop` and `send_signal` act on a `Child` the program holds;
   `send_signal` reaches no other process.
 - Before stage 5 an allowed program was not bound by the policy. Now it and everything it starts are bound by the
-  kernel layer to the read and write grants, the system set and the network ([sandbox](sandbox.md) §1). Host names,
+  kernel layer to the read and write grants, the system set and the network ([sandbox](sandbox.md) §1), and in a
+  desktop build to the desktop rules of §3.6 as well. Host names,
   environment variables and the program list are still not scoped for them, so grant programs only when the runner
   would run them itself with arguments the program chooses.
 
@@ -362,7 +401,8 @@ allowed under every run policy and the manifest does not change; its steps have 
 At the entry points the program's calls reach: `read_file`, `read_lines`, `read_chunks`, `read_bytes`, `list_dir`,
 `exists`, `is_dir`, `stat`, `lstat`, `read_link` (read); `write_file`, `write_bytes`, `create`, `append_file`, `make_dir`,
 `remove_file`, `remove_dir`, `rename`, `set_mode`, `set_modified`, `symlink`, `write_executable` (write), the undocumented `read_executable` (read); `connect`, `connect_tls`, `listen`, `http_*` (net); `getenv`; `run` (both
-forms, including `dir`), `exec`.
+forms, including `dir`), `exec`; the one SMC call under `read_smc_key` and `write_smc_key` (smc: the key is read back
+from the record the call sends, so std's own code cannot ask for another).
 Also checked: `open` (read; it opens for writing only where the write grant covers the path, otherwise the `File`
 is read-only and `write_at` answers `PermissionDenied`), `sync_dir` (read), `start` and `start_with_input` (as
 `run`), `udp_connect`, `udp_bind`, `send_to`, `connect_unix` and `listen_unix` (net, §4.5). `read_at`, `write_at`,
@@ -407,6 +447,12 @@ tests use fs
 $ zontan effects ./server
 main uses io, fs, net
 policy --allow-read=/srv/data --allow-net=127.0.0.1:8080
+$ zontan effects ./expander
+main uses desktop, keys
+policy --allow-desktop --allow-keys
+$ zontan effects ./charge
+main uses io, smc
+policy --allow-smc=bfD0,bfE0
 ```
 
 - For a `.zt` file it checks the program (diagnostics as `check`, exit 1) and prints `main`'s `uses` and the union
@@ -439,6 +485,7 @@ payload starts with the target as the program wrote it, then the reason, which n
 | `write_file("out.txt", s)` with only `--allow-read=.` | `Err(PermissionDenied("out.txt: writing needs --allow-write=<path>"))` | `zontan: denied out.txt: writing needs --allow-write=<path>` |
 | `exists("../secret")` with `--allow-read=.` | `false` | `zontan: denied ../secret: outside --allow-read=.` |
 | `connect("evil.example", 443)` with `--allow-net=api.example.com` | `Err(NetOther("evil.example:443: not in --allow-net=api.example.com"))` | `zontan: denied evil.example:443: not in --allow-net=api.example.com` |
+| `http_follow("http://api.example.com/x")` with `--allow-net=api.example.com`, redirected to `http://evil.example/` | `Err(NetOther("evil.example:80: not in --allow-net=api.example.com"))` | the same text after `zontan: denied ` |
 | `listen("0.0.0.0", 8080)` with `--allow-net=127.0.0.1` | `Err(NetOther("0.0.0.0:8080: not in --allow-net=127.0.0.1"))` | the same text after `zontan: denied ` |
 | `getenv("AWS_SECRET_ACCESS_KEY")` with `--allow-env=HOME` | `None` | `zontan: denied getenv("AWS_SECRET_ACCESS_KEY"): not in --allow-env=HOME` |
 | `getenv("HOME")` with no `--allow-env` | `None` | `zontan: denied getenv("HOME"): needs --allow-env=HOME` |
@@ -446,6 +493,8 @@ payload starts with the target as the program wrote it, then the reason, which n
 | `run(cmd)` with `env: ["LD_PRELOAD=x.so"]` | `Err("git: env[0] sets LD_PRELOAD, which --sandbox refuses")` | the same text after `zontan: denied ` |
 | `run(cmd)` with `dir: "/etc"` and `--allow-read=.` | `Err("git: dir /etc: outside --allow-read=.")` | the same text after `zontan: denied ` |
 | `run("git", [...])` with `--allow-run=git` where the kernel layer is unavailable | `Err("git: not started: no OS sandbox here to bind --allow-run programs (landlock_create_ruleset: ENOSYS)")` | the same text after `zontan: denied `, after one start line `zontan: --allow-run=git: will not start, no OS sandbox here (landlock_create_ruleset: ENOSYS)` ([sandbox](sandbox.md) §5) |
+| `read_smc_key("bfE0")` with `--allow-smc=bfD0,bfF0` | `Err(NotGranted)` | `zontan: denied smc("bfE0"): not in --allow-smc=bfD0,bfF0` |
+| `read_smc_key("bfD0")` under `--sandbox` with no `--allow-smc` (a test, which the gate lets through) | `Err(NotGranted)` | `zontan: denied smc("bfD0"): needs --allow-smc=bfD0` |
 | `exec(image, args)` under a policy | abort, as every `exec` failure is today: `exec: refused under --sandbox` | the abort report |
 
 The grant list in a message is the list as the runner wrote it. A grant that cannot be resolved at start (a missing

@@ -718,3 +718,14 @@ The one profile session of the gate-5 row "Server p99, 1000 keep-alive" ([goals]
    `read_request` and `write_response` (one buffer per connection, header lookup without lowered copies, lines
    without a heap `Result`). A p99 bar that measures the server needs one offered load for every side (an open-loop
    generator) or an unsaturated wrk.
+
+## Sources read and not opened
+
+Read: this repository (SPEC, direction §6.4-§6.5, concurrency.md, sandbox.md, its compiler and runtime code) and probes
+written for the note (`bench/perf/limits/d1`, §1). No specification, paper or manual is named as read; `clone` and futex
+use (§3.1), the signal-frame offsets (§3.9) and the libSystem calls (§4, "public API only") carry no record of the
+document read. Named as prior art with no record of what was read of each: Lean 4 and Koka for atomic reference counts
+on shared objects (§2 table, rejected) and Go for green threads (§2 (c)). Measured as black boxes: glibc
+`pthread_create` (§1), C, Go, Rust and C++ servers and fanout programs (§1, §2, §5, §9-§12), with `wrk`. No record of
+what was not opened. Section added 2026-12-10 from the note's text and its commit messages; the sessions that wrote the
+note kept no reading list.

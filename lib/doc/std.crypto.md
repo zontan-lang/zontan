@@ -72,7 +72,8 @@ Everything is pure except `random_bytes`, `aes_gcm_seal` and `chacha20_poly1305_
 - Encrypt with a password: `salt = random_bytes(16)`, `key = pbkdf2_sha256(password, salt, 600_000, 32)`, write
   `salt + aes_gcm_seal(key, plain, b"")`; to open, split the first 16 bytes off as the salt and derive the key again
   (the example below).
-- Building a program that uses std.crypto for wasm is an error, as for every program that uses `Bytes`.
+- On `--target wasm` the hashes, HMAC and key derivation build and run; `hex`, `from_hex`, `base64`, `from_base64`,
+  `constant_time_equal`, `random_bytes` and the ciphers are a build error there.
 
 ## Example: JWT HS256
 

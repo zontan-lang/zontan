@@ -30,8 +30,8 @@ toml/values.zt           module values
 - One directory per library, snake_case (`toml`, not `zontan-toml`). Keep its modules in that one directory; a
   library that needs another library carries it as a subdirectory.
 - Name items after their subject (`parse_toml`, `TomlError`), as std does (`parse_csv`, `FsError`). Imported names
-  share the importer's namespace and there is no alias, so two libraries that both export `parse` cannot be imported
-  into one file (E0203).
+  share the importer's namespace; two libraries that both export `parse` meet in one file only through an alias
+  (`import toml (parse as parse_toml)`), so a subject name spares every caller the rename.
 - Exchange values in std and prelude types (`Str`, `Bytes`, `Json`, `Map`, `HttpRequest`, `DateTime`). Types of a
   library are distinct from every other library's.
 - Reject an argument that is the caller's mistake with `requires` on the `pub fn` (`requires is_separator(separator)`),

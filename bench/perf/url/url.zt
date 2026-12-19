@@ -1,0 +1,61 @@
+module url
+
+import std.io (print)
+import std.env (args)
+import std.time (monotonic_nanos)
+import std.url (parse_url, resolve_url, encode_component, decode_component, query_pairs, query_text, query_value)
+
+const VARIANTS: Int = 4
+
+fn per_call(started: Int, calls: Int) -> Int {
+    (monotonic_nanos() - started) / calls
+}
+
+fn variants(text: Str, marker: Str) -> List[Str] {
+    range(0, VARIANTS).map(fn(i) { text.replace(marker, "${marker}${i}") })
+}
+
+fn timed(name: Str, calls: Int, f: fn(Int) -> Int) -> Unit uses io, time {
+    let mut check = 0
+    let started = monotonic_nanos()
+    for i in range(0, calls) {
+        check += f(i % VARIANTS)
+    }
+    print("${name} ${per_call(started, calls)} ns per call (check ${check})")
+}
+
+fn pair_lists(texts: List[Str]) -> List[List[MapEntry[Str, Str]]] {
+    texts.map(fn(text) {
+        [
+            MapEntry { key: "status", value: text },
+            MapEntry { key: "page", value: "3" },
+            MapEntry { key: "q", value: "café au lait" },
+            MapEntry { key: "x", value: "1" },
+        ]
+    })
+}
+
+fn main() -> Result[Unit, Str] uses io, env, time {
+    let given = args()
+    if given.len() != 1 {
+        return Err("usage: url <calls>")
+    }
+    let calls = given[0].to_int().unwrap_or(0)
+    let long_urls = variants("https://api.example.com:8443/v1/users/42/orders?status=open&page=3&q=caf%C3%A9+au+lait#top", "users")
+    let short_urls = variants("http://example.com/", "example")
+    let bases = variants("https://api.example.com/v1/users/42/orders/list", "users")
+    let texts = variants("The quick brown fox jumps over the lazy dog, café & crème = 100% / ok?", "quick")
+    let encoded = texts.map(encode_component)
+    let queries = variants("status=open&page=3&q=caf%C3%A9+au+lait&x=1", "open")
+    let pairs = pair_lists(variants("open", "open"))
+
+    timed("parse", calls, fn(i) { parse_url(long_urls[i]).map(fn(url) { byte_len(url.path) + url.port }).unwrap_or(0) })
+    timed("parse_short", calls, fn(i) { parse_url(short_urls[i]).map(fn(url) { byte_len(url.host) }).unwrap_or(0) })
+    timed("resolve", calls, fn(i) { byte_len(resolve_url(bases[i], "../../items/7?x=1").unwrap_or("")) })
+    timed("encode", calls, fn(i) { byte_len(encode_component(texts[i])) })
+    timed("decode", calls, fn(i) { byte_len(decode_component(encoded[i]).unwrap_or("")) })
+    timed("pairs", calls, fn(i) { query_pairs(queries[i]).map(fn(found) { found.len() }).unwrap_or(0) })
+    timed("value", calls, fn(i) { byte_len(query_value(queries[i], "q").unwrap_or("")) })
+    timed("text", calls, fn(i) { byte_len(query_text(pairs[i])) })
+    Ok(())
+}

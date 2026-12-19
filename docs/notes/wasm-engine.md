@@ -479,6 +479,9 @@ Rules of the fusions:
 
 - `wide_addr`: a 32-bit wrap feeding the next load folds into the load's address add. `wide_store`: the address of the next
   store, found by a 12-instruction straight-line forward scan (`addresses_next_store`), is recorded as a stack position.
+  The scan stops at an op that takes the wrapped value itself (`local.tee`, `i64.extend_i32_u`, a load): the unwrapped
+  register would reach it: a tee stored 64 bits into an i32 local that a later load added in full (exit 71),
+  `i64.extend_i32_u` passed them on (exit 72), a load added them in full (exit 73).
   The new `add_uxtw` encoder (0x8B204000) has an x86-64 form `AddWord` (mov32 + add, clobbers flags). The seed has 589,420
   folded address adds and 36,167 unfolded (i32 arithmetic addresses, already 32-bit).
 - Through locals: a result is computed straight into the home of the `local.set` that consumes it; a local with a single
@@ -489,7 +492,7 @@ Not done: comparisons fused beyond flag pass-through, dead constant stores (not 
 in place.
 
 Tests: `wasm_engine_cases.zt` `values` has 11 new functions (exits 50-70); mutations caught: no uxtw, copy high half, fill
-pair, no `materialize_reads_of`.
+pair, no `materialize_reads_of`. Three more (exits 71-73) came with the scan's stop at the wrapped value.
 
 Numbers (macOS arm64, load 5.8-6.6 from other sessions, best of 3 in one session):
 

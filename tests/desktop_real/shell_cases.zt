@@ -1,0 +1,145 @@
+module shell_cases
+
+import std.io (print, eprint, read_line)
+import std.env (args)
+import std.time (monotonic_nanos)
+import std.desktop (Shell, ShellEvent, MenuEntry, MenuItem, open_shell, next_event_within, set_status, front_app)
+
+const NANOS_PER_MILLI: Int = 1000000
+const NANOS_PER_MICRO: Int = 1000
+const POLL_MILLIS: Int = 50
+const REPLACE_AFTER_MILLIS: Int = 1000
+const TIMED_CALLS: Int = 1000
+const MORE_CALLS: Int = 10000
+
+fn millis_arg(index: Int) -> Int uses env {
+    to_int(args()[index]).unwrap_or(0)
+}
+
+fn item(title: Str, checked: Bool) -> MenuEntry {
+    Item(MenuItem { title: title, checked: checked })
+}
+
+fn main() -> Result[Unit, Str] uses io, env, time, desktop {
+    let mode = args()[0]
+    let quiet = millis_arg(1) * NANOS_PER_MILLI
+    let limit = millis_arg(2) * NANOS_PER_MILLI
+    let shell = open_shell()?
+    if mode == "front" {
+        front_switches(shell, quiet, limit)
+    } else if mode == "menu" {
+        menu_picks(shell, limit)
+    } else if mode == "short" {
+        short_texts(shell)
+    } else if mode == "rounds" {
+        round_trips(shell)
+    }
+    Ok(())
+}
+
+fn go_on(marker: Str) -> Unit uses io {
+    eprint(marker)
+    let _ = read_line()
+}
+
+fn front_switches(shell: Shell, quiet: Int, limit: Int) -> Unit uses io, time, desktop {
+    eprint("front ${front_app(shell)}")
+    eprint("ready")
+    print_fronts_until_quiet(shell, quiet, limit, true)
+    go_on("paused")
+    print_fronts_until_quiet(shell, quiet, limit, false)
+}
+
+fn print_fronts_until_quiet(shell: Shell, quiet: Int, limit: Int, wait_for_first: Bool) -> Unit uses io, time, desktop {
+    let start = monotonic_nanos()
+    let mut last = if wait_for_first { 0 } else { start }
+    while true {
+        let now = monotonic_nanos()
+        if now - start > limit || (last > 0 && now - last > quiet) {
+            return
+        }
+        match next_event_within(shell, POLL_MILLIS) {
+            Some(FrontApp(name)) => {
+                eprint("front ${name}")
+                last = monotonic_nanos()
+            }
+            _ => {}
+        }
+    }
+}
+
+fn first_menu() -> List[MenuEntry] {
+    [item("a", false), Separator, item("b", true), item("cờ", false)]
+}
+
+fn second_menu() -> List[MenuEntry] {
+    [item("A", false), Separator, item("B", true), item("C", false)]
+}
+
+fn menu_picks(shell: Shell, limit: Int) -> Unit uses io, time, desktop {
+    set_status(shell, "ZT", first_menu())
+    eprint("ready")
+    let start = monotonic_nanos()
+    let mut picks = 0
+    let mut first_pick_at = 0
+    let mut replaced = false
+    while picks < 2 && monotonic_nanos() - start < limit {
+        if picks == 1 && !replaced && monotonic_nanos() - first_pick_at > REPLACE_AFTER_MILLIS * NANOS_PER_MILLI {
+            set_status(shell, "ZT", second_menu())
+            eprint("replaced")
+            replaced = true
+        }
+        match next_event_within(shell, POLL_MILLIS) {
+            Some(MenuPicked(index)) => {
+                print("picked ${index}")
+                picks = picks + 1
+                first_pick_at = monotonic_nanos()
+            }
+            _ => {}
+        }
+    }
+}
+
+fn short_texts(shell: Shell) -> Unit uses io, desktop {
+    set_status(shell, "V", [])
+    go_on("shown title")
+    set_status(shell, "", [])
+    go_on("shown empty")
+    set_status(shell, "V", [item("a", false), Separator])
+    go_on("shown separator")
+    set_status(shell, "V", [item("a", false), item("", false)])
+    go_on("shown untitled")
+}
+
+fn statuses(shell: Shell, count: Int) -> List[Int] uses time, desktop {
+    let menu = [item("Telex", true), item("VNI", false), Separator, item("Settings", false), item("Quit", false)]
+    range(0, count).map(fn(index) {
+        let start = monotonic_nanos()
+        set_status(shell, if index % 2 == 0 { "V" } else { "E" }, menu)
+        monotonic_nanos() - start
+    })
+}
+
+fn fronts(shell: Shell, count: Int) -> List[Int] uses time, desktop {
+    range(0, count).map(fn(index) {
+        let start = monotonic_nanos()
+        let _ = front_app(shell)
+        monotonic_nanos() - start
+    })
+}
+
+fn median_micros(times: List[Int]) -> Int {
+    sort(times)[times.len() / 2] / NANOS_PER_MICRO
+}
+
+fn round_trips(shell: Shell) -> Unit uses io, time, desktop {
+    go_on("at start")
+    print("set_status median_us ${median_micros(statuses(shell, TIMED_CALLS))}")
+    go_on("at set_status 1000")
+    let _ = statuses(shell, MORE_CALLS)
+    go_on("at set_status 11000")
+    print("front_app median_us ${median_micros(fronts(shell, TIMED_CALLS))}")
+    go_on("at front_app 1000")
+    let _ = fronts(shell, MORE_CALLS)
+    go_on("at front_app 11000")
+}

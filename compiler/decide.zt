@@ -1,0 +1,1304 @@
+module decide
+
+import diag (Span)
+import ast (BinaryOp)
+import types (Ty)
+import ir (Site, Op, Edge, Term, Inst, IrBlock, Func, IrProgram, IntRange, Check, Order, Fill, Tally, Witness, check_of, result_key, NO_RESULT, no_witness, term_edges, func_params)
+import bounds (IndexChecks, IntRanges, new_index_checks, index_checks_enter, index_checks_learn, index_checks_check, index_checks_check_span, index_checks_below, ranges_unchecked, ranges_within, at_most_bounds)
+import lengths (Len, solve)
+import order_facts (Bounds, Less, bounds_pairs)
+import bytes (BYTES_SET, put_width, binary_int_names, binary_int_width)
+import dominance (Dominators, dominators_of, dominates)
+import layout (reverse_postorder)
+import safe_ir (unit_claims)
+
+const INT_MIN: Int = -9223372036854775807 - 1
+const INT_MAX: Int = 9223372036854775807
+const ASCII_LIMIT: Int = 128
+const BYTE_HI: Int = 255
+
+pub struct LaterAccess {
+    start: Int,
+    site: Site,
+}
+
+pub fn decide_checks(program: IrProgram, builtin_entries: Bool, cross_function_lengths: Bool) -> IrProgram {
+    let mut decided = program
+    let unit_params = program.funcs.map(fn(func) { if func.blocks.len() == 0 { 0 } else { func_params(func).len() } })
+    if cross_function_lengths {
+        let solved = solve(program)
+        for f in range(0, program.funcs.len()) {
+            decided.funcs[f].witness = witness_of(program.funcs[f], known_lengths(solved.values[f]), solved.results[f].map(claimed_length), builtin_entries, unit_params)
+        }
+        if builtin_entries {
+            decided.funcs = unit_claims(decided.funcs)
+        }
+        return decided
+    }
+    for f in range(0, program.funcs.len()) {
+        decided.funcs[f].witness = witness_of(program.funcs[f], empty_map(), [], builtin_entries, unit_params)
+    }
+    decided
+}
+
+fn known_lengths(lengths: List[Len]) -> Map[Int, Int] {
+    let mut known: Map[Int, Int] = empty_map()
+    for value in range(0, lengths.len()) {
+        match lengths[value] {
+            Known(n) => known = known.insert(value, n),
+            _ => {}
+        }
+    }
+    known
+}
+
+fn claimed_length(length: Len) -> Int {
+    match length {
+        Known(n) if n >= 0 => n,
+        _ => -1,
+    }
+}
+
+fn witness_of(func: Func, known: Map[Int, Int], result_lengths: List[Int], builtin_entries: Bool, unit_params: List[Int]) -> Witness {
+    let mut checks = new_index_checks(func, known)
+    let values = func.value_types.len()
+    let mut entries: List[Check] = range(0, values).map(fn(_) { CheckKept })
+    for block in range(0, func.blocks.len()) {
+        index_checks_enter(mut checks, block)
+        let insts = func.blocks[block].insts
+        for at in range(0, insts.len()) {
+            let inst = insts[at]
+            let entry = decided_check(mut checks, func, insts, at, builtin_entries)
+            if entry != CheckKept && result_key(inst) != NO_RESULT {
+                entries[result_key(inst)] = entry
+            }
+            index_checks_learn(mut checks, inst)
+        }
+    }
+    let ranges = checks.ranges.ranges.map(fn(found) { found.unwrap_or(IntRange { lo: INT_MIN, hi: INT_MAX }) })
+    let fills = fill_witness(func, ranges, unit_params)
+    Witness {
+        checks: entries,
+        ranges: ranges,
+        orders: entry_orders(checks.entry, at_most_bounds(func, checks.entry)),
+        roots: range(0, values).map(fn(value) { if shares_length(func.value_types[value]) { checks.roots[value] } else { value } }),
+        lengths: range(0, values).map(fn(value) { claimed_constant(checks.known_lengths.get(value)) }),
+        result_lengths: result_lengths,
+        opens: fills.opens,
+        tallies: fills.tallies,
+        rooms: fills.rooms,
+        view_params: func.witness.view_params,
+        lent: func.witness.lent,
+        writes: [],
+        unshares: [],
+        sorts: [],
+    }
+}
+
+fn claimed_constant(known: Option[Int]) -> Int {
+    match known {
+        Some(n) if n >= 0 => n,
+        _ => -1,
+    }
+}
+
+fn shares_length(ty: Ty) -> Bool {
+    match ty {
+        TyList(_) => true,
+        TyStr => true,
+        _ => false,
+    }
+}
+
+fn entry_orders(strict: List[Bounds], at_most: List[Bounds]) -> List[List[Order]] {
+    range(0, strict.len()).map(fn(block) { orders_of(strict[block], true) + orders_of(at_most[block], false) })
+}
+
+fn orders_of(bounds: Bounds, strict: Bool) -> List[Order] {
+    bounds_pairs(bounds).map(fn(pair) { Order { low: pair.smaller, high: pair.larger, strict: strict } })
+}
+
+fn free_if(holds: Bool) -> Check {
+    if holds { CheckFree } else { CheckKept }
+}
+
+fn decided_check(checks: mut IndexChecks, func: Func, insts: List[Inst], at: Int, builtin_entries: Bool) -> Check {
+    let inst = insts[at]
+    let access = result_key(inst)
+    match inst.op {
+        OIndex { base, index, .. } => index_checks_check(mut checks, access, base, index, insts.drop(at + 1)).check,
+        OSetIndex { base, index, .. } => index_checks_check(mut checks, access, base, index, insts.drop(at + 1)).check,
+        OSetItemFields { base, index, .. } => index_checks_check(mut checks, access, base, index, insts.drop(at + 1)).check,
+        OArith { lhs, .. } if func.value_types[lhs] == TyInt => free_if(ranges_unchecked(checks.ranges, access)),
+        ONeg { value, .. } if func.value_types[value] == TyInt => free_if(ranges_unchecked(checks.ranges, access)),
+        OBuiltin { name, args, .. } => builtin_check(mut checks, func, name, args, insts, at, builtin_entries),
+        _ => CheckKept,
+    }
+}
+
+fn builtin_check(checks: mut IndexChecks, func: Func, name: Str, args: List[Int], insts: List[Inst], at: Int, builtin_entries: Bool) -> Check {
+    let access = result_key(insts[at])
+    if name == "ascii_char" {
+        return free_if(index_checks_below(checks, args[0], ASCII_LIMIT))
+    }
+    if !builtin_entries {
+        return CheckKept
+    }
+    if name == "poke" {
+        return index_checks_check(mut checks, access, args[0], args[1], insts.drop(at + 1)).check
+    }
+    if is_byte_read(name) {
+        return index_checks_check(mut checks, access, args[0], args[1], []).check
+    }
+    if put_width(name) > 0 {
+        return index_checks_check_span(mut checks, access, args[0], args[1], put_width(name), insts.drop(at + 1)).check
+    }
+    if name == BYTES_SET {
+        return free_if(ranges_within(checks.ranges, args[2], 0, BYTE_HI))
+    }
+    if name == "bytes_from_list" {
+        return free_if(literal_of_bytes(func, checks.ranges, args[0]))
+    }
+    if binary_int_names().contains(name) && args.len() != 2 {
+        return free_if(fits_int_bytes(checks.ranges, args[0], binary_int_width(name)))
+    }
+    CheckKept
+}
+
+fn is_byte_read(name: Str) -> Bool {
+    name == "byte_at" || name == "checked_byte_at" || name == "bytes_at"
+}
+
+fn literal_of_bytes(func: Func, ranges: IntRanges, list: Int) -> Bool {
+    for block in func.blocks {
+        for inst in block.insts {
+            if inst.results.contains(list) {
+                return match inst.op {
+                    OList(items) => items.all(fn(item) { ranges_within(ranges, item, 0, BYTE_HI) }),
+                    OConstList { words, .. } => words.all(fn(word) { word >= 0 && word <= BYTE_HI }),
+                    _ => false,
+                }
+            }
+        }
+    }
+    false
+}
+
+fn fits_int_bytes(ranges: IntRanges, value: Int, width: Int) -> Bool {
+    if width == 8 {
+        return true
+    }
+    let bits = 8 * width
+    ranges_within(ranges, value, 0 - shl(1, bits - 1), shl(1, bits) - 1)
+}
+
+pub fn later_access(insts: List[Inst], at: Int, span: Bool) -> Option[LaterAccess] {
+    for later in range(at + 1, insts.len()) {
+        match insts[later].op {
+            OIndex { index, site, .. } if !span => return Some(LaterAccess { start: index, site: site }),
+            OSetIndex { index, site, .. } if !span => return Some(LaterAccess { start: index, site: site }),
+            OSetItemFields { index, site, .. } if !span => return Some(LaterAccess { start: index, site: site }),
+            OBuiltin { name, args, site } if span && put_width(name) > 0 => return Some(LaterAccess { start: args[1], site: site }),
+            _ => {}
+        }
+    }
+    None
+}
+
+struct Access {
+    base: Int,
+    start: Int,
+}
+
+fn access_of(inst: Inst) -> Option[Access] {
+    match inst.op {
+        OIndex { base, index, .. } => Some(Access { base: base, start: index }),
+        OSetIndex { base, index, .. } => Some(Access { base: base, start: index }),
+        OSetItemFields { base, index, .. } => Some(Access { base: base, start: index }),
+        OBuiltin { name, args, .. } if name == "poke" || is_byte_read(name) || put_width(name) > 0 => Some(Access { base: args[0], start: args[1] }),
+        _ => None,
+    }
+}
+
+pub fn operand_problems(func: Func) -> List[Str] {
+    let mut problems: List[Str] = []
+    let roots = func.witness.roots
+    for block in range(0, func.blocks.len()) {
+        let insts = func.blocks[block].insts
+        for at in range(0, insts.len()) {
+            let value = result_key(insts[at])
+            if value < 0 {
+                continue
+            }
+            match check_of(func, value) {
+                CheckCovered { by } => if !covered_by_earlier(insts, at, by, roots) {
+                    problems = problems.push("v${value} covered by v${by}, which is no earlier access of the same root in b${block}")
+                },
+                CheckTestedAs { later } => if !tested_later(insts, at, later) {
+                    problems = problems.push("v${value} tested as v${later}, which starts no later access in b${block}")
+                },
+                _ => {}
+            }
+        }
+    }
+    problems
+}
+
+fn root_of(roots: List[Int], value: Int) -> Int {
+    if value < roots.len() { roots[value] } else { value }
+}
+
+fn covered_by_earlier(insts: List[Inst], at: Int, by: Int, roots: List[Int]) -> Bool {
+    let own = match access_of(insts[at]) {
+        Some(found) => found,
+        None => return false,
+    }
+    for earlier in range(0, at) {
+        if result_key(insts[earlier]) != by {
+            continue
+        }
+        return match access_of(insts[earlier]) {
+            Some(maker) => root_of(roots, maker.base) == root_of(roots, own.base),
+            None => false,
+        }
+    }
+    false
+}
+
+fn tested_later(insts: List[Inst], at: Int, later: Int) -> Bool {
+    for next in range(at + 1, insts.len()) {
+        match access_of(insts[next]) {
+            Some(found) if found.start == later => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+const NO_DONE: Int = -1
+const NO_GATE: Int = -1
+const NOT_CLAIMED: Int = -1
+const NOT_DEFINED: Int = -1
+
+struct FillWitness {
+    opens: List[List[Fill]],
+    tallies: List[Tally],
+    rooms: List[Int],
+}
+
+struct Arrival {
+    from: Int,
+    slot: Int,
+}
+
+struct Scene {
+    func: Func,
+    defs: List[Option[Op]],
+    def_block: List[Int],
+    def_at: List[Int],
+    order: List[Int],
+    doms: Dominators,
+    arrivals: List[List[Arrival]],
+    ranges: List[IntRange],
+    unit_params: List[Int],
+    gathering: Map[Int, Bool],
+}
+
+struct Offset {
+    base: Int,
+    by: Int,
+}
+
+struct Reading {
+    done: Int,
+    constant: Int,
+    gate: Int,
+}
+
+struct OpenState {
+    count: Int,
+    readings: List[Reading],
+}
+
+struct WrapAdd {
+    lhs: Int,
+    rhs: Int,
+    result: Int,
+}
+
+struct ClaimedFill {
+    block: Int,
+    fill: Fill,
+}
+
+fn fill_witness(func: Func, ranges: List[IntRange], unit_params: List[Int]) -> FillWitness {
+    let opens_lists = uses_builtin(func, "unfilled_list") || uses_builtin(func, "reserved_texts")
+    let counts_pushes = uses_builtin(func, "push_at")
+    if !opens_lists && !counts_pushes {
+        return FillWitness { opens: [], tallies: [], rooms: [] }
+    }
+    let scene = scene_of(func, ranges, unit_params)
+    FillWitness {
+        opens: if opens_lists { fill_claims(scene) } else { [] },
+        tallies: if counts_pushes { tally_claims(scene) } else { [] },
+        rooms: if counts_pushes { room_claims(scene) } else { [] },
+    }
+}
+
+fn gathering_outputs(func: Func) -> Map[Int, Bool] {
+    let mut made: List[Int] = []
+    for block in func.blocks {
+        for inst in block.insts {
+            if builtin_named(inst.op, "reserved_texts") && inst.results.len() == 1 {
+                made = made.push(inst.results[0])
+            }
+        }
+    }
+    let mut gathering: Map[Int, Bool] = empty_map()
+    if made.len() == 0 {
+        return gathering
+    }
+    let gathered = gathered_values(func)
+    for value in made {
+        if gathered.has_key(value) {
+            gathering = gathering.insert(value, true)
+        }
+    }
+    gathering
+}
+
+fn gathered_values(func: Func) -> Map[Int, Bool] {
+    let mut gathered: Map[Int, Bool] = empty_map()
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OParallel { args, .. } => for arg in args {
+                    gathered = gathered.insert(arg, true)
+                },
+                OBuiltin { name, args, .. } if (name == "region_filled" || name == "region_gather" || name == "region_adopt") && args.len() > 0 => gathered = gathered.insert(args[0], true),
+                _ => {}
+            }
+        }
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        for block in func.blocks {
+            for edge in term_edges(block.term) {
+                if edge.target < 0 || edge.target >= func.blocks.len() {
+                    continue
+                }
+                let params = func.blocks[edge.target].params
+                for k in range(0, min(edge.args.len(), params.len())) {
+                    if gathered.has_key(params[k]) && !gathered.has_key(edge.args[k]) {
+                        gathered = gathered.insert(edge.args[k], true)
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    gathered
+}
+
+fn uses_builtin(func: Func, wanted: Str) -> Bool {
+    func.blocks.any(fn(block) { block.insts.any(fn(inst) { builtin_named(inst.op, wanted) }) })
+}
+
+fn builtin_named(op: Op, wanted: Str) -> Bool {
+    match op {
+        OBuiltin { name, .. } => name == wanted,
+        _ => false,
+    }
+}
+
+fn scene_of(func: Func, ranges: List[IntRange], unit_params: List[Int]) -> Scene {
+    let values = func.value_types.len()
+    let order = reverse_postorder(func)
+    let mut reached = func.blocks.map(fn(_) { false })
+    for block in order {
+        reached[block] = true
+    }
+    let mut defs: List[Option[Op]] = range(0, values).map(fn(_) { None })
+    let mut def_block = range(0, values).map(fn(_) { NOT_DEFINED })
+    let mut def_at = range(0, values).map(fn(_) { NOT_DEFINED })
+    let mut arrivals: List[List[Arrival]] = func.blocks.map(fn(_) { [] })
+    let mut preds: List[List[Int]] = func.blocks.map(fn(_) { [] })
+    for block in range(0, func.blocks.len()) {
+        for param in func.blocks[block].params {
+            def_block[param] = block
+        }
+        let insts = func.blocks[block].insts
+        for at in range(0, insts.len()) {
+            for result in insts[at].results {
+                def_block[result] = block
+                def_at[result] = at
+            }
+            if insts[at].results.len() == 1 {
+                defs[insts[at].results[0]] = Some(insts[at].op)
+            }
+        }
+        let edges = term_edges(func.blocks[block].term)
+        for slot in range(0, edges.len()) {
+            let target = edges[slot].target
+            preds[target] = preds[target].push(block)
+            if reached[block] {
+                arrivals[target] = arrivals[target].push(Arrival { from: block, slot: slot })
+            }
+        }
+    }
+    Scene { func: func, defs: defs, def_block: def_block, def_at: def_at, order: order, doms: dominators_of(func, preds), arrivals: arrivals, ranges: ranges, unit_params: unit_params, gathering: gathering_outputs(func) }
+}
+
+fn edge_args(scene: Scene, arrival: Arrival) -> List[Int] {
+    term_edges(scene.func.blocks[arrival.from].term)[arrival.slot].args
+}
+
+fn passed_as(params: List[Int], args: List[Int], value: Int) -> Int {
+    for position in range(0, params.len()) {
+        if params[position] == value && position < args.len() {
+            return args[position]
+        }
+    }
+    value
+}
+
+fn available(scene: Scene, value: Int, block: Int, at: Int) -> Bool {
+    let home = scene.def_block[value]
+    if home == NOT_DEFINED {
+        return false
+    }
+    if home == block {
+        return scene.def_at[value] < at
+    }
+    dominates(scene.doms, home, block)
+}
+
+fn strictly_dominates(scene: Scene, upper: Int, block: Int) -> Bool {
+    upper != NOT_DEFINED && upper != block && dominates(scene.doms, upper, block)
+}
+
+fn in_scope(scene: Scene, value: Int, block: Int) -> Bool {
+    value >= 0 && scene.func.value_types[value] == TyInt && (scene.func.blocks[block].params.contains(value) || strictly_dominates(scene, scene.def_block[value], block))
+}
+
+fn is_list(ty: Ty) -> Bool {
+    match ty {
+        TyList(_) => true,
+        _ => false,
+    }
+}
+
+fn int_operand(scene: Scene, value: Int) -> Option[Int] {
+    match scene.defs[value] {
+        Some(OInt(k)) => Some(k),
+        _ => None,
+    }
+}
+
+fn is_add(op: BinaryOp) -> Bool {
+    match op {
+        OpAdd => true,
+        _ => false,
+    }
+}
+
+fn is_sub(op: BinaryOp) -> Bool {
+    match op {
+        OpSub => true,
+        _ => false,
+    }
+}
+
+fn offsets(scene: Scene, value: Int) -> List[Offset] {
+    let own = [Offset { base: value, by: 0 }]
+    match scene.defs[value] {
+        Some(OArith { op, lhs, rhs, .. }) if scene.func.value_types[value] == TyInt => own + arith_offsets(scene, op, lhs, rhs),
+        _ => own,
+    }
+}
+
+fn arith_offsets(scene: Scene, op: BinaryOp, lhs: Int, rhs: Int) -> List[Offset] {
+    let mut found: List[Offset] = []
+    match int_operand(scene, rhs) {
+        Some(k) if is_add(op) => found = found + moved_by(offsets(scene, lhs), k),
+        Some(k) if is_sub(op) && k != INT_MIN => found = found + moved_by(offsets(scene, lhs), 0 - k),
+        _ => {}
+    }
+    if is_add(op) {
+        match int_operand(scene, lhs) {
+            Some(k) => found = found + moved_by(offsets(scene, rhs), k),
+            None => {}
+        }
+    }
+    found
+}
+
+fn moved_by(members: List[Offset], k: Int) -> List[Offset] {
+    members.filter(fn(member) { sum_fits(member.by, k) }).map(fn(member) { Offset { base: member.base, by: member.by + k } })
+}
+
+fn sum_fits(a: Int, b: Int) -> Bool {
+    if b > 0 { a <= INT_MAX - b } else { a >= INT_MIN - b }
+}
+
+fn plain(done: Int, constant: Int) -> Reading {
+    Reading { done: done, constant: constant, gate: NO_GATE }
+}
+
+fn readings_at(scene: Scene, state: OpenState, block: Int, at: Int) -> List[Reading] {
+    state.readings.filter(fn(reading) { reading.gate == NO_GATE || available(scene, reading.gate, block, at) })
+}
+
+fn readings_on(scene: Scene, state: OpenState, arrival: Arrival) -> List[Reading] {
+    readings_at(scene, state, arrival.from, scene.func.blocks[arrival.from].insts.len())
+}
+
+fn advanced(scene: Scene, reading: Reading, index: Int) -> Reading {
+    let same = plain(reading.done, reading.constant)
+    if reading.constant == INT_MAX {
+        return same
+    }
+    let writes_next = if reading.done == NO_DONE { int_operand(scene, index) == Some(reading.constant) } else { offsets(scene, index).any(fn(member) { member.base == reading.done && member.by == reading.constant }) }
+    if writes_next { plain(reading.done, reading.constant + 1) } else { same }
+}
+
+fn value_at_most(scene: Scene, e: Int, reading: Reading) -> Bool {
+    if reading.done != NO_DONE {
+        return offsets(scene, e).any(fn(member) { member.base == reading.done && member.by <= reading.constant })
+    }
+    match int_operand(scene, e) {
+        Some(k) => k <= reading.constant,
+        None => false,
+    }
+}
+
+fn stepped_at_most(scene: Scene, e: Int, reading: Reading) -> Bool {
+    if reading.done == NO_DONE {
+        return false
+    }
+    let pairs = match scene.defs[e] {
+        Some(OBuiltin { name, args, .. }) if name == "wrapping_add" && args.len() == 2 => [args, [args[1], args[0]]],
+        Some(OArith { op, lhs, rhs, .. }) if is_add(op) && scene.func.value_types[e] == TyInt => [[lhs, rhs], [rhs, lhs]],
+        _ => [],
+    }
+    pairs.any(fn(pair) { offsets(scene, pair[0]).any(fn(member) { member.base == reading.done && member.by < reading.constant }) && steps_at_most_one(scene, pair[1]) })
+}
+
+fn steps_at_most_one(scene: Scene, value: Int) -> Bool {
+    value < scene.ranges.len() && scene.ranges[value].lo >= 0 && scene.ranges[value].hi <= 1
+}
+
+fn wrapping_adds(scene: Scene) -> List[WrapAdd] {
+    let mut found: List[WrapAdd] = []
+    for block in scene.order {
+        for inst in scene.func.blocks[block].insts {
+            match inst.op {
+                OBuiltin { name, args, .. } if name == "wrapping_add" && args.len() == 2 && inst.results.len() == 1 => found = found.push(WrapAdd { lhs: args[0], rhs: args[1], result: inst.results[0] }),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+fn walk_block(scene: Scene, open: mut List[Option[OpenState]], block: Int, wraps: List[WrapAdd]) -> Unit {
+    let insts = scene.func.blocks[block].insts
+    for at in range(0, insts.len()) {
+        let key = result_key(insts[at])
+        if key == NO_RESULT {
+            continue
+        }
+        match insts[at].op {
+            OBuiltin { name, args, .. } if name == "unfilled_list" && args.len() == 1 => open[key] = Some(OpenState { count: args[0], readings: [plain(NO_DONE, 0)] }),
+            OBuiltin { name, args, .. } if name == "reserved_texts" && args.len() == 1 && scene.gathering.has_key(key) => open[key] = Some(OpenState { count: args[0], readings: [plain(NO_DONE, 0)] }),
+            OBuiltin { name, args, .. } if name == "region_gather" && args.len() == 4 => match open[args[0]] {
+                Some(state) => open[key] = gathered(scene, state, args, block, at, wraps),
+                None => {}
+            },
+            OSetIndex { base, index, .. } => match open[base] {
+                Some(state) => open[key] = Some(stored(scene, state, index, block, at)),
+                None => {}
+            },
+            OSetItemFields { base, index, .. } => match open[base] {
+                Some(state) => open[key] = Some(stored(scene, state, index, block, at)),
+                None => {}
+            },
+            OParallel { unit, args, .. } => resume_after(scene, mut open, unit, args, key),
+            _ => {}
+        }
+    }
+}
+
+fn stored(scene: Scene, state: OpenState, index: Int, block: Int, at: Int) -> OpenState {
+    OpenState { count: state.count, readings: readings_at(scene, state, block, at).map(fn(reading) { advanced(scene, reading, index) }) }
+}
+
+fn gathered(scene: Scene, state: OpenState, args: List[Int], block: Int, at: Int, wraps: List[WrapAdd]) -> Option[OpenState] {
+    let to = args[2]
+    let moved = args[3]
+    let kept = readings_at(scene, state, block, at).filter(fn(reading) { value_at_most(scene, to, reading) }).map(fn(reading) { plain(reading.done, reading.constant) })
+    if kept.len() == 0 {
+        return None
+    }
+    let resumed = wraps.filter(fn(wrap) { (wrap.lhs == to && wrap.rhs == moved) || (wrap.lhs == moved && wrap.rhs == to) }).map(fn(wrap) { Reading { done: wrap.result, constant: 0, gate: wrap.result } })
+    Some(OpenState { count: state.count, readings: kept + resumed })
+}
+
+fn resume_after(scene: Scene, open: mut List[Option[OpenState]], unit: Int, args: List[Int], result: Int) -> Unit {
+    if args.len() < 2 || unit < 0 || unit >= scene.unit_params.len() || scene.unit_params[unit] != args.len() + 1 {
+        return
+    }
+    match open[args[1]] {
+        Some(state) if state.count == args[0] => open[args[1]] = Some(OpenState { count: state.count, readings: state.readings.push(Reading { done: result, constant: 0, gate: result }) }),
+        _ => {}
+    }
+}
+
+fn fill_state(fill: Fill) -> OpenState {
+    let reading = if fill.done_is_constant { plain(NO_DONE, fill.done) } else { plain(fill.done, 0) }
+    OpenState { count: fill.count, readings: [reading] }
+}
+
+fn fill_claims(scene: Scene) -> List[List[Fill]] {
+    let wraps = wrapping_adds(scene)
+    let mut excluded: List[List[Fill]] = scene.func.blocks.map(fn(_) { [] })
+    let mut fills = chosen_fills(scene, excluded, wraps)
+    let mut failing = failing_fills(scene, fills, wraps)
+    while failing.len() > 0 {
+        for claimed in failing {
+            excluded[claimed.block] = excluded[claimed.block].push(claimed.fill)
+        }
+        fills = chosen_fills(scene, excluded, wraps)
+        failing = failing_fills(scene, fills, wraps)
+    }
+    if fills.all(fn(found) { found.len() == 0 }) { [] } else { fills }
+}
+
+fn chosen_fills(scene: Scene, excluded: List[List[Fill]], wraps: List[WrapAdd]) -> List[List[Fill]] {
+    let func = scene.func
+    let mut fills: List[List[Fill]] = func.blocks.map(fn(_) { [] })
+    let mut open: List[Option[OpenState]] = func.value_types.map(fn(_) { None })
+    let mut visited = func.blocks.map(fn(_) { false })
+    for block in scene.order {
+        let forward = earlier_arrivals(scene.arrivals[block], visited)
+        if block != 0 && forward.len() > 0 {
+            for list in func.blocks[block].params {
+                if !is_list(func.value_types[list]) || !arrives_open(scene, open, block, list, forward) {
+                    continue
+                }
+                match first_fill(scene, open, block, list, forward, excluded[block]) {
+                    Some(fill) => {
+                        fills[block] = fills[block].push(fill)
+                        open[list] = Some(fill_state(fill))
+                    }
+                    None => {}
+                }
+            }
+        }
+        walk_block(scene, mut open, block, wraps)
+        visited[block] = true
+    }
+    fills
+}
+
+fn earlier_arrivals(arrivals: List[Arrival], visited: List[Bool]) -> List[Arrival] {
+    arrivals.filter(fn(arrival) { visited[arrival.from] })
+}
+
+fn arrives_open(scene: Scene, open: List[Option[OpenState]], block: Int, list: Int, arrivals: List[Arrival]) -> Bool {
+    let params = scene.func.blocks[block].params
+    arrivals.all(fn(arrival) { open[passed_as(params, edge_args(scene, arrival), list)].is_some() })
+}
+
+fn first_fill(scene: Scene, open: List[Option[OpenState]], block: Int, list: Int, forward: List[Arrival], excluded: List[Fill]) -> Option[Fill] {
+    let params = scene.func.blocks[block].params
+    let int_params = params.filter(fn(param) { scene.func.value_types[param] == TyInt })
+    let first_count = match open[passed_as(params, edge_args(scene, forward[0]), list)] {
+        Some(state) => state.count,
+        None => return None,
+    }
+    let counts = distinct([first_count] + int_params).filter(fn(count) { in_scope(scene, count, block) })
+    let dones = int_params.map(fn(param) { Fill { list: list, count: 0, done: param, done_is_constant: false } }) + constant_done(scene, open, block, list, forward)
+    for count in counts {
+        for done in dones {
+            let fill = Fill { list: list, count: count, done: done.done, done_is_constant: done.done_is_constant }
+            if !excluded.contains(fill) && forward.all(fn(arrival) { fill_holds_on(scene, open, block, fill, arrival) }) {
+                return Some(fill)
+            }
+        }
+    }
+    None
+}
+
+fn distinct(values: List[Int]) -> List[Int] {
+    let mut found: List[Int] = []
+    for value in values {
+        if !found.contains(value) {
+            found = found.push(value)
+        }
+    }
+    found
+}
+
+fn constant_done(scene: Scene, open: List[Option[OpenState]], block: Int, list: Int, forward: List[Arrival]) -> List[Fill] {
+    let params = scene.func.blocks[block].params
+    let mut lowest = INT_MAX
+    for arrival in forward {
+        let state = match open[passed_as(params, edge_args(scene, arrival), list)] {
+            Some(found) => found,
+            None => return [],
+        }
+        let constants = readings_on(scene, state, arrival).filter(fn(reading) { reading.done == NO_DONE }).map(fn(reading) { reading.constant })
+        if constants.len() == 0 {
+            return []
+        }
+        lowest = min(lowest, constants.fold(INT_MIN, fn(high, constant) { max(high, constant) }))
+    }
+    [Fill { list: list, count: 0, done: lowest, done_is_constant: true }]
+}
+
+fn fill_holds_on(scene: Scene, open: List[Option[OpenState]], block: Int, fill: Fill, arrival: Arrival) -> Bool {
+    let params = scene.func.blocks[block].params
+    let args = edge_args(scene, arrival)
+    let state = match open[passed_as(params, args, fill.list)] {
+        Some(found) => found,
+        None => return false,
+    }
+    if state.count != passed_as(params, args, fill.count) {
+        return false
+    }
+    let readings = readings_on(scene, state, arrival)
+    if fill.done_is_constant {
+        return readings.any(fn(reading) { reading.done == NO_DONE && fill.done <= reading.constant })
+    }
+    let e = passed_as(params, args, fill.done)
+    readings.any(fn(reading) { value_at_most(scene, e, reading) || stepped_at_most(scene, e, reading) })
+}
+
+fn failing_fills(scene: Scene, fills: List[List[Fill]], wraps: List[WrapAdd]) -> List[ClaimedFill] {
+    let mut open: List[Option[OpenState]] = scene.func.value_types.map(fn(_) { None })
+    for block in scene.order {
+        for fill in fills[block] {
+            open[fill.list] = Some(fill_state(fill))
+        }
+        walk_block(scene, mut open, block, wraps)
+    }
+    let mut failing: List[ClaimedFill] = []
+    for block in scene.order {
+        for fill in fills[block] {
+            if !scene.arrivals[block].all(fn(arrival) { fill_holds_on(scene, open, block, fill, arrival) }) {
+                failing = failing.push(ClaimedFill { block: block, fill: fill })
+            }
+        }
+    }
+    failing
+}
+
+fn room_claims(scene: Scene) -> List[Int] {
+    let capacities = capacity_reads(scene)
+    let mut excluded = scene.func.value_types.map(fn(_) { false })
+    let mut rooms = chosen_rooms(scene, capacities, excluded)
+    let mut failing = failing_rooms(scene, rooms)
+    while failing.len() > 0 {
+        for param in failing {
+            excluded[param] = true
+        }
+        rooms = chosen_rooms(scene, capacities, excluded)
+        failing = failing_rooms(scene, rooms)
+    }
+    rooms
+}
+
+fn capacity_reads(scene: Scene) -> Map[Int, Int] {
+    let mut found: Map[Int, Int] = empty_map()
+    for block in scene.order {
+        for inst in scene.func.blocks[block].insts {
+            match inst.op {
+                OBuiltin { name, args, .. } if name == "list_capacity" && args.len() == 1 && inst.results.len() == 1 && !found.has_key(args[0]) => found = found.insert(args[0], inst.results[0]),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+fn chosen_rooms(scene: Scene, capacities: Map[Int, Int], excluded: List[Bool]) -> List[Int] {
+    let func = scene.func
+    let mut rooms = func.value_types.map(fn(_) { NOT_CLAIMED })
+    let mut visited = func.blocks.map(fn(_) { false })
+    for block in scene.order {
+        let forward = earlier_arrivals(scene.arrivals[block], visited)
+        if block != 0 && forward.len() > 0 {
+            let params = func.blocks[block].params
+            for param in params {
+                if excluded[param] || !is_list(func.value_types[param]) {
+                    continue
+                }
+                let room = rooms[passed_as(params, edge_args(scene, forward[0]), param)]
+                if room != NOT_CLAIMED && strictly_dominates(scene, scene.def_block[room], block) && forward.all(fn(arrival) { rooms[passed_as(params, edge_args(scene, arrival), param)] == room }) {
+                    rooms[param] = room
+                }
+            }
+        }
+        for inst in func.blocks[block].insts {
+            let key = result_key(inst)
+            match inst.op {
+                OBuiltin { name, args, .. } if name == "reserve" && args.len() == 2 && key != NO_RESULT => match capacities.get(key) {
+                    Some(capacity) => rooms[key] = capacity,
+                    None => {}
+                },
+                OBuiltin { name, args, .. } if name == "push_at" && args.len() == 4 && key != NO_RESULT && args[3] != NOT_CLAIMED && rooms[args[0]] == args[3] => rooms[key] = args[3],
+                _ => {}
+            }
+        }
+        visited[block] = true
+    }
+    rooms
+}
+
+fn failing_rooms(scene: Scene, rooms: List[Int]) -> List[Int] {
+    let mut failing: List[Int] = []
+    for block in scene.order {
+        let params = scene.func.blocks[block].params
+        for param in params {
+            if block != 0 && rooms[param] != NOT_CLAIMED && !scene.arrivals[block].all(fn(arrival) { rooms[passed_as(params, edge_args(scene, arrival), param)] == rooms[param] }) {
+                failing = failing.push(param)
+            }
+        }
+    }
+    failing
+}
+
+fn unclaimed_tally() -> Tally {
+    Tally { base: NOT_CLAIMED, shift: NOT_CLAIMED }
+}
+
+fn tally_claims(scene: Scene) -> List[Tally] {
+    let direct = direct_tallies(scene)
+    let steps = steps_by_one(scene)
+    let mut excluded = scene.func.value_types.map(fn(_) { false })
+    let mut tallies = chosen_tallies(scene, direct, steps, excluded)
+    let mut failing = failing_tallies(scene, direct, tallies)
+    while failing.len() > 0 {
+        for param in failing {
+            excluded[param] = true
+        }
+        tallies = chosen_tallies(scene, direct, steps, excluded)
+        failing = failing_tallies(scene, direct, tallies)
+    }
+    tallies
+}
+
+fn direct_tallies(scene: Scene) -> List[Tally] {
+    let func = scene.func
+    let mut tallies = func.value_types.map(fn(_) { unclaimed_tally() })
+    for block in scene.order {
+        for inst in func.blocks[block].insts {
+            match inst.op {
+                OBuiltin { name, args, .. } if name == "wrapping_sub" && args.len() == 2 && inst.results.len() == 1 => match length_of(scene, args[0]) {
+                    Some(list) if tallies[list].base == NOT_CLAIMED && !is_block_param(scene, list) => tallies[list] = Tally { base: args[1], shift: inst.results[0] },
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+    tallies
+}
+
+fn is_block_param(scene: Scene, value: Int) -> Bool {
+    match scene.defs[value] {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+fn length_of(scene: Scene, value: Int) -> Option[Int] {
+    match scene.defs[value] {
+        Some(OBuiltin { name, args, .. }) if name == "len" && args.len() == 1 && is_list(scene.func.value_types[args[0]]) => Some(args[0]),
+        _ => None,
+    }
+}
+
+fn steps_by_one(scene: Scene) -> Map[Int, Int] {
+    let passed = edge_values(scene)
+    let mut steps: Map[Int, Int] = empty_map()
+    for block in scene.order {
+        for inst in scene.func.blocks[block].insts {
+            let key = result_key(inst)
+            match one_less(scene, inst.op) {
+                Some(before) if key != NO_RESULT => {
+                    let better = match steps.get(before) {
+                        Some(earlier) => !passed[earlier] && passed[key],
+                        None => true,
+                    }
+                    if better {
+                        steps = steps.insert(before, key)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    steps
+}
+
+fn one_less(scene: Scene, op: Op) -> Option[Int] {
+    match op {
+        OArith { op, lhs, rhs, .. } if is_add(op) && scene.func.value_types[lhs] == TyInt => if int_operand(scene, rhs) == Some(1) { Some(lhs) } else if int_operand(scene, lhs) == Some(1) { Some(rhs) } else { None },
+        OBuiltin { name, args, .. } if name == "wrapping_add" && args.len() == 2 && int_operand(scene, args[1]) == Some(1) => Some(args[0]),
+        _ => None,
+    }
+}
+
+fn edge_values(scene: Scene) -> List[Bool] {
+    let mut passed = scene.func.value_types.map(fn(_) { false })
+    for block in scene.order {
+        for edge in term_edges(scene.func.blocks[block].term) {
+            for arg in edge.args {
+                passed[arg] = true
+            }
+        }
+    }
+    passed
+}
+
+fn chosen_tallies(scene: Scene, direct: List[Tally], steps: Map[Int, Int], excluded: List[Bool]) -> List[Tally] {
+    let func = scene.func
+    let mut tallies = direct
+    let mut visited = func.blocks.map(fn(_) { false })
+    for block in scene.order {
+        let forward = earlier_arrivals(scene.arrivals[block], visited)
+        if block != 0 && forward.len() > 0 {
+            for param in func.blocks[block].params {
+                if excluded[param] || tallies[param].base != NOT_CLAIMED || !is_list(func.value_types[param]) {
+                    continue
+                }
+                match param_tally(scene, tallies, block, param, forward) {
+                    Some(tally) => tallies[param] = tally,
+                    None => {}
+                }
+            }
+        }
+        for inst in func.blocks[block].insts {
+            let key = result_key(inst)
+            match inst.op {
+                OBuiltin { name, args, .. } if name == "push_at" && args.len() == 4 && key != NO_RESULT && tallies[key].base == NOT_CLAIMED && tallies[args[0]].base != NOT_CLAIMED => match steps.get(tallies[args[0]].base) {
+                    Some(next) => tallies[key] = Tally { base: next, shift: tallies[args[0]].shift },
+                    None => {}
+                },
+                _ => {}
+            }
+        }
+        visited[block] = true
+    }
+    tallies
+}
+
+fn param_tally(scene: Scene, tallies: List[Tally], block: Int, param: Int, forward: List[Arrival]) -> Option[Tally] {
+    let params = scene.func.blocks[block].params
+    let incoming = forward.map(fn(arrival) { tallies[passed_as(params, edge_args(scene, arrival), param)] })
+    let shift = incoming[0].shift
+    if incoming.any(fn(tally) { tally.base == NOT_CLAIMED || tally.shift != shift }) || !strictly_dominates(scene, scene.def_block[shift], block) {
+        return None
+    }
+    for base in params.filter(fn(value) { scene.func.value_types[value] == TyInt }) {
+        if range(0, forward.len()).all(fn(at) { incoming[at].base == passed_as(params, edge_args(scene, forward[at]), base) }) {
+            return Some(Tally { base: base, shift: shift })
+        }
+    }
+    let base = incoming[0].base
+    if !params.contains(base) && incoming.all(fn(tally) { tally.base == base }) { Some(Tally { base: base, shift: shift }) } else { None }
+}
+
+fn failing_tallies(scene: Scene, direct: List[Tally], tallies: List[Tally]) -> List[Int] {
+    let mut failing: List[Int] = []
+    for block in scene.order {
+        let params = scene.func.blocks[block].params
+        for param in params {
+            let tally = tallies[param]
+            if block == 0 || tally.base == NOT_CLAIMED || direct[param].base != NOT_CLAIMED {
+                continue
+            }
+            if !scene.arrivals[block].all(fn(arrival) { tallies[passed_as(params, edge_args(scene, arrival), param)] == Tally { base: passed_as(params, edge_args(scene, arrival), tally.base), shift: tally.shift } }) {
+                failing = failing.push(param)
+            }
+        }
+    }
+    failing
+}
+
+fn test_site() -> Site {
+    Site { module_index: 0, at: Span { start: 0, end: 0 }, inlined_at: [] }
+}
+
+fn index_then_next() -> Func {
+    let site = test_site()
+    let insts = [
+        Inst { results: [1], op: OBuiltin { name: "len", args: [0], site: site } },
+        Inst { results: [2], op: OInt(1) },
+        Inst { results: [3], op: OArith { op: OpAdd, lhs: 1, rhs: 2, site: site } },
+        Inst { results: [4], op: OIndex { base: 0, index: 1, site: site } },
+        Inst { results: [5], op: OIndex { base: 0, index: 3, site: site } },
+        Inst { results: [6], op: OIndex { base: 0, index: 1, site: site } },
+    ]
+    let entry = IrBlock { params: [0], insts: insts, term: TReturn([4]) }
+    Func { name: "index_then_next", module_index: 0, results: [TyInt], value_types: [TyList(TyInt), TyInt, TyInt, TyInt, TyInt, TyInt, TyInt], blocks: [entry], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
+}
+
+fn decided(func: Func) -> Func {
+    let mut found = func
+    found.witness = witness_of(func, empty_map(), [], true, [])
+    found
+}
+
+test "an index before its successor is tested as the successor, which and a repeat are covered by it, and len + 1 is free" {
+    let func = decided(index_then_next())
+    assert check_of(func, 3) == CheckFree
+    assert check_of(func, 4) == CheckTestedAs { later: 3 }
+    assert check_of(func, 5) == CheckCovered { by: 4 }
+    assert check_of(func, 6) == CheckCovered { by: 4 }
+    assert operand_problems(func).len() == 0
+}
+
+test "the operand asserts refuse a cover by no earlier access and a later index no access starts" {
+    let mut func = decided(index_then_next())
+    func.witness.checks[6] = CheckCovered { by: 6 }
+    func.witness.checks[4] = CheckTestedAs { later: 2 }
+    assert operand_problems(func).len() == 2
+}
+
+test "the later-site search goes by kind" {
+    let site = test_site()
+    let insts = [
+        Inst { results: [4], op: OIndex { base: 0, index: 1, site: site } },
+        Inst { results: [5], op: OBuiltin { name: "put_le64", args: [2, 3, 1], site: site } },
+        Inst { results: [6], op: OIndex { base: 0, index: 2, site: site } },
+    ]
+    assert later_access(insts, 0, false).map(fn(found) { found.start }) == Some(2)
+    assert later_access(insts, 0, true).map(fn(found) { found.start }) == Some(3)
+    assert later_access(insts, 2, false) == None
+}
+
+test "without builtin entries a poke is not asked, so it covers no later access" {
+    let mut func = index_then_next()
+    func.blocks[0].insts[3] = Inst { results: [4], op: OBuiltin { name: "poke", args: [0, 1, 2], site: test_site() } }
+    func.blocks[0].insts[4] = Inst { results: [5], op: OIndex { base: 0, index: 3, site: test_site() } }
+    func.witness = witness_of(func, empty_map(), [], false, [])
+    assert check_of(func, 4) == CheckKept
+    assert check_of(func, 5) == CheckKept
+}
+
+fn op_at(results: List[Int], op: Op) -> Inst {
+    Inst { results: results, op: op }
+}
+
+fn named(name: Str, args: List[Int]) -> Op {
+    OBuiltin { name: name, args: args, site: test_site() }
+}
+
+fn block_of(params: List[Int], insts: List[Inst], term: Term) -> IrBlock {
+    IrBlock { params: params, insts: insts, term: term }
+}
+
+fn jump_to(target: Int, args: List[Int]) -> Term {
+    TJump(Edge { target: target, args: args })
+}
+
+fn branch_on(cond: Int, then_target: Int, else_target: Int) -> Term {
+    TBranch { cond: cond, then_edge: Edge { target: then_target, args: [] }, else_edge: Edge { target: else_target, args: [] } }
+}
+
+fn less(lhs: Int, rhs: Int) -> Op {
+    OCompare { op: OpLt, lhs: lhs, rhs: rhs }
+}
+
+fn plus(lhs: Int, rhs: Int) -> Op {
+    OArith { op: OpAdd, lhs: lhs, rhs: rhs, site: test_site() }
+}
+
+fn stored_at(base: Int, index: Int, value: Int) -> Op {
+    OSetIndex { base: base, index: index, value: value, site: test_site() }
+}
+
+fn ints() -> Ty {
+    TyList(TyInt)
+}
+
+fn func_of(types: List[Ty], blocks: List[IrBlock], results: List[Ty]) -> Func {
+    Func { name: "fills", module_index: 0, results: results, value_types: types, blocks: blocks, transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
+}
+
+fn produced(func: Func, unit_params: List[Int]) -> Witness {
+    witness_of(func, empty_map(), [], true, unit_params)
+}
+
+fn opens_at(witness: Witness, block: Int) -> List[Fill] {
+    if block < witness.opens.len() { witness.opens[block] } else { [] }
+}
+
+fn fill(list: Int, count: Int, done: Int) -> Fill {
+    Fill { list: list, count: count, done: done, done_is_constant: false }
+}
+
+fn filled_map(step: Int) -> Func {
+    func_of([ints(), TyInt, ints(), TyInt, TyInt, ints(), TyBool, TyInt, ints(), TyInt, TyInt], [
+        block_of([0], [op_at([1], named("len", [0])), op_at([2], named("unfilled_list", [1])), op_at([3], OInt(0))], jump_to(1, [3, 2])),
+        block_of([4, 5], [op_at([6], less(4, 1))], branch_on(6, 2, 3)),
+        block_of([], [op_at([7], OIndex { base: 0, index: 4, site: test_site() }), op_at([9], OInt(step)), op_at([10], plus(4, 9)), op_at([8], stored_at(5, 4, 7))], jump_to(1, [10, 8])),
+        block_of([], [], TReturn([5])),
+    ], [ints()])
+}
+
+fn nothing_done(list: Int, count: Int) -> Fill {
+    Fill { list: list, count: count, done: 0, done_is_constant: true }
+}
+
+test "the filled map: the head's list is filled up to its index; a latch passing index + 2 leaves only nothing done" {
+    assert opens_at(produced(filled_map(1), []), 1) == [fill(5, 1, 4)]
+    assert opens_at(produced(filled_map(2), []), 1) == [nothing_done(5, 1)]
+}
+
+fn packed_filter() -> Func {
+    let body = [
+        op_at([8], OIndex { base: 0, index: 4, site: test_site() }), op_at([9], less(8, 3)), op_at([10], stored_at(5, 6, 8)),
+        op_at([11], OInt(1)), op_at([16], OInt(1)), op_at([12], OSelect { cond: 9, then_value: 16, else_value: 3 }),
+        op_at([13], named("wrapping_add", [6, 12])), op_at([14], plus(4, 11)),
+    ]
+    func_of([ints(), TyInt, ints(), TyInt, TyInt, ints(), TyInt, TyBool, TyInt, TyBool, ints(), TyInt, TyInt, TyInt, TyInt, ints(), TyInt], [
+        block_of([0], [op_at([1], named("len", [0])), op_at([2], named("unfilled_list", [1])), op_at([3], OInt(0))], jump_to(1, [3, 2, 3])),
+        block_of([4, 5, 6], [op_at([7], less(4, 1))], branch_on(7, 2, 3)),
+        block_of([], body, jump_to(1, [14, 10, 13])),
+        block_of([], [op_at([15], named("take", [5, 6]))], TReturn([15])),
+    ], [ints()])
+}
+
+test "the packed filter: the done amount is the kept count, which steps by a select of 1 or 0, not the index" {
+    assert opens_at(produced(packed_filter(), []), 1) == [fill(5, 1, 6)]
+}
+
+test "the unrolled map needs no fill" {
+    let insts = [
+        op_at([1], OInt(2)), op_at([2], named("unfilled_list", [1])), op_at([3], OInt(0)), op_at([4], OIndex { base: 0, index: 3, site: test_site() }),
+        op_at([5], stored_at(2, 3, 4)), op_at([6], OInt(1)), op_at([7], stored_at(5, 6, 4)),
+    ]
+    let func = func_of([ints(), TyInt, ints(), TyInt, TyInt, ints(), TyInt, ints()], [block_of([0], insts, TReturn([7]))], [ints()])
+    assert produced(func, []).opens == []
+}
+
+fn parallel_map(unit_args: List[Int]) -> Func {
+    func_of([ints(), TyInt, ints(), TyInt, TyInt, ints(), TyBool, TyInt, ints(), TyInt, TyInt], [
+        block_of([0], [op_at([1], named("len", [0])), op_at([2], named("unfilled_list", [1])), op_at([3], OParallel { unit: 1, args: unit_args, site: test_site() })], jump_to(1, [3, 2])),
+        block_of([4, 5], [op_at([6], less(4, 1))], branch_on(6, 2, 3)),
+        block_of([], [op_at([7], OIndex { base: 0, index: 4, site: test_site() }), op_at([8], stored_at(5, 4, 7)), op_at([9], OInt(1)), op_at([10], plus(4, 9))], jump_to(1, [10, 8])),
+        block_of([], [], TReturn([5])),
+    ], [ints()])
+}
+
+test "the parallel map resumes at the site's result; a unit of another arity or args[1] not the open list leave nothing done" {
+    assert opens_at(produced(parallel_map([1, 2, 0]), [0, 4]), 1) == [fill(5, 1, 4)]
+    assert opens_at(produced(parallel_map([1, 2, 0]), [0, 5]), 1) == [nothing_done(5, 1)]
+    assert opens_at(produced(parallel_map([1, 0, 2]), [0, 4]), 1) == [nothing_done(5, 1)]
+}
+
+fn parallel_filter() -> Func {
+    let scan = [
+        op_at([10], named("region_end", [5])), op_at([11], named("region_total", [5])), op_at([30], named("region_start", [5])), op_at([12], named("region_gather", [6, 30, 7, 11])),
+        op_at([13], named("wrapping_add", [7, 11])), op_at([14], OInt(1)), op_at([15], plus(5, 14)),
+    ]
+    let packed = [
+        op_at([24], OIndex { base: 0, index: 20, site: test_site() }), op_at([25], less(24, 3)), op_at([26], stored_at(21, 22, 24)),
+        op_at([17], OInt(1)), op_at([27], OSelect { cond: 25, then_value: 17, else_value: 3 }), op_at([28], named("wrapping_add", [22, 27])), op_at([29], plus(20, 17)),
+    ]
+    let types = [
+        ints(), TyInt, ints(), TyInt, TyInt, TyInt, ints(), TyInt, TyInt, TyBool,
+        TyInt, TyInt, ints(), TyInt, TyInt, TyInt, ints(), TyInt, TyInt, TyInt,
+        TyInt, ints(), TyInt, TyBool, TyInt, TyBool, ints(), TyInt, TyInt, TyInt, TyInt,
+    ]
+    func_of(types, [
+        block_of([0], [op_at([1], named("len", [0])), op_at([2], named("unfilled_list", [1])), op_at([3], OInt(0)), op_at([4], OParallel { unit: 1, args: [1, 2, 0], site: test_site() })], jump_to(1, [3, 2, 3, 3])),
+        block_of([5, 6, 7, 8], [op_at([9], less(5, 4))], branch_on(9, 2, 3)),
+        block_of([], scan, jump_to(1, [15, 12, 13, 10])),
+        block_of([], [], jump_to(4, [8, 6, 7])),
+        block_of([20, 21, 22], [op_at([23], less(20, 1))], branch_on(23, 5, 6)),
+        block_of([], packed, jump_to(4, [29, 26, 28])),
+        block_of([], [op_at([16], named("take", [21, 22]))], TReturn([16])),
+    ], [ints()])
+}
+
+test "the parallel packed filter: the scan header is filled up to its kept count through the gather, the packed loop after it too" {
+    let witness = produced(parallel_filter(), [0, 5])
+    assert opens_at(witness, 1) == [fill(6, 1, 7)]
+    assert opens_at(witness, 4) == [fill(21, 1, 22)]
+}
+
+fn text_filter(site: Op) -> Func {
+    let scan = [
+        op_at([11], named("region_total", [5])), op_at([20], named("region_start", [5])), op_at([12], named("region_gather", [6, 20, 7, 11])),
+        op_at([13], named("wrapping_add", [7, 11])), op_at([14], OInt(1)), op_at([15], plus(5, 14)),
+    ]
+    let texts = TyList(TyStr)
+    func_of([texts, TyInt, texts, TyInt, TyInt, TyInt, texts, TyInt, TyInt, TyBool, TyInt, TyInt, texts, TyInt, TyInt, TyInt, texts, TyInt, TyInt, TyInt, TyInt], [
+        block_of([0], [op_at([1], named("len", [0])), op_at([2], named("reserved_texts", [1])), op_at([3], OInt(0)), op_at([4], site)], jump_to(1, [3, 2, 3])),
+        block_of([5, 6, 7], [op_at([9], less(5, 4))], branch_on(9, 2, 3)),
+        block_of([], scan, jump_to(1, [15, 12, 13])),
+        block_of([], [op_at([16], named("region_adopt", [6, 7]))], TReturn([16])),
+    ], [texts])
+}
+
+test "the text filter: a reserved list reaching its gather through the scan header is filled there, with the site struck too" {
+    assert opens_at(produced(text_filter(OParallel { unit: 1, args: [1, 2, 0], site: test_site() }), [0, 5]), 1) == [fill(6, 1, 7)]
+    assert opens_at(produced(text_filter(OInt(0)), [0, 5]), 1) == [fill(6, 1, 7)]
+}
+
+fn counted_loop(step: Int, measured_after: Bool) -> Func {
+    let range_count_after = if measured_after { [op_at([14], named("len", [8])), op_at([15], named("wrapping_sub", [14, 2]))] } else { [] }
+    func_of([TyInt, ints(), TyInt, ints(), TyInt, TyInt, TyInt, TyInt, ints(), TyBool, TyInt, ints(), TyInt, TyInt, TyInt, TyInt], [
+        block_of([0], [
+            op_at([1], OList([])), op_at([2], OInt(0)), op_at([3], named("reserve", [1, 0])), op_at([4], named("list_capacity", [3])),
+            op_at([5], named("len", [3])), op_at([6], named("wrapping_sub", [5, 2])),
+        ], jump_to(1, [2, 3])),
+        block_of([7, 8], [op_at([9], less(7, 0))], branch_on(9, 2, 3)),
+        block_of([], [op_at([10], named("wrapping_add", [7, 6])), op_at([11], named("push_at", [8, 10, 7, 4])), op_at([12], OInt(step)), op_at([13], plus(7, 12))], jump_to(1, [13, 11])),
+        block_of([], range_count_after, TReturn([8])),
+    ], [ints()])
+}
+
+fn tally(base: Int, shift: Int) -> Tally {
+    Tally { base: base, shift: shift }
+}
+
+test "the counted push loop: room from the reserve through the head and the push, tallies counted by the index" {
+    let witness = produced(counted_loop(1, false), [])
+    assert [3, 8, 11].map(fn(value) { witness.rooms[value] }) == [4, 4, 4]
+    assert [3, 8, 11].map(fn(value) { witness.tallies[value] }) == [tally(2, 6), tally(7, 6), tally(13, 6)]
+    assert witness.rooms[1] == NOT_CLAIMED
+}
+
+test "a range count over the built list after the loop is no tally of the head's list" {
+    let witness = produced(counted_loop(1, true), [])
+    assert [3, 8, 11].map(fn(value) { witness.tallies[value] }) == [tally(2, 6), tally(7, 6), tally(13, 6)]
+}
+
+test "a counted push whose index steps by 2 keeps its room but loses the head's tally" {
+    let witness = produced(counted_loop(2, false), [])
+    assert witness.rooms[8] == 4
+    assert witness.tallies[3] == tally(2, 6)
+    assert witness.tallies[8] == unclaimed_tally()
+    assert witness.tallies[11] == unclaimed_tally()
+}
+
+fn push_beside_reserve(pushed: Int) -> Func {
+    func_of([TyInt, ints(), TyInt, ints(), TyInt, ints()], [
+        block_of([0], [
+            op_at([1], OList([])), op_at([2], OInt(0)), op_at([3], named("reserve", [1, 2])), op_at([4], named("list_capacity", [3])),
+            op_at([5], named("push_at", [pushed, 2, 0, 4])),
+        ], TReturn([5])),
+    ], [ints()])
+}
+
+test "a push_at keeps a room only when its list has that room" {
+    assert produced(push_beside_reserve(3), []).rooms[5] == 4
+    assert produced(push_beside_reserve(1), []).rooms[5] == NOT_CLAIMED
+}

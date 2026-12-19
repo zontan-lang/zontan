@@ -61,7 +61,7 @@ cat "$work/corpus.txt" >> "$work/mutant-cases.txt"
 sed -e 's/^module check$/module check_mutant/' -e 's/import std.regex /import regex_mutant /' "$here/check.zt" > "$work/check_mutant.zt"
 
 plain_copy() {
-    sed -e 's/^module regex$/module regex_mutant/' -e '/^import std.native/d' -e 's/raw_byte_at(/byte_at(/g' \
+    sed -e 's/^module regex$/module regex_mutant/' -e '/^import std.native/d' \
         -e 's/scan_byte(/scan_byte_plain(/g' -e 's/fail("regex/unreachable("regex/' "$@" "$root/lib/std/regex.zt"
     printf '%s\n' '' 'fn scan_byte_plain(s: Str, byte: Int, start: Int, end: Int) -> Int {' '    let mut at = start' \
         '    while at < end && byte_at(s, at) != byte {' '        at += 1' '    }' '    at' '}'

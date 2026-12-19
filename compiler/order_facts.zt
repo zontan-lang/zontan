@@ -1,0 +1,199 @@
+module order_facts
+
+import ast (BinaryOp)
+import ir (Op, Edge, Inst)
+
+const PAIR_STRIDE: Int = 4_294_967_296
+const LEARNED_PAIRS_LIMIT: Int = 4096
+
+pub struct Bounds {
+    less: Map[Int, Bool],
+}
+
+pub struct Less {
+    smaller: Int,
+    larger: Int,
+}
+
+pub fn pair_key(smaller: Int, larger: Int) -> Int {
+    smaller * PAIR_STRIDE + larger
+}
+
+pub fn pair_smaller(key: Int) -> Int {
+    key / PAIR_STRIDE
+}
+
+pub fn pair_larger(key: Int) -> Int {
+    key % PAIR_STRIDE
+}
+
+pub fn no_bounds() -> Bounds {
+    Bounds { less: empty_map() }
+}
+
+pub fn bounds_less(smaller: Int, larger: Int) -> Bounds {
+    bounds_add(no_bounds(), smaller, larger)
+}
+
+pub fn bounds_add(bounds: Bounds, smaller: Int, larger: Int) -> Bounds {
+    Bounds { less: bounds.less.insert(pair_key(smaller, larger), true) }
+}
+
+pub fn bounds_union(bounds: Bounds, other: Bounds) -> Bounds {
+    let mut less = bounds.less
+    for entry in other.less {
+        less = less.insert(entry.key, true)
+    }
+    Bounds { less: less }
+}
+
+pub fn bounds_intersection(bounds: Bounds, other: Bounds) -> Bounds {
+    let mut less: Map[Int, Bool] = empty_map()
+    for entry in bounds.less {
+        if other.less.has_key(entry.key) {
+            less = less.insert(entry.key, true)
+        }
+    }
+    Bounds { less: less }
+}
+
+pub fn bounds_without(bounds: Bounds, other: Bounds) -> Bounds {
+    let mut less: Map[Int, Bool] = empty_map()
+    for entry in bounds.less {
+        if !other.less.has_key(entry.key) {
+            less = less.insert(entry.key, true)
+        }
+    }
+    Bounds { less: less }
+}
+
+pub fn bounds_holds(bounds: Bounds, smaller: Int, larger: Int) -> Bool {
+    bounds.less.has_key(pair_key(smaller, larger))
+}
+
+pub fn bounds_ordered(bounds: Bounds, a: Int, b: Int) -> Bool {
+    bounds_holds(bounds, a, b) || bounds_holds(bounds, b, a)
+}
+
+pub fn bounds_with(closed: Bounds, smaller: Int, larger: Int) -> Bounds {
+    let uppers = bounds_upper_limits(closed, larger).push(larger)
+    let mut less = closed.less
+    for lower in bounds_lower_limits(closed, smaller).push(smaller) {
+        for upper in uppers {
+            if lower != upper {
+                less = less.insert(pair_key(lower, upper), true)
+            }
+        }
+    }
+    Bounds { less: less }
+}
+
+pub fn bounds_upper_limits(bounds: Bounds, value: Int) -> List[Int] {
+    let mut found: List[Int] = []
+    for entry in bounds.less {
+        if pair_smaller(entry.key) == value {
+            found = found.push(pair_larger(entry.key))
+        }
+    }
+    found
+}
+
+pub fn bounds_lower_limits(bounds: Bounds, value: Int) -> List[Int] {
+    let mut found: List[Int] = []
+    for entry in bounds.less {
+        if pair_larger(entry.key) == value {
+            found = found.push(pair_smaller(entry.key))
+        }
+    }
+    found
+}
+
+pub fn transitive(start: Bounds) -> Bounds {
+    let mut bounds = start
+    let mut growing = true
+    while growing {
+        let mut uppers: Map[Int, List[Int]] = empty_map()
+        for entry in bounds.less {
+            let smaller = pair_smaller(entry.key)
+            uppers = uppers.insert(smaller, uppers.get(smaller).unwrap_or([]).push(pair_larger(entry.key)))
+        }
+        let mut chained: List[Int] = []
+        for entry in bounds.less {
+            let a = pair_smaller(entry.key)
+            for c in uppers.get(pair_larger(entry.key)).unwrap_or([]) {
+                if a != c && !bounds.less.has_key(pair_key(a, c)) {
+                    chained = chained.push(pair_key(a, c))
+                }
+            }
+        }
+        growing = chained.len() > 0
+        for key in chained {
+            bounds.less = bounds.less.insert(key, true)
+        }
+    }
+    bounds
+}
+
+fn image(value: Int, edge: Edge, params: List[Int]) -> List[Int] {
+    let mut found: List[Int] = []
+    for position in range(0, min(edge.args.len(), params.len())) {
+        if edge.args[position] == value {
+            found = found.push(params[position])
+        }
+    }
+    if !params.contains(value) {
+        found = found.push(value)
+    }
+    found
+}
+
+pub fn across(bounds: Bounds, edge: Edge, params: List[Int]) -> Bounds {
+    let mut less: Map[Int, Bool] = empty_map()
+    for entry in bounds.less {
+        let larger_images = image(pair_larger(entry.key), edge, params)
+        for a in image(pair_smaller(entry.key), edge, params) {
+            for b in larger_images {
+                if b != a {
+                    less = less.insert(pair_key(a, b), true)
+                }
+            }
+        }
+    }
+    Bounds { less: less }
+}
+
+pub fn step_order(op: Op, result: Int, constants: Map[Int, Int]) -> Option[Less] {
+    match op {
+        OArith { op, lhs, rhs, .. } => match constants.get(rhs) {
+            Some(step) => {
+                if (op == OpAdd && step > 0) || (op == OpSub && step < 0) {
+                    Some(Less { smaller: lhs, larger: result })
+                } else if (op == OpAdd && step < 0) || (op == OpSub && step > 0) {
+                    Some(Less { smaller: result, larger: lhs })
+                } else {
+                    None
+                }
+            }
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn learn_step(facts: Bounds, inst: Inst, constants: Map[Int, Int]) -> Bounds {
+    if inst.results.len() != 1 || facts.less.len() >= LEARNED_PAIRS_LIMIT {
+        return facts
+    }
+    match step_order(inst.op, inst.results[0], constants) {
+        Some(order) => bounds_with(facts, order.smaller, order.larger),
+        None => facts,
+    }
+}
+
+pub fn bounds_pairs(bounds: Bounds) -> List[Less] {
+    let mut keys: List[Int] = []
+    for entry in bounds.less {
+        keys = keys.push(entry.key)
+    }
+    keys.sort().map(fn(key) { Less { smaller: pair_smaller(key), larger: pair_larger(key) } })
+}

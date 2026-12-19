@@ -1,19 +1,21 @@
 module check
 
 import std.fs (read_file, FsError)
-import diag (Span, Diagnostic, new_span, make_error, with_fix, line_index, position, by_start)
+import diag (Span, Diagnostic, new_span, make_error, with_fix, line_index, position, by_start, apply_fixes)
 import ast (Ast, Module, Import, ItemKind, FnDecl, QualifiedVariant)
-import types (Ty, AdtDef, FnSig, GlobalRef, Origin)
-import parser (parse)
+import types (Ty, AdtDef, FnSig, FnNeeds, GlobalRef, Origin)
+import parser (parse, NO_MODULE_LINE)
+import lexer (keyword_from_word)
 import nesting (too_deep_to_check)
-import program (Symbol, Export, ModuleInfo, lookup, StdModule, Builtins, Program, Ctx, NO_ADT, empty_program, std_module, common_std_module, is_internal_std, CALENDAR_MODULE, TIME_MODULE)
+import program (Symbol, Export, ModuleInfo, lookup, item_key, StdModule, Builtins, Program, Ctx, NO_ADT, empty_program, std_module, common_std_module, is_internal_std, body_published_under)
 import declare (Declared, declare_module)
 import body (BodyFacts, ExprType, GlobalEntry, check_fn, check_test, check_const)
-import stdlib (StdSource, prelude_source, std_sources, std_bodies, native_std)
+import stdlib (StdSource, prelude_source, std_sources, std_bodies, std_body_source, native_std)
 import ir (tls_capable)
 import ca_bundle (HOST_ROOTS_MODULE, host_roots_store, roots_module_source)
 import instance_growth (GenericBody, growing_instances)
-import const_ints (const_int, const_key)
+import fn_needs (placed, with_needs_of_callees, unmet_at_calls)
+import const_ints (const_int, const_key, refers_to_itself)
 
 struct Loader {
     program: Program,
@@ -73,6 +75,7 @@ struct CheckedBodies {
 struct PrivateFn {
     decl: FnDecl,
     sig: Int,
+    span: Span,
 }
 
 pub fn check_source(path: Str, source: Str) -> List[Diagnostic] uses fs {
@@ -84,20 +87,24 @@ pub fn check_program(path: Str, source: Str) -> Checked uses fs {
 }
 
 pub fn check_program_with(path: Str, source: Str, extra_std: List[StdSource], std_dir: Option[Str]) -> Checked uses fs {
-    checked_with_loader(new_loader(extra_std, std_dir), path, source)
+    checked_with_loader(new_loader(extra_std, std_dir), path, source, None)
+}
+
+pub fn check_reached_from(path: Str, source: Str, extra_std: List[StdSource], roots: List[Str]) -> Checked uses fs {
+    checked_with_loader(new_loader(extra_std, None), path, source, Some(roots))
 }
 
 pub fn check_linked_program(path: Str, source: Str, std_dir: Option[Str], cert_file: Option[Str]) -> Checked uses fs {
     let mut loader = new_loader([], std_dir)
     loader.links_tls = true
     loader.cert_file = cert_file
-    checked_with_loader(loader, path, source)
+    checked_with_loader(loader, path, source, None)
 }
 
-fn checked_with_loader(start: Loader, path: Str, source: Str) -> Checked uses fs {
+fn checked_with_loader(start: Loader, path: Str, source: Str, roots: Option[List[Str]]) -> Checked uses fs {
     let mut loader = start
     loader.root_dir = directory_of(path)
-    let checked = check_module(mut loader, path, source)
+    let checked = check_module(mut loader, path, source, roots)
     let program = loader.program
     Checked { diagnostics: checked.diagnostics, modules: loader.modules, adts: program.adts, fns: program.fns, builtins: program.builtins }
 }
@@ -158,6 +165,13 @@ fn new_loader(extra_std: List[StdSource], std_dir: Option[Str]) -> Loader {
     Loader { program: program, loaded: empty_map(), stack: [], modules: [], checks_runtime: extra_std.len() > 0, std_dir: std_dir, links_tls: false, cert_file: None, root_dir: "." }
 }
 
+fn refers_to_itself_by_name(ctx: Ctx, name: Str, item: Int) -> Bool {
+    match ctx.scope.get(name) {
+        Some(SymConst(_, OriginItem(owner, _))) => refers_to_itself(ctx, owner, item),
+        _ => false,
+    }
+}
+
 fn declare_std_builtin(program: Program, source: Str) -> Declared {
     let parsed = parse(source)
     let imports = parsed.tree.imports.map(fn(import_decl) { declared_std_info(program, import_decl.path.map(fn(part) { part.text }).join(".")) })
@@ -187,19 +201,21 @@ fn builtin_adt(prelude: Declared, name: Str) -> Int {
     }
 }
 
-fn check_module(loader: mut Loader, path: Str, source: Str) -> CheckedModule uses fs {
+fn check_module(loader: mut Loader, path: Str, source: Str, roots: Option[List[Str]]) -> CheckedModule uses fs {
     let shown = shown_path(loader.root_dir, path)
     let parsed = parse(source)
-    let syntax = if parsed.diagnostics.len() > 0 { parsed.diagnostics } else { too_deep_to_check(parsed.ast) }
+    let broken = parsed.diagnostics.filter(fn(found) { found.message != NO_MODULE_LINE })
+    let no_module_line = parsed.diagnostics.filter(fn(found) { found.message == NO_MODULE_LINE }).map(fn(found) { naming_the_module(found, path, broken.len() == 0) })
+    let syntax = if broken.len() > 0 { broken } else { too_deep_to_check(parsed.ast) }
     if syntax.len() > 0 {
         let unchecked = parsed.tree.qualified_variants.map(fn(found) { qualified_variant_error(found, false) })
-        let reported = syntax.concat(unchecked).sort_by(by_start)
+        let reported = no_module_line.concat(syntax).concat(unchecked).sort_by(by_start)
         let info = ModuleInfo { exports: empty_map(), error_summary: summarize(shown, source, reported) }
         return CheckedModule { diagnostics: reported, info: info, index: None }
     }
     let mut diagnostics: List[Diagnostic] = match module_name_mismatch(path, parsed.tree) {
         Some(mismatch) => [mismatch],
-        None => [],
+        None => no_module_line,
     }
     loader.stack = loader.stack.push(module_key(path))
     let embedded = is_embedded_std(path, source) || is_std_dir_body(loader.std_dir, path, source)
@@ -230,7 +246,7 @@ fn check_module(loader: mut Loader, path: Str, source: Str) -> CheckedModule use
         }
     }
     let variant_errors = parsed.tree.qualified_variants.map(fn(found) { qualified_variant_error(found, names_its_variant(declared.ctx, found)) })
-    let checked = check_bodies(declared)
+    let checked = check_bodies(declared, if embedded { "" } else { shown }, roots)
     loader.program = checked.program
     let others = diagnostics.concat(variant_errors).concat(checked.diagnostics).concat(declared.diagnostics)
     let sorted = if others.len() > 0 { others.sort_by(by_start) } else { checked.unsolved_lets }
@@ -352,10 +368,10 @@ fn load_std(loader: mut Loader, importer: Str, from_std_body: Bool, import_decl:
             if imports_tls_capable(loader, dotted, import_decl) {
                 load_tls(mut loader, at, mut diagnostics)
             }
-            if imports_calendar(dotted, found, import_decl) {
-                return Some(with_calendar(mut loader, found, at, mut diagnostics))
+            match body_published_under(dotted) {
+                Some(body) if imports_beyond(found, import_decl) => Some(with_published_body(mut loader, dotted, body, found, at, mut diagnostics)),
+                _ => Some(LoadedInfo { info: found, index: None }),
             }
-            Some(LoadedInfo { info: found, index: None })
         }
         None => {
             let beside = read_file(import_file(importer, names)).is_ok()
@@ -369,21 +385,21 @@ fn imports_tls_capable(loader: Loader, dotted: Str, import_decl: Import) -> Bool
     loader.links_tls && !loader.checks_runtime && dotted == "std.net" && import_decl.names.any(fn(name) { tls_capable().contains(name.text) })
 }
 
-fn imports_calendar(dotted: Str, intrinsics: ModuleInfo, import_decl: Import) -> Bool {
-    dotted == TIME_MODULE && import_decl.names.any(fn(name) { !intrinsics.exports.has_key(name.text) })
+fn imports_beyond(intrinsics: ModuleInfo, import_decl: Import) -> Bool {
+    import_decl.names.any(fn(name) { !intrinsics.exports.has_key(name.text) })
 }
 
-fn with_calendar(loader: mut Loader, intrinsics: ModuleInfo, at: Span, diagnostics: mut List[Diagnostic]) -> LoadedInfo uses fs {
-    let calendar = match find_std_body(loader.std_dir, CALENDAR_MODULE) {
+fn with_published_body(loader: mut Loader, module_path: Str, body_path: Str, intrinsics: ModuleInfo, at: Span, diagnostics: mut List[Diagnostic]) -> LoadedInfo uses fs {
+    let published = match find_std_body(loader.std_dir, body_path) {
         Some(body) => load_std_body(mut loader, body),
-        None => unreachable("the standard library embeds `${CALENDAR_MODULE}`"),
+        None => unreachable("the standard library embeds `${body_path}`"),
     }
-    report_module_errors(calendar, TIME_MODULE, at, mut diagnostics)
-    let mut exports = calendar.info.exports
+    report_module_errors(published, module_path, at, mut diagnostics)
+    let mut exports = published.info.exports
     for entry in intrinsics.exports.entries() {
         exports[entry.key] = entry.value
     }
-    LoadedInfo { info: ModuleInfo { exports: exports, error_summary: None }, index: calendar.index }
+    LoadedInfo { info: ModuleInfo { exports: exports, error_summary: None }, index: published.index }
 }
 
 fn load_tls(loader: mut Loader, at: Span, diagnostics: mut List[Diagnostic]) -> Unit uses fs {
@@ -418,7 +434,7 @@ fn std_body_path(body: StdSource) -> Str {
 pub fn find_std_body(std_dir: Option[Str], dotted: Str) -> Option[StdSource] uses fs {
     match std_dir_body(std_dir, dotted) {
         Some(body) => Some(body),
-        None => std_bodies().find(fn(body) { body.path == dotted }),
+        None => std_body_source(dotted).map(fn(source) { StdSource { path: dotted, source: source } }),
     }
 }
 
@@ -436,12 +452,19 @@ fn std_dir_body(std_dir: Option[Str], dotted: Str) -> Option[StdSource] uses fs 
     }
 }
 
-fn is_std_dir_body(std_dir: Option[Str], path: Str, source: Str) -> Bool uses fs {
+fn std_body_dotted(path: Str) -> Option[Str] {
     let prefix = "${STD_BODY_DIRECTORY}/"
     if !path.starts_with(prefix) || !path.ends_with(".zt") {
-        return false
+        return None
     }
-    let dotted = "std.${byte_slice(path, byte_len(prefix), byte_len(path) - byte_len(".zt"))}"
+    Some("std.${byte_slice(path, byte_len(prefix), byte_len(path) - byte_len(".zt"))}")
+}
+
+fn is_std_dir_body(std_dir: Option[Str], path: Str, source: Str) -> Bool uses fs {
+    let dotted = match std_body_dotted(path) {
+        Some(found) => found,
+        None => return false,
+    }
     match std_dir_body(std_dir, dotted) {
         Some(body) => body.source == source,
         None => false,
@@ -449,10 +472,17 @@ fn is_std_dir_body(std_dir: Option[Str], path: Str, source: Str) -> Bool uses fs
 }
 
 fn is_embedded_std(path: Str, source: Str) -> Bool {
-    std_bodies().any(fn(body) { std_body_path(body) == path && body.source == source })
+    let embedded = match std_body_dotted(path) {
+        Some(dotted) => std_body_source(dotted),
+        None => None,
+    }
+    match embedded {
+        Some(found) => found == source,
+        None => false,
+    }
 }
 
-const STD_MODULE_LIST: Str = "`std.io`, `std.fs`, `std.env`, `std.time`, `std.rand`, `std.net`, `std.task`, `std.process`, `std.json`, `std.crypto`, `std.unicode`, `std.text`, `std.flags`, `std.regex`, `std.csv`, `std.compress`, `std.archive` and `std.web`"
+const STD_MODULE_LIST: Str = "`std.io`, `std.fs`, `std.env`, `std.time`, `std.rand`, `std.net`, `std.task`, `std.process`, `std.json`, `std.crypto`, `std.unicode`, `std.text`, `std.path`, `std.url`, `std.flags`, `std.regex`, `std.csv`, `std.compress`, `std.archive` and `std.web`"
 
 fn crypto_guesses() -> List[Str] {
     ["std.hash", "std.hashlib", "std.hmac", "std.base64", "std.encoding", "std.hex", "std.secrets", "std.sha256", "std.md5", "std.aead", "std.cipher", "std.aes", "std.encryption", "std.crypt", "std.cryptography", "std.chacha20poly1305"]
@@ -535,13 +565,17 @@ const SIGNAL_HINT: Str = "; signals are in `std.env` (`wait_signal`, `wait_signa
 
 const TIME_HINT: Str = "; UTC civil time and RFC 3339 text are in `std.time` (`utc`, `to_nanos`, `weekday`, `format_rfc3339`, `parse_rfc3339`, `DateTime`, `Weekday`)"
 
+const FOLLOW_HINT: Str = "; `http_follow`, `http_follow_bytes` and `Followed` are in `std.net`"
+
 fn internal_hint(dotted: Str) -> Str {
     if dotted == "std.tls_cipher" {
         CRYPTO_HINT
     } else if dotted.starts_with("std.tls") {
         TLS_HINT
-    } else if dotted == CALENDAR_MODULE {
+    } else if dotted == "std.calendar" {
         TIME_HINT
+    } else if dotted == "std.net_follow" {
+        FOLLOW_HINT
     } else {
         ""
     }
@@ -611,7 +645,7 @@ fn load_std_body(loader: mut Loader, body: StdSource) -> LoadedInfo uses fs {
         Some(found) => return found,
         None => {}
     }
-    let checked = check_module(mut loader, std_body_path(body), body.source)
+    let checked = check_module(mut loader, std_body_path(body), body.source, None)
     let loaded = LoadedInfo { info: checked.info, index: checked.index }
     loader.loaded[body.path] = loaded
     for id in opaque_std_types(opaque_names_of(body.path), checked.info.exports) {
@@ -625,6 +659,8 @@ fn opaque_names_of(path: Str) -> List[Str] {
         ["Html", "Attr", "Cmd", "App", "Page"]
     } else if path == "std.regex" {
         ["Regex"]
+    } else if path == "std.desktop" {
+        ["Shell"]
     } else {
         []
     }
@@ -654,7 +690,7 @@ fn load_file(loader: mut Loader, importer: Str, names: List[Str], at: Span, diag
             return None
         }
     }
-    let checked = check_module(mut loader, path, source)
+    let checked = check_module(mut loader, path, source, None)
     let loaded = LoadedInfo { info: checked.info, index: checked.index }
     loader.loaded[path] = loaded
     Some(loaded)
@@ -745,6 +781,19 @@ fn file_stem(path: Str) -> Str {
     if dot > 0 { byte_slice(name, 0, dot) } else { name }
 }
 
+fn naming_the_module(missing: Diagnostic, path: Str, nothing_else_broken: Bool) -> Diagnostic {
+    let stem = file_stem(path)
+    if !can_name_module(stem) {
+        return missing
+    }
+    let named = make_error(missing.code, missing.span, "a file must start with `module ${stem}` (§1)")
+    if nothing_else_broken { with_fix(named, new_span(0, 0), "module ${stem}\n\n") } else { named }
+}
+
+fn can_name_module(stem: Str) -> Bool {
+    is_snake_case(stem) && keyword_from_word(stem).is_none()
+}
+
 fn module_name_mismatch(path: Str, tree: Module) -> Option[Diagnostic] {
     let header = tree.name?
     let stem = file_stem(path)
@@ -753,7 +802,7 @@ fn module_name_mismatch(path: Str, tree: Module) -> Option[Diagnostic] {
     }
     let message = "the module name must match the file name: `${header.text}` is declared in `${stem}.zt` (§1)"
     let diagnostic = make_error("E0206", header.span, message)
-    if is_snake_case(stem) { Some(with_fix(diagnostic, header.span, stem)) } else { Some(diagnostic) }
+    if can_name_module(stem) { Some(with_fix(diagnostic, header.span, stem)) } else { Some(diagnostic) }
 }
 
 fn is_snake_case(name: Str) -> Bool {
@@ -784,14 +833,14 @@ fn summarize(shown: Str, source: Str, diagnostics: List[Diagnostic]) -> Option[S
     Some("${count} error${plural}; first: ${shown}:${at.line}:${at.col}: ${first.message}")
 }
 
-fn private_fns(ctx: Ctx, fn_sigs: Map[Int, Int]) -> List[PrivateFn] {
+fn private_fns(ctx: Ctx, fn_sigs: Map[Int, Int], reached: List[Bool]) -> List[PrivateFn] {
     let mut found: List[PrivateFn] = []
     for index in range(0, ctx.tree.items.len()) {
         let item = ctx.tree.items[index]
         match item.kind {
             IFn(decl) => {
-                if !item.is_pub && decl.name.text != "main" {
-                    found = found.push(PrivateFn { decl: decl, sig: fn_sigs[index] })
+                if !item.is_pub && decl.name.text != "main" && reached[index] {
+                    found = found.push(PrivateFn { decl: decl, sig: fn_sigs[index], span: item.span })
                 }
             }
             _ => {}
@@ -800,28 +849,118 @@ fn private_fns(ctx: Ctx, fn_sigs: Map[Int, Int]) -> List[PrivateFn] {
     found
 }
 
-fn infer_private_effects(ctx: mut Ctx, fn_sigs: Map[Int, Int]) -> Unit {
-    let inferred = private_fns(ctx, fn_sigs)
-    let mut changed = true
-    while changed {
-        changed = false
-        for private in inferred {
+fn infer_private_effects(ctx: mut Ctx, fn_sigs: Map[Int, Int], reached: List[Bool]) -> Unit {
+    let inferred = private_fns(ctx, fn_sigs, reached)
+    let naming = private_fns_naming(ctx.source, inferred)
+    let mut queued = inferred.map(fn(_) { true })
+    while queued.contains(true) {
+        for index in range(0, inferred.len()) {
+            if !queued[index] {
+                continue
+            }
+            queued[index] = false
+            let private = inferred[index]
             let missing = check_fn(ctx, private.decl, ctx.program.fns[private.sig]).missing_effects
             if missing != 0 {
                 ctx.program.fns[private.sig].effects = bor(ctx.program.fns[private.sig].effects, missing)
-                changed = true
+                for caller in naming.get(private.decl.name.text).unwrap_or([]) {
+                    queued[caller] = true
+                }
             }
         }
     }
 }
 
-fn check_bodies(declared: Declared) -> CheckedBodies {
+fn private_fns_naming(source: Str, inferred: List[PrivateFn]) -> Map[Str, List[Int]] {
+    let mut naming: Map[Str, List[Int]] = empty_map()
+    for index in range(0, inferred.len()) {
+        for word in words_in(source, inferred[index].span) {
+            let callers = naming.get(word).unwrap_or([])
+            if callers.len() == 0 || callers[callers.len() - 1] != index {
+                naming[word] = callers.push(index)
+            }
+        }
+    }
+    naming
+}
+
+fn is_word_start(byte: Int) -> Bool {
+    (byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90) || byte == 95
+}
+
+fn is_word_byte(byte: Int) -> Bool {
+    is_word_start(byte) || (byte >= 48 && byte <= 57)
+}
+
+fn words_in(source: Str, span: Span) -> List[Str] {
+    let mut words: List[Str] = []
+    let mut at = span.start
+    while at < span.end {
+        if !is_word_start(byte_at(source, at)) {
+            at += 1
+            continue
+        }
+        let start = at
+        while at < span.end && is_word_byte(byte_at(source, at)) {
+            at += 1
+        }
+        words = words.push(byte_slice(source, start, at))
+    }
+    words
+}
+
+fn reach_name(fns_named: Map[Str, List[Int]], name: Str, reached: mut List[Bool], pending: mut List[Int]) -> Unit {
+    for index in fns_named.get(name).unwrap_or([]) {
+        if !reached[index] {
+            reached[index] = true
+            pending = pending.push(index)
+        }
+    }
+}
+
+fn reached_items(tree: Module, source: Str, roots: List[Str]) -> List[Bool] {
+    let mut fns_named: Map[Str, List[Int]] = empty_map()
+    let mut reached: List[Bool] = []
+    let mut pending: List[Int] = []
+    for index in range(0, tree.items.len()) {
+        match tree.items[index].kind {
+            IFn(decl) => {
+                fns_named[decl.name.text] = fns_named.get(decl.name.text).unwrap_or([]).push(index)
+                reached = reached.push(false)
+            }
+            _ => {
+                reached = reached.push(true)
+                pending = pending.push(index)
+            }
+        }
+    }
+    for root in roots {
+        reach_name(fns_named, root, mut reached, mut pending)
+    }
+    while pending.len() > 0 {
+        let index = pending[pending.len() - 1]
+        pending = pending.take(pending.len() - 1)
+        for word in words_in(source, tree.items[index].span) {
+            reach_name(fns_named, word, mut reached, mut pending)
+        }
+    }
+    reached
+}
+
+fn check_bodies(declared: Declared, shown_file: Str, roots: Option[List[Str]]) -> CheckedBodies {
     let mut ctx = declared.ctx
-    infer_private_effects(mut ctx, declared.fn_sigs)
+    let reached = match roots {
+        Some(names) => reached_items(ctx.tree, ctx.source, names),
+        None => range(0, ctx.tree.items.len()).map(fn(_) { true }),
+    }
+    infer_private_effects(mut ctx, declared.fn_sigs, reached)
     let mut all = CheckedBodies { program: empty_program(), diagnostics: [], float_sums: [], exprs: [], patterns: [], globals: [], unsolved_lets: [] }
     let mut generic_bodies: List[GenericBody] = []
     let mut module_index = -1
     for index in range(0, ctx.tree.items.len()) {
+        if !reached[index] {
+            continue
+        }
         let found = match ctx.tree.items[index].kind {
             IFn(decl) => {
                 let sig = ctx.program.fns[declared.fn_sigs[index]]
@@ -830,6 +969,10 @@ fn check_bodies(declared: Declared) -> CheckedBodies {
                     OriginItem(owner, _) if decl.type_params.len() > 0 => {
                         module_index = owner
                         let type_params = decl.type_params.map(fn(param) { param.text })
+                        if facts.carried.len() > 0 {
+                            let requirements = placed(shown_file, line_index(ctx.source), facts.carried)
+                            ctx.program.fn_needs[item_key(owner, index)] = FnNeeds { type_params: type_params, requirements: requirements }
+                        }
                         generic_bodies = generic_bodies.push(GenericBody { item: index, name: decl.name.text, type_params: type_params, globals: facts.globals })
                     }
                     _ => {}
@@ -838,7 +981,11 @@ fn check_bodies(declared: Declared) -> CheckedBodies {
             }
             ITest(decl) => check_test(ctx, decl),
             IConst(decl) => {
-                let facts = check_const(ctx, decl, declared.const_tys[index])
+                let mut facts = check_const(ctx, decl, declared.const_tys[index])
+                if facts.diagnostics.len() == 0 && refers_to_itself_by_name(ctx, decl.name.text, index) {
+                    let message = "the constant `${decl.name.text}` refers to itself; a constant cannot depend on its own value (§4)"
+                    facts.diagnostics = facts.diagnostics.push(make_error("E0235", decl.name.span, message))
+                }
                 if facts.diagnostics.len() == 0 && declared.const_tys[index] == TyInt {
                     match ctx.scope.get(decl.name.text) {
                         Some(SymConst(_, OriginItem(owner, _))) => match const_int(ctx, owner, index) {
@@ -860,9 +1007,29 @@ fn check_bodies(declared: Declared) -> CheckedBodies {
         all.globals = all.globals.concat(found.globals)
         all.unsolved_lets = all.unsolved_lets.concat(found.unsolved_lets)
     }
-    all.diagnostics = all.diagnostics.concat(growing_instances(ctx.ast, ctx.program.adts, module_index, generic_bodies))
+    let growing = growing_instances(ctx.ast, ctx.program.adts, module_index, generic_bodies)
+    all.diagnostics = all.diagnostics.concat(growing)
+    if growing.len() == 0 {
+        ctx.program.fn_needs = with_needs_of_callees(ctx.program, module_index, generic_bodies)
+        all.diagnostics = all.diagnostics.concat(unmet_at_calls(ctx.program, ctx.ast, all.globals))
+    }
     all.program = ctx.program
     all
+}
+
+test "a check from roots checks the functions their bodies name, and skips the rest" uses fs {
+    let source = "module reach\n\npub fn root() -> Int {\n    named()\n}\n\nfn named() -> Int {\n    deeper()\n}\n\nfn deeper() -> Int {\n    \"deep\"\n}\n\nfn unnamed() -> Int {\n    \"text\"\n}\n"
+    assert check_reached_from("reach.zt", source, [], []).diagnostics == []
+    assert check_reached_from("reach.zt", source, [], ["root"]).diagnostics.map(fn(found) { found.span.start }) == [byte_len("module reach\n\npub fn root() -> Int {\n    named()\n}\n\nfn named() -> Int {\n    deeper()\n}\n\nfn deeper() -> Int {\n    ")]
+    assert check_program_with("reach.zt", source, [], None).diagnostics.len() == 2
+}
+
+test "private functions take the effects of what they call, through a chain written callers first and a cycle" uses fs {
+    let chain = "fn first() -> Unit {\n    second()\n}\n\nfn second() -> Unit {\n    third()\n    again(1)\n}\n\nfn again(n: Int) -> Unit {\n    if n > 0 {\n        again(n - 1)\n        third()\n    }\n}\n\nfn third() -> Unit {\n    print(\"x\")\n}\n"
+    let declared = "module chain\n\nimport std.io (print)\n\npub fn root() -> Unit uses io {\n    first()\n}\n\n" + chain
+    let undeclared = "module chain\n\nimport std.io (print)\n\npub fn root() -> Unit {\n    first()\n}\n\n" + chain
+    assert check_reached_from("chain.zt", declared, [], ["root"]).diagnostics == []
+    assert check_reached_from("chain.zt", undeclared, [], ["root"]).diagnostics.map(fn(found) { found.code }) == ["E0300"]
 }
 
 test "only the embedded standard bodies may import std.native" uses fs {
@@ -875,6 +1042,15 @@ test "only the embedded standard bodies may import std.native" uses fs {
 test "a generic function may call itself or its partners with the same or swapped type arguments, and nest them outside a cycle" uses fs {
     let source = "module okgen\n\nfn swap_count[A, B](a: A, b: B, n: Int) -> Int {\n    if n == 0 { 0 } else { 1 + swap_count(b, a, n - 1) }\n}\n\nfn wrap[T](x: T) -> List[T] {\n    [x]\n}\n\nfn twice[T](x: T) -> List[List[T]] {\n    wrap(wrap(x))\n}\n\nfn ping[T](x: T, n: Int) -> Int {\n    if n == 0 { 0 } else { pong(x, n - 1) }\n}\n\nfn pong[U](y: U, n: Int) -> Int {\n    if n == 0 { 0 } else { ping(y, n - 1) }\n}\n"
     assert check_source("okgen.zt", source) == []
+}
+
+test "a requirement on a type parameter follows it through mutually recursive generic functions to the call that passes a real type" uses fs {
+    let helpers = "module needs\n\nfn same[T](a: T, b: T) -> Bool {\n    a == b\n}\n\nfn ping[A](a: A, n: Int) -> Bool {\n    if n == 0 { same([a], [a]) } else { pong(a, n - 1) }\n}\n\nfn pong[B](b: B, n: Int) -> Bool {\n    ping(b, n)\n}\n\nfn double(n: Int) -> Int {\n    n * 2\n}\n"
+    assert check_source("needs.zt", helpers + "\npub fn plain() -> Bool {\n    pong(\"text\", 3)\n}\n") == []
+    let refused = check_source("needs.zt", helpers + "\npub fn function() -> Bool {\n    pong(double, 3)\n}\n")
+    assert refused.map(fn(d) { d.code }) == ["E0224"]
+    assert refused[0].message.contains("`pong` uses `==` on `T` (needs.zt:4:5)")
+    assert refused[0].message.contains("found `List[fn(Int) -> Int]`")
 }
 
 test "an import names a file below the importing file's directory, and the root file has the key its siblings build" {
@@ -908,4 +1084,55 @@ test "the prelude is closed: a name is added only on purpose, and none after pub
         "to_int", "to_str", "to_text", "trailing_zeros", "trim", "unreachable", "unwrap_or",
         "upper", "ushr", "values", "wrapping_add", "wrapping_mul", "wrapping_sub",
     ]
+}
+
+fn codes_of(source: Str) -> List[Str] uses fs {
+    check_source("lone.zt", source).map(fn(found) { found.code })
+}
+
+test "a file without its module line still has its other errors reported, with or without a syntax error" uses fs {
+    assert codes_of("fn double(x: Int) -> Int {\n    y * 2\n}\n") == ["E0100", "E0200"]
+    assert codes_of("fn double(x: Int) -> Int {\n    x *\n}\n") == ["E0100", "E0100"]
+    assert codes_of("module lone\n\nfn double(x: Int) -> Int {\n    x * 2\n}\n") == []
+}
+
+test "an import fix on a file without its module line, applied alone, keeps the first item whole" uses fs {
+    let source = "fn stamp() -> Int uses time {\n    now_nanos()\n}\n"
+    let imports = check_source("lone.zt", source).filter(fn(found) { found.code == "E0200" })
+    assert imports.len() == 1
+    assert apply_fixes(source, imports).source.starts_with("import std.time (now_nanos)\n\nfn stamp()")
+}
+
+test "a call on a name that is not defined reports the name only" uses fs {
+    let found = check_source("lone.zt", "module lone\n\nfn count() -> Int {\n    undefined.size()\n}\n")
+    assert found.map(fn(diagnostic) { diagnostic.message }) == ["unknown name `undefined` (§4)"]
+}
+
+fn fix_count(path: Str, source: Str) -> Int uses fs {
+    check_source(path, source).filter(fn(found) { found.fix.is_some() }).len()
+}
+
+test "a module line is offered only when nothing else is broken and the file name is not a keyword" uses fs {
+    assert fix_count("lone.zt", "fn one() -> Int {\n    1\n}\n") == 1
+    assert fix_count("typo.zt", "modul typo\n\nfn one() -> Int {\n    1\n}\n") == 0
+    assert fix_count("late.zt", "import std.fs (read_file)\nmodule late\n\nfn one() -> Int {\n    1\n}\n") == 0
+    assert fix_count("match.zt", "fn one() -> Int {\n    1\n}\n") == 0
+    assert fix_count("match.zt", "module other\n\nfn one() -> Int {\n    1\n}\n") == 0
+}
+
+test "the redirect follower of std.net can send only through the checked functions of std.net" {
+    let follower = std_bodies().find(fn(body) { body.path == "std.net_follow" }).unwrap_or(StdSource { path: "", source: "" })
+    let imported = parse(follower.source).tree.imports.map(fn(import_decl) { import_decl.path.map(fn(part) { part.text }).join(".") })
+    assert imported == ["std.net", "std.url"]
+}
+
+test "std.net loads the redirect follower only for a program that names it" uses fs {
+    assert loads_follower("http_get, http_follow")
+    assert loads_follower("Followed")
+    assert !loads_follower("http_get, HttpResponse")
+}
+
+fn loads_follower(names: Str) -> Bool uses fs {
+    let checked = check_program("main.zt", "module main\n\nimport std.net (${names})\n\nfn main() -> Unit {\n}\n")
+    checked.modules.any(fn(loaded) { loaded.path == "<std>/net_follow.zt" })
 }

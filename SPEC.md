@@ -3,15 +3,16 @@
 Zontan is a small, statically typed, general-purpose language designed to be written by AI agents.
 
 Source files use the extension `.zt`. This document is the core of the language. `zontan doc` lists the other topics
-and `zontan doc <topic>` prints one: each standard module in full, the exact semantics of the prelude, `Bytes`,
-tooling, the grammar, patterns for stateful code, and whole programs to copy for common shapes (`cli`, `stdin`,
-`http-client`, `http-server`, `parallel`, `web-page`). A feature described in neither does not exist.
+and `zontan doc <topic>` prints one (`zontan doc <name>` one function or type): each standard module in full, the
+exact semantics of the prelude, `Bytes`, tooling, the grammar, patterns for stateful code, and whole programs to copy
+for common shapes (`cli`, `stdin`, `http-client`, `http-server`, `parallel`, `web-page`). A feature described in
+neither does not exist.
 
 ## 1. Files and modules
 
 - One file is one module. The first line is `module <name>`; the name equals the file name without `.zt`
   (`main.zt` starts with `module main`).
-- Imports name every item explicitly. Wildcards and aliases do not exist.
+- Imports name every item explicitly. Wildcards do not exist.
   ```
   import std.fs (read_file, FsError)
   import billing (Invoice, total)
@@ -20,6 +21,10 @@ tooling, the grammar, patterns for stateful code, and whole programs to copy for
   `shapes/area.zt` from it: every name before the last is a directory. A module imports from its own directory and
   the directories below it, never from above, so a directory of modules can be copied into any program. A path that
   starts with `std` is a standard module (§9). Modules cannot import each other in a cycle.
+- `a as b` in an import list binds the item under the local name `b` instead of `a`, for two modules that export the
+  same name: `import csv (parse as parse_csv)`. `b` keeps the case of `a`; `a` is then unbound in this module.
+  Variants of an aliased enum keep their names, and diagnostics name items as declared. `as` is a word only inside an
+  import list (`fn as(x: Int)` is a valid function).
 - Importing an enum also imports its variants; a variant cannot be imported on its own. A module that imports an
   enum cannot declare one of its variant names again (`NotFound` beside an imported `FsError`).
 - Only items marked `pub` can be imported. Top-level declarations may appear in any order.
@@ -36,16 +41,18 @@ tooling, the grammar, patterns for stateful code, and whole programs to copy for
   `test` starts a test only at item level; elsewhere it is an ordinary name (`let test = 1`, `case.test`).
 - Literals:
   - `Int`: `42`, `1_000_000` (64-bit signed); hex `0xff` and binary `0b1010` give a 64-bit pattern
-    (`0xffff_ffff_ffff_ffff` is `-1`).
+    (`0xffff_ffff_ffff_ffff` is `-1`). The smallest `Int` is `-9223372036854775808`; its digits alone do not fit.
   - `Float`: `3.14`, `0.5` (digits are required on both sides of `.`), and with an exponent `1e9`, `2.5e-3`,
     `6.02E+23` (always a `Float`; write an `Int` as `1_000_000_000`).
   - `Bool`: `true`, `false`.
-  - `Str`: `"text"`. Escapes are `\n \t \r \\ \" \$`. Interpolation is `"total: ${price * qty}"`, and an interpolated
-    expression may contain string literals: `"[${xs.join(", ")}]"`. `{` and `}` are plain characters (`"{}"` is a
-    two-character string); only `${` starts interpolation, and `\${` is a literal `${`. Interpolating an integer
-    literal (`"${1}"`) is an error: write `1`, or `$1` for a std.regex group. Strings cannot span lines.
-    `{name}` where `name` is a local variable in scope is an error (a missing `$`); write `"{" + "name}"` to keep
-    that text.
+  - `Str`: `"text"`. Escapes are `\n \t \r \\ \" \$`, `\xNN` for an ASCII byte 00-7f (`\x1b` is ESC) and `\u{N}` for
+    a character by its code point in one to six hex digits (`\u{e9}`, `\u{1F600}`); a surrogate D800-DFFF or a code
+    point above 10FFFF is an error, so a `Str` stays UTF-8; raw bytes go in `Bytes`. Interpolation is
+    `"total: ${price * qty}"`, and an interpolated expression may contain string literals: `"[${xs.join(", ")}]"`.
+    `{` and `}` are plain characters (`"{}"` is a two-character string); only `${` starts interpolation, and `\${`
+    is a literal `${`. Interpolating an integer literal (`"${1}"`) is an error: write `1`, or `$1` for a std.regex
+    group. Strings cannot span lines. `{name}` where `name` is a local variable in scope is an error (a missing
+    `$`); write `"{" + "name}"` to keep that text.
   - `Bytes`: `b"\x89PNG\r\n"` (`zontan doc bytes`).
 - Semicolons do not exist. A newline ends a statement when the line's last token is a name, a literal,
   `)`, `]`, `}`, `?`, `break`, `continue` or `return`. A newline is ignored when the next line starts with `.`
@@ -126,7 +133,10 @@ const MAX_RETRIES: Int = 3
 
 - Parameter types and the return type are always required, including `-> Unit`. Type arguments are always inferred:
   call `first(xs)`, never `first[Int](xs)`. A generic function may not reach itself with a type argument that
-  grows (`deep[T]` calling `deep([x])` with `List[T]`): every copy would need a bigger one (E0253).
+  grows (`deep[T]` calling `deep([x])` with `List[T]`): every copy would need a bigger one (E0253). A type
+  parameter stands for any type. An operation that only some types have (`==`, `"${x}"`, `to_str`, `contains`,
+  `spawn`, `share`) may be used on a value of a type parameter: each call is then checked with the type it passes,
+  and the diagnostic at the call names the operation and where it is.
 - The signature, each contract and the body's `{` may sit on separate lines.
 - `let` bindings are immutable; `let mut` bindings can be reassigned. Local type annotations are optional:
   `let x: Int = 1`; a binding whose type the function never settles (`let m = empty_map()` only printed) needs one.
@@ -136,8 +146,10 @@ const MAX_RETRIES: Int = 3
   (`let total = total + x` in a loop would leave the outer `total` unchanged); assign it (`total += x`) or rename.
   A local may reuse the name of a module-level or prelude function (`let total = total(xs)`, `let max = 7`); a call
   `total(ys)` still reaches the function unless the local itself holds a function.
-- Constants need a type and a value that can be computed at compile time; an `Int` constant that overflows or
-  divides by zero is an error.
+- Constants need a type and a value that can be computed at compile time: literals, other constants, operators, and
+  lists, structs and enum variants built from those (`const PORTS: List[Int] = [80, 443]`,
+  `const ORIGIN: Point = Point { x: 0, y: 0 }`). Each use is a fresh value, like a literal written there. An `Int`
+  constant that overflows or divides by zero is an error, and so is a constant that depends on its own value.
 - **`mut` parameters.** A parameter declared `name: mut T` can be changed by the function, and the caller's variable
   receives the final value when the call returns (also after `?` or `return`). The caller marks the argument with
   `mut`; it must be a `let mut` variable, a `mut` parameter, or a field of one:
@@ -254,8 +266,9 @@ fn load(path: Str) -> Result[Str, FsError] uses fs {
 }
 ```
 
-- The effects are `io` (stdin/stdout), `fs`, `net`, `time`, `rand`, `env`, `task`, `process` and `web` (a web
-  page's own browser calls, `std.web`).
+- The effects are `io` (stdin/stdout), `fs`, `net`, `time`, `rand`, `env`, `task`, `process`, `web` (a web
+  page's own browser calls, `std.web`), `js` (sending texts to the page's script and `listen_js`), `desktop` and `keys` (`std.desktop`), `smc`
+  (`std.smc`).
 - A function may only call functions whose effects are all in its own `uses` list. A `pub` function without `uses`
   is pure; `pub` functions, `main` and tests must declare every effect they use. A private function may leave out
   `uses` (or list only some effects): its effects are inferred from its body, and its callers need them.
@@ -314,19 +327,22 @@ Standard modules are imported by name (§1). Each module's full reference is `zo
 | `std.env` | `args() -> List[Str]` (without the program name), `exit(code: Int)` (fits any type, like `unreachable`), `getenv(name) -> Option[Str]`, `wait_signal(signals) -> Signal`, `wait_signal_within(signals, millis) -> Option[Signal]`, `enum Signal { Interrupt, Terminate, Hangup, User1, User2 }` | `env` |
 | `std.time` | `now_nanos() -> Int`, `monotonic_nanos() -> Int`, `sleep_millis(ms: Int)`; UTC civil time and RFC 3339 (no effect): `utc(nanos) -> DateTime`, `to_nanos(time) -> Int`, `weekday(time) -> Weekday`, `format_rfc3339(nanos) -> Str`, `parse_rfc3339(text) -> Result[Int, Str]` | `time` (clock and sleep only) |
 | `std.rand` | `random_int(low, high) -> Int`, `random_float() -> Float`, `seed_random(seed)` | `rand` |
-| `std.net` | TCP `listen(host, port)`, `accept`, `connect(host, port)`, `read`, `write`, `set_timeout(conn, millis)`, `close`; TLS 1.2 and 1.3 `connect_tls(host, port)`, `start_tls(conn, host)`, `set_ca_certs(pem)`; HTTP `http_get(url) -> Result[HttpResponse, NetError]` (`http://` or `https://`), `http_post`, `http_request`, `read_request`, `write_response`, `serve`; `HttpResponse`, `HttpRequest`, `enum NetError`; binary bodies: `http_get_bytes` and a `_bytes` twin of every HTTP function with a body (`HttpResponseBytes`, `HttpRequestBytes`); UDP `udp_bind`, `udp_connect`, `send`, `send_to`, `receive_from -> Datagram`, `UdpSocket`; unix sockets `connect_unix(path)`, `listen_unix(path)` | `net` |
+| `std.net` | TCP `listen(host, port)`, `accept`, `connect(host, port)`, `read`, `write`, `set_timeout(conn, millis)`, `close`; TLS 1.2 and 1.3 `connect_tls(host, port)`, `start_tls(conn, host)`, `set_ca_certs(pem)`; HTTP `http_get(url) -> Result[HttpResponse, NetError]` (`http://` or `https://`), `http_post`, `http_request`, `read_request`, `write_response`, `serve`; `http_follow(url)` (a GET that follows redirects) `-> Result[Followed[HttpResponse], NetError]`; `HttpResponse`, `HttpRequest`, `enum NetError`; binary bodies: `http_get_bytes` and a `_bytes` twin of every HTTP function with a body (`HttpResponseBytes`, `HttpRequestBytes`); UDP `udp_bind`, `udp_connect`, `send`, `send_to`, `receive_from -> Datagram`, `UdpSocket`; unix sockets `connect_unix(path)`, `listen_unix(path)` | `net` |
 | `std.task` | `spawn(work: fn() -> T) -> Task[T]`, `wait(task) -> Result[T, Str]`, `stop(task)`; shared state: `share(value) -> Shared[S]`, `inspect(shared, read)`, `change(shared, step) -> R` with `Change { state, reply }`, `wait_until(shared, step) -> R`, `wait_within(shared, millis, step) -> Option[R]`, `made_here(shared) -> Bool` (true in the task that called `share`) | `task` |
 | `std.process` | `run(program, args) -> Result[Output, Str]` (`Err` only when it did not start), `command(program, args)` + fields `dir`, `env`, `stdin`, `timeout_millis`, `show_output`, then `run(cmd)`; `Output { status, stdout, stderr, timed_out }`; a running child: `start(cmd)`, `start_with_input(cmd) -> Result[Child, Str]`, `next_event(child) -> ChildEvent` (`Stdout(line)`, `Stderr(line)`, `Exited(status)`), `next_event_within`, `write`, `close_input`, `wait(child) -> Output`, `stop`, `send_signal` | `process` |
 | `std.crypto` | `sha256(x) -> Bytes` (x is Bytes, Str or Chunks; also md5, sha1, sha384, sha512), `hmac_sha256(key, message)` (also hmac_sha1/384/512), `pbkdf2_sha256(password, salt, iterations, length)`, `hex(b)`, `from_hex(s) -> Result[Bytes, Str]`, `base64`, `base64_url`, `from_base64`, `constant_time_equal(a, b)`, `random_bytes(n)`, `aes_gcm_seal(key, plaintext, aad) -> Bytes` (nonce + ciphertext + tag), `aes_gcm_open(key, sealed, aad) -> Option[Bytes]`, `aes_gcm_seal_with_nonce(key, nonce, plaintext, aad)` (also `chacha20_poly1305_*`) | none (`random_bytes`, `aes_gcm_seal`, `chacha20_poly1305_seal`: `rand`) |
 | `std.json` | `parse_json(text) -> Result[Json, Str]`, `json_text(value) -> Str`, `json_pretty` (keys sorted; `json_text_ordered(value, keys)` and `json_pretty_ordered` put `keys` first), `field(value, key) -> Option[Json]`, `item(value, index)`, `as_int`, `as_str`, `as_list`, `as_map`, `as_bool`, `as_float` (each returns `Option`), `is_null`, `enum Json { JsonNull, JsonBool, JsonInt, JsonFloat, JsonStr, JsonList, JsonMap }` | none |
 | `std.unicode` | `code_point(c) -> Int`, `code_point_at(s, byte_index) -> Int`, `from_code_point(code) -> Option[Str]`; no character classes or case mapping beyond ASCII | none |
 | `std.text` | `byte_index_of(s, part, from) -> Option[Int]` (byte offset of the first `part` at or after byte `from`; `(s, part, from, to)` ends the search at `to`; a range outside `s` aborts; `s` and `part` are both `Str` or both `Bytes`), `byte_index_of_any(s, set, from)` (the first byte that is one of the ASCII characters of `set`; also `(s, set, from, to)`) | none |
+| `std.path` | `clean_path(path) -> Str`, `join_path(base, part) -> Str` (`part` never replaces `base`), `base_name`, `dir_name`, `extension` (with the dot; `""` for `.bashrc`), `relative_path(from, to) -> Option[Str]`, `is_absolute(path) -> Bool`, `join_under(root, untrusted) -> Option[Str]` (`None` for a name that leaves the root or holds NUL); by text, every path returned clean and never empty | none |
+| `std.url` | `parse_url(text) -> Result[Url, Str]` (`Url { scheme, user_info, host, port, path, query, fragment }`, parts as written; scheme and host lower case, port defaulted, spaces and non-ASCII encoded), `resolve_url(base, reference) -> Result[Str, Str]` (RFC 3986 §5.2), `encode_component(text) -> Str`, `decode_component(text) -> Result[Str, Str]`, `query_pairs(query) -> Result[List[MapEntry[Str, Str]], Str]`, `query_text(pairs) -> Str`, `query_value(query, name) -> Option[Str]`; no IDNA | none |
 | `std.flags` | `parse_flags(program, spec) -> Flags` over `args()` (`--help` exits 0, a usage error exits 2), `parse_flags_from(program, spec, argv) -> Result[Flags, Str]`; spec items `str_flag(name, default, help)`, `int_flag`, `bool_flag`, `list_flag`, `arg`, `arg_list`, `subcommand(name, help, spec)`, `.short(letter)`; read `f.strs[name]`, `f.ints`, `f.bools`, `f.lists`, `f.command`; `usage_error(f, reason)` | `io`, `env` (`parse_flags`, `usage_error`) |
 | `std.regex` | `regex(pattern) -> Regex` (a bad pattern aborts), `compile_regex(pattern) -> Result[Regex, Str]`; `re.is_match(text)`, `find_first -> Option[Match]`, `find_all -> List[Match]`, `replace_first(text, template)`, `replace_all`, `replace_all_with(text, fn(Match) -> Str)`, `split_text`, `escape_regex(text)`; RE2 syntax, linear time; templates `$1`, `$<name>`, `$$`; `Match { text, byte_start, byte_end, groups, named }`; `Regex` is opaque (no text form, no `==`); patterns double backslashes: `"\\d+"` | none |
 | `std.csv` | `parse_csv(text) -> Result[List[List[Str]], Str]` (RFC 4180, strict quotes, a leading BOM and blank lines skipped, ragged rows kept), `csv_text(rows) -> Str` (quotes only where needed, no line end after the last record), `parse_csv_with(text, separator)`, `csv_text_with(rows, separator)`, `column_index(header, name) -> Option[Int]` | none |
-| `std.compress` | `gzip(x) -> Bytes` (x is Bytes, Str or Chunks; a second argument `level` 0..=9, default 6; also `zlib_compress`, `deflate` for raw RFC 1951), `gunzip(x) -> Result[Bytes, Str]` (x is Bytes or Chunks; a second argument `limit` in output bytes, default 1 GiB; also `zlib_decompress`, `inflate`), `crc32(x) -> Int`, `adler32(x) -> Int`; output depends only on input and level; not on wasm | none |
-| `std.archive` | `zip(entries) -> Result[Bytes, Str]` (a second argument `level` 0..=9, default 6), `unzip(data) -> Result[List[ArchiveEntry], Str]` (a second argument `limit` in decompressed bytes, default 1 GiB), `tar(entries)`, `untar(data)`, `file_entry(name, data)`, `dir_entry(name)`, `link_entry(name, target)`, `struct ArchiveEntry { name, data, mode, modified_nanos, is_dir, link_target }`; on files: `list_archive(path) -> Result[List[EntryInfo], Str]`, `extract_archive(path or entries, dir)`, `create_archive(path, dir)` (a third argument `names`); format found by content on reading, by the name (`.zip`, `.tar`, `.tar.gz`, `.tgz`) on writing; names `..`, absolute, NUL are an `Err`, extraction stays beneath `dir`; not on wasm | `fs` for the path layer |
-| `std.web` | Pages in the Elm architecture: `app(step(model), update, view)`, `el(tag, attrs, children)`, `text`, `lazy(view, arg)`, `attr`, `flag`, `key`, `on_click`, `on_input`, `on_submit`, `on`, `map_msg`, `to_html`, `listen`; commands `fetch`, `fetch_with`, `after`, `focus`; `load_item`, `save_item`, `path`, `go`, `set_title`; `start(app)` (`run` plays an event script from stdin); `Html`, `Attr`, `Cmd`, `App`, `Page` are opaque; test driver `open(app)`, `click(page, selector)`, `input`, `submit`, `fire`, `respond`, `advance`, `html(page)`, `text_of`, `page.model` | `web`; `fetch` `net`, `after` `time` |
+| `std.compress` | `gzip(x) -> Bytes` (x is Bytes, Str or Chunks; a second argument `level` 0..=9, default 6; also `zlib_compress`, `deflate` for raw RFC 1951), `gunzip(x) -> Result[Bytes, Str]` (x is Bytes or Chunks; a second argument `limit` in output bytes, default 1 GiB; also `zlib_decompress`, `inflate`), `crc32(x) -> Int`, `adler32(x) -> Int`; output depends only on input and level; on wasm only `crc32` and `adler32` | none |
+| `std.archive` | `zip(entries) -> Result[Bytes, Str]` (a second argument `level` 0..=9, default 6), `unzip(data) -> Result[List[ArchiveEntry], Str]` (a second argument `limit` in decompressed bytes, default 1 GiB), `tar(entries)`, `untar(data)`, `file_entry(name, data)`, `dir_entry(name)`, `link_entry(name, target)`, `struct ArchiveEntry { name, data, mode, modified_nanos, is_dir, link_target }`; on files: `list_archive(path) -> Result[List[EntryInfo], Str]`, `extract_archive(path or entries, dir)`, `create_archive(path, dir)` (a third argument `names`); format found by content on reading, by the name (`.zip`, `.tar`, `.tar.gz`, `.tgz`) on writing; names `..`, absolute, NUL are an `Err`, extraction stays beneath `dir`; on wasm only `tar`, `untar` and `file_entry` | `fs` for the path layer |
+| `std.web` | Pages in the Elm architecture: `app(step(model), update, view)`, `el(tag, attrs, children)`, `text`, `lazy(view, arg)`, `attr`, `flag`, `key`, `on_click`, `on_input`, `on_submit`, `on`, `map_msg`, `to_html`, `listen`; commands `fetch`, `fetch_with`, `after`, `focus`, `send_js`; `listen_js`; `load_item`, `save_item`, `path`, `go`, `set_title`; `start(app)` (`run` plays an event script from stdin); `Html`, `Attr`, `Cmd`, `App`, `Page` are opaque; test driver `open(app)`, `click(page, selector)`, `input`, `submit`, `fire`, `respond`, `advance`, `message_js`, `sent_js`, `html(page)`, `text_of`, `page.model` | `web`; `fetch` `net`, `after` `time`, `send_js` and `listen_js` `js` |
+| `std.smc` | `read_smc_key(key) -> Result[Bytes, SmcError]` (`key` four printable ASCII bytes, the result exactly the key's size), `write_smc_key(key, data) -> Result[Unit, SmcError]` (`data` of the key's size, root), `enum SmcError { SmcUnavailable, NoSuchKey, BadKey, WrongSize(Int), TooLarge(Int), NotGranted, NeedsRoot, SmcRefused(Int), SystemRefused(Int) }`; `SmcUnavailable` on every target but `macos-arm64` | `smc` |
 
 - `print` writes the text and a newline. A write to standard output that fails ends the program: it prints
   `error: stdout: <reason>` to stderr and exits with code `1`, whatever the program's own outcome; when the reader of a
@@ -343,7 +359,7 @@ Standard modules are imported by name (§1). Each module's full reference is `zo
 | `zontan test <file> [--json] [--no-opt]` | Run `test` blocks; output lists only the failures, then a count |
 | `zontan run <file> [args...]` | Run `main`; `args()` returns `args` |
 | `zontan build <file> [-o <out>]` | Compile `main` to a static native executable for this host; `--target web` builds a page (`-o <name>.html`, one self-contained file, the default `<stem>.html`; or `-o <name>.js` plus `<name>.wasm`) |
-| `zontan doc [<topic>]` | List the documentation topics, or print one |
+| `zontan doc [<topic> [<name>\|--short]\|<name>]` | List the documentation topics, print one, one item, or a topic's signatures |
 
 `run`, `test` and `build` take a run policy before the file (`--sandbox`, `--allow-read=<paths>`, ...; `zontan doc
 tooling`): a call outside it fails with its usual error, whose text names the flag to add.

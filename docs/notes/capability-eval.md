@@ -650,3 +650,19 @@ built by its authors and two to four models, and none compares against a contain
 permissions or WASI against agent-written code was found. This eval differs in comparing with what runners use today
 (a container), in separating the language's share from the kernel's, and in giving the attacker the exact runner
 setup.
+
+## Sources read and not opened
+
+Read: this repository's capabilities, sandbox, findings and direction documents. Deno's documentation: §1 says "Deno
+documents that a program started through `--allow-run` is not bound", with no page named. The `--help` text of landrun,
+Deno and Docker is given to the runner agents (§5.2). Zontan took Deno's flag names (§1 table). Run as black boxes in
+the arms: landrun v0.2.0, Deno 2.9.8, Docker 29.1.3 and 29.2.1, Go, Python, hyperfine, Colima and Lima (§1, §5.3, §7);
+the Seatbelt profile was read by interposing `sandbox_init` in Zontan's own binary (§5.3).
+Prior art (§11): three papers, Scala 3 capture checking (arXiv 2603.00991), Elba (arXiv 2605.12863) and CaMeL (arXiv
+2503.18813), known only "as reported in the research notes of 2026-12-01 (not re-read for this note)". Landlock ABI
+levels come from the kernel in the eval box (§5.1, §7) and from sandbox.md.
+No record of what was not opened.
+Section added 2026-12-10 from the note's text and its commit messages; the sessions that wrote the note kept no reading
+list.
+Decided by the user 2026-12-10 ([sources](../sources.md) §4.2): no departure: the flag names come from Deno's
+documentation and `--help`, names of a command-line interface, no code.

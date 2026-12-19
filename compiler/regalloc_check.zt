@@ -1,0 +1,1107 @@
+module regalloc_check
+
+import types (Ty)
+import ir (Func, Inst, Op, Term, Edge, IrBlock, op_operands, term_edges, term_uses, func_params, no_witness)
+import regalloc (Home, Allocation, Machine, Place, Move, MovePlan, NO_SLOT, arm64_machine)
+
+pub struct Rules {
+    calls_code: fn(Inst) -> Bool,
+    writes_result_last: fn(Int, Inst) -> Bool,
+    needs_home: fn(Int) -> Bool,
+    keeps_scratch: fn(Inst) -> Bool,
+    unshared_before_jump: fn(Int) -> List[Int],
+}
+
+pub struct Folded {
+    silent: fn(Int, Int) -> Bool,
+    flags_only: fn(Int, Int) -> Bool,
+    read_instead: Map[Int, Int],
+    forwarded: List[Map[Int, Int]],
+}
+
+pub struct Rejection {
+    block: Int,
+    value: Int,
+    rule: Str,
+    reason: Str,
+}
+
+const NEVER_WRITTEN: Int = -1
+const PREDECESSORS_DISAGREE: Int = -2
+const CLEARED_BY_CALL: Int = -3
+const CLEARED_BY_OPERATION: Int = -4
+const CLEARED_BY_JUMP: Int = -5
+const MOVE_TEMPORARY: Int = -6
+const UNTRACKED: Int = -1
+const NO_BLOCK: Int = -1
+const NO_VALUE: Int = -1
+const REGISTER_COUNT: Int = 32
+const PAIR_WORDS: Int = 3
+const CLOBBERS_SCRATCH: Int = 0
+const KEEPS_SCRATCH: Int = 1
+const CALLS_CODE: Int = 2
+
+struct Places {
+    x: List[Int],
+    d: List[Int],
+    slot_base: Int,
+    count: Int,
+    first: List[Int],
+    width: List[Int],
+    scratch: List[Int],
+    scratch_mask: List[Bool],
+    call_early: List[Int],
+    call_early_mask: List[Bool],
+    call_late: List[Int],
+    saved_float: List[Int],
+    temporaries: List[Int],
+}
+
+struct Validation {
+    func: Func,
+    plan: MovePlan,
+    machine: Machine,
+    rules: Rules,
+    folded: Folded,
+    places: Places,
+    effects: List[List[Int]],
+    needs: List[Bool],
+}
+
+pub fn allocation_at_fault(found: Rejection) -> Bool {
+    found.rule != "A9" && found.rule != "reach"
+}
+
+pub fn check_allocation(func: Func, allocation: Allocation, plan: MovePlan, saves: List[Home], machine: Machine, rules: Rules, folded: Folded) -> Option[Rejection] {
+    match validate(func, allocation, plan, saves, machine, rules, folded) {
+        Ok(_) => None,
+        Err(found) => Some(found),
+    }
+}
+
+fn validate(func: Func, allocation: Allocation, plan: MovePlan, saves: List[Home], machine: Machine, rules: Rules, folded: Folded) -> Result[Unit, Rejection] {
+    let order = reverse_postorder(func)
+    reached_everywhere(func, order)?
+    let effects = func.blocks.map(fn(block) { block.insts.map(fn(inst) { effect_of(rules, inst) }) })
+    float_pairs_stay_inside(func, effects)?
+    homes_in_record(func, allocation, machine)?
+    saves_cover(allocation, saves, machine)?
+    let places = places_of(func, allocation, plan, machine)?
+    let needs_home = rules.needs_home
+    let needs = range(0, func.value_types.len()).map(fn(value) { needs_home(value) })
+    dataflow(Validation { func: func, plan: plan, machine: machine, rules: rules, folded: folded, places: places, effects: effects, needs: needs }, order)
+}
+
+fn effect_of(rules: Rules, inst: Inst) -> Int {
+    let calls_code = rules.calls_code
+    let keeps_scratch = rules.keeps_scratch
+    if calls_code(inst) {
+        CALLS_CODE
+    } else if keeps_scratch(inst) {
+        KEEPS_SCRATCH
+    } else {
+        CLOBBERS_SCRATCH
+    }
+}
+
+fn rejection(block: Int, value: Int, rule: Str, reason: Str) -> Rejection {
+    Rejection { block: block, value: value, rule: rule, reason: reason }
+}
+
+fn reverse_postorder(func: Func) -> List[Int] {
+    let count = func.blocks.len()
+    if count == 0 {
+        return []
+    }
+    let mut seen: List[Bool] = range(0, count).map(fn(_) { false })
+    let mut next_edge: List[Int] = range(0, count).map(fn(_) { 0 })
+    let mut postorder: List[Int] = []
+    let mut stack: List[Int] = [0]
+    seen[0] = true
+    while stack.len() > 0 {
+        let block = stack[stack.len() - 1]
+        let edges = term_edges(func.blocks[block].term)
+        if next_edge[block] < edges.len() {
+            let target = edges[next_edge[block]].target
+            next_edge[block] = next_edge[block] + 1
+            if !seen[target] {
+                seen[target] = true
+                stack = stack.push(target)
+            }
+        } else {
+            postorder = postorder.push(block)
+            stack = stack.take(stack.len() - 1)
+        }
+    }
+    reverse(postorder)
+}
+
+fn reached_everywhere(func: Func, order: List[Int]) -> Result[Unit, Rejection] {
+    let mut reached: List[Bool] = func.blocks.map(fn(_) { false })
+    for block in order {
+        reached[block] = true
+    }
+    for block in range(0, reached.len()) {
+        if !reached[block] {
+            return Err(rejection(block, NO_VALUE, "reach", "no path from the entry reaches the block"))
+        }
+    }
+    Ok(())
+}
+
+fn float_pair_in(func: Func, block: Int, values: List[Int], what: Str) -> Result[Unit, Rejection] {
+    for value in values {
+        if func.value_types[value] == TyFloat2 {
+            return Err(rejection(block, value, "A9", "a float pair is ${what}"))
+        }
+    }
+    Ok(())
+}
+
+fn float_pairs_stay_inside(func: Func, effects: List[List[Int]]) -> Result[Unit, Rejection] {
+    for index in range(0, func.blocks.len()) {
+        let block = func.blocks[index]
+        float_pair_in(func, index, block.params, "a block parameter")?
+        for at in range(0, block.insts.len()) {
+            if effects[index][at] == CALLS_CODE {
+                let inst = block.insts[at]
+                float_pair_in(func, index, op_operands(inst.op) + inst.results, "an operand or result of an instruction that calls code")?
+            }
+        }
+        for edge in term_edges(block.term) {
+            float_pair_in(func, index, edge.args, "an edge argument")?
+        }
+        match block.term {
+            TReturn(values) => float_pair_in(func, index, values, "a returned value")?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn is_float_class(ty: Ty) -> Bool {
+    ty == TyFloat || ty == TyFloat2
+}
+
+fn width_of(ty: Ty) -> Int {
+    if ty == TyFloat2 { PAIR_WORDS } else { 1 }
+}
+
+fn homes_in_record(func: Func, allocation: Allocation, machine: Machine) -> Result[Unit, Rejection] {
+    let general = mask_of(REGISTER_COUNT, machine.free_general + machine.saved_general)
+    let float = mask_of(REGISTER_COUNT, machine.free_float + machine.argument_float + machine.saved_float)
+    for value in range(0, allocation.homes.len()) {
+        let ty = func.value_types[value]
+        match allocation.homes[value] {
+            HomeX(reg) => if is_float_class(ty) || !in_register_mask(general, reg) {
+                return Err(rejection(NO_BLOCK, value, "A1", "home x${reg} is in no general list of the record or the value is a float"))
+            },
+            HomeD(reg) => if !is_float_class(ty) || !in_register_mask(float, reg) {
+                return Err(rejection(NO_BLOCK, value, "A1", "home d${reg} is in no float list of the record or the value is not a float"))
+            },
+            HomeSlot => {
+                let slot = allocation.slots[value]
+                if slot != NO_SLOT && (slot < 0 || slot + width_of(ty) > allocation.slot_words) {
+                    return Err(rejection(NO_BLOCK, value, "A1", "slot word ${slot} of width ${width_of(ty)} lies outside the frame's ${allocation.slot_words} words"))
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn in_register_mask(mask: List[Bool], reg: Int) -> Bool {
+    reg >= 0 && reg < mask.len() && mask[reg]
+}
+
+fn saves_cover(allocation: Allocation, saves: List[Home], machine: Machine) -> Result[Unit, Rejection] {
+    let saved_general = mask_of(REGISTER_COUNT, machine.saved_general)
+    let saved_float = mask_of(REGISTER_COUNT, machine.saved_float)
+    for value in range(0, allocation.homes.len()) {
+        let home = allocation.homes[value]
+        let saved = match home {
+            HomeX(reg) => in_register_mask(saved_general, reg),
+            HomeD(reg) => in_register_mask(saved_float, reg),
+            HomeSlot => false,
+        }
+        if saved && !saves.contains(home) {
+            return Err(rejection(NO_BLOCK, value, "A2", "the saves miss the callee-saved home of the value"))
+        }
+    }
+    for home in saves {
+        let callee_saved = match home {
+            HomeX(reg) => in_register_mask(saved_general, reg),
+            HomeD(reg) => in_register_mask(saved_float, reg),
+            HomeSlot => false,
+        }
+        if !callee_saved {
+            return Err(rejection(NO_BLOCK, NO_VALUE, "A2", "the saves hold a home outside the record's saved lists; its reload would overwrite the place"))
+        }
+    }
+    Ok(())
+}
+
+fn passing_of(machine: Machine, ty: Ty, index: Int) -> Option[Place] {
+    if ty == TyFloat {
+        if index < machine.passing_float.len() { Some(PlaceD(machine.passing_float[index])) } else { None }
+    } else if index < machine.passing_general.len() {
+        Some(PlaceX(machine.passing_general[index]))
+    } else {
+        None
+    }
+}
+
+fn plan_moves(plan: MovePlan) -> List[Move] {
+    let mut moves = plan.entry
+    for block in plan.edges {
+        for edge in block {
+            for entry in edge {
+                moves = moves.push(entry)
+            }
+        }
+    }
+    for block in plan.returns {
+        for entry in block {
+            moves = moves.push(entry)
+        }
+    }
+    moves
+}
+
+fn mark_register(used: mut List[Bool], reg: Int) -> Bool {
+    if reg < 0 || reg >= REGISTER_COUNT {
+        return false
+    }
+    used[reg] = true
+    true
+}
+
+fn passing_places(func: Func, machine: Machine) -> List[Place] {
+    let mut found: List[Place] = []
+    let params = func_params(func)
+    for index in range(0, params.len()) {
+        match passing_of(machine, func.value_types[params[index]], index) {
+            Some(place) => found = found.push(place),
+            None => {}
+        }
+    }
+    for block in func.blocks {
+        match block.term {
+            TReturn(values) => for index in range(0, values.len()) {
+                match passing_of(machine, func.value_types[values[index]], index) {
+                    Some(place) => found = found.push(place),
+                    None => {}
+                }
+            },
+            _ => {}
+        }
+    }
+    found
+}
+
+fn dense_indexes(used: List[Bool], start: Int) -> List[Int] {
+    let mut next = start
+    let mut indexes: List[Int] = []
+    for reg in range(0, REGISTER_COUNT) {
+        if used[reg] {
+            indexes = indexes.push(next)
+            next += 1
+        } else {
+            indexes = indexes.push(UNTRACKED)
+        }
+    }
+    indexes
+}
+
+fn tracked(table: List[Int], regs: List[Int]) -> List[Int] {
+    regs.map(fn(reg) { table[reg] }).filter(fn(index) { index != UNTRACKED })
+}
+
+fn mask_of(count: Int, indexes: List[Int]) -> List[Bool] {
+    let mut mask: List[Bool] = range(0, count).map(fn(_) { false })
+    for index in indexes {
+        mask[index] = true
+    }
+    mask
+}
+
+fn outside_lists(table: List[Int], lists: List[Int]) -> List[Int] {
+    range(0, REGISTER_COUNT).filter(fn(reg) { table[reg] != UNTRACKED && !lists.contains(reg) }).map(fn(reg) { table[reg] })
+}
+
+fn places_of(func: Func, allocation: Allocation, plan: MovePlan, machine: Machine) -> Result[Places, Rejection] {
+    let mut x_used: List[Bool] = range(0, REGISTER_COUNT).map(fn(_) { false })
+    let mut d_used: List[Bool] = range(0, REGISTER_COUNT).map(fn(_) { false })
+    for home in allocation.homes {
+        match home {
+            HomeX(reg) => x_used[reg] = true,
+            HomeD(reg) => d_used[reg] = true,
+            HomeSlot => {}
+        }
+    }
+    let mut named = passing_places(func, machine)
+    for entry in plan_moves(plan) {
+        named = named.push(entry.dst).push(entry.src)
+    }
+    for place in named {
+        let inside = match place {
+            PlaceX(reg) => mark_register(mut x_used, reg),
+            PlaceD(reg) => mark_register(mut d_used, reg),
+            PlaceSlot(word) => word >= 0 && word < allocation.slot_words,
+        }
+        if !inside {
+            return Err(rejection(NO_BLOCK, NO_VALUE, "A1", "the plan names a place outside the registers and the frame's ${allocation.slot_words} words"))
+        }
+    }
+    let x = dense_indexes(x_used, 0)
+    let d = dense_indexes(d_used, x_used.filter(fn(used) { used }).len())
+    let slot_base = x_used.filter(fn(used) { used }).len() + d_used.filter(fn(used) { used }).len()
+    let mut first: List[Int] = []
+    let mut width: List[Int] = []
+    for value in range(0, allocation.homes.len()) {
+        let at = match allocation.homes[value] {
+            HomeX(reg) => x[reg],
+            HomeD(reg) => d[reg],
+            HomeSlot => if allocation.slots[value] == NO_SLOT { UNTRACKED } else { slot_base + allocation.slots[value] },
+        }
+        first = first.push(at)
+        width = width.push(if allocation.homes[value] == HomeSlot { width_of(func.value_types[value]) } else { 1 })
+    }
+    let scratch = tracked(x, machine.free_general)
+    let call_early = tracked(x, machine.free_general + machine.passing_general) + tracked(d, machine.passing_float)
+    let general_lists = machine.free_general + machine.saved_general + machine.passing_general
+    let float_lists = machine.free_float + machine.argument_float + machine.saved_float + machine.passing_float
+    Ok(Places {
+        x: x,
+        d: d,
+        slot_base: slot_base,
+        count: slot_base + allocation.slot_words,
+        first: first,
+        width: width,
+        scratch: scratch,
+        scratch_mask: mask_of(slot_base, scratch),
+        call_early: call_early,
+        call_early_mask: mask_of(slot_base, call_early),
+        call_late: tracked(d, machine.free_float),
+        saved_float: tracked(d, machine.saved_float),
+        temporaries: outside_lists(x, general_lists) + outside_lists(d, float_lists),
+    })
+}
+
+fn place_index(places: Places, place: Place) -> Int {
+    match place {
+        PlaceX(reg) => places.x[reg],
+        PlaceD(reg) => places.d[reg],
+        PlaceSlot(word) => places.slot_base + word,
+    }
+}
+
+fn needs_home(v: Validation, value: Int) -> Bool {
+    v.needs[value]
+}
+
+fn held_text(held: Int) -> Str {
+    if held >= 0 {
+        "v${held}"
+    } else if held == NEVER_WRITTEN {
+        "nothing written yet"
+    } else if held == PREDECESSORS_DISAGREE {
+        "what its predecessors disagree on"
+    } else if held == CLEARED_BY_CALL {
+        "nothing: a call cleared it"
+    } else if held == CLEARED_BY_OPERATION {
+        "nothing: an operation that does not keep scratch cleared it"
+    } else if held == CLEARED_BY_JUMP {
+        "nothing: a jump that makes lists unique cleared it"
+    } else {
+        "nothing: a move temporary"
+    }
+}
+
+fn read(v: Validation, state: List[Int], block: Int, value: Int) -> Result[Unit, Rejection] {
+    if !needs_home(v, value) {
+        return Ok(())
+    }
+    let first = v.places.first[value]
+    if first == UNTRACKED {
+        return Err(rejection(block, value, "A1", "the value is read but has no home"))
+    }
+    for at in range(first, first + v.places.width[value]) {
+        let held = state[at]
+        if held != value {
+            let rule = if held == CLEARED_BY_CALL { "A6" } else { "A3" }
+            return Err(rejection(block, value, rule, "its home holds ${held_text(held)}"))
+        }
+    }
+    Ok(())
+}
+
+fn write(v: Validation, state: mut List[Int], value: Int) -> Unit {
+    let first = v.places.first[value]
+    if first == UNTRACKED {
+        return
+    }
+    for at in range(first, first + v.places.width[value]) {
+        state[at] = value
+    }
+}
+
+fn clear(state: mut List[Int], indexes: List[Int], reason: Int) -> Unit {
+    for at in indexes {
+        state[at] = reason
+    }
+}
+
+fn overlap(v: Validation, a: Int, b: Int) -> Bool {
+    let first_a = v.places.first[a]
+    let first_b = v.places.first[b]
+    first_a != UNTRACKED && first_b != UNTRACKED && first_a < first_b + v.places.width[b] && first_b < first_a + v.places.width[a]
+}
+
+fn in_mask(v: Validation, mask: List[Bool], value: Int) -> Bool {
+    let first = v.places.first[value]
+    if first == UNTRACKED {
+        return false
+    }
+    for index in range(first, min(first + v.places.width[value], mask.len())) {
+        if mask[index] {
+            return true
+        }
+    }
+    false
+}
+
+fn early_free(v: Validation, block: Int, values: List[Int], early: List[Bool], what: Str) -> Result[Unit, Rejection] {
+    for value in values {
+        if in_mask(v, early, value) {
+            return Err(rejection(block, value, "A4", "its home is a place ${what} writes at any time"))
+        }
+    }
+    Ok(())
+}
+
+fn in_place_base(op: Op) -> Option[Int] {
+    match op {
+        OSetField { base, .. } => Some(base),
+        OSetIndex { base, .. } => Some(base),
+        OSetItemFields { base, .. } => Some(base),
+        _ => None,
+    }
+}
+
+fn results_apart(v: Validation, block: Int, inst: Inst, operands: List[Int]) -> Result[Unit, Rejection] {
+    let writes_result_last = v.rules.writes_result_last
+    let base = in_place_base(inst.op)
+    for result in inst.results {
+        for operand in operands {
+            if Some(operand) != base && overlap(v, result, operand) && !(inst.results.len() == 1 && writes_result_last(block, inst)) {
+                return Err(rejection(block, result, "A5", "the result shares a place with operand v${operand}, which the instruction may read after writing the result"))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn actual_reads(v: Validation, block: Int, at: Int, operands: List[Int]) -> List[Int] {
+    let instead = v.folded.read_instead
+    let reads = if instead.len() == 0 { operands } else { operands.map(fn(value) { instead.get(value).unwrap_or(value) }) }
+    if block >= v.folded.forwarded.len() {
+        return reads
+    }
+    match v.folded.forwarded[block].get(at) {
+        Some(item) => reads.push(item),
+        None => reads,
+    }
+}
+
+fn clear_call(v: Validation, state: mut List[Int]) -> Unit {
+    clear(mut state, v.places.call_early, CLEARED_BY_CALL)
+    clear(mut state, v.places.call_late, CLEARED_BY_CALL)
+    for index in v.places.saved_float {
+        let held = state[index]
+        if held >= 0 && v.func.value_types[held] == TyFloat2 {
+            state[index] = CLEARED_BY_CALL
+        }
+    }
+}
+
+fn step(v: Validation, state: mut List[Int], block: Int, at: Int, inst: Inst) -> Result[Unit, Rejection] {
+    let flags_only = v.folded.flags_only
+    let operands = op_operands(inst.op)
+    let reads = actual_reads(v, block, at, operands)
+    let calls = v.effects[block][at] == CALLS_CODE
+    let keeps = v.effects[block][at] == KEEPS_SCRATCH
+    let early = if calls { v.places.call_early } else if keeps { [] } else { v.places.scratch }
+    let early_mask = if calls { v.places.call_early_mask } else if keeps { [] } else { v.places.scratch_mask }
+    let written = if flags_only(block, at) { [] } else { inst.results }
+    if !keeps {
+        let what = if calls { "a call" } else { "an operation that does not keep scratch" }
+        early_free(v, block, operands, early_mask, what)?
+        if reads != operands {
+            early_free(v, block, reads, early_mask, what)?
+        }
+        early_free(v, block, written, early_mask, what)?
+    }
+    if written.len() > 0 {
+        results_apart(v, block, inst, operands)?
+    }
+    for value in reads {
+        read(v, state, block, value)?
+    }
+    if calls {
+        clear_call(v, mut state)
+    } else if early.len() > 0 {
+        clear(mut state, early, CLEARED_BY_OPERATION)
+    }
+    for value in written {
+        write(v, mut state, value)
+    }
+    Ok(())
+}
+
+fn run_block(v: Validation, block: Int, start: List[Int]) -> Result[List[Int], Rejection] {
+    let silent = v.folded.silent
+    let unshared_before_jump = v.rules.unshared_before_jump
+    let mut state = start
+    let insts = v.func.blocks[block].insts
+    for at in range(0, insts.len()) {
+        if !silent(block, at) {
+            step(v, mut state, block, at, insts[at])?
+        }
+    }
+    let term = v.func.blocks[block].term
+    let unshared = unshared_before_jump(block)
+    for list in unshared {
+        read(v, state, block, list)?
+    }
+    if unshared.len() > 0 {
+        early_free(v, block, unshared + term_uses(term), v.places.scratch_mask, "a jump that makes lists unique")?
+        clear(mut state, v.places.scratch, CLEARED_BY_JUMP)
+    }
+    for value in term_uses(term) {
+        read(v, state, block, value)?
+    }
+    Ok(state)
+}
+
+fn replay(v: Validation, state: mut List[Int], block: Int, moves: List[Move]) -> Result[Unit, Rejection] {
+    for entry in moves {
+        let held = state[place_index(v.places, entry.src)]
+        if held >= 0 && v.func.value_types[held] == TyFloat2 {
+            return Err(rejection(block, held, "A9", "a plan move carries a float pair"))
+        }
+        state[place_index(v.places, entry.dst)] = held
+    }
+    clear(mut state, v.places.temporaries, MOVE_TEMPORARY)
+    Ok(())
+}
+
+fn arrived(v: Validation, state: List[Int], block: Int, param: Int, arg: Int) -> Result[Unit, Rejection] {
+    if !needs_home(v, param) {
+        return Ok(())
+    }
+    let first = v.places.first[param]
+    if first == UNTRACKED {
+        return Err(rejection(block, param, "A1", "the parameter has no home"))
+    }
+    for at in range(first, first + v.places.width[param]) {
+        if state[at] != arg {
+            return Err(rejection(block, param, "A7", "the parameter's home holds ${held_text(state[at])}, not its argument v${arg}"))
+        }
+    }
+    Ok(())
+}
+
+fn entry_state(v: Validation) -> Result[List[Int], Rejection] {
+    let types = v.func.value_types
+    let mut state: List[Int] = range(0, v.places.count).map(fn(_) { NEVER_WRITTEN })
+    let params = func_params(v.func)
+    for index in range(0, params.len()) {
+        match passing_of(v.machine, types[params[index]], index) {
+            Some(place) => state[place_index(v.places, place)] = params[index],
+            None => {}
+        }
+    }
+    replay(v, mut state, 0, v.plan.entry)?
+    for index in range(0, params.len()) {
+        if passing_of(v.machine, types[params[index]], index) == None {
+            write(v, mut state, params[index])
+        }
+    }
+    for param in params {
+        arrived(v, state, 0, param, param)?
+    }
+    Ok(state)
+}
+
+fn crossed(v: Validation, block: Int, end: List[Int], edge: Edge, moves: List[Move]) -> Result[List[Int], Rejection] {
+    let mut state = end
+    replay(v, mut state, block, moves)?
+    let params = v.func.blocks[edge.target].params
+    let count = min(params.len(), edge.args.len())
+    for at in range(0, count) {
+        arrived(v, state, block, params[at], edge.args[at])?
+    }
+    for at in range(0, count) {
+        write(v, mut state, params[at])
+    }
+    Ok(state)
+}
+
+fn returned_in_place(v: Validation, block: Int, end: List[Int]) -> Result[Unit, Rejection] {
+    let values = match v.func.blocks[block].term {
+        TReturn(found) => found,
+        _ => return Ok(()),
+    }
+    let mut state = end
+    replay(v, mut state, block, v.plan.returns[block])?
+    for index in range(0, values.len()) {
+        match passing_of(v.machine, v.func.value_types[values[index]], index) {
+            Some(place) => {
+                let held = state[place_index(v.places, place)]
+                if held != values[index] {
+                    return Err(rejection(block, values[index], "A8", "its passing register holds ${held_text(held)} after the return moves"))
+                }
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+fn meet(known: List[Int], arriving: List[Int]) -> List[Int] {
+    range(0, known.len()).map(fn(at) { if known[at] == arriving[at] { known[at] } else { PREDECESSORS_DISAGREE } })
+}
+
+fn dataflow(v: Validation, order: List[Int]) -> Result[Unit, Rejection] {
+    let count = v.func.blocks.len()
+    if count == 0 {
+        return Ok(())
+    }
+    let mut arriving: List[Option[List[Int]]] = range(0, count).map(fn(_) { None })
+    let mut dirty: List[Bool] = range(0, count).map(fn(_) { false })
+    arriving[0] = Some(entry_state(v)?)
+    dirty[0] = true
+    let mut changed = true
+    while changed {
+        changed = false
+        for block in order {
+            if !dirty[block] {
+                continue
+            }
+            dirty[block] = false
+            let start = arriving[block].unwrap_or([])
+            let end = run_block(v, block, start)?
+            returned_in_place(v, block, end)?
+            let edges = term_edges(v.func.blocks[block].term)
+            let edge_plans = v.plan.edges[block]
+            if edge_plans.len() != edges.len() {
+                return Err(rejection(block, NO_VALUE, "A7", "the plan holds ${edge_plans.len()} edges for the block's ${edges.len()}"))
+            }
+            for index in range(0, edges.len()) {
+                let arrival = crossed(v, block, end, edges[index], edge_plans[index])?
+                let target = edges[index].target
+                let merged = match arriving[target] {
+                    Some(known) => meet(known, arrival),
+                    None => arrival,
+                }
+                if arriving[target] != Some(merged) {
+                    arriving[target] = Some(merged)
+                    dirty[target] = true
+                    changed = true
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+struct Case {
+    types: List[Ty],
+    blocks: List[IrBlock],
+    homes: List[Home],
+    slots: List[Int],
+    slot_words: Int,
+    plan: MovePlan,
+    saves: List[Home],
+    homeless: List[Int],
+    unshared: List[List[Int]],
+    flags_only: List[Int],
+    silent: List[Int],
+    read_instead: Map[Int, Int],
+    forwarded: List[Map[Int, Int]],
+}
+
+const FIXTURE_BLOCK_STRIDE: Int = 1_000
+
+fn fixture_point(block: Int, at: Int) -> Int {
+    block * FIXTURE_BLOCK_STRIDE + at
+}
+
+fn fixture_calls(inst: Inst) -> Bool {
+    match inst.op {
+        OConcat { .. } => true,
+        _ => false,
+    }
+}
+
+fn fixture_keeps_scratch(inst: Inst) -> Bool {
+    match inst.op {
+        OConcat { .. } => false,
+        ODrop(_) => false,
+        _ => true,
+    }
+}
+
+fn fixture_writes_result_last(inst: Inst) -> Bool {
+    match inst.op {
+        OPack(_, _) => true,
+        _ => false,
+    }
+}
+
+fn fixture_place(c: Case, value: Int) -> Place {
+    match c.homes[value] {
+        HomeX(reg) => PlaceX(reg),
+        HomeD(reg) => PlaceD(reg),
+        HomeSlot => PlaceSlot(c.slots[value]),
+    }
+}
+
+fn differing(dst: Place, src: Place) -> List[Move] {
+    if dst == src { [] } else { [Move { dst: dst, src: src }] }
+}
+
+fn fixture_plan(c: Case) -> MovePlan {
+    let machine = arm64_machine()
+    let params = c.blocks[0].params
+    let mut entry: List[Move] = []
+    for index in range(0, params.len()) {
+        match passing_of(machine, c.types[params[index]], index) {
+            Some(place) => entry = entry + differing(fixture_place(c, params[index]), place),
+            None => {}
+        }
+    }
+    let edges = c.blocks.map(fn(block) {
+        term_edges(block.term).map(fn(edge) {
+            let target = c.blocks[edge.target].params
+            range(0, min(target.len(), edge.args.len())).fold([], fn(moves, at) { moves + differing(fixture_place(c, target[at]), fixture_place(c, edge.args[at])) })
+        })
+    })
+    let returns = c.blocks.map(fn(block) {
+        match block.term {
+            TReturn(values) => range(0, values.len()).fold([], fn(moves, at) {
+                match passing_of(machine, c.types[values[at]], at) {
+                    Some(place) => moves + differing(place, fixture_place(c, values[at])),
+                    None => moves,
+                }
+            }),
+            _ => [],
+        }
+    })
+    MovePlan { entry: entry, edges: edges, returns: returns }
+}
+
+fn fixture(types: List[Ty], blocks: List[IrBlock], homes: List[Home]) -> Case {
+    let machine = arm64_machine()
+    let mut slots: List[Int] = []
+    let mut words = 0
+    for value in range(0, homes.len()) {
+        if homes[value] == HomeSlot {
+            slots = slots.push(words)
+            words += width_of(types[value])
+        } else {
+            slots = slots.push(NO_SLOT)
+        }
+    }
+    let saves = homes.filter(fn(home) {
+        match home {
+            HomeX(reg) => machine.saved_general.contains(reg),
+            HomeD(reg) => machine.saved_float.contains(reg),
+            HomeSlot => false,
+        }
+    })
+    let start = Case {
+        types: types,
+        blocks: blocks,
+        homes: homes,
+        slots: slots,
+        slot_words: words,
+        plan: MovePlan { entry: [], edges: [], returns: [] },
+        saves: saves,
+        homeless: [],
+        unshared: [],
+        flags_only: [],
+        silent: [],
+        read_instead: empty_map(),
+        forwarded: [],
+    }
+    let mut made = start
+    made.plan = fixture_plan(start)
+    made
+}
+
+fn verdict(c: Case) -> Str {
+    let func = Func { name: "fixture", module_index: 0, results: [], value_types: c.types, blocks: c.blocks, transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
+    let rules = Rules {
+        calls_code: fixture_calls,
+        writes_result_last: fn(_, inst) { fixture_writes_result_last(inst) },
+        needs_home: fn(value) { !c.homeless.contains(value) },
+        keeps_scratch: fixture_keeps_scratch,
+        unshared_before_jump: fn(block) { if block < c.unshared.len() { c.unshared[block] } else { [] } },
+    }
+    let folded = Folded {
+        silent: fn(block, at) { c.silent.contains(fixture_point(block, at)) },
+        flags_only: fn(block, at) { c.flags_only.contains(fixture_point(block, at)) },
+        read_instead: c.read_instead,
+        forwarded: c.forwarded,
+    }
+    match check_allocation(func, Allocation { homes: c.homes, slots: c.slots, slot_words: c.slot_words }, c.plan, c.saves, arm64_machine(), rules, folded) {
+        Some(found) => found.rule,
+        None => "ok",
+    }
+}
+
+fn op(results: List[Int], operation: Op) -> Inst {
+    Inst { results: results, op: operation }
+}
+
+fn constant(result: Int) -> Inst {
+    op([result], OInt(1))
+}
+
+fn block_of(params: List[Int], insts: List[Inst], term: Term) -> IrBlock {
+    IrBlock { params: params, insts: insts, term: term }
+}
+
+fn jump(target: Int, args: List[Int]) -> Term {
+    TJump(Edge { target: target, args: args })
+}
+
+fn free_x(at: Int) -> Home {
+    HomeX(arm64_machine().free_general[at])
+}
+
+fn saved_x(at: Int) -> Home {
+    HomeX(arm64_machine().saved_general[at])
+}
+
+fn passing_x(at: Int) -> Home {
+    HomeX(arm64_machine().passing_general[at])
+}
+
+fn saved_d(at: Int) -> Home {
+    HomeD(arm64_machine().saved_float[at])
+}
+
+fn free_d(at: Int) -> Home {
+    HomeD(arm64_machine().free_float[at])
+}
+
+fn ints(count: Int) -> List[Ty] {
+    range(0, count).map(fn(_) { TyInt })
+}
+
+fn kept_then_read(kept: Home, other: Home) -> Case {
+    fixture(ints(3), [block_of([], [constant(0), constant(1), op([2], pair(0, 1))], TReturn([2]))], [kept, other, free_x(0)])
+}
+
+test "A1: a home outside the record's lists for its class is rejected" {
+    let floats = [TyFloat, TyFloat, TyBool]
+    let made = fn(home) { fixture(floats, [block_of([], [op([0], OFloat(1.0)), op([1], OFloat(2.0)), op([2], pair(0, 1))], TReturn([2]))], [home, free_d(1), free_x(0)]) }
+    assert verdict(made(free_x(1))) == "A1"
+    assert verdict(made(free_d(0))) == "ok"
+    let mut outside = made(HomeSlot)
+    assert verdict(outside) == "ok"
+    outside.slot_words = 0
+    assert verdict(outside) == "A1"
+}
+
+test "A2: a callee-saved home the saves miss is rejected" {
+    let mut c = kept_then_read(saved_x(0), free_x(1))
+    assert verdict(c) == "ok"
+    c.saves = []
+    assert verdict(c) == "A2"
+}
+
+test "A2: a save outside the saved lists is rejected, since its reload overwrites a returned value" {
+    let mut c = kept_then_read(saved_x(0), free_x(1))
+    c.saves = c.saves.push(HomeX(arm64_machine().passing_general[0]))
+    assert verdict(c) == "A2"
+    let mut slot = kept_then_read(saved_x(0), free_x(1))
+    slot.saves = slot.saves.push(HomeSlot)
+    assert verdict(slot) == "A2"
+}
+
+test "A3: a value overwritten in its home before its read is rejected" {
+    assert verdict(kept_then_read(free_x(1), free_x(1))) == "A3"
+    assert verdict(kept_then_read(free_x(1), free_x(2))) == "ok"
+}
+
+fn dropped_while_held(home: Home) -> Case {
+    fixture(ints(2), [block_of([], [constant(0), op([], ODrop(0)), constant(1)], TReturn([1]))], [home, free_x(0)])
+}
+
+test "A4: an operand in a place its instruction writes early is rejected" {
+    assert verdict(dropped_while_held(free_x(1))) == "A4"
+    assert verdict(dropped_while_held(saved_x(0))) == "ok"
+}
+
+fn result_over_operand(operation: Op) -> Case {
+    fixture(ints(3), [block_of([], [constant(0), constant(1), op([2], operation)], TReturn([2]))], [free_x(1), free_x(2), free_x(1)])
+}
+
+test "A5: a result in an operand's place is rejected unless the result is written last or the operand is the in-place base" {
+    assert verdict(result_over_operand(pair(0, 1))) == "A5"
+    assert verdict(result_over_operand(OPack(0, 1))) == "ok"
+    assert verdict(result_over_operand(OSetField { base: 0, index: 0, value: 1 })) == "ok"
+}
+
+fn kept_across_call(types: List[Ty], kept: Home) -> Case {
+    let insts = [constant(0), constant(1), constant(2), op([3], OConcat { lhs: 1, rhs: 2 }), op([4], pair(0, 3))]
+    fixture(types, [block_of([], insts, TReturn([4]))], [kept, saved_x(1), saved_x(2), saved_x(3), free_x(0)])
+}
+
+test "A6: a value a call clears is rejected at its later read" {
+    assert verdict(kept_across_call(ints(5), free_x(1))) == "A6"
+    assert verdict(kept_across_call(ints(5), saved_x(0))) == "ok"
+    assert verdict(kept_across_call([TyFloat] + ints(4), free_d(0))) == "A6"
+    assert verdict(kept_across_call([TyFloat] + ints(4), saved_d(0))) == "ok"
+    assert verdict(kept_across_call([TyFloat2] + ints(4), saved_d(0))) == "A6"
+}
+
+fn passed_on(param_home: Home) -> Case {
+    fixture(ints(2), [block_of([], [constant(0)], jump(1, [0])), block_of([1], [], TReturn([1]))], [saved_x(0), param_home])
+}
+
+test "A7: a parameter whose home does not hold its argument after the moves is rejected" {
+    let moved = passed_on(saved_x(1))
+    assert verdict(moved) == "ok"
+    let mut unmoved = moved
+    unmoved.plan.edges = [[[]], []]
+    assert verdict(unmoved) == "A7"
+    let entered = fixture(ints(3), [block_of([0, 1], [op([2], pair(0, 1))], TReturn([2]))], [passing_x(0), saved_x(0), free_x(0)])
+    assert verdict(entered) == "ok"
+    let mut skipped = entered
+    skipped.plan.entry = []
+    assert verdict(skipped) == "A7"
+}
+
+test "A8: a returned value missing from its passing register is rejected" {
+    let returned = fixture(ints(1), [block_of([], [constant(0)], TReturn([0]))], [saved_x(0)])
+    assert verdict(returned) == "ok"
+    let mut unmoved = returned
+    unmoved.plan.returns = [[]]
+    assert verdict(unmoved) == "A8"
+}
+
+test "A9: a float pair as a block parameter is rejected" {
+    let passed = fn(ty) { fixture([TyFloat, ty], [block_of([], [op([0], OFloat(1.0))], jump(1, [0])), block_of([1], [], TReturn([]))], [saved_d(0), saved_d(1)]) }
+    assert verdict(passed(TyFloat2)) == "A9"
+    assert verdict(passed(TyFloat)) == "ok"
+}
+
+test "a block no path from the entry reaches is rejected" {
+    let blocks = fn(first: Term) { [block_of([], [], first), block_of([], [], TReturn([]))] }
+    assert verdict(fixture([], blocks(TReturn([])), [])) == "reach"
+    assert verdict(fixture([], blocks(jump(1, [])), [])) == "ok"
+}
+
+fn loop_kept(kept: Home) -> Case {
+    let header = block_of([], [op([1], pair(0, 0))], TBranch { cond: 1, then_edge: Edge { target: 2, args: [] }, else_edge: Edge { target: 3, args: [] } })
+    let body = block_of([], [constant(2), op([], ODrop(2))], jump(1, []))
+    fixture(ints(3), [block_of([], [constant(0)], jump(1, [])), header, body, block_of([], [], TReturn([]))], [kept, saved_x(1), saved_x(2)])
+}
+
+test "a loop's back edge reaches its header: a value the body clears is rejected at the header" {
+    assert verdict(loop_kept(free_x(1))) == "A3"
+    assert verdict(loop_kept(saved_x(0))) == "ok"
+}
+
+fn unshared_jump(kept: Home) -> Case {
+    let mut c = fixture(ints(2), [block_of([], [constant(0), constant(1)], jump(1, [])), block_of([], [], TReturn([0]))], [kept, saved_x(1)])
+    c.unshared = [[1]]
+    c
+}
+
+test "a jump that makes a list unique clears the free general registers" {
+    assert verdict(unshared_jump(free_x(1))) == "A3"
+    assert verdict(unshared_jump(saved_x(0))) == "ok"
+}
+
+fn flag_setter(flags_only: Bool) -> Case {
+    let mut c = kept_then_read(free_x(1), free_x(2))
+    c.blocks = [block_of([], [constant(0), constant(1), op([3], pair(1, 1)), op([2], pair(0, 1))], TReturn([2]))]
+    c.types = ints(4)
+    c.homes = c.homes.push(free_x(1))
+    c.slots = c.slots.push(NO_SLOT)
+    c.homeless = [3]
+    if flags_only {
+        c.flags_only = [fixture_point(0, 2)]
+    }
+    c
+}
+
+test "fold: a compare that only sets flags reads its operands and writes nothing" {
+    assert verdict(flag_setter(false)) == "A3"
+    assert verdict(flag_setter(true)) == "ok"
+}
+
+fn bit_tested(read_instead: Bool) -> Case {
+    let insts = [constant(0), constant(1), op([2], OPack(0, 1)), constant(3), op([4], pair(2, 3)), constant(5)]
+    let mut c = fixture(ints(6), [block_of([], insts, TReturn([5]))], [saved_x(0), HomeSlot, free_x(1), HomeSlot, HomeSlot, saved_x(0)])
+    c.homeless = [1, 2, 3, 4]
+    c.silent = [fixture_point(0, 2)]
+    c.flags_only = [fixture_point(0, 4)]
+    if read_instead {
+        c.read_instead = empty_map().insert(2, 0)
+    } else {
+        c.homeless = [1, 3, 4]
+    }
+    c
+}
+
+test "fold: a bit-test and is emitted nowhere and its compare reads the and's operand" {
+    assert verdict(bit_tested(true)) == "ok"
+    assert verdict(bit_tested(false)) == "A3"
+}
+
+fn incremented_select(fused: Bool) -> Case {
+    let select = op([4], OSelect { cond: 3, then_value: 0, else_value: 2 })
+    let insts = [constant(0), constant(1), op([2], OPack(0, 1)), op([3], pair(0, 0)), select]
+    let mut c = fixture(ints(5), [block_of([], insts, TReturn([4]))], [saved_x(0), HomeSlot, saved_x(0), HomeSlot, saved_x(1)])
+    c.homeless = [1, 3]
+    c.flags_only = [fixture_point(0, 3)]
+    if fused {
+        c.silent = [fixture_point(0, 2)]
+        c.read_instead = empty_map().insert(2, 0)
+    }
+    c
+}
+
+test "fold: a select increment is emitted nowhere and the select reads its base" {
+    assert verdict(incremented_select(true)) == "ok"
+    assert verdict(incremented_select(false)) == "A3"
+}
+
+fn forwarded_item(item_home: Home) -> Case {
+    let insts = [constant(0), constant(1), constant(2), op([3], ONot(0)), op([], ODrop(0)), op([4], ONot(0)), op([5], pair(4, 3))]
+    let mut c = fixture(ints(6), [block_of([], insts, TReturn([5]))], [saved_x(0), HomeSlot, HomeSlot, item_home, saved_x(1), saved_x(2)])
+    c.forwarded = [empty_map().insert(5, 3)]
+    c
+}
+
+test "fold: a forwarded index reads the item's home" {
+    assert verdict(forwarded_item(free_x(1))) == "A3"
+    assert verdict(forwarded_item(saved_x(3))) == "ok"
+}
+
+test "a value read without a home of its own is skipped" {
+    let mut c = kept_then_read(free_x(1), free_x(1))
+    c.homeless = [0]
+    assert verdict(c) == "ok"
+}
+
+fn pair(first: Int, second: Int) -> Op {
+    OSelect { cond: first, then_value: second, else_value: second }
+}

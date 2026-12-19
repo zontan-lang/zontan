@@ -1,0 +1,1629 @@
+module safe_builtins
+
+import types (Ty, AdtDef, AdtKind)
+
+pub const LEN_HI: Int = 281474976710655
+
+pub enum Pattern {
+    PInt,
+    PFloat,
+    PBool,
+    PStr,
+    PUnit,
+    PFloat2,
+    PAny,
+    PVar(Str),
+    PList(Pattern),
+    PMap(Pattern, Pattern),
+    PTuple(List[Pattern]),
+    PFn(List[Pattern], Pattern),
+    PAdt(Str, List[Pattern]),
+    PRest,
+}
+
+pub enum Class {
+    ClassT,
+    ClassC,
+    ClassU,
+    ClassR1,
+    ClassR2,
+    ClassR3,
+    ClassR4,
+    ClassR5,
+}
+
+pub enum Bound {
+    BoundAt(Int),
+    BoundLenHi,
+}
+
+pub struct ResultRange {
+    low: Bound,
+    high: Bound,
+}
+
+pub enum FnShape {
+    EnterShape,
+    SignatureShape(Pattern),
+}
+
+pub struct FnOperand {
+    position: Int,
+    shape: FnShape,
+}
+
+pub struct Access {
+    object: Int,
+    start: Int,
+    width: Int,
+}
+
+pub enum TemplateWrite {
+    TemplateTested,
+    TemplateBytes,
+    TemplateAlias,
+    TemplateUnique,
+}
+
+pub struct OperandWrite {
+    position: Int,
+    kind: TemplateWrite,
+}
+
+pub enum ResultKind {
+    ResultFresh,
+    ResultFreshUnique,
+    ResultStatic,
+}
+
+pub enum RunsCode {
+    RunsNoCode,
+    RunsOperands,
+    RunsRuntime,
+    RunsOther,
+}
+
+pub struct BuiltinRow {
+    name: Str,
+    operands: List[Pattern],
+    result: Pattern,
+    native: Bool,
+    wasm: Bool,
+    user: Bool,
+    runtime: Bool,
+    class: Class,
+    never: Bool,
+    range: Option[ResultRange],
+    views: List[Int],
+    fn_operands: List[FnOperand],
+    access: Option[Access],
+    native_forms: List[Str],
+    wasm_forms: List[Str],
+    consume: List[Int],
+    writes: List[OperandWrite],
+    retains: Option[List[Int]],
+    result_kind: ResultKind,
+    alias: List[Int],
+    part: List[Int],
+    pure: Bool,
+    level_a: Bool,
+    runs: RunsCode,
+    lent: List[Int],
+}
+
+pub struct EntryRow {
+    name: Str,
+    operands: List[Pattern],
+    result: Pattern,
+}
+
+struct PatternReader {
+    tokens: List[Str],
+    at: Int,
+    text: Str,
+}
+
+struct Bindings {
+    names: List[Str],
+    types: List[Ty],
+    text_only: Bool,
+}
+
+pub fn builtin_rows() -> List[BuiltinRow] {
+    builtin_lines().map(fn(line) { parse_builtin_line(line) })
+}
+
+pub fn root_rows() -> List[EntryRow] {
+    root_lines().map(fn(line) { parse_entry_line(line) })
+}
+
+pub fn host_rows() -> List[EntryRow] {
+    host_lines().map(fn(line) { parse_entry_line(line) })
+}
+
+pub fn web_entry_rows() -> List[EntryRow] {
+    web_entry_lines().map(fn(line) { parse_entry_line(line) })
+}
+
+pub fn rows_for(rows: List[BuiltinRow], name: Str, arity: Int, wasm: Bool) -> List[BuiltinRow] {
+    rows.filter(fn(row) { row.name == name && arity_fits(row.operands, arity) && runs_on(row, wasm) })
+}
+
+pub fn row_matches(row: BuiltinRow, operands: List[Ty], result: Ty, adts: List[AdtDef]) -> Bool {
+    let mut bound = Bindings { names: [], types: [], text_only: false }
+    all_fit(row.operands, operands, adts, mut bound) && fits(row.result, result, adts, mut bound)
+}
+
+pub fn entry_matches(row: EntryRow, operands: List[Ty], result: Ty, adts: List[AdtDef]) -> Bool {
+    let mut bound = Bindings { names: [], types: [], text_only: false }
+    all_fit(row.operands, operands, adts, mut bound) && fits(row.result, result, adts, mut bound)
+}
+
+pub fn rows_by_name(rows: List[BuiltinRow]) -> Map[Str, List[BuiltinRow]] {
+    let mut found: Map[Str, List[BuiltinRow]] = empty_map()
+    for row in rows {
+        let earlier = match found.get(row.name) {
+            Some(listed) => listed,
+            None => [],
+        }
+        found = found.insert(row.name, earlier.push(row))
+    }
+    found
+}
+
+pub fn builtin_table() -> Map[Str, List[BuiltinRow]] {
+    rows_by_name(builtin_rows())
+}
+
+fn rows_of_arity(table: Map[Str, List[BuiltinRow]], name: Str, arity: Int) -> List[BuiltinRow] {
+    match table.get(name) {
+        Some(rows) => rows.filter(fn(row) { arity_fits(row.operands, arity) }),
+        None => [],
+    }
+}
+
+pub fn ownership_row(table: Map[Str, List[BuiltinRow]], name: Str, arity: Int) -> BuiltinRow {
+    let rows = rows_of_arity(table, name, arity)
+    if rows.len() > 0 { rows[0] } else { default_row(name, [PRest], PAny) }
+}
+
+pub fn result_aliases(table: Map[Str, List[BuiltinRow]], name: Str, operands: List[Ty], adts: List[AdtDef]) -> List[Int] {
+    fitting_row(table, name, operands, adts).alias
+}
+
+pub fn result_aliases_or_parts(table: Map[Str, List[BuiltinRow]], name: Str, operands: List[Ty], adts: List[AdtDef]) -> List[Int] {
+    let row = fitting_row(table, name, operands, adts)
+    row.alias.concat(row.part)
+}
+
+fn fitting_row(table: Map[Str, List[BuiltinRow]], name: Str, operands: List[Ty], adts: List[AdtDef]) -> BuiltinRow {
+    let rows = rows_of_arity(table, name, operands.len())
+    if rows.all(fn(row) { row.alias == rows[0].alias && row.part == rows[0].part }) {
+        return ownership_row(table, name, operands.len())
+    }
+    for row in rows {
+        let mut bound = Bindings { names: [], types: [], text_only: true }
+        if all_fit(row.operands, operands, adts, mut bound) {
+            return row
+        }
+    }
+    ownership_row(table, name, operands.len())
+}
+
+pub fn writes_memory(row: BuiltinRow) -> Bool {
+    row.writes.any(fn(entry) { entry.kind == TemplateBytes || entry.kind == TemplateAlias })
+}
+
+fn runs_on(row: BuiltinRow, wasm: Bool) -> Bool {
+    if wasm { row.wasm } else { row.native }
+}
+
+fn ends_open(patterns: List[Pattern]) -> Bool {
+    patterns.len() > 0 && patterns[patterns.len() - 1] == PRest
+}
+
+fn fixed_count(patterns: List[Pattern]) -> Int {
+    if ends_open(patterns) { patterns.len() - 1 } else { patterns.len() }
+}
+
+fn arity_fits(patterns: List[Pattern], arity: Int) -> Bool {
+    if ends_open(patterns) { arity >= fixed_count(patterns) } else { arity == patterns.len() }
+}
+
+fn all_fit(patterns: List[Pattern], types: List[Ty], adts: List[AdtDef], bound: mut Bindings) -> Bool {
+    if !arity_fits(patterns, types.len()) {
+        return false
+    }
+    for at in range(0, fixed_count(patterns)) {
+        if !fits(patterns[at], types[at], adts, mut bound) {
+            return false
+        }
+    }
+    true
+}
+
+fn fits(pattern: Pattern, ty: Ty, adts: List[AdtDef], bound: mut Bindings) -> Bool {
+    match pattern {
+        PAny => true,
+        PRest => true,
+        PVar(name) => bind(mut bound, name, ty),
+        PInt => ty == TyInt,
+        PFloat => ty == TyFloat,
+        PBool => ty == TyBool,
+        PStr => ty == TyStr || (ty == TyBytes && !bound.text_only),
+        PUnit => ty == TyUnit,
+        PFloat2 => ty == TyFloat2,
+        PList(item) => match ty {
+            TyList(inner) => fits(item, inner, adts, mut bound),
+            _ => false,
+        },
+        PMap(key, value) => match ty {
+            TyMap(key_ty, value_ty) => fits(key, key_ty, adts, mut bound) && fits(value, value_ty, adts, mut bound),
+            _ => false,
+        },
+        PTuple(items) => match ty {
+            TyTuple(types) => items.len() == types.len() && all_fit(items, types, adts, mut bound),
+            _ => false,
+        },
+        PFn(params, result) => match ty {
+            TyFn(types, result_ty) => params.len() == types.len() && all_fit(params, types, adts, mut bound) && fits(result, result_ty, adts, mut bound),
+            _ => false,
+        },
+        PAdt(name, args) => match ty {
+            TyAdt(id, types) => adts[id].name == name && args.len() == types.len() && all_fit(args, types, adts, mut bound),
+            _ => false,
+        },
+    }
+}
+
+fn bind(bound: mut Bindings, name: Str, ty: Ty) -> Bool {
+    for at in range(0, bound.names.len()) {
+        if bound.names[at] == name {
+            return bound.types[at] == ty
+        }
+    }
+    bound.names = bound.names.push(name)
+    bound.types = bound.types.push(ty)
+    true
+}
+
+fn line_fields(line: Str, count: Int) -> List[Str] {
+    let fields = line.split("|").map(fn(field) { field.trim() })
+    if fields.len() != count {
+        unreachable("builtin table line `${line}` has ${fields.len()} fields, not ${count}")
+    }
+    fields
+}
+
+pub fn parse_entry_line(line: Str) -> EntryRow {
+    let fields = line_fields(line, 3)
+    EntryRow { name: fields[0], operands: parse_operands(fields[1]), result: parse_pattern(fields[2]) }
+}
+
+pub fn parse_builtin_line(line: Str) -> BuiltinRow {
+    let fields = line_fields(line, 7)
+    let mut row = default_row(fields[0], parse_operands(fields[1]), parse_pattern(fields[2]))
+    row.native = fields[3] == "n" || fields[3] == "nw"
+    row.wasm = fields[3] == "w" || fields[3] == "nw"
+    row.user = fields[4] == "u" || fields[4] == "ur"
+    row.runtime = fields[4] == "r" || fields[4] == "ur"
+    row.class = parse_class(fields[5], line)
+    if !["n", "w", "nw", "-"].contains(fields[3]) || !["u", "r", "ur"].contains(fields[4]) {
+        unreachable("builtin table line `${line}`: targets or programs not known")
+    }
+    if fields[6] != "" {
+        for extra in fields[6].split("; ") {
+            row = with_extra(row, extra.trim(), line)
+        }
+    }
+    row
+}
+
+fn default_row(name: Str, operands: List[Pattern], result: Pattern) -> BuiltinRow {
+    BuiltinRow {
+        name: name,
+        operands: operands,
+        result: result,
+        native: false,
+        wasm: false,
+        user: true,
+        runtime: true,
+        class: ClassT,
+        never: false,
+        range: None,
+        views: [],
+        fn_operands: [],
+        access: None,
+        native_forms: [],
+        wasm_forms: [],
+        consume: [],
+        writes: [],
+        retains: None,
+        result_kind: ResultFresh,
+        alias: [],
+        part: [],
+        pure: false,
+        level_a: false,
+        runs: RunsNoCode,
+        lent: [],
+    }
+}
+
+fn parse_class(text: Str, line: Str) -> Class {
+    match text {
+        "T" => ClassT,
+        "C" => ClassC,
+        "U" => ClassU,
+        "R1" => ClassR1,
+        "R2" => ClassR2,
+        "R3" => ClassR3,
+        "R4" => ClassR4,
+        "R5" => ClassR5,
+        _ => unreachable("builtin table line `${line}`: class `${text}` not known"),
+    }
+}
+
+fn with_extra(row: BuiltinRow, extra: Str, line: Str) -> BuiltinRow {
+    let mut out = row
+    if extra == "never" {
+        out.never = true
+        return out
+    }
+    if extra == "pure" {
+        out.pure = true
+        return out
+    }
+    if extra == "level_a" {
+        out.level_a = true
+        return out
+    }
+    let key = extra.split("=")[0]
+    let value = byte_slice(extra, byte_len(key) + 1, byte_len(extra))
+    match key {
+        "range" => out.range = Some(parse_range(value, line)),
+        "views" => out.views = value.split(",").map(fn(item) { table_int(item, line) }),
+        "fn" => out.fn_operands = out.fn_operands.push(parse_fn_operand(value, line)),
+        "access" => out.access = Some(parse_access(value, line)),
+        "native" => out.native_forms = value.split(","),
+        "wasm" => out.wasm_forms = value.split(","),
+        "consume" => out.consume = table_ints(value, line),
+        "writes" => out.writes = out.writes.push(parse_operand_write(value, line)),
+        "retains" => out.retains = Some(table_ints(value, line)),
+        "result" => out.result_kind = parse_result_kind(value, line),
+        "alias" => out.alias = table_ints(value, line),
+        "part" => out.part = table_ints(value, line),
+        "runs" => out.runs = parse_runs(value, line),
+        "lent" => out.lent = table_ints(value, line),
+        _ => unreachable("builtin table line `${line}`: extra `${extra}` not known"),
+    }
+    out
+}
+
+fn table_int(text: Str, line: Str) -> Int {
+    match text.trim().to_int() {
+        Some(value) => value,
+        None => unreachable("builtin table line `${line}`: `${text}` is not a number"),
+    }
+}
+
+fn table_ints(text: Str, line: Str) -> List[Int] {
+    text.split(",").map(fn(item) { table_int(item, line) })
+}
+
+fn parse_operand_write(text: Str, line: Str) -> OperandWrite {
+    let parts = text.split(":")
+    if parts.len() != 2 {
+        unreachable("builtin table line `${line}`: writes `${text}` is not POSITION:KIND")
+    }
+    let kind = match parts[1] {
+        "tested" => TemplateTested,
+        "bytes" => TemplateBytes,
+        "alias" => TemplateAlias,
+        "unique" => TemplateUnique,
+        _ => unreachable("builtin table line `${line}`: writes kind `${parts[1]}` not known"),
+    }
+    OperandWrite { position: table_int(parts[0], line), kind: kind }
+}
+
+fn parse_result_kind(text: Str, line: Str) -> ResultKind {
+    match text {
+        "fresh-unique" => ResultFreshUnique,
+        "static" => ResultStatic,
+        _ => unreachable("builtin table line `${line}`: result `${text}` not known"),
+    }
+}
+
+fn parse_runs(text: Str, line: Str) -> RunsCode {
+    match text {
+        "operands" => RunsOperands,
+        "runtime" => RunsRuntime,
+        "other" => RunsOther,
+        _ => unreachable("builtin table line `${line}`: runs `${text}` not known"),
+    }
+}
+
+fn parse_bound(text: Str, line: Str) -> Bound {
+    if text == "LEN_HI" { BoundLenHi } else { BoundAt(table_int(text, line)) }
+}
+
+fn parse_range(text: Str, line: Str) -> ResultRange {
+    let ends = text.split("..")
+    if ends.len() != 2 {
+        unreachable("builtin table line `${line}`: range `${text}` is not LO..HI")
+    }
+    ResultRange { low: parse_bound(ends[0], line), high: parse_bound(ends[1], line) }
+}
+
+fn parse_access(text: Str, line: Str) -> Access {
+    let items = text.split(",").map(fn(item) { table_int(item, line) })
+    if items.len() != 3 {
+        unreachable("builtin table line `${line}`: access `${text}` is not OBJECT,START,WIDTH")
+    }
+    Access { object: items[0], start: items[1], width: items[2] }
+}
+
+fn parse_fn_operand(text: Str, line: Str) -> FnOperand {
+    let position = text.split(":")[0]
+    let shape_text = byte_slice(text, byte_len(position) + 1, byte_len(text))
+    let shape = if shape_text == "enter" { EnterShape } else { SignatureShape(parse_pattern("fn${shape_text}")) }
+    FnOperand { position: table_int(position, line), shape: shape }
+}
+
+fn is_name_byte(byte: Int) -> Bool {
+    (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95
+}
+
+fn is_mark_byte(byte: Int) -> Bool {
+    byte == 40 || byte == 41 || byte == 44 || byte == 91 || byte == 93
+}
+
+fn pattern_tokens(text: Str) -> List[Str] {
+    let mut tokens: List[Str] = []
+    let size = byte_len(text)
+    let mut at = 0
+    while at < size {
+        let byte = byte_at(text, at)
+        let start = at
+        if byte == 32 {
+            at += 1
+        } else if is_name_byte(byte) {
+            while at < size && is_name_byte(byte_at(text, at)) {
+                at += 1
+            }
+            tokens = tokens.push(byte_slice(text, start, at))
+        } else if is_mark_byte(byte) {
+            at += 1
+            tokens = tokens.push(byte_slice(text, start, at))
+        } else if at + 2 <= size && byte_slice(text, at, at + 2) == "->" {
+            at += 2
+            tokens = tokens.push("->")
+        } else if at + 3 <= size && byte_slice(text, at, at + 3) == "..." {
+            at += 3
+            tokens = tokens.push("...")
+        } else {
+            unreachable("builtin table pattern `${text}`: byte ${byte} at ${at} not known")
+        }
+    }
+    tokens
+}
+
+fn peek_token(reader: PatternReader) -> Str {
+    if reader.at < reader.tokens.len() { reader.tokens[reader.at] } else { "" }
+}
+
+fn next_token(reader: mut PatternReader) -> Str {
+    let token = peek_token(reader)
+    reader.at += 1
+    token
+}
+
+fn expect_token(reader: mut PatternReader, wanted: Str) -> Unit {
+    let got = next_token(mut reader)
+    if got != wanted {
+        unreachable("builtin table pattern `${reader.text}`: wanted `${wanted}`, got `${got}`")
+    }
+}
+
+pub fn parse_pattern(text: Str) -> Pattern {
+    let mut reader = PatternReader { tokens: pattern_tokens(text), at: 0, text: text }
+    let pattern = read_pattern(mut reader)
+    if reader.at != reader.tokens.len() {
+        unreachable("builtin table pattern `${text}`: text after the pattern")
+    }
+    pattern
+}
+
+pub fn parse_operands(text: Str) -> List[Pattern] {
+    let mut reader = PatternReader { tokens: pattern_tokens("(${text})"), at: 0, text: text }
+    expect_token(mut reader, "(")
+    let operands = read_patterns_until(mut reader, ")")
+    if reader.at != reader.tokens.len() || operands.slice(0, fixed_count(operands)).contains(PRest) {
+        unreachable("builtin table operands `${text}`: `...` only last, nothing after the list")
+    }
+    operands
+}
+
+fn read_patterns_until(reader: mut PatternReader, close: Str) -> List[Pattern] {
+    let mut items: List[Pattern] = []
+    while peek_token(reader) != close {
+        if peek_token(reader) == "" {
+            unreachable("builtin table pattern `${reader.text}`: `${close}` missing")
+        }
+        items = items.push(read_pattern(mut reader))
+        if peek_token(reader) == "," {
+            let _ = next_token(mut reader)
+        }
+    }
+    let _ = next_token(mut reader)
+    items
+}
+
+fn read_pattern(reader: mut PatternReader) -> Pattern {
+    let token = next_token(mut reader)
+    if token == "fn" {
+        expect_token(mut reader, "(")
+        let params = read_patterns_until(mut reader, ")")
+        expect_token(mut reader, "->")
+        return PFn(params, read_pattern(mut reader))
+    }
+    if token == "(" {
+        let items = read_patterns_until(mut reader, ")")
+        return if items.len() == 0 { PUnit } else { PTuple(items) }
+    }
+    if peek_token(reader) == "[" {
+        let _ = next_token(mut reader)
+        let args = read_patterns_until(mut reader, "]")
+        return named_pattern(token, args, reader.text)
+    }
+    simple_pattern(token, reader.text)
+}
+
+fn named_pattern(name: Str, args: List[Pattern], text: Str) -> Pattern {
+    if name == "List" && args.len() == 1 {
+        PList(args[0])
+    } else if name == "Map" && args.len() == 2 {
+        PMap(args[0], args[1])
+    } else if starts_capital(name) && args.len() > 0 {
+        PAdt(name, args)
+    } else {
+        unreachable("builtin table pattern `${text}`: `${name}[..]` not known")
+    }
+}
+
+fn starts_capital(name: Str) -> Bool {
+    byte_len(name) > 0 && byte_at(name, 0) >= 65 && byte_at(name, 0) <= 90
+}
+
+fn simple_pattern(token: Str, text: Str) -> Pattern {
+    match token {
+        "Int" => PInt,
+        "Float" => PFloat,
+        "Bool" => PBool,
+        "Str" => PStr,
+        "Unit" => PUnit,
+        "Float2" => PFloat2,
+        "_" => PAny,
+        "..." => PRest,
+        name if byte_len(name) == 1 && starts_capital(name) => PVar(name),
+        name if starts_capital(name) => PAdt(name, []),
+        _ => unreachable("builtin table pattern `${text}`: `${token}` not known"),
+    }
+}
+pub fn builtin_lines() -> List[Str] {
+    [
+        "abs | N | N | nw | ur | T | pure",
+        "accept | Listener | Result[Conn, NetError] | nw | ur | T |",
+        "add_carry | Int, Int, Int | Int | nw | ur | T | level_a; pure",
+        "all | List[T], fn(T) -> Bool | Bool | - | ur | T | pure; runs=operands",
+        "and_then | Option[T], fn(T) -> Option[U] | Option[U] | - | ur | T | pure; runs=operands",
+        "and_then | Result[T, E], fn(T) -> Result[U, E] | Result[U, E] | - | ur | T | pure; runs=operands",
+        "any | List[T], fn(T) -> Bool | Bool | - | ur | T | pure; runs=operands",
+        "append_file | Str, Str | Result[Unit, FsError] | n | ur | T |",
+        "append_text | Str, Str | Unit | nw | ur | T | pure; writes=0:bytes",
+        "archive_dir | Int, Str, Str, Int | Result[Unit, Str] | nw | ur | T |",
+        "archive_file | Int, Str, Str, Int | Result[Int, Str] | nw | ur | T |",
+        "archive_file_done | Int, Int | Result[Unit, Str] | nw | ur | T |",
+        "archive_link | Int, Str, Str, Str | Result[Unit, Str] | nw | ur | T |",
+        "archive_open | Str | Result[Int, Str] | nw | ur | T |",
+        "archive_read | Int, Int, Int | Result[Str, Str] | nw | ur | T |",
+        "archive_root | Str | Result[Int, Str] | nw | ur | T |",
+        "archive_same_file | Str, Str | Bool | nw | ur | T |",
+        "archive_write | Int, Str | Result[Unit, Str] | nw | ur | T |",
+        "arg_count |  | Int | nw | ur | T |",
+        "arg_text | Int | Str | nw | ur | T |",
+        "args |  | List[Str] | nw | ur | T |",
+        "ascii_case | Str, Int | Str | nw | ur | T | pure",
+        "ascii_char | Int | Str | nw | ur | C | pure; native=free; wasm=free; result=static",
+        "ascii_range | Str, Int, Int | Bool | nw | ur | T | pure",
+        "atan2 | Float, Float | Float | - | ur | T | pure",
+        "atan2_float | Float, Float | Float | nw | ur | T | pure; runs=runtime",
+        "band | Int, Int | Int | nw | ur | T | level_a; pure",
+        "base64_decode | Str, Str, Int | Int | n | ur | T | pure; writes=0:bytes",
+        "base64_encode | Str, Str, Bool | Unit | n | ur | R5 | pure; writes=0:bytes",
+        "be16 | Str, Int | Int | nw | ur | T | pure; range=0..65535",
+        "be16 | Int | Str | nw | ur | C | pure; native=free",
+        "be32 | Str, Int | Int | nw | ur | T | pure; range=0..4294967295",
+        "be32 | Int | Str | nw | ur | C | pure; native=free",
+        "be64 | Str, Int | Int | nw | ur | T | pure",
+        "be64 | Int | Str | nw | ur | C | pure; native=free",
+        "bnot | Int | Int | nw | ur | T | level_a; pure",
+        "bor | Int, Int | Int | nw | ur | T | level_a; pure",
+        "borrow_out | Int, Int, Int | Int | nw | ur | T | range=0..1; level_a; pure",
+        "box_holds | fn() -> Unit, T | Bool | nw | ur | T |",
+        "bxor | Int, Int | Int | nw | ur | T | level_a; pure",
+        "byte_at | Str, Int | Int | nw | ur | C | pure; range=0..255; access=0,1,1; native=known,below,covered",
+        "byte_char | Int | Str | nw | ur | T | pure",
+        "byte_data | Str | Int | nw | ur | U |",
+        "byte_len | Str | Int | nw | ur | T | range=0..LEN_HI; level_a; pure",
+        "byte_slice | Str, Int, Int | Str | nw | ur | T | pure",
+        "bytes_at | Str, Int | Int | nw | ur | C | pure; range=0..255; access=0,1,1; native=known,below,covered",
+        "bytes_at | Str, Int, Int, Int | Int | nw | ur | C | pure; range=0..255; access=0,1,1; native=known,below,covered",
+        "bytes_from_list | List[Int] | Str | nw | ur | C | pure; native=free",
+        "bytes_get | Str, Int | Option[Int] | nw | ur | T | pure; runs=runtime",
+        "bytes_set | Str, Int, Int | Str | nw | ur | C | pure; native=free; consume=0; writes=0:tested",
+        "bytes_slice | Str, Int, Int | Str | nw | ur | T | pure",
+        "bytes_text | Str | Str | nw | ur | T | pure; runs=runtime",
+        "bytes_to_text | Str | Option[Str] | nw | ur | T | pure; runs=runtime",
+        "carry_out | Int, Int, Int | Int | nw | ur | T | range=0..1; level_a; pure",
+        "ceil | Float | Float | nw | ur | T | level_a; pure",
+        "change | Shared[S], fn(S) -> Change[S, R] | R | - | ur | T | runs=operands",
+        "char_at | Str, List[Str], Int | Str | n | ur | T | pure",
+        "char_at | Str, List[Str], Int | Str | w | ur | R4 | pure",
+        "char_run | Str, List[Str], Int, Int | Str | nw | ur | T | pure",
+        "chars | Str | List[Str] | nw | ur | T | pure",
+        "chars_view | Str | List[Str] | nw | ur | T | pure",
+        "checked_byte_at | Str, Int | Int | nw | ur | C | pure; range=0..255; access=0,1,1; native=known,below,covered",
+        "child_enter | Int | Int | n | ur | T |",
+        "child_leave | Int | Unit | n | ur | T |",
+        "child_stop | Child | Unit | n | ur | T |",
+        "child_wait | Child | Output | n | ur | T |",
+        "child_write | Child, Str | Result[Unit, Str] | n | ur | T |",
+        "clear_dit |  | Unit | n | ur | T |",
+        "close | Conn | Unit | nw | ur | T |",
+        "close_input | Child | Unit | n | ur | T |",
+        "close_listener | Listener | Unit | nw | ur | T |",
+        "closure_code | fn(A) -> R | Int | nw | ur | T |",
+        "command | Str, List[Str] | Command | nw | ur | T | retains=1",
+        "concat | List[T], List[T] | List[T] | nw | ur | T | pure; consume=0; writes=0:tested",
+        "connect | Str, Int | Result[Conn, NetError] | nw | ur | T |",
+        "connect_tls | Str, Int | Result[Conn, NetError] | nw | ur | T |",
+        "connect_unix | Str | Result[Conn, NetError] | nw | ur | T |",
+        "connection_task | fn() -> Unit, Int | Int | nw | ur | T | retains=0; runs=other",
+        "contains | List[T], T | Bool | - | ur | T | pure",
+        "contains | Str, Str | Bool | - | ur | T | pure",
+        "contains_text | Str, Str | Bool | nw | ur | T | pure; runs=runtime",
+        "cos | Float | Float | - | ur | T | pure",
+        "cos_float | Float | Float | nw | ur | T | pure; runs=runtime",
+        "count_ones | Int | Int | nw | ur | T | pure",
+        "crc32_byte | Int, Int | Int | nw | ur | T | level_a; pure",
+        "crc32_word | Int, Int | Int | nw | ur | T | level_a; pure",
+        "create | Str | Result[File, FsError] | n | ur | T |",
+        "crypto_kernels |  | Int | nw | ur | T |",
+        "deep_equal | T, T | Bool | - | ur | T | level_a; pure",
+        "deep_not_equal | T, T | Bool | - | ur | T | level_a; pure",
+        "desktop_close |  | Int | n | ur | T |",
+        "desktop_front |  | Int | n | ur | T |",
+        "desktop_native |  | Bool | - | ur | T |",
+        "desktop_next | Str, Int | Int | n | ur | T | writes=0:bytes",
+        "desktop_open |  | Int | n | ur | T |",
+        "desktop_page | Str | Int | n | ur | T |",
+        "desktop_press | Int, Int | Int | n | ur | T |",
+        "desktop_replace | Int, Str | Bool | n | ur | R5 |",
+        "desktop_status | Str | Int | n | ur | T |",
+        "desktop_text | Str | Int | n | ur | T | writes=0:bytes",
+        "desktop_watch |  | Int | n | ur | T |",
+        "desktop_who |  | Int | n | ur | T |",
+        "desktop_window | Str, Int, Int | Int | n | ur | T |",
+        "disown_fd | Int | Unit | nw | ur | T |",
+        "drop | List[T], Int | List[T] | nw | ur | T | pure; consume=0; writes=0:tested",
+        "empty_map |  | Map[K, V] | - | ur | T | pure",
+        "ends_with | Str, Str | Bool | - | ur | T | pure",
+        "ends_with_text | Str, Str | Bool | nw | ur | T | pure; runs=runtime",
+        "entries | Map[K, V] | List[MapEntry[K, V]] | - | ur | T | pure",
+        "enumerate | List[T] | List[Indexed[T]] | - | ur | T | pure",
+        "env_web_focus | Int | Unit | - | ur | T |",
+        "eprint | Str | Unit | nw | ur | T |",
+        "equal_constant_time | Str, Str | Bool | n | ur | T | pure",
+        "exec | List[Int], List[Str] | _ | nw | ur | T | never",
+        "exists | Str | Bool | nw | ur | T |",
+        "exit | Int | _ | nw | ur | T | never",
+        "exp | Float | Float | - | ur | T | pure",
+        "exp_float | Float | Float | nw | ur | T | pure; runs=runtime",
+        "fail | Str | _ | nw | ur | T | never; pure",
+        "file_close | File | Result[Unit, FsError] | n | ur | T |",
+        "file_read_at | File, Int, Int | Result[Str, FsError] | n | ur | T |",
+        "file_size | File | Result[Int, FsError] | n | ur | T |",
+        "file_sync | File | Result[Unit, FsError] | n | ur | T |",
+        "file_truncate | File, Int | Result[Unit, FsError] | n | ur | T |",
+        "file_try_lock | File | Result[Bool, FsError] | n | ur | T |",
+        "file_try_lock | File, Int, Int | Result[Bool, FsError] | n | ur | T |",
+        "file_try_lock_shared | File | Result[Bool, FsError] | n | ur | T |",
+        "file_try_lock_shared | File, Int, Int | Result[Bool, FsError] | n | ur | T |",
+        "file_unlock | File | Result[Unit, FsError] | n | ur | T |",
+        "file_unlock | File, Int, Int | Result[Unit, FsError] | n | ur | T |",
+        "file_write | File, Str | Result[Unit, FsError] | n | ur | T |",
+        "file_write_at | File, Int, Str | Result[Unit, FsError] | n | ur | T |",
+        "file_write_bytes | File, Str | Result[Unit, FsError] | n | ur | T |",
+        "filter | List[T], fn(T) -> Bool | List[T] | - | ur | T | pure; runs=operands",
+        "find | List[T], fn(T) -> Bool | Option[T] | - | ur | T | pure; runs=operands",
+        "find_byte | Str, Int, Int | Int | nw | ur | T | pure",
+        "float_bits | Float | Int | nw | ur | T | level_a; pure",
+        "float_from_bits | Int | Float | nw | ur | T | pure",
+        "floor | Float | Float | nw | ur | T | level_a; pure",
+        "fold | List[T], A, fn(A, T) -> A | A | - | ur | T | pure; runs=operands",
+        "funnel_shr | Int, Int, Int | Int | nw | ur | T | level_a; pure",
+        "gcm_kernel_check | Int, Str, Str, Str, Str | Int | n | ur | T | writes=4:bytes",
+        "gcm_kernel_open | Str, Str, Str, Str, Int, Int, Str, Int | Int | n | ur | T | writes=6:bytes",
+        "gcm_kernel_open_append | Str, Str, Str, Str, Int, Int, Str | Int | n | ur | T | writes=6:bytes",
+        "gcm_kernel_seal | Str, Str, Str, Str, Int, Int, Str, Int | Unit | n | ur | T | writes=6:bytes",
+        "gcm_kernel_seal_append | Str, Str, Str, Str, Int, Int, Str | Unit | n | ur | T | writes=6:bytes",
+        "get | List[T], Int | Option[T] | - | ur | T | pure",
+        "get | Map[K, V], K | Option[V] | - | ur | T | pure",
+        "get | Str, Int | Option[Int] | - | ur | T | pure",
+        "getenv | Str | Option[Str] | nw | ur | T |",
+        "has_key | Map[K, V], K | Bool | - | ur | T | pure",
+        "hash | Int | Int | nw | ur | T | pure",
+        "hash | Str | Int | nw | ur | T | pure",
+        "hex_decode | Str, Str | Int | n | ur | T | pure; writes=0:bytes",
+        "hex_encode | Str, Str | Unit | n | ur | R5 | pure; writes=0:bytes",
+        "http_get | Str | Result[HttpResponse, NetError] | nw | ur | T |",
+        "http_get_bytes | Str | Result[HttpResponseBytes, NetError] | nw | ur | T |",
+        "http_post | Str, Str, Str | Result[HttpResponse, NetError] | nw | ur | T |",
+        "http_post_bytes | Str, Str, Str | Result[HttpResponseBytes, NetError] | nw | ur | T |",
+        "http_request | Str, Str, List[Str], Str | Result[HttpResponse, NetError] | nw | ur | T |",
+        "http_request_bytes | Str, Str, List[Str], Str | Result[HttpResponseBytes, NetError] | nw | ur | T |",
+        "index_of | Str, Str | Option[Int] | - | ur | T | pure",
+        "index_of_text | Str, Str | Option[Int] | nw | ur | T | pure; runs=runtime",
+        "insert | Map[K, V], K, V | Map[K, V] | - | ur | T | pure",
+        "inspect | Shared[S], fn(S) -> R | R | - | ur | T | runs=operands",
+        "int_slot_order | List[Int] | List[Int] | nw | ur | T | runs=runtime; pure",
+        "is_alpha | Str | Bool | nw | ur | T | pure",
+        "is_alpha | Int | Bool | nw | ur | T | pure",
+        "is_digit | Str | Bool | nw | ur | T | pure",
+        "is_digit | Int | Bool | nw | ur | T | pure",
+        "is_dir | Str | Bool | nw | ur | T |",
+        "is_err | Result[T, E] | Bool | nw | ur | T | level_a; pure",
+        "is_none | Option[T] | Bool | nw | ur | T | level_a; pure",
+        "is_ok | Result[T, E] | Bool | nw | ur | T | level_a; pure",
+        "is_some | Option[T] | Bool | nw | ur | T | level_a; pure",
+        "is_space | Str | Bool | nw | ur | T | pure",
+        "is_space | Int | Bool | nw | ur | T | pure",
+        "join | List[Str], Str | Str | nw | ur | T | pure",
+        "join_wrapped | Str, List[Str], Str, Str | Str | nw | ur | T | pure; runs=runtime",
+        "keep_boxed | T | fn() -> Unit | nw | ur | T | retains=0",
+        "key_wait | Int | Int | n | ur | T |",
+        "keys | Map[K, V] | List[K] | - | ur | T | pure",
+        "last | List[T] | Option[T] | - | ur | T | pure",
+        "le16 | Str, Int | Int | nw | ur | T | pure; range=0..65535",
+        "le16 | Int | Str | nw | ur | C | pure; native=free",
+        "le32 | Str, Int | Int | nw | ur | T | pure; range=0..4294967295",
+        "le32 | Int | Str | nw | ur | C | pure; native=free",
+        "le64 | Str, Int | Int | nw | ur | T | pure",
+        "le64 | Int | Str | nw | ur | C | pure; native=free",
+        "leading_zeros | Int | Int | nw | ur | T | pure",
+        "len | List[T] | Int | nw | ur | T | range=0..LEN_HI; level_a; pure",
+        "len | Map[K, V] | Int | nw | ur | T | range=0..LEN_HI; level_a; pure",
+        "len | Str | Int | nw | ur | T | range=0..LEN_HI; level_a; pure",
+        "list_capacity | List[T] | Int | nw | ur | T | pure",
+        "list_dir | Str | Result[List[Str], FsError] | nw | ur | T |",
+        "listen | Str, Int | Result[Listener, NetError] | nw | ur | T |",
+        "listen_unix | Str | Result[Listener, NetError] | nw | ur | T |",
+        "log | Float | Float | - | ur | T | pure",
+        "log_float | Float | Float | nw | ur | T | pure; runs=runtime",
+        "lower | Str | Str | - | ur | T | pure",
+        "lower_text | Str | Str | nw | ur | T | pure; runs=runtime",
+        "lstat | Str | Result[FileInfo, FsError] | nw | ur | T |",
+        "made_here | Shared[S] | Bool | - | ur | T |",
+        "make_dir | Str | Result[Unit, FsError] | nw | ur | T |",
+        "map | Option[T], fn(T) -> U | Option[U] | nw | ur | T | pure; runs=operands",
+        "map | Result[T, E], fn(T) -> U | Result[U, E] | nw | ur | T | pure; runs=operands",
+        "map | List[T], fn(T) -> U | List[U] | nw | ur | T | pure; runs=operands",
+        "map_err | Result[T, E], fn(E) -> F | Result[T, F] | - | ur | T | pure; runs=operands",
+        "max | O, O | O | nw | ur | T | level_a; pure",
+        "md5_blocks | Str, Str, Str, Int, Int | Unit | nw | ur | T | pure; writes=0:bytes; writes=1:bytes",
+        "md5_final | Str, Str, Str, Int | Unit | nw | ur | T | pure; writes=0:bytes; writes=1:bytes",
+        "min | O, O | O | nw | ur | T | level_a; pure",
+        "monotonic_nanos |  | Int | nw | ur | T |",
+        "mul_high | Int, Int | Int | nw | ur | T | level_a; pure",
+        "net_read_bytes | Conn | Result[Str, NetError] | nw | ur | T |",
+        "net_write_bytes | Conn, Str | Result[Unit, NetError] | nw | ur | T |",
+        "new_list | Int | List[Int] | nw | ur | T | pure; result=fresh-unique",
+        "next_chunk | Chunks | Option[Str] | n | ur | T |",
+        "next_event | Child | ChildEvent | n | ur | T |",
+        "next_event_within | Child, Int | Option[ChildEvent] | n | ur | T |",
+        "next_line | Lines | Option[Str] | n | ur | T |",
+        "next_random |  | Int | nw | ur | T |",
+        "now_nanos |  | Int | nw | ur | T |",
+        "ok_or | Option[T], E | Result[T, E] | nw | ur | T | pure; retains=1",
+        "open | Str | Result[File, FsError] | n | ur | T |",
+        "own_fd | Int | Unit | nw | ur | T |",
+        "owned_here | List[Int] | Bool | nw | ur | T |",
+        "pad_left | Str, Int, Str | Str | - | ur | T | pure",
+        "pad_left_text | Str, Int, Str | Str | nw | ur | T | pure; runs=runtime",
+        "pad_problem | Str | Str | nw | ur | T | runs=runtime; pure",
+        "pad_right | Str, Int, Str | Str | - | ur | T | pure",
+        "pad_right_text | Str, Int, Str | Str | nw | ur | T | pure; runs=runtime",
+        "parse_float | Str | Option[Float] | nw | ur | T | pure; runs=runtime",
+        "poke | List[Int], Int, Int | Unit | nw | ur | C | access=0,1,1; native=known,below,covered,tested_as; writes=0:alias",
+        "policy_text |  | Str | n | ur | T |",
+        "pow | Float, Float | Float | - | ur | T | pure",
+        "pow_float | Float, Float | Float | nw | ur | T | pure; runs=runtime",
+        "print | Str | Unit | nw | ur | T |",
+        "print_bytes | Str | Unit | nw | ur | T |",
+        "push | List[T], T | List[T] | nw | ur | T | pure; views=1; consume=0,1; writes=0:tested",
+        "push | Str, Int | Str | nw | ur | T | pure; consume=0,1; writes=0:tested",
+        "push_at | List[T], Int, T, Int | List[T] | nw | ur | U | pure; consume=0,2; writes=0:unique; result=fresh-unique",
+        "push_fields | List[T], ... | List[T] | nw | ur | U | pure; consume=0; writes=0:tested",
+        "put_be64 | Str, Int, Int | Unit | n | ur | C | pure; access=0,1,8; native=known,below,covered,tested_as; writes=0:bytes",
+        "put_le16 | Str, Int, Int | Unit | n | ur | C | pure; access=0,1,2; native=known,below,covered,tested_as; writes=0:bytes",
+        "put_le64 | Str, Int, Int | Unit | n | ur | C | pure; access=0,1,8; native=known,below,covered,tested_as; writes=0:bytes",
+        "put_range | Str, Int, Str, Int, Int | Unit | n | ur | T | pure; writes=0:bytes",
+        "put_str_word | Str, Int, Int | Unit | nw | ur | T | pure; writes=0:bytes",
+        "random_float |  | Float | nw | ur | T |",
+        "random_int | Int, Int | Int | nw | ur | T |",
+        "range | Int, Int | List[Int] | nw | ur | T | pure",
+        "raw_byte_slice | Str, Int, Int | Str | nw | ur | T | pure",
+        "raw_mode | Bool | Result[Unit, Str] | n | ur | T |",
+        "read | Conn | Result[Str, NetError] | nw | ur | T |",
+        "read_all |  | Str | - | ur | T |",
+        "read_all | Conn | Result[Str, NetError] | nw | ur | T |",
+        "read_all_input |  | Str | n | ur | T |",
+        "read_at | File, Int, Int | Result[Str, FsError] | - | ur | T |",
+        "read_bytes | Str | Result[Str, FsError] | nw | ur | T |",
+        "read_chunks |  | Chunks | - | ur | T |",
+        "read_chunks | Str | Result[Chunks, FsError] | n | ur | T |",
+        "read_chunks_input |  | Chunks | n | ur | T |",
+        "read_executable | Str | Result[List[Int], FsError] | nw | ur | T |",
+        "read_file | Str | Result[Str, FsError] | nw | ur | T |",
+        "read_key |  | Key | n | ur | T |",
+        "read_key_within | Int | Option[Key] | n | ur | T |",
+        "read_line |  | Option[Str] | nw | ur | T |",
+        "read_lines |  | Lines | - | ur | T |",
+        "read_lines | Str | Result[Lines, FsError] | n | ur | T |",
+        "read_lines_input |  | Lines | n | ur | T |",
+        "read_link | Str | Result[Str, FsError] | nw | ur | T |",
+        "read_request | Conn | Result[HttpRequest, NetError] | nw | ur | T |",
+        "read_request_bytes | Conn | Result[HttpRequestBytes, NetError] | nw | ur | T |",
+        "read_response | Conn, Str | Result[HttpResponse, NetError] | nw | ur | T |",
+        "read_response_bytes | Conn, Str | Result[HttpResponseBytes, NetError] | nw | ur | T |",
+        "receive_from | UdpSocket | Result[Datagram, NetError] | nw | ur | T |",
+        "region_adopt | _, _ | _ | n | u | R1 | consume=0; writes=0:unique; result=fresh-unique",
+        "region_end | Int | Int | n | u | R1 | range=0..LEN_HI",
+        "region_filled | List[T], Int | List[T] | n | u | R1 | consume=0; writes=0:unique; result=fresh-unique",
+        "region_gather | _, _, _, Int | _ | n | u | R1 | consume=0; writes=0:unique; result=fresh-unique",
+        "region_high | Int | Int | n | u | R1 |",
+        "region_low | Int | Int | n | u | R1 |",
+        "region_start | Int | Int | n | u | R1 | range=0..LEN_HI",
+        "region_total | Int | Int | n | u | R1 |",
+        "remove | Map[K, V], K | Map[K, V] | - | ur | T | pure",
+        "remove_dir | Str | Result[Unit, FsError] | nw | ur | T |",
+        "remove_file | Str | Result[Unit, FsError] | nw | ur | T |",
+        "rename | Str, Str | Result[Unit, FsError] | nw | ur | T |",
+        "replace | Str, Str, Str | Str | - | ur | T | pure",
+        "replace_text | Str, Str, Str | Str | nw | ur | T | pure; runs=runtime",
+        "reserve | List[T], Int | List[T] | nw | ur | U | pure; consume=0; writes=0:tested; result=fresh-unique",
+        "reserved_texts | Int | List[T] | nw | ur | T | pure; result=fresh-unique",
+        "reverse | List[T] | List[T] | - | ur | T | pure",
+        "room | Str | Int | nw | ur | T | pure",
+        "round | Float | Float | nw | ur | T | pure",
+        "run | Command | Result[Output, Str] | - | ur | T |",
+        "run | Str, List[Str] | Result[Output, Str] | n | ur | T |",
+        "run_command | Command | Result[Output, Str] | n | ur | T |",
+        "running_task |  | Bool | nw | ur | T |",
+        "same_object | T, T | Bool | nw | ur | T |",
+        "scan_byte | Str, Int, Int, Int | Int | nw | ur | T | pure",
+        "scan_escape | Str, Int, Int | Int | nw | ur | T | pure",
+        "seed_random | Int | Unit | nw | ur | T |",
+        "seek_char | Str, Int | Int | nw | ur | T | pure",
+        "seek_char_from | Str, Int, Int, Int | Int | n | u | R5 | pure",
+        "seek_char_from | Str, Int, Int, Int | Int | w | ur | T | pure",
+        "send | UdpSocket, Str | Result[Unit, NetError] | nw | ur | T |",
+        "send_signal | Child, Signal | Unit | n | ur | T |",
+        "send_to | UdpSocket, Str, Int, Str | Result[Unit, NetError] | nw | ur | T |",
+        "serve | Listener, Int, fn(Conn) -> Unit | Unit | nw | ur | T | runs=other",
+        "serve_reap | Int | Str | nw | ur | T |",
+        "session_exit | Int | _ | n | ur | T | never",
+        "set_ca_certs | Str | Result[Unit, NetError] | nw | ur | T |",
+        "set_dit |  | Unit | n | ur | T |",
+        "set_mode | Str, Int | Result[Unit, FsError] | nw | ur | T |",
+        "set_modified | Str, Int | Result[Unit, FsError] | nw | ur | T |",
+        "set_timeout | Conn, Int | Result[Unit, NetError] | nw | ur | T |",
+        "sha1_blocks | Str, Str, Str, Int, Int | Unit | nw | ur | T | pure; writes=0:bytes; writes=1:bytes",
+        "sha1_final | Str, Str, Str, Int | Unit | nw | ur | T | pure; writes=0:bytes; writes=1:bytes",
+        "sha256_blocks | Str, Str, Str, Int, Int | Unit | nw | ur | T | pure; writes=0:bytes; writes=1:bytes",
+        "sha256_final | Str, Str, Str, Int | Unit | nw | ur | T | pure; writes=0:bytes; writes=1:bytes",
+        "sha512_blocks | Str, Str, Str, Int, Int | Unit | nw | ur | T | pure; writes=0:bytes; writes=1:bytes",
+        "sha512_final | Str, Str, Str, Int | Unit | nw | ur | T | pure; writes=0:bytes; writes=1:bytes",
+        "share | S | Shared[S] | - | ur | T |",
+        "share_object | T | Unit | n | ur | T | retains=0",
+        "shared_copy | T | T | n | ur | T |",
+        "shared_deliver | Int, T | Unit | n | u | R5 |",
+        "shared_discard | Int, Int, T | Unit | n | u | R5 | fn=1:enter; consume=2; runs=other",
+        "shared_enter | Int, Int, ... | _ | n | u | R5 | fn=1:enter; runs=other",
+        "shared_lock | Int | Unit | n | u | R5 |",
+        "shared_made_here | Int | Bool | n | u | R5 |",
+        "shared_make |  | Int | n | ur | T |",
+        "shared_pass | Int | Unit | n | u | R5 |",
+        "shared_root | Int | T | n | u | R5 |",
+        "shared_set_root | Int, T | Unit | n | u | R5 | consume=1; retains=1",
+        "shared_sleep | Int, Int, Int, Int, Int | Int | n | u | R5 | fn=3:(Int, Int) -> Int; runs=other",
+        "shared_unlock | Int | Unit | n | u | R5 |",
+        "shared_wait_keep | Int, T | Unit | n | u | R5 | consume=1; retains=1",
+        "shared_wait_reply | Int, T | Unit | n | u | R5 | consume=1; retains=1",
+        "shared_wait_step | Int | T | n | u | R5 |",
+        "shared_wait_take | Int | T | n | u | R5 |",
+        "shared_waiter |  | Int | n | ur | T |",
+        "shl | Int, Int | Int | nw | ur | T | level_a; pure",
+        "shorten | Str, Int | Unit | nw | ur | T | pure; writes=0:bytes",
+        "show_text | Str | Str | nw | ur | T | pure",
+        "shr | Int, Int | Int | nw | ur | T | level_a; pure",
+        "signal_sleep | Int, Int | Int | n | ur | T |",
+        "signal_take | Int | Int | n | ur | T |",
+        "sin | Float | Float | - | ur | T | pure",
+        "sin_float | Float | Float | nw | ur | T | pure; runs=runtime",
+        "size | File | Result[Int, FsError] | - | ur | T |",
+        "sleep_millis | Int | Unit | nw | ur | T |",
+        "slice | List[T], Int, Int | List[T] | - | ur | T | pure",
+        "slice | Str, Int, Int | Str | - | ur | T | pure",
+        "slice_chars | Str, Int, Int | Str | nw | ur | T | pure; runs=runtime",
+        "slot_full | Str | Bool | nw | ur | T |",
+        "slot_get | Str | T | nw | ur | T |",
+        "slot_put | Str, T | Unit | nw | ur | T | retains=1",
+        "slot_take | Str | T | nw | ur | T |",
+        "smc_call | Str, Str | Int | nw | ur | T | writes=1:bytes",
+        "smc_reached |  | Bool | nw | ur | T |",
+        "sort | List[O] | List[O] | nw | ur | T |",
+        "sort_by | List[T], fn(T, T) -> Bool | List[T] | nw | ur | T | runs=operands; lent=1",
+        "spawn | fn() -> S | Task[S] | - | ur | T | runs=other",
+        "spawn_test | Int | Int | nw | ur | T |",
+        "split | Str, Str | List[Str] | nw | ur | T | pure",
+        "split | Str, Str, Int | List[Str] | nw | ur | T | pure",
+        "sqrt | Float | Float | nw | ur | T | level_a; pure",
+        "sqrt | Float2 | Float2 | nw | ur | T | level_a; pure",
+        "start | Command | Result[Child, Str] | n | ur | T |",
+        "start_tls | Conn, Str | Result[Conn, NetError] | nw | ur | T |",
+        "start_with_input | Command | Result[Child, Str] | n | ur | T |",
+        "starts_with | Str, Str | Bool | - | ur | T | pure",
+        "starts_with_text | Str, Str | Bool | nw | ur | T | pure; runs=runtime",
+        "stat | Str | Result[FileInfo, FsError] | nw | ur | T |",
+        "stdin_chunks |  | Chunks | n | ur | T |",
+        "stdin_lines |  | Lines | n | ur | T |",
+        "stop | Task[T] | Unit | - | ur | T |",
+        "str_from_bytes | List[Int], Int, Int | Str | nw | ur | T | pure",
+        "str_slot_order | List[Str] | List[Int] | nw | ur | T | runs=runtime; pure",
+        "str_with_room | Int | Str | nw | ur | T | pure",
+        "str_word | Str, Int | Int | nw | ur | T | pure",
+        "sub_borrow | Int, Int, Int | Int | nw | ur | T | level_a; pure",
+        "sum | List[N] | N | - | ur | T | pure",
+        "swap_item | List[T], Int, T | T | nw | ur | T | writes=0:alias; retains=2",
+        "symlink | Str, Str | Result[Unit, FsError] | nw | ur | T |",
+        "sync | File | Result[Unit, FsError] | - | ur | T |",
+        "sync_dir | Str | Result[Unit, FsError] | n | ur | T |",
+        "sys_accept | Int, Str, Int | Int | nw | ur | T |",
+        "sys_access | Str, Int | Int | nw | ur | T |",
+        "sys_bind | Int, Str | Int | nw | ur | T |",
+        "sys_close | Int | Int | nw | ur | T |",
+        "sys_close_range | Int | Int | n | ur | T |",
+        "sys_connect | Int, Str | Int | nw | ur | T |",
+        "sys_exec | Str, Str, Int | Int | nw | ur | T |",
+        "sys_exit_descriptor | Int | Int | n | ur | T |",
+        "sys_fchmod | Int, Int | Int | nw | ur | T |",
+        "sys_fchmodat | Int, Str, Int, Int | Int | n | ur | T |",
+        "sys_fcntl | Int, Int, Int | Int | n | ur | T |",
+        "sys_fcntl_path | Int, Str | Int | n | ur | T |",
+        "sys_file_lock | Int, Int, Int, Int | Int | n | ur | T |",
+        "sys_fstat | Int, Str | Int | n | ur | R2 | writes=1:bytes",
+        "sys_fsync | Int | Int | n | ur | T |",
+        "sys_ftruncate | Int, Int | Int | n | ur | T |",
+        "sys_futimens | Int, Str | Int | n | ur | T |",
+        "sys_getdents | Int, Str | Int | nw | ur | T | writes=1:bytes",
+        "sys_getrandom | Str, Int, Int | Int | n | ur | T | writes=0:bytes",
+        "sys_getsockname | Int, Str | Int | nw | ur | T |",
+        "sys_kill | Int, Int | Int | n | ur | T |",
+        "sys_landlock_abi |  | Int | n | ur | T |",
+        "sys_landlock_add_rule | Int, Int, Str | Int | n | ur | T |",
+        "sys_landlock_create_ruleset | Str | Int | n | ur | T |",
+        "sys_landlock_restrict_self | Int | Int | n | ur | T |",
+        "sys_listen | Int, Int | Int | nw | ur | T |",
+        "sys_lseek | Int, Int, Int | Int | nw | ur | T |",
+        "sys_mkdir | Str, Int | Int | nw | ur | T |",
+        "sys_mkdirat | Int, Str, Int | Int | n | ur | T |",
+        "sys_open | Str, Int | Int | nw | ur | T |",
+        "sys_openat | Int, Str, Int, Int | Int | n | ur | T |",
+        "sys_openat2 | Int, Str, Str | Int | n | ur | T |",
+        "sys_pipe | Str | Int | n | ur | T |",
+        "sys_poll | Str, Int, Int | Int | n | ur | T |",
+        "sys_prctl | Int, Int | Int | n | ur | T |",
+        "sys_pread_more | Int, Str, Int, Int | Int | n | ur | T | writes=1:bytes",
+        "sys_pwrite | Int, Str, Int, Int, Int | Int | n | ur | T |",
+        "sys_read_more | Int, Str, Int | Int | nw | ur | T | writes=1:bytes",
+        "sys_read_more_bytes | Int, Str, Int | Int | nw | ur | T | writes=1:bytes",
+        "sys_readlinkat | Int, Str, Str | Int | n | ur | T | writes=2:bytes",
+        "sys_recvfrom | Int, Str, Str | Int | nw | ur | R2 | writes=1:bytes; writes=2:bytes",
+        "sys_renameat | Int, Str, Int, Str | Int | n | ur | T |",
+        "sys_rmdir | Str | Int | nw | ur | T |",
+        "sys_sandbox_init | Str, Str | Int | n | ur | T |",
+        "sys_seccomp_filter | Str | Int | n | ur | T |",
+        "sys_send | Int, Str, Int, Int, Int | Int | nw | ur | T |",
+        "sys_send_bytes | Int, Str, Int, Int, Int | Int | nw | ur | T |",
+        "sys_sendto | Int, Str, Str | Int | nw | ur | T |",
+        "sys_setsockopt | Int, Int, Int, Str | Int | nw | ur | T |",
+        "sys_signal_claim | Int | Int | n | ur | T |",
+        "sys_sigpipe | Bool | Int | n | ur | T |",
+        "sys_smc_call | Str, Str | Int | nw | ur | T | writes=1:bytes",
+        "sys_socket | Int, Int | Int | nw | ur | T |",
+        "sys_spawn | Str, Int, Int, Int, Int, Int, Int | Int | n | ur | T |",
+        "sys_stat_at | Int, Str, Str, Int | Int | nw | ur | T |",
+        "sys_symlinkat | Str, Int, Str | Int | n | ur | T |",
+        "sys_terminal | Int, Int, Str | Int | n | ur | R2 | writes=2:bytes",
+        "sys_unlink | Str | Int | nw | ur | T |",
+        "sys_unlinkat | Int, Str, Int | Int | n | ur | T |",
+        "sys_utimensat | Int, Str, Str, Int | Int | n | ur | T |",
+        "sys_wait4 | Int, Str, Int | Int | n | ur | T |",
+        "sys_write | Int, Str, Int, Int | Int | nw | ur | T |",
+        "take | List[T], Int | List[T] | nw | ur | T | pure; consume=0; writes=0:tested",
+        "take_map_value | _, _ | _ | - | ur | T |",
+        "take_map_value_or_abort | _, _ | _ | - | ur | T |",
+        "target |  | Str | nw | ur | T |",
+        "task_failure_text | Int, Str | Str | nw | ur | T |",
+        "task_identity |  | Int | nw | ur | T |",
+        "task_join | Int | Int | nw | ur | T |",
+        "task_report | Int | Str | n | ur | R5 |",
+        "task_report | Int | Str | w | ur | T |",
+        "task_slots |  | List[Int] | nw | ur | T |",
+        "task_spawn | fn() -> T | Int | nw | ur | T | retains=0; runs=other",
+        "task_stop_thread | Int | Unit | nw | ur | T |",
+        "task_take | Int | T | n | ur | R5 |",
+        "task_take | Int | T | w | ur | T |",
+        "terminal_hold | Int, Int | Int | n | ur | T |",
+        "terminal_keep | Str | Int | n | ur | T |",
+        "terminal_restore |  | Int | n | ur | T |",
+        "terminal_size |  | Option[TerminalSize] | n | ur | T |",
+        "test_manifest |  | Str | nw | ur | T |",
+        "text_address | Str | Int | nw | ur | T |",
+        "text_is_ascii | Str | Bool | nw | ur | T | pure",
+        "text_of_bytes | List[Int] | Option[Str] | nw | ur | T | pure; runs=runtime",
+        "tls_close_hook | List[Int] | Unit | nw | ur | T |",
+        "tls_embedded_roots_hook |  | Str | nw | ur | T |",
+        "tls_failure_hook | List[Int] | Str | nw | ur | T |",
+        "tls_handshake_hook | Int, Str, Str, List[Int] | Str | nw | ur | T |",
+        "tls_parse_roots_hook | Str, Int | Str | nw | ur | T |",
+        "tls_read_hook | List[Int] | Str | nw | ur | T |",
+        "tls_write_hook | List[Int], Str | Str | nw | ur | T |",
+        "to_bytes | Str | Str | - | ur | T | pure",
+        "to_bytes | List[Int] | Str | - | ur | T | pure",
+        "to_fixed | Float, Int | Str | - | ur | T | pure",
+        "to_fixed_problem | Float, Int | Str | nw | ur | T | runs=runtime; pure",
+        "to_fixed_text | Float, Int | Str | nw | ur | T | pure; runs=runtime",
+        "to_float | Int | Float | nw | ur | T | level_a; pure",
+        "to_float | Str | Option[Float] | nw | ur | T | level_a; pure",
+        "to_int | Str | Option[Int] | nw | ur | T | pure",
+        "to_int | Float | Int | nw | ur | T | pure",
+        "to_int_or | Str, Int | Int | nw | ur | T | pure",
+        "to_str | Str | Str | nw | ur | T | pure; alias=0",
+        "to_str | T | Str | nw | ur | T | pure",
+        "to_text | Str | Option[Str] | - | ur | T | pure",
+        "trailing_zeros | Int | Int | nw | ur | T | pure",
+        "trim | Str | Str | nw | ur | T | pure",
+        "truncate | File, Int | Result[Unit, FsError] | - | ur | T |",
+        "truncate_text | Str, Int | Str | nw | ur | T | pure",
+        "try_lock | File | Result[Bool, FsError] | - | ur | T |",
+        "try_lock | File, Int, Int | Result[Bool, FsError] | - | ur | T |",
+        "try_lock_shared | File | Result[Bool, FsError] | - | ur | T |",
+        "try_lock_shared | File, Int, Int | Result[Bool, FsError] | - | ur | T |",
+        "udp_bind | Str, Int | Result[UdpSocket, NetError] | nw | ur | T |",
+        "udp_close | UdpSocket | Unit | nw | ur | T |",
+        "udp_connect | Str, Int | Result[UdpSocket, NetError] | nw | ur | T |",
+        "udp_set_timeout | UdpSocket, Int | Result[Unit, NetError] | nw | ur | T |",
+        "unboxed | fn() -> Unit, T | T | nw | ur | T | retains=1",
+        "unfilled_list | Int | List[T] | nw | ur | U | pure; result=fresh-unique",
+        "unit_move | List[T], Int, T | Unit | n | u | R1 | pure; consume=2; writes=0:unique",
+        "unit_record | _, _, _, _, _ | Unit | n | u | R1 | level_a; pure",
+        "unit_store | List[T], Int, T | Unit | n | u | R1 | level_a; pure; writes=0:unique; retains=2",
+        "unlock | File | Result[Unit, FsError] | - | ur | T |",
+        "unlock | File, Int, Int | Result[Unit, FsError] | - | ur | T |",
+        "unreachable | Str | _ | nw | ur | T | never; pure",
+        "unwrap_or | Option[T], T | T | nw | ur | T | pure; alias=1; part=0",
+        "unwrap_or | Result[T, E], T | T | nw | ur | T | pure; alias=1; part=0",
+        "upper | Str | Str | - | ur | T | pure",
+        "upper_text | Str | Str | nw | ur | T | pure; runs=runtime",
+        "ushr | Int, Int | Int | nw | ur | T | level_a; pure",
+        "values | Map[K, V] | List[V] | - | ur | T | pure",
+        "wait | Task[T] | Result[T, Str] | - | ur | T |",
+        "wait_signal | List[Signal] | Signal | n | ur | T |",
+        "wait_signal_within | List[Signal], Int | Option[Signal] | n | ur | T |",
+        "wait_test |  | Int | nw | ur | T |",
+        "wait_until | Shared[S], fn(S) -> Option[Change[S, R]] | R | - | ur | T | runs=operands",
+        "wait_within | Shared[S], Int, fn(S) -> Option[Change[S, R]] | Option[R] | - | ur | T | runs=operands",
+        "wasm_call | Int, List[Int] | Int | n | u | R5 |",
+        "wasm_entropy |  | Int | n | ur | T |",
+        "wasm_instantiate |  | Unit | n | ur | T |",
+        "wasm_invoke | Int, Int | Unit | n | u | R5 |",
+        "wasm_put | Int, Str, Int | Unit | n | ur | T |",
+        "wasm_put_byte | Int, Int | Unit | n | ur | T |",
+        "wasm_spawn_test | Int | Int | n | u | R5 |",
+        "wasm_text | Int, Int | Str | n | ur | T |",
+        "wasm_trace | Int, Int | Int | n | ur | T |",
+        "wasm_wait_test |  | Int | n | ur | T |",
+        "web_apply | List[Int] | Unit | w | ur | R5 |",
+        "web_event | Int, Int, Int, Int, Int, Float, Float | Int | - | ur | T |",
+        "web_fetch | Int, Str, Str, Str, Str | Unit | w | ur | T |",
+        "web_focus | Int | Unit | w | ur | T |",
+        "web_frame |  | Int | - | ur | T |",
+        "web_go | Str | Unit | w | ur | T |",
+        "web_hosted |  | Bool | - | ur | T |",
+        "web_item_get | Str | Int | w | ur | T |",
+        "web_item_remove | Str | Unit | w | ur | T |",
+        "web_item_set | Str, Str | Unit | w | ur | T |",
+        "web_listen | Int, Str | Unit | w | ur | T |",
+        "web_park |  | Unit | w | ur | T |",
+        "web_path |  | Int | w | ur | T |",
+        "web_print | Str | Unit | nw | ur | T |",
+        "web_read | Str | Unit | w | ur | T | writes=0:bytes",
+        "web_response | Int, Int, Int, Int, Int | Int | - | ur | T |",
+        "web_send | Str, Str | Unit | w | ur | T |",
+        "web_timer | Int, Int | Unit | w | ur | T |",
+        "web_title | Str | Unit | w | ur | T |",
+        "word_add | Int, Int | Int | nw | ur | T | range=0..4294967295; level_a; pure",
+        "word_mul | Int, Int | Int | nw | ur | T | range=0..4294967295; level_a; pure",
+        "word_rotr | Int, Int, Int | Int | nw | ur | T | range=0..4294967295; level_a; pure",
+        "word_sub | Int, Int | Int | nw | ur | T | range=0..4294967295; level_a; pure",
+        "wrapping_add | Int, Int | Int | nw | ur | T | level_a; pure",
+        "wrapping_mul | Int, Int | Int | nw | ur | T | level_a; pure",
+        "wrapping_sub | Int, Int | Int | nw | ur | T | level_a; pure",
+        "write | Conn, Str | Result[Unit, NetError] | nw | ur | T |",
+        "write_at | File, Int, Str | Result[Unit, FsError] | - | ur | T |",
+        "write_bytes | Str, Str | Result[Unit, FsError] | nw | ur | T |",
+        "write_executable | Str, List[Int] | Result[Unit, FsError] | nw | ur | T |",
+        "write_file | Str, Str | Result[Unit, FsError] | nw | ur | T |",
+        "write_request | Conn, Str, Str, List[Str], Str | Result[Unit, NetError] | nw | ur | T |",
+        "write_request_bytes | Conn, Str, Str, List[Str], Str | Result[Unit, NetError] | nw | ur | T |",
+        "write_response | Conn, Int, List[Str], Str | Result[Unit, NetError] | nw | ur | T |",
+        "write_response_bytes | Conn, Int, List[Str], Str | Result[Unit, NetError] | nw | ur | T |",
+        "zeroed_str | Int | Str | nw | ur | T | pure; result=fresh-unique",
+    ]
+}
+
+pub fn root_lines() -> List[Str] {
+    [
+        "int_text | Int | Str",
+        "float_text | Float | Str",
+        "parse_int | Str | Option[Int]",
+        "parse_int_or | Str, Int | Int",
+        "trim_text | Str | Str",
+        "show_str | Str | Str",
+        "truncate | Str, Int | Str",
+        "render_abort | List[Str], Int, Str, List[Int] | Str",
+        "arith_overflow | Int, Str, Int | Str",
+        "div_zero | Int, Str | Str",
+        "neg_overflow | Int | Str",
+        "out_of_bounds | Int, Int | Str",
+        "to_int_overflow | Float | Str",
+        "shift_out_of_range | Str, Int, Int | Str",
+        "unreachable_message | Str | Str",
+        "chars_list | Str | List[Str]",
+        "split_text | Str, Str | List[Str]",
+        "split_prefix | Str, Str, Int | List[Str]",
+        "join_texts | List[Str], Str | Str",
+        "join_wrapped | Str, List[Str], Str, Str | Str",
+        "split_empty |  | Str",
+        "chars_view | Str | List[Str]",
+        "char_run | Str, List[Str], Int, Int | Str",
+        "args_list |  | List[Str]",
+        "byte_at_error | Int, Int | Str",
+        "byte_slice_error | Str, Int, Int | Str",
+        "exit_code_error | Int | Str",
+        "byte_range_problem | List[Int] | Str",
+        "read_file_result | Str | Result[Str, FsError]",
+        "write_file_result | Str, Str | Result[Unit, FsError]",
+        "write_bytes_result | Str, Str | Result[Unit, FsError]",
+        "write_executable_result | Str, List[Int] | Result[Unit, FsError]",
+        "read_bytes_result | Str | Result[Str, FsError]",
+        "read_executable_result | Str | Result[List[Int], FsError]",
+        "path_exists | Str | Bool",
+        "path_is_dir | Str | Bool",
+        "list_dir_result | Str | Result[List[Str], FsError]",
+        "make_dir_result | Str | Result[Unit, FsError]",
+        "remove_file_result | Str | Result[Unit, FsError]",
+        "remove_dir_result | Str | Result[Unit, FsError]",
+        "stat_result | Str | Result[FileInfo, FsError]",
+        "lstat_result | Str | Result[FileInfo, FsError]",
+        "rename_result | Str, Str | Result[Unit, FsError]",
+        "set_mode_result | Str, Int | Result[Unit, FsError]",
+        "set_modified_result | Str, Int | Result[Unit, FsError]",
+        "symlink_result | Str, Str | Result[Unit, FsError]",
+        "read_link_result | Str | Result[Str, FsError]",
+        "archive_open_result | Str | Result[Int, Str]",
+        "archive_read_result | Int, Int, Int | Result[Str, Str]",
+        "archive_root_result | Str | Result[Int, Str]",
+        "archive_dir_result | Int, Str, Str, Int | Result[Unit, Str]",
+        "archive_link_result | Int, Str, Str, Str | Result[Unit, Str]",
+        "archive_file_result | Int, Str, Str, Int | Result[Int, Str]",
+        "archive_write_result | Int, Str | Result[Unit, Str]",
+        "archive_file_done_result | Int, Int | Result[Unit, Str]",
+        "archive_same_file_result | Str, Str | Bool",
+        "getenv_result | Str | Option[Str]",
+        "smc_call_result | Str, Str | Int",
+        "exec_problem | List[Int], List[Str] | Str",
+        "run_tests |  | Int",
+        "render_test_failure | List[Str], Int, Str, List[Int] | Str",
+        "exit_in_test | Int | Str",
+        "starts_with_text | Str, Str | Bool",
+        "ends_with_text | Str, Str | Bool",
+        "contains_text | Str, Str | Bool",
+        "replace_text | Str, Str, Str | Str",
+        "lower_text | Str | Str",
+        "upper_text | Str | Str",
+        "slice_chars | Str, Int, Int | Str",
+        "parse_float | Str | Option[Float]",
+        "pow_float | Float, Float | Float",
+        "random_int_problem | Int, Int | Str",
+        "random_int_value | Int, Int | Int",
+        "wait_signal_problem | List[Signal] | Str",
+        "wait_signal_within_problem | List[Signal], Int | Str",
+        "wait_signal_result | List[Signal] | Signal",
+        "wait_signal_within_result | List[Signal], Int | Option[Signal]",
+        "raw_mode_result | Bool | Result[Unit, Str]",
+        "read_key_value |  | KeyRead",
+        "read_key_within_problem | Int | Str",
+        "read_key_within_value | Int | Option[KeyRead]",
+        "terminal_size_value |  | Option[TerminalSizeRead]",
+        "random_float_value |  | Float",
+        "connect_result | Str, Int | Result[Conn, NetError]",
+        "set_ca_certs_result | Str | Result[Unit, NetError]",
+        "connect_tls_result | Str, Int | Result[Conn, NetError]",
+        "start_tls_result | Conn, Str | Result[Conn, NetError]",
+        "listen_result | Str, Int | Result[Listener, NetError]",
+        "accept_result | Listener | Result[Conn, NetError]",
+        "net_read_result | Conn | Result[Str, NetError]",
+        "net_read_all_result | Conn | Result[Str, NetError]",
+        "net_write_result | Conn, Str | Result[Unit, NetError]",
+        "set_timeout_result | Conn, Int | Result[Unit, NetError]",
+        "close_connection | Conn | Unit",
+        "close_listener_socket | Listener | Unit",
+        "udp_bind_result | Str, Int | Result[UdpSocket, NetError]",
+        "udp_connect_result | Str, Int | Result[UdpSocket, NetError]",
+        "udp_send_result | UdpSocket, Str | Result[Unit, NetError]",
+        "udp_send_to_result | UdpSocket, Str, Int, Str | Result[Unit, NetError]",
+        "receive_from_result | UdpSocket | Result[ReceivedDatagram, NetError]",
+        "udp_set_timeout_result | UdpSocket, Int | Result[Unit, NetError]",
+        "udp_close_socket | UdpSocket | Unit",
+        "connect_unix_result | Str | Result[Conn, NetError]",
+        "listen_unix_result | Str | Result[Listener, NetError]",
+        "http_get_result | Str | Result[HttpResponse, NetError]",
+        "http_post_result | Str, Str, Str | Result[HttpResponse, NetError]",
+        "http_request_result | Str, Str, List[Str], Str | Result[HttpResponse, NetError]",
+        "write_request_result | Conn, Str, Str, List[Str], Str | Result[Unit, NetError]",
+        "read_response_result | Conn, Str | Result[HttpResponse, NetError]",
+        "task_fork_problem | Int | Str",
+        "task_wait_problem | Int | Str",
+        "task_stop_problem | Int | Str",
+        "task_failure_text | Int, Str | Str",
+        "serve_problem | Int | Str",
+        "serve_threads | Listener, Int, fn(Conn) -> Unit | Unit",
+        "read_request_result | Conn | Result[HttpRequest, NetError]",
+        "write_response_result | Conn, Int, List[Str], Str | Result[Unit, NetError]",
+        "read_response_bytes_result | Conn, Str | Result[HttpResponse, NetError]",
+        "read_request_bytes_result | Conn | Result[HttpRequest, NetError]",
+        "http_get_bytes_result | Str | Result[HttpResponse, NetError]",
+        "http_post_bytes_result | Str, Str, Str | Result[HttpResponse, NetError]",
+        "http_request_bytes_result | Str, Str, List[Str], Str | Result[HttpResponse, NetError]",
+        "read_lines_file | Str | Result[Lines, FsError]",
+        "stream_next_line | Lines | Option[Str]",
+        "stream_problem | Lines | Str",
+        "read_input_line |  | Option[Str]",
+        "read_all_input |  | Str",
+        "read_chunks_file | Str | Result[Chunks, FsError]",
+        "stream_next_chunk | Chunks | Option[Str]",
+        "chunks_problem | Chunks | Str",
+        "net_read_bytes_result | Conn | Result[Str, NetError]",
+        "bytes_index_error | Int, Int | Str",
+        "put_word_error | Int, Str | Str",
+        "put_half_error | Int, Str | Str",
+        "byte_range_error | Int | Str",
+        "bytes_slice_error | Str, Int, Int | Str",
+        "bytes_get | Str, Int | Option[Int]",
+        "bytes_to_text | Str | Option[Str]",
+        "text_of_bytes | List[Int] | Option[Str]",
+        "bytes_of_list | List[Int] | Str",
+        "bytes_text | Str | Str",
+        "byte_set_error | Int, Int | Str",
+        "bytes_unshared | Str | Str",
+        "bytes_int_problem | Str, Str, Int, Int | Str",
+        "bytes_int_at | Str, Int, Int, Bool | Int",
+        "int_bytes_problem | Str, Int, Int | Str",
+        "int_bytes | Int, Int, Bool | Str",
+        "create_file_result | Str | Result[File, FsError]",
+        "file_write_result | File, Str | Result[Unit, FsError]",
+        "file_close_result | File | Result[Unit, FsError]",
+        "file_dropped | List[Int], Str, Str | Str",
+        "flush_open_files | Bool | Str",
+        "stdout_problem | Int | Str",
+        "append_file_result | Str, Str | Result[Unit, FsError]",
+        "open_file_result | Str | Result[File, FsError]",
+        "sync_dir_result | Str | Result[Unit, FsError]",
+        "file_read_at_result | File, Int, Int | Result[Str, FsError]",
+        "read_at_problem | Int, Int | Str",
+        "file_write_at_result | File, Int, Str | Result[Unit, FsError]",
+        "write_at_problem | Int | Str",
+        "file_size_result | File | Result[Int, FsError]",
+        "file_truncate_result | File, Int | Result[Unit, FsError]",
+        "truncate_problem | Int | Str",
+        "file_sync_result | File | Result[Unit, FsError]",
+        "file_lock_result | File, Int, Int, Int | Result[Bool, FsError]",
+        "file_unlock_result | File, Int, Int | Result[Unit, FsError]",
+        "lock_problem | Int, Int, Int | Str",
+        "run_program_result | Str, List[Str] | Result[Output, Str]",
+        "run_command_result | Command | Result[Output, Str]",
+        "command_value | Str, List[Str] | Command",
+        "start_child_result | Command | Result[Child, Str]",
+        "start_child_input_result | Command | Result[Child, Str]",
+        "next_child_event | Child | ChildEvent",
+        "next_child_event_within | Child, Int | Option[ChildEvent]",
+        "child_write_result | Child, Str | Result[Unit, Str]",
+        "close_child_input | Child | Unit",
+        "child_wait_output | Child | Output",
+        "child_stop_now | Child | Unit",
+        "child_send_signal | Child, Signal | Unit",
+        "child_task_problem | Child | Str",
+        "checked_read_file | Str | Result[Str, FsError]",
+        "checked_read_bytes | Str | Result[Str, FsError]",
+        "checked_read_executable | Str | Result[List[Int], FsError]",
+        "checked_read_lines | Str | Result[Lines, FsError]",
+        "checked_read_chunks | Str | Result[Chunks, FsError]",
+        "checked_list_dir | Str | Result[List[Str], FsError]",
+        "checked_exists | Str | Bool",
+        "checked_is_dir | Str | Bool",
+        "checked_write_file | Str, Str | Result[Unit, FsError]",
+        "checked_write_bytes | Str, Str | Result[Unit, FsError]",
+        "checked_write_executable | Str, List[Int] | Result[Unit, FsError]",
+        "checked_create | Str | Result[File, FsError]",
+        "checked_open | Str | Result[File, FsError]",
+        "checked_sync_dir | Str | Result[Unit, FsError]",
+        "checked_append_file | Str, Str | Result[Unit, FsError]",
+        "checked_make_dir | Str | Result[Unit, FsError]",
+        "checked_remove_file | Str | Result[Unit, FsError]",
+        "checked_remove_dir | Str | Result[Unit, FsError]",
+        "checked_stat | Str | Result[FileInfo, FsError]",
+        "checked_lstat | Str | Result[FileInfo, FsError]",
+        "checked_rename | Str, Str | Result[Unit, FsError]",
+        "checked_set_mode | Str, Int | Result[Unit, FsError]",
+        "checked_set_modified | Str, Int | Result[Unit, FsError]",
+        "checked_symlink | Str, Str | Result[Unit, FsError]",
+        "checked_read_link | Str | Result[Str, FsError]",
+        "checked_archive_open | Str | Result[Int, Str]",
+        "checked_archive_root | Str | Result[Int, Str]",
+        "checked_archive_dir | Int, Str, Str, Int | Result[Unit, Str]",
+        "checked_archive_link | Int, Str, Str, Str | Result[Unit, Str]",
+        "checked_archive_file | Int, Str, Str, Int | Result[Int, Str]",
+        "checked_getenv | Str | Option[Str]",
+        "checked_smc_call | Str, Str | Int",
+        "checked_exec | List[Int], List[Str] | Str",
+        "checked_run_program | Str, List[Str] | Result[Output, Str]",
+        "checked_run_command | Command | Result[Output, Str]",
+        "checked_start_child | Command | Result[Child, Str]",
+        "checked_start_child_input | Command | Result[Child, Str]",
+        "checked_connect | Str, Int | Result[Conn, NetError]",
+        "checked_connect_tls | Str, Int | Result[Conn, NetError]",
+        "checked_listen | Str, Int | Result[Listener, NetError]",
+        "checked_udp_bind | Str, Int | Result[UdpSocket, NetError]",
+        "checked_udp_connect | Str, Int | Result[UdpSocket, NetError]",
+        "checked_send_to | UdpSocket, Str, Int, Str | Result[Unit, NetError]",
+        "checked_connect_unix | Str | Result[Conn, NetError]",
+        "checked_listen_unix | Str | Result[Listener, NetError]",
+        "checked_http_get | Str | Result[HttpResponse, NetError]",
+        "checked_http_post | Str, Str, Str | Result[HttpResponse, NetError]",
+        "checked_http_request | Str, Str, List[Str], Str | Result[HttpResponse, NetError]",
+        "checked_http_get_bytes | Str | Result[HttpResponse, NetError]",
+        "checked_http_post_bytes | Str, Str, Str | Result[HttpResponse, NetError]",
+        "checked_http_request_bytes | Str, Str, List[Str], Str | Result[HttpResponse, NetError]",
+        "policy_start |  | Unit",
+        "exp_float | Float | Float",
+        "log_float | Float | Float",
+        "sin_float | Float | Float",
+        "cos_float | Float | Float",
+        "atan2_float | Float, Float | Float",
+        "index_of_text | Str, Str | Option[Int]",
+        "to_fixed_text | Float, Int | Str",
+        "to_fixed_problem | Float, Int | Str",
+        "pad_left_text | Str, Int, Str | Str",
+        "pad_right_text | Str, Int, Str | Str",
+        "pad_problem | Str | Str",
+        "sleep_for_millis | Int | Unit",
+        "str_slot_order | List[Str] | List[Int]",
+        "int_slot_order | List[Int] | List[Int]",
+        "parallel_workers | Int | Int",
+        "desktop_policy_start |  | Unit",
+        "window_policy_start |  | Unit",
+    ]
+}
+
+pub fn host_lines() -> List[Str] {
+    [
+        "write | Int, Int, Int | Unit",
+        "read | Int, Int | Int",
+        "exit | Int | Unit",
+        "trace | Int, Int | Int",
+        "arg_count |  | Int",
+        "arg_len | Int | Int",
+        "arg_copy | Int, Int | Unit",
+        "open | Int, Int, Int | Int",
+        "read_fd | Int, Int, Int | Int",
+        "write_fd | Int, Int, Int | Int",
+        "close | Int | Int",
+        "fchmod | Int, Int | Int",
+        "exec | Int, Int, Int, Int, Int | Int",
+        "spawn_test | Int | Int",
+        "wait_test |  | Int",
+        "clock | Int | Int",
+        "entropy |  | Int",
+        "access | Int, Int, Int | Int",
+        "mkdir | Int, Int, Int | Int",
+        "unlink | Int, Int | Int",
+        "rmdir | Int, Int | Int",
+        "getdents | Int, Int, Int | Int",
+        "sleep | Int | Unit",
+        "web_apply | Int | Unit",
+        "web_park |  | Unit",
+        "web_fetch | Int, Int, Int, Int, Int | Unit",
+        "web_timer | Int, Int | Unit",
+        "web_focus | Int | Unit",
+        "web_listen | Int, Int | Unit",
+        "web_item_get | Int | Int",
+        "web_item_set | Int, Int | Unit",
+        "web_item_remove | Int | Unit",
+        "web_path |  | Int",
+        "web_go | Int | Unit",
+        "web_title | Int | Unit",
+        "web_read | Int | Unit",
+        "web_send | Int, Int | Unit",
+    ]
+}
+
+pub fn web_entry_lines() -> List[Str] {
+    [
+        "web_text_entry | Int | Int",
+        "web_event_entry | Int, Int, Int, Int, Int, Float, Float | Int",
+        "web_frame_entry |  | Int",
+        "web_timer_entry | Int | Int",
+        "web_response_entry | Int, Int, Int, Int, Int | Int",
+    ]
+}
+
+pub fn hook_names() -> List[Str] {
+    [
+        "tls_handshake_hook",
+        "tls_read_hook",
+        "tls_failure_hook",
+        "tls_write_hook",
+        "tls_close_hook",
+        "tls_parse_roots_hook",
+        "tls_embedded_roots_hook",
+    ]
+}
+
+test "every builtin line parses to one row" {
+    let rows = builtin_rows()
+    assert rows.len() == builtin_lines().len()
+    assert rows.all(fn(row) { byte_len(row.name) > 0 })
+    assert root_rows().len() == root_lines().len()
+    assert host_rows().len() == host_lines().len()
+    assert web_entry_rows().len() == 5
+    assert hook_names().len() == 7
+}
+
+test "every builtin that runs a runtime function is pure" {
+    let impure = builtin_rows().filter(fn(row) { row.runs == RunsRuntime && !row.pure }).map(fn(row) { row.name })
+    assert impure == []
+}
+
+test "a builtin whose only writes are tested writes to an operand it consumes is pure, as push is" {
+    let in_place = builtin_rows().filter(fn(row) {
+        row.writes.len() > 0 && row.writes.all(fn(write) { write.kind == TemplateTested && row.consume.contains(write.position) })
+    })
+    assert in_place.any(fn(row) { row.name == "bytes_set" })
+    assert in_place.filter(fn(row) { !row.pure }).map(fn(row) { row.name }) == []
+}
+
+test "the builtins that only abort are pure, as an abort terminator is" {
+    let aborting = builtin_rows().filter(fn(row) { row.name == "unreachable" || row.name == "fail" })
+    assert aborting.len() == 2
+    assert aborting.all(fn(row) { row.never && row.pure && !row.level_a })
+}
+
+test "patterns read the table grammar" {
+    assert parse_pattern("List[T]") == PList(PVar("T"))
+    assert parse_pattern("Map[K, V]") == PMap(PVar("K"), PVar("V"))
+    assert parse_pattern("(Int, Str)") == PTuple([PInt, PStr])
+    assert parse_pattern("()") == PUnit
+    assert parse_pattern("fn(T) -> Option[U]") == PFn([PVar("T")], PAdt("Option", [PVar("U")]))
+    assert parse_pattern("Conn") == PAdt("Conn", [])
+    assert parse_pattern("_") == PAny
+    assert parse_operands("") == []
+    assert parse_operands("List[T], ...") == [PList(PVar("T")), PRest]
+    assert parse_operands("Result[T, E], fn(T) -> Result[U, E]") == [PAdt("Result", [PVar("T"), PVar("E")]), PFn([PVar("T")], PAdt("Result", [PVar("U"), PVar("E")]))]
+}
+
+test "lookups return every row of a name, arity and target" {
+    let rows = builtin_rows()
+    assert rows_for(rows, "len", 1, false).len() == 3
+    assert rows_for(rows, "len", 2, false).len() == 0
+    let byte_read = rows_for(rows, "byte_at", 2, false)[0]
+    assert byte_read.class == ClassC
+    assert byte_read.access == Some(Access { object: 0, start: 1, width: 1 })
+    assert byte_read.range == Some(ResultRange { low: BoundAt(0), high: BoundAt(255) })
+    assert byte_read.native_forms == ["known", "below", "covered"]
+    assert rows_for(rows, "char_at", 3, false)[0].class == ClassT
+    assert rows_for(rows, "char_at", 3, true)[0].class == ClassR4
+    assert rows_for(rows, "push_fields", 4, false)[0].class == ClassU
+    for name in ["region_start", "region_end"] {
+        assert rows_for(rows, name, 1, true).len() == 0
+        assert rows_for(rows, name, 1, false)[0].range == Some(ResultRange { low: BoundAt(0), high: BoundLenHi })
+    }
+    assert rows_for(rows, "web_event", 1, false).len() + rows_for(rows, "web_event", 1, true).len() == 0
+    assert rows_for(rows, "unreachable", 1, true)[0].never
+    assert rows_for(rows, "push", 2, false).any(fn(row) { row.views == [1] })
+    let sleep = rows_for(rows, "shared_sleep", 5, false)[0]
+    assert sleep.fn_operands == [FnOperand { position: 3, shape: SignatureShape(PFn([PInt, PInt], PInt)) }]
+    assert rows_for(rows, "shared_enter", 3, false)[0].fn_operands == [FnOperand { position: 1, shape: EnterShape }]
+}
+
+test "rows match types with consistent variables" {
+    let rows = builtin_rows()
+    let adts = [AdtDef { name: "Option", params: ["T"], kind: AdtStruct([]) }]
+    let push_at = rows_for(rows, "push_at", 4, false)[0]
+    assert row_matches(push_at, [TyList(TyInt), TyInt, TyInt, TyInt], TyList(TyInt), adts)
+    assert !row_matches(push_at, [TyList(TyInt), TyInt, TyStr, TyInt], TyList(TyInt), adts)
+    let lens = rows_for(rows, "len", 1, false)
+    assert lens.any(fn(row) { row_matches(row, [TyMap(TyStr, TyInt)], TyInt, adts) })
+    assert lens.any(fn(row) { row_matches(row, [TyBytes], TyInt, adts) })
+    assert !lens.any(fn(row) { row_matches(row, [TyInt], TyInt, adts) })
+    let push_fields = rows_for(rows, "push_fields", 3, false)[0]
+    assert row_matches(push_fields, [TyList(TyStr), TyInt, TyFloat], TyList(TyStr), adts)
+    let flat_map = rows.filter(fn(row) { row.name == "and_then" })
+    assert flat_map.any(fn(row) { row_matches(row, [TyAdt(0, [TyInt]), TyFn([TyInt], TyAdt(0, [TyStr]))], TyAdt(0, [TyStr]), adts) })
+    assert !flat_map.any(fn(row) { row_matches(row, [TyAdt(0, [TyInt]), TyFn([TyStr], TyAdt(0, [TyStr]))], TyAdt(0, [TyStr]), adts) })
+    let host_close = host_rows().filter(fn(row) { row.name == "close" })[0]
+    assert entry_matches(host_close, [TyInt], TyInt, adts)
+    assert !entry_matches(host_close, [], TyInt, adts)
+}
+
+fn same_ownership(a: BuiltinRow, b: BuiltinRow) -> Bool {
+    a.consume == b.consume && a.writes == b.writes && a.retains == b.retains && a.result_kind == b.result_kind && a.pure == b.pure && a.level_a == b.level_a && a.runs == b.runs && a.lent == b.lent
+}
+
+test "rows of one name and arity agree on every ownership column but alias and part" {
+    for entry in builtin_table() {
+        let rows = entry.value
+        for a in rows {
+            for b in rows {
+                if a.operands.len() == b.operands.len() {
+                    assert same_ownership(a, b)
+                }
+            }
+        }
+    }
+}
+
+test "ownership lookups read the extras" {
+    let table = builtin_table()
+    let adts = [AdtDef { name: "Option", params: ["T"], kind: AdtStruct([]) }]
+    assert result_aliases(table, "to_str", [TyStr], adts) == [0]
+    assert result_aliases(table, "to_str", [TyBytes], adts) == []
+    assert result_aliases(table, "to_str", [TyInt], adts) == []
+    assert result_aliases(table, "unwrap_or", [TyAdt(0, [TyStr]), TyStr], adts) == [1]
+    assert result_aliases_or_parts(table, "unwrap_or", [TyAdt(0, [TyStr]), TyStr], adts) == [1, 0]
+    assert ownership_row(table, "push_at", 4).consume == [0, 2]
+    assert ownership_row(table, "push", 2).consume == [0, 1]
+    assert ownership_row(table, "swap_item", 3).retains == Some([2])
+    assert ownership_row(table, "map", 2).retains == None
+    assert ownership_row(table, "ascii_char", 1).result_kind == ResultStatic
+    assert ownership_row(table, "deep_equal", 2).level_a
+    assert !ownership_row(table, "deep_equal", 3).level_a
+    assert ownership_row(table, "join_wrapped", 4).runs == RunsRuntime
+    assert writes_memory(ownership_row(table, "poke", 3))
+    assert writes_memory(ownership_row(table, "sha256_final", 4))
+    assert !writes_memory(ownership_row(table, "bytes_set", 3))
+    assert !writes_memory(ownership_row(table, "not_a_builtin", 1))
+    assert ownership_row(table, "sort_by", 2).lent == [1]
+}

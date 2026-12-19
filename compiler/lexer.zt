@@ -3,6 +3,7 @@ module lexer
 import diag (Span, Diagnostic, Fix, new_span, make_error, with_fix)
 import text (contains_text, ends_with_text, without_byte, lower_ascii_byte)
 import decimal (decimal_value, is_finite_float)
+import std.unicode (from_code_point)
 
 pub enum Keyword {
     KwModule,
@@ -106,7 +107,13 @@ struct Lexer {
     diagnostics: List[Diagnostic],
 }
 
-const VALID_ESCAPES: Str = "\\n \\t \\r \\\\ \\\" \\$"
+const VALID_ESCAPES: Str = "\\n \\t \\r \\\\ \\\" \\$ \\xNN \\u{NNNN}"
+
+const LAST_ASCII: Int = 127
+
+const INT_MIN_MAGNITUDE: Str = "9223372036854775808"
+
+const MOST_UNICODE_DIGITS: Int = 6
 
 fn regex_escapes() -> List[Str] {
     ["d", "D", "w", "W", "s", "S", "b", "B", "A", "z", "p", "P", "Q", "E", ".", "+", "*", "?", "(", ")", "[", "]", "|", "^", "-", "/"]
@@ -114,7 +121,7 @@ fn regex_escapes() -> List[Str] {
 
 const VALID_BYTE_ESCAPES: Str = "\\n \\t \\r \\0 \\\\ \\\" \\xNN \\$"
 
-fn keyword_from_word(word: Str) -> Option[Keyword] {
+pub fn keyword_from_word(word: Str) -> Option[Keyword] {
     match word {
         "module" => Some(KwModule),
         "import" => Some(KwImport),
@@ -168,6 +175,26 @@ fn tok_ends_statement(kind: Tok) -> Bool {
         TkRBrace => true,
         TkQuestion => true,
         TkKeyword(keyword) => keyword_ends_statement(keyword),
+        _ => false,
+    }
+}
+
+fn tok_ends_operand(kind: Tok) -> Bool {
+    match kind {
+        TkKeyword(KwTrue) => true,
+        TkKeyword(KwFalse) => true,
+        TkKeyword(_) => false,
+        _ => tok_ends_statement(kind),
+    }
+}
+
+fn follows_unary_minus(lx: Lexer) -> Bool {
+    let count = lx.tokens.len()
+    if count == 0 {
+        return false
+    }
+    match lx.tokens[count - 1].kind {
+        TkMinus => count == 1 || !tok_ends_operand(lx.tokens[count - 2].kind),
         _ => false,
     }
 }
@@ -538,6 +565,11 @@ fn lex_number(lx: mut Lexer) -> Unit {
     }
     match to_int(digits) {
         Some(value) => push_token(mut lx, TkInt(value), at),
+        None if digits == INT_MIN_MAGNITUDE && follows_unary_minus(lx) => {
+            let minus = lx.tokens[lx.tokens.len() - 1].span
+            lx.tokens = lx.tokens.take(lx.tokens.len() - 1)
+            push_token(mut lx, TkInt(-9_223_372_036_854_775_807 - 1), new_span(minus.start, lx.pos))
+        }
         None => {
             report(mut lx, make_error("E0006", at, "integer literal `${text}` does not fit in Int (64-bit signed)"))
             push_token(mut lx, TkInt(0), at)
@@ -627,6 +659,13 @@ fn hex_digit(byte: Int) -> Option[Int] {
     }
 }
 
+fn two_hex_digits(lx: mut Lexer) -> Option[Int] {
+    let high = hex_digit(peek_byte(lx))?
+    let low = hex_digit(byte_or_none(lx, lx.pos + 1))?
+    lx.pos += 2
+    Some(16 * high + low)
+}
+
 fn lex_byte_escape(lx: mut Lexer) -> Option[Int] {
     let start = lx.pos - 1
     let byte = peek_byte(lx)
@@ -635,14 +674,11 @@ fn lex_byte_escape(lx: mut Lexer) -> Option[Int] {
     }
     if byte == 120 {
         lx.pos += 1
-        let high = hex_digit(peek_byte(lx))
-        let low = hex_digit(byte_or_none(lx, lx.pos + 1))
-        if high.is_some() && low.is_some() {
-            lx.pos += 2
-            return Some(16 * high.unwrap_or(0) + low.unwrap_or(0))
+        let value = two_hex_digits(mut lx)
+        if value.is_none() {
+            report(mut lx, make_error("E0003", new_span(start, lx.pos), "`\\x` takes exactly two hex digits, as in `\\x0a` or `\\xff`"))
         }
-        report(mut lx, make_error("E0003", new_span(start, lx.pos), "`\\x` takes exactly two hex digits, as in `\\x0a` or `\\xff`"))
-        return None
+        return value
     }
     let char_start = lx.pos
     advance_char(mut lx)
@@ -670,6 +706,12 @@ fn lex_escape(lx: mut Lexer) -> Str {
     if byte == -1 || byte == 10 {
         return ""
     }
+    if byte == 120 {
+        return lex_ascii_escape(mut lx, start)
+    }
+    if byte == 117 {
+        return lex_unicode_escape(mut lx, start)
+    }
     let char_start = lx.pos
     advance_char(mut lx)
     let ch = byte_slice(lx.src, char_start, lx.pos)
@@ -694,6 +736,75 @@ fn lex_escape(lx: mut Lexer) -> Str {
             ch
         }
     }
+}
+
+fn lex_ascii_escape(lx: mut Lexer, start: Int) -> Str {
+    lx.pos += 1
+    let value = match two_hex_digits(mut lx) {
+        Some(value) => value,
+        None => {
+            report(mut lx, make_error("E0003", new_span(start, lx.pos), "`\\x` takes exactly two hex digits, as in `\\x1b` or `\\x7f`"))
+            return ""
+        }
+    }
+    if value > LAST_ASCII {
+        let digits = byte_slice(lx.src, lx.pos - 2, lx.pos)
+        let at = new_span(start, lx.pos)
+        let replacement = "\\u{${digits}}"
+        let message = "`\\x${digits}` is above `\\x7f`: a Str holds UTF-8 text, so `\\x` stops at ASCII; write `${replacement}` for the character, or a Bytes literal `b\"\\x${digits}\"` for the raw byte"
+        report(mut lx, with_fix(make_error("E0003", at, message), at, replacement))
+        return ""
+    }
+    from_code_point(value).unwrap_or("")
+}
+
+fn lex_unicode_escape(lx: mut Lexer, start: Int) -> Str {
+    lx.pos += 1
+    if peek_byte(lx) != 123 {
+        return report_unbraced_unicode(mut lx, start)
+    }
+    lx.pos += 1
+    let digits_start = lx.pos
+    let mut value = 0
+    while hex_digit(peek_byte(lx)).is_some() {
+        if lx.pos - digits_start < MOST_UNICODE_DIGITS {
+            value = 16 * value + hex_digit(peek_byte(lx)).unwrap_or(0)
+        }
+        lx.pos += 1
+    }
+    let count = lx.pos - digits_start
+    if count == 0 || count > MOST_UNICODE_DIGITS || peek_byte(lx) != 125 {
+        report(mut lx, make_error("E0003", new_span(start, lx.pos), "`\\u{..}` takes one to six hex digits between braces, as in `\\u{e9}` or `\\u{1F600}`"))
+        return ""
+    }
+    lx.pos += 1
+    match from_code_point(value) {
+        Some(text) => text,
+        None => {
+            let digits = byte_slice(lx.src, digits_start, digits_start + count)
+            let message = "`\\u{${digits}}` is not a Unicode character: surrogates D800-DFFF and code points above 10FFFF cannot be in a Str"
+            report(mut lx, make_error("E0003", new_span(start, lx.pos), message))
+            ""
+        }
+    }
+}
+
+fn report_unbraced_unicode(lx: mut Lexer, start: Int) -> Str {
+    let digits_start = lx.pos
+    let mut count = 0
+    while count < 4 && hex_digit(byte_or_none(lx, digits_start + count)).is_some() {
+        count += 1
+    }
+    let message = "`\\u` takes its hex digits between braces, as in `\\u{e9}` or `\\u{1F600}`"
+    if count < 4 {
+        report(mut lx, make_error("E0003", new_span(start, lx.pos), message))
+        return ""
+    }
+    lx.pos += 4
+    let at = new_span(start, lx.pos)
+    let replacement = "\\u{${byte_slice(lx.src, digits_start, lx.pos)}}"
+    report(mut lx, with_fix(make_error("E0003", at, message), at, replacement))
+    ""
 }
 
 fn is_blank(text: Str) -> Bool {
@@ -986,6 +1097,25 @@ test "string escapes" {
     assert kinds("\"\"") == [TkStr([]), TkNewline, TkEof]
 }
 
+fn text_of(code_points: List[Int]) -> Str {
+    code_points.map(fn(code) { from_code_point(code).unwrap_or("?") }).join("")
+}
+
+test "hex and unicode escapes in strings" {
+    assert kinds("\"\\x1b[0m\\x00\\x7F\"") == [TkStr([PartText(text_of([27]) + "[0m" + text_of([0, 127]))]), TkNewline, TkEof]
+    assert kinds("\"\\u{e9}\\u{20AC}\\u{1F600}\\u{0}\\u{10FFFF}\"") == [TkStr([PartText("é€😀" + text_of([0, 0x10FFFF]))]), TkNewline, TkEof]
+    assert codes("\"\\x80\"") == ["E0003"]
+    assert fix_texts("\"\\xff\"") == ["\\u{ff}"]
+    assert codes("\"\\x4\"") == ["E0003"]
+    assert codes("\"\\u{}\"") == ["E0003"]
+    assert codes("\"\\u{1234567}\"") == ["E0003"]
+    assert codes("\"\\u{e9\"") == ["E0003"]
+    assert codes("\"\\u{D800}\"") == ["E0003"]
+    assert codes("\"\\u{110000}\"") == ["E0003"]
+    assert fix_texts("\"\\u00e9\"") == ["\\u{00e9}"]
+    assert fix_texts("\"\\u12\"") == [""]
+}
+
 test "byte literals" {
     assert kinds("b\"a\\n\\x41\\xff\"") == [TkBytes([97, 10, 65, 255]), TkNewline, TkEof]
     assert kinds("b\"\\$x \\\"\\0\\\\é\"") == [TkBytes([36, 120, 32, 34, 0, 92, 195, 169]), TkNewline, TkEof]
@@ -1042,6 +1172,13 @@ test "hex and binary literals are 64-bit patterns" {
     assert kinds("0xff 0xFF") == [TkInt(255), TkInt(255), TkNewline, TkEof]
     assert kinds("0xDead_Beef 0b1010 0x0 0b0") == [TkInt(3_735_928_559), TkInt(10), TkInt(0), TkInt(0), TkNewline, TkEof]
     assert kinds("0x7fff_ffff_ffff_ffff") == [TkInt(9_223_372_036_854_775_807), TkNewline, TkEof]
+    assert kinds("-9_223_372_036_854_775_808") == [TkInt(-9_223_372_036_854_775_807 - 1), TkNewline, TkEof]
+    assert kinds("return -9223372036854775808") == [TkKeyword(KwReturn), TkInt(-9_223_372_036_854_775_807 - 1), TkNewline, TkEof]
+    assert kinds("[-9223372036854775808, - 9223372036854775808]")[1] == TkInt(-9_223_372_036_854_775_807 - 1)
+    assert codes("x - 9223372036854775808") == ["E0006"]
+    assert codes("f(x)-9223372036854775808") == ["E0006"]
+    assert codes("9223372036854775808") == ["E0006"]
+    assert codes("-9223372036854775809") == ["E0006"]
     assert kinds("0xffff_ffff_ffff_ffff") == [TkInt(-1), TkNewline, TkEof]
     assert kinds("0x8000_0000_0000_0000") == [TkInt(-9_223_372_036_854_775_807 - 1), TkNewline, TkEof]
     assert kinds("0b1000000000000000000000000000000000000000000000000000000000000000") == [TkInt(-9_223_372_036_854_775_807 - 1), TkNewline, TkEof]

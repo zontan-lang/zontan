@@ -1,0 +1,91 @@
+module main
+
+import std.io (eprint)
+import std.env (args, exit)
+import std.fs (read_bytes, is_dir)
+import std.net (listen, serve, read_request_bytes, write_response_bytes, Conn)
+import std.path (join_under, extension, join_path)
+import std.url (decode_component)
+
+struct Reply {
+    status: Int,
+    headers: List[Str],
+    body: Bytes,
+}
+
+fn usage() -> Int uses io, env {
+    eprint("usage: files <port> <root>")
+    exit(2)
+}
+
+fn parse_port(text: Str) -> Int uses io, env {
+    match to_int(text) {
+        Some(port) if port >= 1 && port <= 65535 && text.chars().all(is_digit) => port,
+        _ => usage(),
+    }
+}
+
+fn content_type(file: Str) -> Str {
+    match lower(extension(file)) {
+        ".html" => "text/html; charset=utf-8",
+        ".htm" => "text/html; charset=utf-8",
+        ".css" => "text/css",
+        ".js" => "text/javascript",
+        ".json" => "application/json",
+        ".txt" => "text/plain; charset=utf-8",
+        ".png" => "image/png",
+        ".jpg" => "image/jpeg",
+        ".jpeg" => "image/jpeg",
+        ".svg" => "image/svg+xml",
+        _ => "application/octet-stream",
+    }
+}
+
+fn status_only(status: Int) -> Reply {
+    Reply { status: status, headers: [], body: b"" }
+}
+
+fn answer(root: Str, request_path: Str) -> Reply uses fs {
+    let name = match decode_component(request_path) {
+        Ok(text) => text,
+        Err(_) => return status_only(400),
+    }
+    let found = match join_under(root, name) {
+        Some(file) => file,
+        None => return status_only(404),
+    }
+    let file = if is_dir(found) { join_path(found, "index.html") } else { found }
+    match read_bytes(file) {
+        Ok(body) => Reply { status: 200, headers: ["Content-Type: ${content_type(file)}"], body: body },
+        Err(_) => status_only(404),
+    }
+}
+
+fn handle(conn: Conn, root: Str) -> Unit uses net, fs {
+    match read_request_bytes(conn) {
+        Ok(request) => {
+            let reply = if request.method == "GET" {
+                answer(root, request.path)
+            } else {
+                Reply { status: 405, headers: ["Allow: GET"], body: b"" }
+            }
+            let sent = write_response_bytes(conn, reply.status, reply.headers, reply.body)
+        }
+        Err(_) => {}
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs, net {
+    let argv = args()
+    if argv.len() != 2 {
+        let _ = usage()
+    }
+    let port = parse_port(argv[0])
+    let root = argv[1]
+    if !is_dir(root) {
+        return Err("${root}: not a directory")
+    }
+    let listener = listen("127.0.0.1", port).map_err(fn(e) { "cannot listen on port ${port}: ${to_str(e)}" })?
+    serve(listener, 16, fn(conn) { handle(conn, root) })
+    Ok(())
+}

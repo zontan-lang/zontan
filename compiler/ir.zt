@@ -2,9 +2,10 @@ module ir
 
 import diag (Span)
 import ast (BinaryOp, binary_symbol)
-import types (Ty, AdtDef, AdtKind, show, variants_of, substitution, substitute)
+import types (Ty, AdtDef, AdtKind, show, variants_of, payload_types, substitution, substitute)
 import program (Builtins)
 import text (bytes_literal)
+import safe_builtins (BuiltinRow, builtin_table)
 
 pub struct InlineSite {
     module_index: Int,
@@ -106,11 +107,162 @@ pub struct Func {
     transparent: Bool,
     borrowed_params: List[Int],
     effects: Int,
+    witness: Witness,
+}
+
+const INT_MIN: Int = -9223372036854775807 - 1
+const INT_MAX: Int = 9223372036854775807
+
+pub struct IntRange {
+    lo: Int,
+    hi: Int,
+}
+
+pub enum Check {
+    CheckKept,
+    CheckFree,
+    CheckKnown,
+    CheckBelow { limit: Int, of: Int },
+    CheckCovered { by: Int },
+    CheckTestedAs { later: Int },
+}
+
+pub struct Order {
+    low: Int,
+    high: Int,
+    strict: Bool,
+}
+
+pub struct Fill {
+    list: Int,
+    count: Int,
+    done: Int,
+    done_is_constant: Bool,
+}
+
+pub struct Tally {
+    base: Int,
+    shift: Int,
+}
+
+pub struct Witness {
+    checks: List[Check],
+    ranges: List[IntRange],
+    orders: List[List[Order]],
+    roots: List[Int],
+    lengths: List[Int],
+    result_lengths: List[Int],
+    opens: List[List[Fill]],
+    tallies: List[Tally],
+    rooms: List[Int],
+    view_params: List[Int],
+    lent: List[Int],
+    writes: List[Write],
+    unshares: List[List[Int]],
+    sorts: List[Int],
+}
+
+pub enum Write {
+    WriteTested,
+    WriteUnique,
+}
+
+pub fn no_witness() -> Witness {
+    Witness { checks: [], ranges: [], orders: [], roots: [], lengths: [], result_lengths: [], opens: [], tallies: [], rooms: [], view_params: [], lent: [], writes: [], unshares: [], sorts: [] }
+}
+
+pub fn writes_unique(func: Func, value: Int) -> Bool {
+    value >= 0 && value < func.witness.writes.len() && func.witness.writes[value] == WriteUnique
+}
+
+pub fn unshared_at_jump(func: Func, block: Int) -> List[Int] {
+    if block < func.witness.unshares.len() { func.witness.unshares[block] } else { [] }
+}
+
+fn fill_done_text(fill: Fill) -> Str {
+    if fill.done_is_constant { "${fill.done}" } else { "v${fill.done}" }
+}
+
+pub fn blank_site() -> Site {
+    Site { module_index: 0, at: Span { start: 0, end: 0 }, inlined_at: [] }
+}
+
+pub fn arith_symbol(op: BinaryOp) -> Str {
+    binary_symbol(op)
+}
+
+pub fn comparison(symbol: Str, lhs: Int, rhs: Int) -> Op {
+    let op = match symbol {
+        "==" => OpEq,
+        "!=" => OpNotEq,
+        "<" => OpLt,
+        "<=" => OpLtEq,
+        ">" => OpGt,
+        _ => OpGtEq,
+    }
+    OCompare { op: op, lhs: lhs, rhs: rhs }
+}
+
+pub fn arithmetic(symbol: Str, lhs: Int, rhs: Int) -> Op {
+    let op = match symbol {
+        "+" => OpAdd,
+        "-" => OpSub,
+        "*" => OpMul,
+        "/" => OpDiv,
+        _ => OpRem,
+    }
+    OArith { op: op, lhs: lhs, rhs: rhs, site: blank_site() }
+}
+
+pub const NO_RESULT: Int = -1
+
+pub fn result_key(inst: Inst) -> Int {
+    if inst.results.len() > 0 { inst.results[0] } else { NO_RESULT }
+}
+
+pub fn check_of(func: Func, value: Int) -> Check {
+    if value >= 0 && value < func.witness.checks.len() { func.witness.checks[value] } else { CheckKept }
+}
+
+pub fn needs_test(check: Check) -> Bool {
+    match check {
+        CheckKept => true,
+        CheckTestedAs { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn claimed_range(func: Func, value: Int) -> IntRange {
+    if value >= 0 && value < func.witness.ranges.len() { func.witness.ranges[value] } else { IntRange { lo: INT_MIN, hi: INT_MAX } }
+}
+
+pub fn int_constants(func: Func) -> Map[Int, Int] {
+    let mut found: Map[Int, Int] = empty_map()
+    for block in func.blocks {
+        for inst in block.insts {
+            match inst.op {
+                OInt(n) => found = found.insert(inst.results[0], n),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+pub fn is_constant_shift(constants: Map[Int, Int], name: Str, args: List[Int]) -> Bool {
+    if !["shl", "shr", "ushr"].contains(name) || args.len() != 2 {
+        return false
+    }
+    match constants.get(args[1]) {
+        Some(amount) => amount >= 0 && amount <= 63,
+        None => false,
+    }
 }
 
 pub struct SourceFile {
     name: Str,
     source: Str,
+    std: Bool,
 }
 
 pub struct IrProgram {
@@ -135,6 +287,16 @@ pub struct IrProgram {
     all_shared: Bool,
     check_text: Bool,
     report_charged: Bool,
+    x64_pad: Int,
+    strict_checks: Bool,
+    degrade_all: Bool,
+    unmade_variants: List[List[Bool]],
+    builtin_table: Map[Str, List[BuiltinRow]],
+}
+
+pub fn bare_program(funcs: List[Func], adts: List[AdtDef], outside: List[Int]) -> IrProgram {
+    let builtins = Builtins { option: 0, result: 0, entry: 0, lines: 0, chunks: 0, file: 0, conn: 0, listener: 0, task: 0, shared: 0, child: 0, udp: 0, web: [] }
+    IrProgram { funcs: funcs, adts: adts, builtins: builtins, files: [], main: None, tests: [], test_names: [], hooks: [], called_from_outside: outside, threads: false, crossing: false, shares: false, waits: false, parallel: 0, web_entries: [], guard_heap: false, trim_always: false, level_b_units: [], all_shared: false, check_text: false, report_charged: false, x64_pad: 0, strict_checks: false, degrade_all: false, unmade_variants: [], builtin_table: builtin_table() }
 }
 
 pub const NO_HOOK_ENTRY: Int = -1
@@ -209,7 +371,7 @@ pub fn fs_env_routines() -> List[List[Str]] {
         ["archive_open", "archive_open_result"], ["archive_read", "archive_read_result"], ["archive_root", "archive_root_result"], ["archive_dir", "archive_dir_result"],
         ["archive_link", "archive_link_result"], ["archive_file", "archive_file_result"], ["archive_write", "archive_write_result"], ["archive_file_done", "archive_file_done_result"],
         ["archive_same_file", "archive_same_file_result"],
-        ["getenv", "getenv_result"],
+        ["getenv", "getenv_result"], ["smc_call", "smc_call_result"],
     ]
 }
 
@@ -228,7 +390,7 @@ pub fn policy_wrappers() -> List[List[Str]] {
         ["set_mode", "set_mode_result", "checked_set_mode"], ["set_modified", "set_modified_result", "checked_set_modified"], ["symlink", "symlink_result", "checked_symlink"], ["read_link", "read_link_result", "checked_read_link"],
         ["archive_open", "archive_open_result", "checked_archive_open"], ["archive_root", "archive_root_result", "checked_archive_root"], ["archive_dir", "archive_dir_result", "checked_archive_dir"],
         ["archive_link", "archive_link_result", "checked_archive_link"], ["archive_file", "archive_file_result", "checked_archive_file"],
-        ["getenv", "getenv_result", "checked_getenv"], ["exec", "exec_problem", "checked_exec"],
+        ["getenv", "getenv_result", "checked_getenv"], ["smc_call", "smc_call_result", "checked_smc_call"], ["exec", "exec_problem", "checked_exec"],
         ["run", "run_program_result", "checked_run_program"], ["run_command", "run_command_result", "checked_run_command"],
         ["start", "start_child_result", "checked_start_child"], ["start_with_input", "start_child_input_result", "checked_start_child_input"],
         ["connect", "connect_result", "checked_connect"], ["connect_tls", "connect_tls_result", "checked_connect_tls"], ["listen", "listen_result", "checked_listen"],
@@ -317,6 +479,36 @@ pub fn scalar_constant_words(func: Func) -> Map[Int, Int] {
 
 pub fn product_field(index: Int) -> Int {
     8 + 8 * index
+}
+
+pub fn widest_undef(user: IrProgram, runtime: IrProgram) -> Int {
+    max(widest_undef_in(user.funcs, user.adts), widest_undef_in(runtime.funcs, runtime.adts))
+}
+
+pub fn widest_undef_in(funcs: List[Func], adts: List[AdtDef]) -> Int {
+    let mut widest = 0
+    for func in funcs {
+        for block in func.blocks {
+            for inst in block.insts {
+                match inst.op {
+                    OUndef if inst.results.len() == 1 => widest = max(widest, undef_width(adts, func.value_types[inst.results[0]])),
+                    _ => {}
+                }
+            }
+        }
+    }
+    widest
+}
+
+fn undef_width(adts: List[AdtDef], ty: Ty) -> Int {
+    match ty {
+        TyTuple(items) => items.len(),
+        TyAdt(id, _) if id >= 0 && id < adts.len() => match adts[id].kind {
+            AdtStruct(fields) => fields.len(),
+            AdtEnum(variants) => 1 + variants.fold(0, fn(widest, variant) { max(widest, payload_types(variant.payload).len()) }),
+        },
+        _ => 0,
+    }
 }
 
 const MAX_INLINE_FIELDS: Int = 8
@@ -555,6 +747,24 @@ pub fn with_operands(op: Op, values: List[Int]) -> Op {
     }
 }
 
+pub fn called_from(site: Site, callers: List[InlineSite]) -> Site {
+    Site { module_index: site.module_index, at: site.at, inlined_at: site.inlined_at + callers }
+}
+
+pub fn op_called_from(op: Op, callers: List[InlineSite]) -> Op {
+    match op {
+        OArith { op, lhs, rhs, site } => OArith { op: op, lhs: lhs, rhs: rhs, site: called_from(site, callers) },
+        ONeg { value, site } => ONeg { value: value, site: called_from(site, callers) },
+        OIndex { base, index, site } => OIndex { base: base, index: index, site: called_from(site, callers) },
+        OSetIndex { base, index, value, site } => OSetIndex { base: base, index: index, value: value, site: called_from(site, callers) },
+        OCall { func, args, site } => OCall { func: func, args: args, site: called_from(site, callers) },
+        OCallClosure { callee, args, site } => OCallClosure { callee: callee, args: args, site: called_from(site, callers) },
+        OBuiltin { name, args, site } => OBuiltin { name: name, args: args, site: called_from(site, callers) },
+        OInlined(site) => OInlined(called_from(site, callers)),
+        _ => op,
+    }
+}
+
 pub fn map_operands(op: Op, f: fn(Int) -> Int) -> Op {
     match op {
         OArith { op, lhs, rhs, site } => OArith { op: op, lhs: f(lhs), rhs: f(rhs), site: site },
@@ -601,6 +811,115 @@ pub fn print_program(program: IrProgram) -> Str {
     lines.map(fn(line) { "${line}\n" }).join("")
 }
 
+pub fn print_program_witness(program: IrProgram) -> Str {
+    let mut lines: List[Str] = []
+    for id in range(0, program.funcs.len()) {
+        print_func(program, id, mut lines)
+        lines = lines + witness_lines(program.funcs[id].witness)
+    }
+    lines.map(fn(line) { "${line}\n" }).join("")
+}
+
+pub fn check_text(check: Check) -> Str {
+    match check {
+        CheckKept => "kept",
+        CheckFree => "free",
+        CheckKnown => "known",
+        CheckBelow { limit, of } => "below v${limit} of v${of}",
+        CheckCovered { by } => "covered v${by}",
+        CheckTestedAs { later } => "tested_as v${later}",
+    }
+}
+
+fn check_suffix(func: Func, inst: Inst) -> Str {
+    if inst.results.len() == 0 {
+        return ""
+    }
+    match check_of(func, inst.results[0]) {
+        CheckKept => "",
+        found => " ; ${check_text(found)}",
+    }
+}
+
+fn write_suffix(func: Func, inst: Inst) -> Str {
+    if writes_unique(func, write_key(inst)) { " ; unique" } else { "" }
+}
+
+pub fn write_key(inst: Inst) -> Int {
+    match inst.op {
+        OTake { value, .. } => value,
+        OTakeField { value, .. } => value,
+        _ => result_key(inst),
+    }
+}
+
+fn witness_lines(witness: Witness) -> List[Str] {
+    let mut lines: List[Str] = []
+    let mut ranges: List[Str] = []
+    for value in range(0, witness.ranges.len()) {
+        let found = witness.ranges[value]
+        if found.lo != INT_MIN || found.hi != INT_MAX {
+            ranges = ranges.push("v${value} ${bound_text(found.lo)}..${bound_text(found.hi)}")
+        }
+    }
+    lines = table_line(lines, "ranges", ranges)
+    for block in range(0, witness.orders.len()) {
+        lines = table_line(lines, "orders b${block}", witness.orders[block].map(order_text))
+    }
+    let mut roots: List[Str] = []
+    for value in range(0, witness.roots.len()) {
+        if witness.roots[value] != value {
+            roots = roots.push("v${value} -> v${witness.roots[value]}")
+        }
+    }
+    lines = table_line(lines, "roots", roots)
+    let mut lengths: List[Str] = []
+    for value in range(0, witness.lengths.len()) {
+        if witness.lengths[value] >= 0 {
+            lengths = lengths.push("v${value} = ${witness.lengths[value]}")
+        }
+    }
+    lines = table_line(lines, "lengths", lengths)
+    if witness.result_lengths.any(fn(length) { length >= 0 }) {
+        lines = lines.push("    result lengths: ${witness.result_lengths.map(fn(length) { if length >= 0 { "${length}" } else { "-" } }).join(", ")}")
+    }
+    for block in range(0, witness.opens.len()) {
+        lines = table_line(lines, "opens b${block}", witness.opens[block].map(fn(fill) { "v${fill.list} count v${fill.count} done ${fill_done_text(fill)}" }))
+    }
+    let mut tallies: List[Str] = []
+    for value in range(0, witness.tallies.len()) {
+        if witness.tallies[value].base >= 0 {
+            tallies = tallies.push("v${value} base v${witness.tallies[value].base} shift v${witness.tallies[value].shift}")
+        }
+    }
+    lines = table_line(lines, "tallies", tallies)
+    let mut rooms: List[Str] = []
+    for value in range(0, witness.rooms.len()) {
+        if witness.rooms[value] >= 0 {
+            rooms = rooms.push("v${value} >= v${witness.rooms[value]}")
+        }
+    }
+    lines = table_line(lines, "rooms", rooms)
+    lines = table_line(lines, "views", witness.view_params.map(fn(position) { "${position}" }))
+    lines = table_line(lines, "lent", witness.lent.map(fn(value) { "v${value}" }))
+    for block in range(0, witness.unshares.len()) {
+        lines = table_line(lines, "unshares b${block}", witness.unshares[block].map(fn(value) { "v${value}" }))
+    }
+    table_line(lines, "sorts", witness.sorts.map(fn(value) { "v${value}" }))
+}
+
+fn table_line(lines: List[Str], name: Str, items: List[Str]) -> List[Str] {
+    if items.len() == 0 { lines } else { lines.push("    ${name}: ${items.join(", ")}") }
+}
+
+fn bound_text(bound: Int) -> Str {
+    if bound == INT_MIN { "min" } else if bound == INT_MAX { "max" } else { "${bound}" }
+}
+
+fn order_text(order: Order) -> Str {
+    "v${order.low} ${if order.strict { "<" } else { "<=" }} v${order.high}"
+}
+
 fn typed_vals(program: IrProgram, func: Func, values: List[Int]) -> Str {
     values.map(fn(value) { "v${value}: ${show(func.value_types[value], program.adts)}" }).join(", ")
 }
@@ -614,9 +933,9 @@ fn print_func(program: IrProgram, id: Int, lines: mut List[Str]) -> Unit {
         lines = lines.push("  b${index}(${typed_vals(program, func, block.params)}):")
         for inst in block.insts {
             if inst.results.len() == 0 {
-                lines = lines.push("    ${op_text(program, inst.op)}")
+                lines = lines.push("    ${op_text(program, inst.op)}${write_suffix(func, inst)}")
             } else {
-                lines = lines.push("    ${vals_text(inst.results)} = ${op_text(program, inst.op)}")
+                lines = lines.push("    ${vals_text(inst.results)} = ${op_text(program, inst.op)}${check_suffix(func, inst)}${write_suffix(func, inst)}")
             }
         }
         lines = lines.push("    ${term_text(block.term)}")
@@ -790,4 +1109,16 @@ test "debug quoting escapes quotes, backslashes and control characters" {
     assert hex_text(27) == "1b"
     assert escaped_byte(27) == Some("\\u\{1b\}")
     assert debug_quoted("a　b") == "\"a\\u\{3000\}b\""
+}
+
+test "witness readers give kept and the full range past the end of a table" {
+    let bare = Func { name: "f", module_index: 0, results: [], value_types: [], blocks: [], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
+    let mut claimed = bare
+    claimed.witness.checks = [CheckKept, CheckBelow { limit: 4, of: 2 }]
+    claimed.witness.ranges = [IntRange { lo: 0, hi: 9 }]
+    assert match check_of(claimed, 1) { CheckBelow { limit, of } => limit == 4 && of == 2, _ => false }
+    assert match check_of(claimed, 2) { CheckKept => true, _ => false }
+    assert match check_of(bare, 0) { CheckKept => true, _ => false }
+    assert claimed_range(claimed, 0).lo == 0 && claimed_range(claimed, 0).hi == 9
+    assert claimed_range(claimed, 1).lo == INT_MIN && claimed_range(claimed, 1).hi == INT_MAX
 }

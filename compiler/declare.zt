@@ -4,7 +4,7 @@ import diag (Span, Diagnostic, make_error, with_fix, new_span)
 import ast (Ast, Module, Import, Ident, Item, ItemKind, FieldDecl, FnDecl, TypeExprKind, VariantPayload)
 import types (Ty, Origin, Constraint, FieldDef, Payload, VariantDef, AdtKind, AdtDef, TypeParam, FnSig, NO_EFFECTS, effect_names, effect_from_name, constraint_for_builtin_param, variants_of)
 import program (Symbol, Export, ModuleInfo, Program, Ctx, is_internal, is_stream_adt, is_function, overload_sigs, std_import_for, common_std_module, lookup, show_in, symbol_names)
-import suggest (closest, import_fix)
+import suggest (closest, word_match, near_names, import_fix)
 
 pub struct Declared {
     ctx: Ctx,
@@ -82,6 +82,13 @@ fn standard_versions(d: Declarer, existing: Symbol, added: Symbol) -> Bool {
     earlier.concat(later).all(declared_by_standard) && !later.any(fn(sig) { earlier.contains(sig) })
 }
 
+fn standard_module(d: Declarer) -> Bool {
+    match d.module_index {
+        Some(module_index) => d.ctx.program.std_body_modules.contains(module_index),
+        None => true,
+    }
+}
+
 fn merge_overloads(existing: Symbol, added: Symbol) -> Symbol {
     SymOverloads(overload_sigs(existing).concat(overload_sigs(added)))
 }
@@ -120,32 +127,32 @@ fn import_names(d: mut Declarer, imports: List[Option[ModuleInfo]]) -> Unit {
     let tree_imports = d.ctx.tree.imports
     for i in range(0, tree_imports.len()) {
         let listed = tree_imports[i].names
-        for name in listed {
+        for k in range(0, listed.len()) {
+            let local_name = tree_imports[i].local_names[k]
             match imports[i] {
-                Some(info) => import_name(mut d, tree_imports[i], info, name),
-                None => define(mut d, name, SymUnknown),
+                Some(info) => import_name(mut d, tree_imports[i], info, listed[k], local_name),
+                None => define(mut d, local_name, SymUnknown),
             }
         }
     }
 }
 
-fn import_name(d: mut Declarer, import_decl: Import, info: ModuleInfo, name: Ident) -> Unit {
+fn import_name(d: mut Declarer, import_decl: Import, info: ModuleInfo, name: Ident, local_name: Ident) -> Unit {
     let path = import_decl.path.map(fn(part) { part.text }).join(".")
-    let listed = import_decl.names
     let export = match info.exports.get(name.text) {
         Some(found) => found,
         None => {
             if info.error_summary.is_none() {
                 missing_export(mut d, import_decl, info, name)
             }
-            define(mut d, name, SymUnknown)
+            define(mut d, local_name, SymUnknown)
             return
         }
     }
     match export.symbol {
         SymVariant(adt, _) => {
-            if !variant_beside_enum(mut d, adt, name, listed) {
-                define(mut d, name, export.symbol)
+            if !variant_beside_enum(mut d, adt, name, import_decl) {
+                define(mut d, local_name, export.symbol)
             }
             return
         }
@@ -155,9 +162,9 @@ fn import_name(d: mut Declarer, import_decl: Import, info: ModuleInfo, name: Ide
         let message = "`${name.text}` is not `pub` in module `${path}` (§1)"
         d.diagnostics = d.diagnostics.push(make_error("E0205", name.span, message))
     }
-    define(mut d, name, export.symbol)
+    define(mut d, local_name, export.symbol)
     match export.symbol {
-        SymType(adt) => define_variants(mut d, adt, name.span),
+        SymType(adt) => define_variants(mut d, adt, local_name.span),
         _ => {}
     }
 }
@@ -228,17 +235,26 @@ fn missing_export(d: mut Declarer, import_decl: Import, info: ModuleInfo, name: 
     let candidates = info.exports.entries().filter(fn(entry) { entry.value.is_pub }).map(fn(entry) { entry.key })
     let diagnostic = match closest(name.text, candidates) {
         Some(close) => with_fix(make_error("E0205", name.span, "${message}; did you mean `${close}`? (§1)"), name.span, close),
-        None => make_error("E0205", name.span, "${message} (§1)"),
+        None => make_error("E0205", name.span, "${message}${naming_near(name.text, candidates)} (§1)"),
     }
     d.diagnostics = d.diagnostics.push(diagnostic)
 }
 
-fn variant_beside_enum(d: mut Declarer, adt: Int, name: Ident, listed: List[Ident]) -> Bool {
+fn naming_near(name: Str, candidates: List[Str]) -> Str {
+    match word_match(name, candidates) {
+        Some(found) => return "; did you mean `${found}`?",
+        None => {}
+    }
+    let near = near_names(name, candidates).map(fn(found) { "`${found}`" })
+    if near.len() == 0 { "" } else { "; near names: ${near.join(", ")}" }
+}
+
+fn variant_beside_enum(d: mut Declarer, adt: Int, name: Ident, import_decl: Import) -> Bool {
     let enum_name = d.ctx.program.adts[adt].name
-    let beside_enum = listed.any(fn(other) { other.text == enum_name })
+    let beside_enum = import_decl.names.any(fn(other) { other.text == enum_name })
     let diagnostic = if beside_enum {
         let message = "`${name.text}` is a variant; importing its enum `${enum_name}` already brings it in, so delete it from the list (§1)"
-        with_fix(make_error("E0205", name.span, message), listed_name_span(listed, name), "")
+        with_fix(make_error("E0205", name.span, message), listed_item_span(import_decl, name), "")
     } else {
         with_fix(make_error("E0205", name.span, "`${name.text}` is a variant; import its enum `${enum_name}` (§1)"), name.span, enum_name)
     }
@@ -246,15 +262,17 @@ fn variant_beside_enum(d: mut Declarer, adt: Int, name: Ident, listed: List[Iden
     beside_enum
 }
 
-fn listed_name_span(listed: List[Ident], name: Ident) -> Span {
+fn listed_item_span(import_decl: Import, name: Ident) -> Span {
+    let listed = import_decl.names
+    let ends = import_decl.local_names
     let index = range(0, listed.len()).find(fn(at) { listed[at].span == name.span }).unwrap_or(0)
     if index == 0 && listed.len() > 1 {
         return new_span(name.span.start, listed[1].span.start)
     }
     if index == 0 {
-        return name.span
+        return new_span(name.span.start, ends[0].span.end)
     }
-    new_span(listed[index - 1].span.end, name.span.end)
+    new_span(ends[index - 1].span.end, ends[index].span.end)
 }
 
 fn define_variants(d: mut Declarer, adt: Int, at: Span) -> Unit {
@@ -339,7 +357,7 @@ fn exports_of(d: Declarer, adt_ids: Map[Int, Int], fn_sigs: Map[Int, Int], const
         match items[index].kind {
             IFn(decl) => {
                 let symbol = match exports.get(decl.name.text) {
-                    Some(earlier) if (d.module_index == None || is_internal(d.ctx)) && is_function(earlier.symbol) => merge_overloads(earlier.symbol, SymFn(fn_sigs[index])),
+                    Some(earlier) if is_function(earlier.symbol) && standard_module(d) => merge_overloads(earlier.symbol, SymFn(fn_sigs[index])),
                     _ => SymFn(fn_sigs[index]),
                 }
                 exports[decl.name.text] = Export { symbol: symbol, is_pub: is_pub }
@@ -426,6 +444,8 @@ pub fn source_of(opaque: Str) -> Str {
         "`regex` or `compile_regex`"
     } else if opaque == "Cmd" {
         "the command functions of `std.web`"
+    } else if opaque == "Shell" {
+        "`open_shell`"
     } else {
         "`${opener(opaque)}`"
     }
@@ -655,8 +675,26 @@ fn is_type_symbol(symbol: Symbol) -> Bool {
     }
 }
 
+pub fn local_name_of_import(tree: Module, name: Str) -> Option[Str] {
+    for import_decl in tree.imports {
+        for k in range(0, import_decl.names.len()) {
+            if import_decl.names[k].text == name && import_decl.local_names[k].text != name {
+                return Some(import_decl.local_names[k].text)
+            }
+        }
+    }
+    None
+}
+
 pub fn unknown_type(ctx: Ctx, name: Ident, type_params: List[Str]) -> Diagnostic {
     let text = name.text
+    match local_name_of_import(ctx.tree, text) {
+        Some(local_name) => {
+            let message = "unknown type `${text}`; it is imported as `${local_name}` (§1)"
+            return with_fix(make_error("E0201", name.span, message), name.span, local_name)
+        }
+        None => {}
+    }
     match std_import_for(ctx.program, text) {
         Some(found) => {
             let fix = import_fix(ctx.tree, found.path, found.name)

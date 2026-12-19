@@ -154,7 +154,8 @@ The `kernel_mac_git` case runs `git init`, `--version` and `status --short` this
 Left out on purpose: `/proc` (every process's command line is world-readable there; `readlink("/proc/self/exe")` needs
 no right), `/sys`, `/tmp` and the per-user temporary directories (a runner that wants children to have one grants a
 directory and passes `TMPDIR` in `Command.env`), `/dev/tty` and `/dev/pts` (children cannot prompt), `$HOME`, and on
-macOS all of `/private/var/folders`, `/Library` outside the developer tools, IOKit and every other Mach service.
+macOS all of `/private/var/folders`, `/Library` outside the developer tools, IOKit (one user client in a window
+program, §3.6) and every other Mach service.
 
 ### 3.4 macOS profile shape
 
@@ -219,6 +220,96 @@ macOS:
 - With a granted name or a bare `--allow-net` (the resolver must ask DNS): `(allow network-outbound (remote udp "*:53"))`;
   with `--allow-run` as well: `(allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))`.
 
+### 3.6 Desktop and keys
+
+`--allow-desktop` and `--allow-keys` add no rule on the reference session (`--session`), which needs no system
+service. A real `macos-arm64` build that reaches a desktop function applies `seatbelt_desktop_profile` instead (the
+runtime root `desktop_policy_start`): the window-server and `tccd.system` services measured in
+[desktop-shell](notes/desktop-shell.md) §11.12 are allowed and everything else stays `(deny default)`. A build that
+reaches `open_window` applies `seatbelt_window_profile` through `window_policy_start` instead: the same rules and
+WebKit's and the surface client's, below. The executable
+carries the `com.apple.security.network.client` entitlement that WebKit needs to start.
+
+The kernel layer does not close the window's network: WebKit's networking process runs under WebKit's own sandbox,
+not this profile, and fetched a loopback address while the program was `(deny default)` (§11.12 of that note). That
+holds for a binary that declares SDK 26.0 or lower, as Zontan's writer does; one that declares 27 had the page's TCP
+and UDP closed by the profile, a research item (16.6). For a window program "no network without `--allow-net`" rests
+on the runtime's userland layers, measured on macOS 26.7.3 (16.6). All of them together were run with a window and
+the declaration 11.0/26.0, plain and sandboxed; single layers were run without a window, and the empty host set alone
+only with the toolchain's default declaration, unsandboxed:
+
+| Layer | Carries |
+|---|---|
+| Navigation delegate (the first load only) | navigations and external schemes |
+| Content security policy `default-src 'none'` | subresources and forms |
+| Content rule list blocking every load | http loads, `preconnect`, `dns-prefetch` |
+| Empty allowed-host set (private switch) | every http and ws load, a link click's preconnect |
+| WebRTC switch off (private) | `RTCPeerConnection` |
+| Emptied context menu | the menu's downloads |
+
+Rest on one layer: WebRTC on its switch; the link click's query and connection on the host set; the `dns-prefetch`
+query on the rule list; an external scheme, unsandboxed, on the delegate; every context menu entry on the emptied
+menu. What was measured is the channels of 16.6 over IPv4; a `.local` name's resolver query could not be observed. Not
+tried: a file input, a file dropped in or dragged out, a `download` link with an http address, `rel=icon`,
+`manifest`, `modulepreload`, the unpressed context menu entries. A missing private switch makes `open_window` an `Err`, as does a macOS below 26. `std.desktop` has no network
+function, and the program's own sockets stay denied by the kernel layer.
+
+A program that reaches `open_window` gets three rules more (`seatbelt_window_profile`, started by the runtime root
+`window_policy_start`). The first two are WebKit's: `mach-lookup` of the XPC services `com.apple.WebKit.GPU`,
+`com.apple.WebKit.Networking` and `com.apple.WebKit.WebContent`, and `generic-issue-extension` for the class
+`com.apple.webkit.mach-bootstrap`, which Accessibility needs to see the page (probed, 16.6). Keys-only and menu
+programs never load WebKit and get neither, so a `run` child of theirs cannot use them to start WebKit's networking
+process, which runs outside this profile (a route argued by the second step 8 review, not tested). The third is
+`iokit-open-user-client` for the class `IOSurfaceRootUserClient` alone. Without it the window
+shows its title bar over an empty page while the page runs (16.6, step 8; the GPU's own client
+`AGXDeviceUserClient` was not needed). Keys-only and menu programs keep no IOKit at all. What the rule opens, measured
+by the step 8 review on macOS 26.7.3 with a C probe under a profile of this shape: native code under it can look up
+another process's surface by id and read it when that surface was made global (`IOSurfaceIsGlobal`); a surface that
+is not global stays out of reach, with or without the rule; writing was not tried. Surface ids are small numbers, so
+they can be scanned, and two programs under the profile can share memory this way. A Zontan program has no route to
+IOKit of its own; code reached through a memory-safety hole in the runtime would have one. A `run` child
+(`--allow-run`) inherits the profile and needs no native code of its own: the second step 8 review ran `/bin/sh`
+starting the developer directory's `python3` by its path with a ten-line `ctypes` script under a profile of the window's shape, and it opened
+the client (under the desktop shape the same script was refused; the `/usr/bin/python3` shim itself is not
+supported under the run system set, §3.3). So a window program granted any program that can
+be steered into starting an interpreter gives the whole child tree this reach, and with it WebKit's three service
+lookups and the `mach-bootstrap` extension: a child that loads WebKit could reach the networking process, which runs
+outside the profile, without `--allow-net`, since the userland layers above bind only the program's own web view
+(argued, not tested). The profile belongs to the process
+tree, not to the binary: a sandboxed program's `run` child keeps its parent's profile (its own `sandbox_init` fails
+with `EPERM`), so a window program started by a sandboxed menu program has none of the window's rules (no surface client,
+no WebKit service; whether `open_window` then fails or shows a blank page was not run), and a program without a window started by a window program has one. The build picks the
+profile from whether `main` reaches `open_window`, also through a branch never taken, and `zontan effects` prints
+`--allow-desktop` for both: the split keeps the rules out of programs that never reach the window, not out of a
+program that wants it. The filter matches the class name exactly (a longer name was not opened). The
+window case of `tests/desktop_real` captures the program's window and requires the color of a block the page draws;
+it is skipped without Screen Recording for the terminal. AutoFill is turned
+off by two private AppKit defaults set in the process, measured as the end of a retry flood under the profile for a
+plain text field. A sandboxed window prints WebKit's own lines on stderr (28 with one key typed, in the window case
+of `tests/desktop_real`).
+
+The runtime sends `finishLaunching` and adds the workspace observer before the program thread applies the profile, so
+those connections are opened before it and used after it; the profile needed no rule for them (tested plain and
+sandboxed in the cases of `tests/desktop_real`, again after WebKit's rules left the keys-only and menu profile).
+
+### 3.7 SMC
+
+A `macos-arm64` binary that reaches the SMC call of `std.smc` and whose policy holds an `--allow-smc` grant gets one
+rule appended to whichever profile it runs under (the plain one, the desktop one or the window one):
+`(allow iokit-open-user-client (iokit-user-client-class "AppleSMCClient"))` (`SeatbeltRules.smc`, set by the runtime
+from the grant and from whether the build reaches the call). Opening needed nothing else under `(deny default)`:
+matching the service and the struct call went through with this rule alone ([smc-charge](notes/smc-charge.md) §11).
+Every other binary keeps the profile it had; a sandboxed binary that reaches the call without a grant opens nothing
+(its check refuses first, and the kernel layer would refuse too). `tests/smc_real` runs a C probe under a profile with
+and without the rule: without it the open fails (`0xe00002e2`), with it the open succeeds.
+
+What the rule cannot filter: the kernel layer bounds which IOKit client the process may open, not which key it asks
+for. The key list is the runtime's check alone (capabilities §4.8). A Zontan program has no native code of its own;
+code reached through a memory-safety hole in the runtime could read or, as root, write every key. A `run` child would
+inherit the rule with no key list, so `--allow-smc` with `--allow-run` is a usage error. A child of a sandboxed
+program started some other way keeps its parent's profile, without the rule, and its SMC calls are
+`SystemRefused`. Linux has no SMC and no rule.
+
 ## 4. When and where it is applied
 
 `policy_start` keeps its order and gains a last step:
@@ -234,7 +325,7 @@ macOS:
 The runtime has one thread at start (tasks are processes), so Landlock's and seccomp's per-thread enforcement covers
 the whole program. Tasks, `serve` workers and test forks are forked afterwards and inherit everything; a `run` child
 inherits through `fork` and `execve`. Built binaries (`build --allow-*`) apply it at every start, from the manifest, so
-`zontan effects` still shows what is enforced. The layer applies in the started image, never while the compiler runs.
+`zontan effects` still shows what is enforced, except which of the two desktop profiles a binary applies (§3.6). The layer applies in the started image, never while the compiler runs.
 
 ## 5. When it is unavailable
 

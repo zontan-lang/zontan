@@ -1,0 +1,326 @@
+module builtin_rows
+
+import std.io (print)
+import std.fs (read_file, list_dir, FsError)
+import std.regex (regex, find_all, Match)
+
+const TABLE: Str = "compiler/safe_builtins.zt"
+const TABLE_START: Str = "pub fn builtin_lines() -> List[Str] {"
+const TABLE_END: Str = "pub fn root_lines() -> List[Str] {"
+const NAME: Str = "[a-z_][a-z0-9_]*"
+const NAME_TOKEN: Str = "(?:\"([a-z_][a-z0-9_]*)\"|\\b([A-Z][A-Z0-9_]+)\\b)"
+
+struct Form {
+    name: Str,
+    arity: Int,
+    open: Bool,
+}
+
+struct Reading {
+    rows: List[Form],
+    declared: List[Form],
+    named: List[Str],
+}
+
+fn declaration_files() -> List[Str] {
+    ["lib/prelude.zt", "lib/native.zt", "lib/std/io.zt", "lib/std/fs.zt", "lib/std/env.zt", "lib/std/time.zt", "lib/std/rand.zt", "lib/std/net.zt", "lib/std/task.zt", "lib/std/process.zt", "lib/wasm_host.zt"]
+}
+
+fn code_generators() -> List[Str] {
+    ["compiler/codegen.zt", "compiler/wasm_codegen.zt"]
+}
+
+fn dispatching_passes() -> List[Str] {
+    ["compiler/legalize.zt"]
+}
+
+fn renamed_by_lowering() -> List[Str] {
+    ["read_lines_input", "read_all_input", "read_chunks_input", "run_command", "child_write", "child_wait", "child_stop", "udp_set_timeout", "udp_close", "net_read_bytes", "net_write_bytes"]
+}
+
+fn describe(error: FsError) -> Str {
+    "${error}"
+}
+
+fn read_text(path: Str) -> Result[Str, Str] uses fs {
+    read_file(path).map_err(fn(error) { "${path}: ${describe(error)}" })
+}
+
+fn top_level_items(text: Str) -> List[Str] {
+    let mut items: List[Str] = []
+    let mut depth = 0
+    let mut start = 0
+    for at in range(0, byte_len(text)) {
+        let byte = byte_at(text, at)
+        if byte == 40 || byte == 91 {
+            depth += 1
+        } else if byte == 41 || byte == 93 {
+            depth -= 1
+        } else if byte == 44 && depth == 0 {
+            items = items.push(byte_slice(text, start, at).trim())
+            start = at + 1
+        }
+    }
+    let last = byte_slice(text, start, byte_len(text)).trim()
+    if last != "" { items.push(last) } else { items }
+}
+
+fn form_of(name: Str, operands: Str) -> Form {
+    let items = top_level_items(operands)
+    let open = items.len() > 0 && items[items.len() - 1] == "..."
+    Form { name: name, arity: if open { items.len() - 1 } else { items.len() }, open: open }
+}
+
+fn table_forms(source: Str) -> List[Form] {
+    let mut forms: List[Form] = []
+    let mut inside = false
+    for line in source.split("\n") {
+        let text = line.trim()
+        if text == TABLE_START {
+            inside = true
+        } else if text == TABLE_END {
+            inside = false
+        } else if inside && text.starts_with("\"") {
+            let fields = byte_slice(text, 1, byte_len(text) - 2).split("|")
+            forms = forms.push(form_of(fields[0].trim(), fields[1]))
+        }
+    }
+    forms
+}
+
+fn closing_at(text: Str, open_at: Int) -> Int {
+    let mut depth = 0
+    for at in range(open_at, byte_len(text)) {
+        let byte = byte_at(text, at)
+        if byte == 40 || byte == 91 {
+            depth += 1
+        } else if byte == 41 || byte == 93 {
+            depth -= 1
+            if depth == 0 {
+                return at
+            }
+        }
+    }
+    -1
+}
+
+fn name_end(text: Str) -> Int {
+    let mut at = 0
+    while at < byte_len(text) && byte_at(text, at) != 40 && byte_at(text, at) != 91 {
+        at += 1
+    }
+    at
+}
+
+fn declared_form(line: Str) -> Option[Form] {
+    let text = line.trim()
+    let unprefixed = if text.starts_with("pub ") { byte_slice(text, 4, byte_len(text)) } else { text }
+    if !unprefixed.starts_with("fn ") || !text.ends_with("{}") {
+        return None
+    }
+    let rest = byte_slice(unprefixed, 3, byte_len(unprefixed)).trim()
+    let end = name_end(rest)
+    let mut open_at = end
+    if open_at < byte_len(rest) && byte_at(rest, open_at) == 91 {
+        open_at = closing_at(rest, open_at) + 1
+    }
+    let close_at = closing_at(rest, open_at)
+    if close_at < 0 {
+        return None
+    }
+    let params = top_level_items(byte_slice(rest, open_at + 1, close_at))
+    Some(Form { name: byte_slice(rest, 0, end), arity: params.len(), open: false })
+}
+
+fn declared_forms(texts: List[Str]) -> List[Form] {
+    let mut forms: List[Form] = []
+    for text in texts {
+        for line in text.split("\n") {
+            match declared_form(line) {
+                Some(form) => forms = forms.push(form),
+                None => {}
+            }
+        }
+    }
+    forms
+}
+
+fn string_consts(texts: List[Str]) -> List[List[Str]] {
+    let pattern = regex("const\\s+([A-Z][A-Z0-9_]*)\\s*:\\s*Str\\s*=\\s*\"([^\"]*)\"")
+    let mut pairs: List[List[Str]] = []
+    for text in texts {
+        for found in find_all(pattern, text) {
+            if !pairs.any(fn(pair) { pair[0] == found.groups[1] }) {
+                pairs = pairs.push([found.groups[1], found.groups[2]])
+            }
+        }
+    }
+    pairs
+}
+
+fn const_value(consts: List[List[Str]], name: Str) -> Option[Str] {
+    consts.find(fn(pair) { pair[0] == name }).map(fn(pair) { pair[1] })
+}
+
+fn token_value(found: Match, first: Int, consts: List[List[Str]]) -> Option[Str] {
+    if found.groups[first] != "" { Some(found.groups[first]) } else { const_value(consts, found.groups[first + 1]) }
+}
+
+fn token_values(pattern: Str, text: Str, first: Int, consts: List[List[Str]]) -> List[Str] {
+    let mut names: List[Str] = []
+    for found in find_all(regex(pattern), text) {
+        match token_value(found, first, consts) {
+            Some(name) => names = names.push(name),
+            None => {}
+        }
+    }
+    names
+}
+
+fn group_values(pattern: Str, text: Str) -> List[Str] {
+    find_all(regex(pattern), text).map(fn(found) { found.groups[1] })
+}
+
+fn listed_names(body: Str, consts: List[List[Str]]) -> List[Str] {
+    let literals = group_values("\"(${NAME})\"", body)
+    let constants = group_values("\\b([A-Z][A-Z0-9_]+)\\b", body).map(fn(name) { const_value(consts, name) }).filter(fn(value) { value.is_some() }).map(fn(value) { value.unwrap_or("") })
+    literals + constants
+}
+
+fn is_function_start(line: Str) -> Bool {
+    line.starts_with("fn ") || line.starts_with("pub fn ")
+}
+
+fn function_body(text: Str, function: Str) -> Str {
+    let lines = text.split("\n")
+    let head = regex("^(?:pub\\s+)?fn\\s+${function}\\b")
+    for at in range(0, lines.len()) {
+        if find_all(head, lines[at]).len() > 0 {
+            let mut end = at + 1
+            while end < lines.len() && !is_function_start(lines[end]) {
+                end += 1
+            }
+            return lines.slice(at, end).join("\n")
+        }
+    }
+    ""
+}
+
+fn dispatched_names(text: Str, compiler_text: Str, consts: List[List[Str]]) -> List[Str] {
+    let mut names = token_values("\\bname\\s*[!=]=\\s*${NAME_TOKEN}", text, 1, consts)
+    names = names + token_values("${NAME_TOKEN}\\s*==\\s*name\\b", text, 1, consts)
+    for function in group_values("\\b(${NAME})\\(\\)\\.contains\\(name\\)", text) {
+        let own = function_body(text, function)
+        names = names + listed_names(if own != "" { own } else { function_body(compiler_text, function) }, consts)
+    }
+    for inner in group_values("\\[([^\\[\\]]*)\\]\\.contains\\(name\\)", text) {
+        names = names + listed_names(inner, consts)
+    }
+    names + group_values("\\[\"(${NAME})\",\\s*\"${NAME}\"\\]", text)
+}
+
+fn made_names(texts: List[Str], consts: List[List[Str]]) -> List[Str] {
+    let mut names: List[Str] = []
+    for text in texts {
+        names = names + token_values("OBuiltin\\s*\\{\\s*name:\\s*${NAME_TOKEN}", text, 1, consts)
+        names = names + token_values("add_builtin\\(\\s*${NAME_TOKEN}", text, 1, consts)
+    }
+    names
+}
+
+fn renamed_names(lower_text: Str) -> List[Str] {
+    let files = group_values("\"(${NAME})\"", function_body(lower_text, "file_function_names")).map(fn(name) { "file_${name}" })
+    files + renamed_by_lowering()
+}
+
+fn compiler_files() -> Result[List[Str], Str] uses fs {
+    let names = list_dir("compiler").map_err(describe)?
+    Ok(names.filter(fn(name) { name.ends_with(".zt") && name != "stdlib.zt" && name != "safe_builtins.zt" }).sort().map(fn(name) { "compiler/${name}" }))
+}
+
+fn read_all(paths: List[Str]) -> Result[List[Str], Str] uses fs {
+    let mut texts: List[Str] = []
+    for path in paths {
+        texts = texts.push(read_text(path)?)
+    }
+    Ok(texts)
+}
+
+fn reading() -> Result[Reading, Str] uses fs {
+    let compiler_texts = read_all(compiler_files()?)?
+    let compiler_text = compiler_texts.join("\n")
+    let consts = string_consts(compiler_texts)
+    let mut named: List[Str] = []
+    for path in code_generators() + dispatching_passes() {
+        named = named + dispatched_names(read_text(path)?, compiler_text, consts)
+    }
+    named = named + group_values("WebImport\\s*\\{\\s*field:\\s*\"(${NAME})\"", read_text("compiler/wasm_rt.zt")?)
+    named = named + made_names(compiler_texts, consts) + renamed_names(read_text("compiler/lower.zt")?)
+    Ok(Reading { rows: table_forms(read_text(TABLE)?), declared: declared_forms(read_all(declaration_files())?), named: named })
+}
+
+fn fits_arity(row: Form, wanted: Form) -> Bool {
+    row.name == wanted.name && (row.arity == wanted.arity || (row.open && wanted.arity >= row.arity))
+}
+
+fn unique_sorted(names: List[Str]) -> List[Str] {
+    let mut out: List[Str] = []
+    for name in names.sort() {
+        if out.len() == 0 || out[out.len() - 1] != name {
+            out = out.push(name)
+        }
+    }
+    out
+}
+
+fn problems(found: Reading) -> List[Str] {
+    let row_names = found.rows.map(fn(row) { row.name })
+    let undeclared = found.declared.filter(fn(form) { !found.rows.any(fn(row) { fits_arity(row, form) }) }).map(fn(form) { "${form.name}/${form.arity}" })
+    let unlisted = found.named.filter(fn(name) { !row_names.contains(name) })
+    let known = found.declared.map(fn(form) { form.name }) + found.named
+    let stale = row_names.filter(fn(name) { !known.contains(name) })
+    let mut out: List[Str] = []
+    if undeclared.len() > 0 {
+        out = out.push("declared with no row of that arity: ${unique_sorted(undeclared).join(" ")}")
+    }
+    if unlisted.len() > 0 {
+        out = out.push("dispatched, made or renamed with no row: ${unique_sorted(unlisted).join(" ")}")
+    }
+    if stale.len() > 0 {
+        out = out.push("row that no declaration, generator, pass or rename names: ${unique_sorted(stale).join(" ")}")
+    }
+    out
+}
+
+fn main() -> Result[Unit, Str] uses io, fs {
+    let found = reading()?
+    let found_problems = problems(found)
+    if found_problems.len() > 0 {
+        return Err("${TABLE} is not in step with the builtins:\n${found_problems.join("\n")}")
+    }
+    print("${TABLE}: ${found.rows.len()} rows of ${unique_sorted(found.rows.map(fn(row) { row.name })).len()} names cover ${found.declared.len()} declarations and ${unique_sorted(found.named).len()} generator, pass and rename names")
+    Ok(())
+}
+
+test "operand lists count top-level items and an open tail" {
+    assert form_of("push_fields", "List[T], ...") == Form { name: "push_fields", arity: 1, open: true }
+    assert form_of("and_then", "Result[T, E], fn(T) -> Result[U, E]") == Form { name: "and_then", arity: 2, open: false }
+    assert form_of("args", "") == Form { name: "args", arity: 0, open: false }
+}
+
+test "body-less declarations give their name and arity" {
+    assert declared_form("pub fn map[T, U](xs: List[T], f: fn(T) -> U) -> List[U] {}") == Some(Form { name: "map", arity: 2, open: false })
+    assert declared_form("fn sys_pipe(fds: mut Bytes) -> Int uses process {}") == Some(Form { name: "sys_pipe", arity: 1, open: false })
+    assert declared_form("pub fn arg_count() -> Int {}") == Some(Form { name: "arg_count", arity: 0, open: false })
+    assert declared_form("pub fn words(s: Str) -> List[Str] {") == None
+}
+
+test "a missing row, a new declaration and a stale row are each reported" {
+    let rows = [Form { name: "len", arity: 1, open: false }, Form { name: "gone", arity: 0, open: false }]
+    let found = Reading { rows: rows, declared: [Form { name: "len", arity: 2, open: false }], named: ["len", "fresh"] }
+    let reported = problems(found)
+    assert reported.len() == 3
+    assert reported[0].ends_with("len/2")
+    assert reported[1].ends_with("fresh")
+    assert reported[2].ends_with("gone")
+}

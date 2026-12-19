@@ -1,5 +1,23 @@
 # Verdicts: lib/runtime.zt lines 1-1952 (branch native-audit, line numbers of bd4b5d0)
 
+Re-issued 2026-12-07 (memory-safety stage 3 part 2, step 5): `new_str`, `put_str`, `set_byte_len`, the `at` forms
+of `sys_read` and `sys_read_bytes`, and `sys_pread` no longer exist. Every row below that cites one of them now
+stands for a call of `str_with_room`, `zeroed_str`, `append_text`, `shorten`, `sys_read_more` or `sys_pread_more`
+at the same site, and its verdict is "checked inside the primitive" (contract table §2 of
+[native-audit](../native-audit.md)): the precondition the row argued from the caller's arithmetic is now tested by
+the callee, which aborts or returns -EINVAL / -ENOBUFS instead. `put_str_word`, `sys_recvfrom`, `sys_getdents` and
+`sys_readlinkat` rows likewise: bound by the length or the capacity of a writable buffer since groups B and C.
+Line numbers stay those of the commit named in the title.
+
+Re-issued 2026-12-08 (memory-safety stage 3 part 3, step 7): `raw_byte_at` no longer exists. Every row below that
+cites it now stands for `byte_at(s, i)` (a `Str`) or `b[i]` (a `Bytes`) at the same site (steps 2 and 3 of part 3,
+which also moved some lines), and its verdict is "checked at the read": the index is tested against the
+length unless the bounds analysis proves it, so the caller arithmetic the row argued from is now a proof or a check.
+Rows that cite `poke`, `str_from_bytes`, `put_le64`, `put_be64`, `put_le16` or `put_range` likewise: each is
+checked since steps 4 to 6 (contract table §2 of [native-audit](../native-audit.md)), so an argument outside the
+object aborts at the call instead of reading or writing outside it. Not covered by that: none of the writers tests
+that its buffer is writable (§2), so a row that argued "heap, unshared" still holds only by its caller.
+
 Call sites by primitive (each call occurrence is a row; two reads on one line are two rows):
 
 - raw_byte_at: 24

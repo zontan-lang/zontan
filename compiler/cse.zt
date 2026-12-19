@@ -2,13 +2,14 @@ module cse
 
 import ast (BinaryOp, binary_symbol)
 import types (Ty)
-import ir (Op, Term, Edge, Inst, IrBlock, Func, IrProgram, term_edges, op_operands, with_operands, map_term_uses, map_operands)
+import ir (Op, Term, Edge, Inst, IrBlock, Func, IrProgram, term_edges, op_operands, with_operands, map_term_uses, map_operands, no_witness)
 import layout (reverse_postorder)
 import rc (consumed_operands, is_heap)
 import unroll (predecessors)
 import dominance (Dominators, dominators_of, strict_dominators)
 import words (word_builtins)
 import legalize (no_site)
+import safe_builtins (BuiltinRow, builtin_table, ownership_row, writes_memory)
 
 const CONSTANT_OPERAND: Int = -1
 
@@ -19,11 +20,12 @@ struct Comparison {
 }
 
 pub fn eliminate_common_subexpressions(program: mut IrProgram) -> Unit {
-    program.funcs = program.funcs.map(eliminate_in_func)
+    let table = program.builtin_table
+    program.funcs = program.funcs.map(fn(func) { eliminate_in_func(table, func) })
 }
 
 fn pure_builtins() -> List[Str] {
-    ["len", "byte_len", "bytes_at", "raw_byte_at", "to_float", "to_int", "sqrt", "floor", "ceil", "round", "abs", "max", "min", "band",
+    ["len", "byte_len", "bytes_at", "byte_at", "checked_byte_at", "to_float", "to_int", "sqrt", "floor", "ceil", "round", "abs", "max", "min", "band",
         "bor", "bxor", "shl", "shr", "float_bits", "is_some", "is_ok", "is_none", "is_err", "hash", "is_alpha", "is_digit",
         "is_space", "ushr", "bnot", "wrapping_add", "wrapping_sub", "wrapping_mul", "count_ones", "leading_zeros", "trailing_zeros", "mul_high", "crc32_word", "crc32_byte"] + word_builtins()
 }
@@ -54,12 +56,12 @@ fn key_text(name: Str, operands: List[Int]) -> Str {
     "${name}#${operands.map(fn(value) { to_str(value) }).join(",")}"
 }
 
-fn consumed_values(func: Func) -> List[Bool] {
+fn consumed_values(table: Map[Str, List[BuiltinRow]], func: Func) -> List[Bool] {
     let mut consumed = func.value_types.map(fn(_) { false })
     for block in func.blocks {
         let mut values: List[Int] = []
         for inst in block.insts {
-            values = values + consumed_operands(inst.op)
+            values = values + consumed_operands(table, inst.op)
         }
         for edge in term_edges(block.term) {
             values = values + edge.args
@@ -214,23 +216,23 @@ fn known_outcome(doms: Dominators, facts: List[Map[Str, Bool]], block: Int, key:
     None
 }
 
-fn is_clobber(op: Op) -> Bool {
+fn is_clobber(table: Map[Str, List[BuiltinRow]], op: Op) -> Bool {
     match op {
         OParallel { .. } => true,
-        OBuiltin { name, .. } => ["poke", "put_str", "put_str_word", "set_byte_len", "hex_encode", "hex_decode", "base64_encode", "base64_decode", "sys_getrandom", "sys_pread", "sys_fstat", "md5_blocks", "sha1_blocks", "sha256_blocks", "sha512_blocks", "md5_final", "sha1_final", "sha256_final", "sha512_final", "put_le64", "put_le16", "put_be64", "put_range", "gcm_kernel_seal", "gcm_kernel_open", "gcm_kernel_check"].contains(name),
+        OBuiltin { name, args, .. } => writes_memory(ownership_row(table, name, args.len())),
         _ => false,
     }
 }
 
-fn eliminate_in_func(start: Func) -> Func {
+fn eliminate_in_func(table: Map[Str, List[BuiltinRow]], start: Func) -> Func {
     let mut func = start
-    let consumed = consumed_values(func)
+    let consumed = consumed_values(table, func)
     let constants = constants_of(func)
     let preds = predecessors(func)
     let doms = dominators_of(func, preds)
     let order = reverse_postorder(func)
     let types = func.value_types
-    let writes_in_place = func.blocks.any(fn(block) { block.insts.any(fn(inst) { is_clobber(inst.op) }) })
+    let writes_in_place = func.blocks.any(fn(block) { block.insts.any(fn(inst) { is_clobber(table, inst.op) }) })
     let mut replaced: Map[Int, Int] = empty_map()
     let mut scalars: List[Map[Str, Int]] = func.blocks.map(fn(_) { empty_map() })
     let mut facts: List[Map[Str, Bool]] = func.blocks.map(fn(_) { empty_map() })
@@ -252,7 +254,7 @@ fn eliminate_in_func(start: Func) -> Func {
                 },
                 None => {}
             }
-            if consumed_operands(inst.op).any(fn(value) { is_heap(types[value]) }) {
+            if consumed_operands(table, inst.op).any(fn(value) { is_heap(types[value]) }) {
                 let mut retained: Map[Str, Int] = empty_map()
                 for entry in available {
                     if !is_heap(types[entry.value]) {
@@ -261,7 +263,7 @@ fn eliminate_in_func(start: Func) -> Func {
                 }
                 available = retained
             }
-            if is_clobber(inst.op) {
+            if is_clobber(table, inst.op) {
                 available = empty_map()
             }
             if inst.results.len() == 1 && !(consumed[inst.results[0]] && is_heap(types[inst.results[0]])) {
@@ -311,8 +313,8 @@ test "a comparison settled by the branch that dominates it becomes a constant" {
     let entry = IrBlock { params: [0, 1], insts: [Inst { results: [2], op: OCompare { op: OpLt, lhs: 0, rhs: 1 } }], term: TBranch { cond: 2, then_edge: Edge { target: 1, args: [] }, else_edge: Edge { target: 2, args: [] } } }
     let inside = IrBlock { params: [], insts: [Inst { results: [3], op: OCompare { op: OpGtEq, lhs: 0, rhs: 1 } }, Inst { results: [4], op: OCompare { op: OpGt, lhs: 1, rhs: 0 } }], term: TReturn([3, 4]) }
     let outside = IrBlock { params: [], insts: [Inst { results: [5], op: OCompare { op: OpGtEq, lhs: 0, rhs: 1 } }], term: TReturn([5]) }
-    let func = Func { name: "f", module_index: 0, results: [TyBool, TyBool], value_types: [TyInt, TyInt, TyBool, TyBool, TyBool, TyBool], blocks: [entry, inside, outside], transparent: false, borrowed_params: [], effects: 0 }
-    let folded = eliminate_in_func(func)
+    let func = Func { name: "f", module_index: 0, results: [TyBool, TyBool], value_types: [TyInt, TyInt, TyBool, TyBool, TyBool, TyBool], blocks: [entry, inside, outside], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
+    let folded = eliminate_in_func(builtin_table(), func)
     assert folded.blocks[1].insts.map(fn(inst) { inst.op }) == [OBool(false), OBool(true)]
     assert folded.blocks[2].insts.map(fn(inst) { inst.op }) == [OBool(true)]
 }
@@ -322,8 +324,8 @@ test "a byte read under a test that dominates it is reused, a read of the writte
     let entry = IrBlock { params: [0, 1], insts: [at(2, 0), Inst { results: [3], op: OCompare { op: OpGt, lhs: 2, rhs: 1 } }], term: TBranch { cond: 3, then_edge: Edge { target: 1, args: [] }, else_edge: Edge { target: 2, args: [] } } }
     let inside = IrBlock { params: [], insts: [at(4, 0), Inst { results: [5], op: OBuiltin { name: "bytes_set", args: [0, 1, 4], site: no_site() } }, at(6, 5), at(7, 0)], term: TReturn([4, 6, 7]) }
     let outside = IrBlock { params: [], insts: [], term: TReturn([2, 2, 2]) }
-    let func = Func { name: "f", module_index: 0, results: [TyInt, TyInt, TyInt], value_types: [TyStr, TyInt, TyInt, TyBool, TyInt, TyStr, TyInt, TyInt], blocks: [entry, inside, outside], transparent: false, borrowed_params: [], effects: 0 }
-    let merged = eliminate_in_func(func)
+    let func = Func { name: "f", module_index: 0, results: [TyInt, TyInt, TyInt], value_types: [TyStr, TyInt, TyInt, TyBool, TyInt, TyStr, TyInt, TyInt], blocks: [entry, inside, outside], transparent: false, borrowed_params: [], effects: 0, witness: no_witness() }
+    let merged = eliminate_in_func(builtin_table(), func)
     assert merged.blocks[1].insts.map(fn(inst) { inst.results[0] }) == [5, 6]
     assert merged.blocks[1].term == TReturn([2, 6, 2])
 }

@@ -1,0 +1,106 @@
+module n1_module
+
+import std.env (args)
+import std.fs (write_executable)
+import std.io (print)
+
+const I32: Int = 127
+const FUNC_TYPE: Int = 96
+const OP_I32_CONST: Int = 65
+const OP_I64_CONST: Int = 66
+const OP_I64_STORE: Int = 55
+const OP_CALL: Int = 16
+const END: Int = 11
+const TWO_POW_31: Int = 2_147_483_648
+const TWO_POW_32: Int = 4_294_967_296
+
+fn uleb(n: Int) -> List[Int] {
+    let mut out: List[Int] = []
+    let mut rest = n
+    while rest >= 128 {
+        out = out.push(band(rest, 127) + 128)
+        rest = shr(rest, 7)
+    }
+    out.push(rest)
+}
+
+fn sleb(n: Int) -> List[Int] {
+    let mut out: List[Int] = []
+    let mut rest = n
+    while true {
+        let low = band(rest, 127)
+        rest = (rest - low) / 128
+        let done = (rest == 0 && band(low, 64) == 0) || (rest == -1 && band(low, 64) != 0)
+        if done {
+            return out.push(low)
+        }
+        out = out.push(low + 128)
+    }
+    out
+}
+
+fn name(text: Str) -> List[Int] {
+    let bytes = text.to_bytes()
+    let mut out = uleb(bytes.len())
+    for i in range(0, bytes.len()) {
+        out = out.push(bytes.get(i).unwrap_or(0))
+    }
+    out
+}
+
+fn section(id: Int, body: List[Int]) -> List[Int] {
+    [id] + uleb(body.len()) + body
+}
+
+fn imported(field: Str) -> List[Int] {
+    name("env") + name(field) + [0, 0]
+}
+
+fn as_i32(n: Int) -> Int {
+    if n >= TWO_POW_31 { n - TWO_POW_32 } else { n }
+}
+
+fn title_body(at: Int, length: Int) -> List[Int] {
+    let store = [OP_I32_CONST] + sleb(as_i32(at)) + [OP_I64_CONST] + sleb(length) + [OP_I64_STORE, 3, 8]
+    let call = [OP_I32_CONST] + sleb(as_i32(at)) + [OP_CALL, 1]
+    let body = [0] + store + call + [END]
+    uleb(body.len()) + body
+}
+
+fn module_bytes(pages: Int, calls_title: Bool, at: Int, length: Int) -> List[Int] {
+    let header = [0, 97, 115, 109, 1, 0, 0, 0]
+    let types = section(1, [2, FUNC_TYPE, 1, I32, 0, FUNC_TYPE, 0, 0])
+    let imports = if calls_title { section(2, [2] + imported("web_apply") + imported("web_title")) } else { [] }
+    let start_index = if calls_title { 2 } else { 0 }
+    let funcs = section(3, [1, 1])
+    let memory = section(5, [1, 0] + uleb(pages))
+    let exports = section(7, [2] + name("start") + [0, start_index] + name("memory") + [2, 0])
+    let empty_body = [2, 0, END]
+    let code = section(10, [1] + if calls_title { title_body(at, length) } else { empty_body })
+    header + types + imports + funcs + memory + exports + code
+}
+
+fn number(text: Str) -> Int {
+    let mut n = 0
+    let bytes = text.to_bytes()
+    for i in range(0, bytes.len()) {
+        n = n * 10 + bytes.get(i).unwrap_or(48) - 48
+    }
+    n
+}
+
+fn main() -> Result[Unit, Str] uses env, fs, io {
+    let given = args()
+    if given.len() != 4 && given.len() != 2 {
+        print("usage: n1_module OUT PAGES [AT LENGTH]")
+        return Ok(())
+    }
+    let calls_title = given.len() == 4
+    let at = if calls_title { number(given[2]) } else { 0 }
+    let length = if calls_title { number(given[3]) } else { 0 }
+    let bytes = module_bytes(number(given[1]), calls_title, at, length)
+    match write_executable(given[0], bytes) {
+        Ok(_) => Ok(()),
+        Err(_) => Err("cannot write ${given[0]}"),
+    }
+}

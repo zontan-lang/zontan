@@ -1,5 +1,6 @@
 #!/bin/sh
 set -u
+export ZONTAN_SAFE_IR=strict
 
 if [ $# -lt 2 ]; then
     echo "usage: tools/fuzz.sh <seed> <count> [kept-failures-dir]" >&2

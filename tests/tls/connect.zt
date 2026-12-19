@@ -4,7 +4,7 @@ import std.io (print)
 import std.fs (read_file)
 import std.env (getenv)
 import std.task (spawn, wait)
-import std.net (connect_tls, set_ca_certs, read, read_all, write, close, Conn, NetError)
+import std.net (connect_tls, set_ca_certs, set_timeout, read, read_all, write, close, Conn, NetError)
 
 fn error_text(error: NetError) -> Str {
     match error {
@@ -44,6 +44,18 @@ fn echoed(conn: Conn, text: Str) -> Result[Str, NetError] uses net {
     read(conn)
 }
 
+fn written_until_stalled(conn: Conn) -> Result[Str, NetError] uses net {
+    set_timeout(conn, 200)?
+    let mut chunk = "0123456789abcdef"
+    while chunk.len() < 1048576 {
+        chunk = chunk + chunk
+    }
+    for _ in range(0, 256) {
+        write(conn, chunk)?
+    }
+    Ok("never stalled")
+}
+
 fn main() -> Result[Unit, Str] uses io, fs, env, net, task {
     let port = getenv("FIXTURE_PORT").unwrap_or("").to_int().unwrap_or(0)
     let ca_path = getenv("FIXTURE_CA").unwrap_or("")
@@ -81,6 +93,10 @@ fn main() -> Result[Unit, Str] uses io, fs, env, net, task {
     print("read after close: ${outcome(read(conn), port)}")
     print("write after close: ${outcome(write(copy, "x").map(fn(u) { "ok" }), port)}")
     close(copy)
+
+    let stalled = connect_tls("echo.localhost", port).map_err(fn(e) { error_text(e) })?
+    print("write until the unread echo stalls: ${outcome(written_until_stalled(stalled), port)}")
+    close(stalled)
 
     let unnotified = connect_tls("close-no-notify.localhost", port).map_err(fn(e) { error_text(e) })?
     write(unnotified, "GET / HTTP/1.1\r\nHost: close-no-notify.localhost\r\n\r\n").map_err(fn(e) { error_text(e) })?

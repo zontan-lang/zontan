@@ -1086,3 +1086,15 @@ Delivered vs expected, 1,000 clients, zontan (hub_prof now prints `expected`): 9
 second run (p50 89.11 ms, p99 449.70 ms, so latency varies 47-89 ms between runs). The shortfall is messages still
 queued when the 10 s window ends, which is the same queueing as the latency miss, not lost deliveries; not checked by a
 drained run.
+
+## Sources read and not opened
+
+Read: this repository (SPEC, direction §6.3-§6.4, d1-threads, d2-parallel, memory-safety §5.1, web §3.1, capabilities,
+its compiler and runtime code); the opening of the note ("What was checked for this note") lists what was run, namely
+the stubs and four programs in `docs/notes/shared-state/` and the C probe `probe.c`. No specification, paper or manual
+is named as read. Named as prior art with no record of what was read of each: Go's channels, goroutines, `sync.Mutex`
+practice and deadlock detector (§2 Reading, §3.2 rule 9), the `Mutex[T]` guard of Rust and Go (§2), and Elm's
+architecture behind option D (§2, §9). Go, Rust and C++ are measured as black boxes in programs written here
+(`step.{go,rs,cpp}`, `hub.go`, `hub.c`, with `wrk` and `perf`; §12.8-§13.7), although the opening says Go was not
+measured. No record of what was not opened. Section added 2026-12-10 from the note's text and its commit messages; the
+sessions that wrote the note kept no reading list.

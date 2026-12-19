@@ -1,0 +1,60 @@
+module smc_stop
+
+import std.io (print, eprint)
+import std.smc (read_smc_key)
+import std.task (Shared, Change, share, change, wait_until, spawn, stop)
+import std.time (sleep_millis)
+
+const KEY: Str = "bfD0"
+const WARM_ROUNDS: Int = 50
+const ROUNDS: Int = 300
+const SAMPLE_MILLIS: Int = 1500
+
+fn reads_forever(reads: Shared[Int]) -> Int uses task, smc {
+    let mut count = 0
+    while count >= 0 {
+        match read_smc_key(KEY) {
+            Ok(_) => count += 1,
+            Err(_) => return -1,
+        }
+        if count == 1 {
+            change(reads, fn(n) { Change { state: n + 1, reply: () } })
+        }
+    }
+    count
+}
+
+fn reading(reads: Int, wanted: Int) -> Option[Change[Int, Unit]] {
+    if reads >= wanted { Some(Change { state: reads, reply: () }) } else { None }
+}
+
+fn stopped_rounds(rounds: Int) -> Unit uses task, time, smc {
+    let reads = share(0)
+    for round in range(0, rounds) {
+        let reader = spawn(fn() { reads_forever(reads) })
+        wait_until(reads, fn(n) { reading(n, round + 1) })
+        sleep_millis(5 + 5 * (round % 2))
+        stop(reader)
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io, task, time, smc {
+    match read_smc_key(KEY) {
+        Ok(_) => {},
+        Err(e) => {
+            print("skip ${KEY}: ${e}")
+            return Ok(())
+        },
+    }
+    stopped_rounds(WARM_ROUNDS)
+    eprint("sample warm")
+    sleep_millis(SAMPLE_MILLIS)
+    stopped_rounds(ROUNDS)
+    eprint("sample stopped")
+    sleep_millis(SAMPLE_MILLIS)
+    match read_smc_key(KEY) {
+        Ok(data) => print("read after ${WARM_ROUNDS + ROUNDS} stops: ${data.len()} bytes"),
+        Err(e) => print("read after stops failed: ${e}"),
+    }
+    Ok(())
+}

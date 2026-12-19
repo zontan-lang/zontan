@@ -3,9 +3,10 @@ module web_gate
 import diag (Diagnostic, make_error)
 import ast (Ident, ItemKind)
 import check (Checked, LoadedModule)
-import ir (Op, IrProgram)
+import ir (Op, IrProgram, Site)
 
 const WEB_MODULE_PATH: Str = "<std>/web.zt"
+const FOLLOW_MODULE_PATH: Str = "<std>/net_follow.zt"
 const STD_PREFIX: Str = "<std>/"
 const START_PREFIX: Str = "start["
 const NOT_FOUND: Int = -1
@@ -21,26 +22,31 @@ pub fn reaches_web_start(checked: Checked, program: IrProgram) -> Bool {
 
 pub fn web_gate(checked: Checked, program: IrProgram) -> List[GateReport] {
     let root = checked.modules.len() - 1
-    let mut reports = [GateReport { module_index: root, diagnostics: page_effect_diagnostics(checked.modules[root]) }]
+    let reports = [GateReport { module_index: root, diagnostics: page_effect_diagnostics(checked.modules[root]) }]
+    refused_calls(reports, checked, program, waiting_call_message)
+}
+
+pub fn wasm_gate(checked: Checked, program: IrProgram) -> List[GateReport] {
+    refused_calls([], checked, program, socket_call_message)
+}
+
+pub fn refused_somewhere(called: Str) -> Bool {
+    waiting_call_message(called) != "" || socket_call_message(called) != ""
+}
+
+pub fn is_follow_module(path: Str) -> Bool {
+    path == FOLLOW_MODULE_PATH
+}
+
+fn refused_calls(start: List[GateReport], checked: Checked, program: IrProgram, refusal: fn(Str) -> Str) -> List[GateReport] {
+    let mut reports = start
     for func in program.funcs {
         for block in func.blocks {
             for inst in block.insts {
                 match inst.op {
-                    OBuiltin { name, site, .. } => {
-                        if checked.modules[site.module_index].path.starts_with(STD_PREFIX) {
-                            continue
-                        }
-                        let message = waiting_call_message(name)
-                        if message == "" {
-                            continue
-                        }
-                        let diagnostic = make_error("E0304", site.at, message)
-                        let at = report_index(reports, site.module_index)
-                        if at == NOT_FOUND {
-                            reports = reports.push(GateReport { module_index: site.module_index, diagnostics: [diagnostic] })
-                        } else if !reports[at].diagnostics.any(fn(seen) { seen.span == diagnostic.span }) {
-                            reports[at] = GateReport { module_index: site.module_index, diagnostics: reports[at].diagnostics.push(diagnostic) }
-                        }
+                    OBuiltin { name, site, .. } => reports = with_refused_call(reports, checked, refusal(name), site),
+                    OCall { func: callee, site, .. } if is_follow_module(checked.modules[program.funcs[callee].module_index].path) => {
+                        reports = with_refused_call(reports, checked, refusal(source_name(program.funcs[callee].name)), site)
                     },
                     _ => {}
                 }
@@ -48,6 +54,27 @@ pub fn web_gate(checked: Checked, program: IrProgram) -> List[GateReport] {
         }
     }
     reports.filter(fn(report) { report.diagnostics.len() > 0 })
+}
+
+fn with_refused_call(reports: List[GateReport], checked: Checked, message: Str, site: Site) -> List[GateReport] {
+    if message == "" || checked.modules[site.module_index].path.starts_with(STD_PREFIX) {
+        return reports
+    }
+    let diagnostic = make_error("E0304", site.at, message)
+    let at = report_index(reports, site.module_index)
+    if at == NOT_FOUND {
+        return reports.push(GateReport { module_index: site.module_index, diagnostics: [diagnostic] })
+    }
+    if reports[at].diagnostics.any(fn(seen) { seen.span == diagnostic.span }) {
+        return reports
+    }
+    let mut extended = reports
+    extended[at] = GateReport { module_index: site.module_index, diagnostics: reports[at].diagnostics.push(diagnostic) }
+    extended
+}
+
+fn source_name(func_name: Str) -> Str {
+    func_name.split("$")[0]
 }
 
 fn report_index(reports: List[GateReport], module_index: Int) -> Int {
@@ -83,6 +110,9 @@ fn missing_effect_hint(effect: Str) -> Str {
         "env" => "read the page's address with `path()`",
         "task" => "start later work with commands such as `after` and `fetch`",
         "process" => "ask a server for the work with `fetch`",
+        "desktop" => "a desktop program shows the page with `open_window` of `std.desktop`",
+        "keys" => "read what is typed into a field with `on_input`",
+        "smc" => "a page cannot reach the machine's SMC; keep the SMC work in a program built for macOS",
         _ => "",
     }
 }
@@ -102,33 +132,73 @@ fn waiting_call_message(builtin: Str) -> Str {
     }
 }
 
+fn socket_call_message(builtin: Str) -> Str {
+    if net_waits().contains(builtin) && !file_names_too().contains(builtin) || socket_openers().contains(builtin) {
+        "`${shown_name(builtin)}` uses a network socket, and a wasm program has none: build for a native target (zontan doc std.net) (§7)"
+    } else {
+        ""
+    }
+}
+
 fn shown_name(builtin: Str) -> Str {
     match builtin {
         "read_all_input" => "read_all",
         "read_lines_input" => "read_lines",
+        "read_chunks_input" => "read_chunks",
+        "net_read_bytes" => "read_bytes",
+        "net_write_bytes" => "write_bytes",
         _ => builtin,
     }
 }
 
 fn net_waits() -> List[Str] {
-    ["connect", "connect_tls", "start_tls", "listen", "accept", "read", "read_all", "write", "read_bytes", "write_bytes", "http_get", "http_post", "http_request", "write_request", "read_response", "read_request", "write_response", "serve", "http_get_bytes", "http_post_bytes", "http_request_bytes", "write_request_bytes", "read_response_bytes", "read_request_bytes", "write_response_bytes"]
+    ["connect", "connect_tls", "start_tls", "listen", "accept", "read", "read_all", "write", "read_bytes", "write_bytes", "http_get", "http_post", "http_request", "write_request", "read_response", "read_request", "write_response", "serve", "http_follow", "http_follow_bytes", "http_get_bytes", "http_post_bytes", "http_request_bytes", "write_request_bytes", "read_response_bytes", "read_request_bytes", "write_response_bytes", "net_read_bytes", "net_write_bytes"]
+}
+
+fn socket_openers() -> List[Str] {
+    ["udp_bind", "udp_connect", "connect_unix", "listen_unix", "set_ca_certs"]
+}
+
+fn file_names_too() -> List[Str] {
+    ["read_bytes", "write_bytes"]
 }
 
 fn stdin_reads() -> List[Str] {
-    ["read_line", "read_lines_input", "read_all_input", "read_chunks", "read_key", "read_key_within"]
+    ["read_line", "read_lines_input", "read_all_input", "read_chunks_input", "read_key", "read_key_within"]
 }
 
 test "waiting calls name what to use instead" {
     assert waiting_call_message("http_get").contains("use `fetch(url, done)`")
     assert waiting_call_message("sleep_millis").contains("`after(millis, msg)`")
     assert waiting_call_message("read_all_input").starts_with("`read_all` reads standard input")
+    assert waiting_call_message("read_chunks_input").starts_with("`read_chunks` reads standard input")
+    assert waiting_call_message("read_chunks") == ""
     assert waiting_call_message("wait_signal_within").starts_with("`wait_signal_within` waits for an OS signal")
+    assert waiting_call_message(source_name("http_follow$Str$2")).starts_with("`http_follow` waits")
     assert waiting_call_message("print") == ""
+}
+
+test "wasm refuses only socket calls" {
+    assert socket_call_message("http_get").starts_with("`http_get` uses a network socket")
+    assert socket_call_message("net_read_bytes").starts_with("`read_bytes` uses a network socket")
+    assert socket_call_message("read_bytes") == ""
+    assert socket_call_message("udp_bind").starts_with("`udp_bind` uses a network socket")
+    assert socket_call_message("send") == ""
+    assert socket_call_message("sleep_millis") == ""
+    assert socket_call_message("read_line") == ""
+    assert refused_somewhere("http_follow")
+    assert refused_somewhere("sleep_millis")
+    assert refused_somewhere("udp_bind")
+    assert !refused_somewhere("len")
 }
 
 test "page effects have hints only for the rejected ones" {
     assert missing_effect_hint("fs") != ""
     assert missing_effect_hint("process") != ""
+    assert missing_effect_hint("desktop") != ""
+    assert missing_effect_hint("keys") != ""
+    assert missing_effect_hint("smc") != ""
+    assert missing_effect_hint("js") == ""
     assert missing_effect_hint("net") == ""
     assert missing_effect_hint("time") == ""
 }

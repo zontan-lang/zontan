@@ -1,0 +1,58 @@
+module observer
+
+import std.io (print, eprint)
+import std.env (args)
+import std.time (monotonic_nanos)
+import std.desktop (Shell, ShellEvent, KeyKind, open_shell, next_event_within, watch_keys, replace_key)
+
+const NANOS_PER_MILLI: Int = 1000000
+const POLL_MILLIS: Int = 50
+
+fn millis_arg(index: Int) -> Int uses env {
+    to_int(args()[index]).unwrap_or(0)
+}
+
+fn swallowed(shell: Shell, event: ShellEvent) -> Bool uses io, time, keys {
+    match event {
+        Key(key) => {
+            let at = monotonic_nanos()
+            let _ = replace_key(shell, 0, "")
+            match key.kind {
+                Down => print("down ${at} ${key.code} ${key.text}"),
+                _ => {}
+            }
+            true
+        }
+        KeysLost => {
+            print("lost")
+            false
+        }
+        _ => false,
+    }
+}
+
+fn main() -> Result[Unit, Str] uses io, env, time, desktop, keys {
+    let quiet = millis_arg(0) * NANOS_PER_MILLI
+    let limit = millis_arg(1) * NANOS_PER_MILLI
+    let shell = open_shell()?
+    match watch_keys(shell) {
+        Ok(_) => eprint("ready"),
+        Err(problem) => {
+            eprint("skip: ${problem}")
+            return Ok(())
+        }
+    }
+    let start = monotonic_nanos()
+    let mut last = 0
+    while true {
+        let now = monotonic_nanos()
+        if now - start > limit || (last > 0 && now - last > quiet) {
+            break
+        }
+        match next_event_within(shell, POLL_MILLIS) {
+            Some(event) => if swallowed(shell, event) { last = monotonic_nanos() },
+            None => {}
+        }
+    }
+    Ok(())
+}

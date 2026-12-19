@@ -1,39 +1,34 @@
-"""Mutation adequacy for the runtime math (docs/notes/s7-runtime.md section 7 item 5).
+"""Mutation adequacy for the runtime math (docs/notes/s7-runtime.md section 7 item 5): writes a spec for tools/mutants.zt.
 
 Families:
   routines  one change at a time in lib/runtime.zt from `fn exponent_field` to the end of `fn atan2_rare` (exp, log, sin, cos,
             atan2 and their rare paths; the pow code before it is older and not checked by these suites)
   tables    --count random single-line changes in lib/runtime_math.zt (--seed)
 
-A mutant runs through ZONTAN_RUNTIME_DIR against, in this order: tests/native/math_specials.zt and math_bits.zt (stdout against
-tests/native/expected), then tools/math_accuracy.py (--accuracy-count inputs per set). Each ends as
-killed (a check fails or times out), stillborn (does not compile) or survived. Results append to --log (TSV); a rerun
-skips mutants already logged.
+The spec copies lib/runtime.zt and lib/runtime_math.zt and, through ZONTAN_RUNTIME_DIR, checks in this order:
+tests/native/math_specials.zt and math_bits.zt (stdout and stderr against tests/native/expected), then
+tools/math_accuracy.py (--accuracy-count inputs per set). Its first mutant, sanity:exp_c3, breaks EXP_C3 and must come
+out killed: if it survives, ZONTAN_RUNTIME_DIR is not in effect. Mutant names are family:line:number.
 
 Usage: python3 tools/math_mutants.py [--family routines|tables|all] [--count 300] [--seed 1] [--accuracy-count 1000]
-       [--log FILE] [--workers N] [--limit N] [--list]
-Run under nice -n 10.
+       (--emit FILE | --list)
+       nice -n 10 bin/zontan run tools/mutants.zt FILE [--jobs 2]
 """
 
 import argparse
-import concurrent.futures
 import os
 import random
-import signal
-import subprocess
 import sys
-import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ec_mutants import line_mutants, read_lines, read_text, write_text  # noqa: E402
+from ec_mutants import line_edit, line_mutants, read_lines, write_spec  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ZONTAN = os.path.join(REPO, "bin", "zontan")
-RUNTIME = os.path.join(REPO, "lib", "runtime.zt")
-TABLES = os.path.join(REPO, "lib", "runtime_math.zt")
-ACCURACY = os.path.join(REPO, "tools", "math_accuracy.py")
-DRIVER_SOURCE = os.path.join(REPO, "tools", "math_driver.zt")
-EXPECTED = os.path.join(REPO, "tests", "native", "expected")
+RUNTIME_FILE = "lib/runtime.zt"
+TABLES_FILE = "lib/runtime_math.zt"
+RUNTIME = os.path.join(REPO, RUNTIME_FILE)
+TABLES = os.path.join(REPO, TABLES_FILE)
+SANITY = ("const EXP_C3: Float = 0.16666666666665886", "const EXP_C3: Float = 0.1667")
 STDOUT_PROGRAMS = ["math_specials", "math_bits"]
 FIRST_ROUTINE_LINE = "fn exponent_field("
 LAST_ROUTINE_LINE = "fn atan2_rare("
@@ -52,7 +47,7 @@ def mutants_in(path, family, indices):
     for index in indices(lines):
         for number, (operator, new) in enumerate(line_mutants(lines[index])):
             if new != lines[index]:
-                yield {"family": family, "path": path, "line": index + 1, "number": number, "operator": operator,
+                yield {"family": family, "file": os.path.relpath(path, REPO), "line": index + 1, "number": number, "operator": operator,
                        "new": new}
 
 
@@ -70,115 +65,54 @@ def key_of(mutant):
     return "%s:%d:%d" % (mutant["family"], mutant["line"], mutant["number"])
 
 
-def run(command, env, cwd=REPO, stdin=None):
-    process = subprocess.Popen(["nice", "-n", "10"] + command, cwd=cwd, env=env, stdin=stdin,
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
-    try:
-        output, _ = process.communicate(timeout=TIMEOUT_SECONDS)
-        return process.returncode, output
-    except subprocess.TimeoutExpired:
-        return None, "timeout"
-    finally:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-        process.wait()
+def build_check(name, source):
+    return {"kind": "check", "name": "build-" + name, "argv": ["{zontan}", "build", source, "-o", "{work}/" + name],
+            "env": ["ZONTAN_RUNTIME_DIR={work}/lib"], "role": "build", "seconds": TIMEOUT_SECONDS}
 
 
-class Judge:
-    def __init__(self, work, accuracy_count):
-        self.work = work
-        self.accuracy_count = accuracy_count
-        self.runtime_dir = os.path.join(work, "runtime")
-        os.makedirs(self.runtime_dir)
-        self.env = dict(os.environ, ZONTAN_RUNTIME_DIR=self.runtime_dir, ZONTAN_CACHE=os.path.join(work, "cache"))
-
-    def stage(self, runtime_text, tables_text):
-        write_text(os.path.join(self.runtime_dir, "runtime.zt"), runtime_text)
-        write_text(os.path.join(self.runtime_dir, "runtime_math.zt"), tables_text)
-
-    def build(self, source, name):
-        out = os.path.join(self.work, name)
-        code, output = run([ZONTAN, "build", source, "-o", out], self.env)
-        if code is None:
-            return None, "timeout building " + name
-        if code != 0:
-            return None, output.strip().split("\n")[-1][:160]
-        return out, ""
-
-    def judged(self):
-        for name in STDOUT_PROGRAMS:
-            program, failure = self.build(os.path.join(REPO, "tests", "native", name + ".zt"), name)
-            if program is None:
-                return ("killed", failure) if failure.startswith("timeout") else ("stillborn", failure)
-            code, output = run([program], self.env)
-            if code != 0 or output != read_text(os.path.join(EXPECTED, name + ".stdout")):
-                return "killed", name
-        driver, failure = self.build(DRIVER_SOURCE, "math_driver")
-        if driver is None:
-            return ("killed", failure) if failure.startswith("timeout") else ("stillborn", failure)
-        code, output = run([sys.executable, ACCURACY, "--driver", driver, "--count", str(self.accuracy_count)],
-                           self.env)
-        if code != 0:
-            return "killed", "accuracy: " + (output.strip().split("\n")[-1][:120] if code else output)
-        return "survived", ""
-
-    def outcome(self, mutant):
-        runtime, tables = read_text(RUNTIME), read_text(TABLES)
-        lines = read_lines(mutant["path"])
-        lines[mutant["line"] - 1] = mutant["new"]
-        mutated = "\n".join(lines)
-        if mutant["path"] == RUNTIME:
-            self.stage(mutated, tables)
-        else:
-            self.stage(runtime, mutated)
-        return self.judged()
+def checks(accuracy_count):
+    records = [{"kind": "check", "name": "warm", "argv": ["{zontan}", "--version"], "role": "build"}]
+    for name in STDOUT_PROGRAMS:
+        records.append(build_check(name, "{repo}/tests/native/%s.zt" % name))
+        records.append({"kind": "check", "name": name,
+                        "argv": ["sh", "-c", '"$0" > "$0.out" 2>&1 && cmp -s "$0.out" "$1"', "{work}/" + name,
+                                 "{repo}/tests/native/expected/%s.stdout" % name],
+                        "seconds": TIMEOUT_SECONDS})
+    records.append(build_check("math_driver", "{repo}/tools/math_driver.zt"))
+    records.append({"kind": "check", "name": "accuracy",
+                    "argv": ["python3", "{repo}/tools/math_accuracy.py", "--driver", "{work}/math_driver",
+                             "--count", str(accuracy_count)],
+                    "seconds": TIMEOUT_SECONDS})
+    return records
 
 
-def sanity(judge):
-    judge.stage(read_text(RUNTIME), read_text(TABLES))
-    status, detail = judge.judged()
-    if status != "survived":
-        sys.exit("math_mutants: the unmutated runtime does not pass (%s %s)" % (status, detail))
-    broken = read_text(TABLES).replace("const EXP_C3: Float = 0.16666666666665886", "const EXP_C3: Float = 0.1667", 1)
-    if broken == read_text(TABLES):
+def sanity_mutant():
+    if read_lines(TABLES).count(SANITY[0]) != 1:
         sys.exit("math_mutants: the sanity constant is gone from runtime_math.zt")
-    judge.stage(read_text(RUNTIME), broken)
-    if judge.judged()[0] != "killed":
-        sys.exit("math_mutants: a wrong EXP_C3 survives: ZONTAN_RUNTIME_DIR is not in effect")
+    return {"kind": "mutant", "name": "sanity:exp_c3", "edits": [{"file": TABLES_FILE, "old": SANITY[0], "new": SANITY[1]}]}
 
 
-def logged(path):
-    if not os.path.exists(path):
-        return {}
-    done = {}
-    for line in read_lines(path):
-        fields = line.split("\t")
-        if len(fields) >= 3:
-            done[fields[0]] = fields
-    return done
-
-
-def judge_one(args):
-    mutant, accuracy_count = args
-    with tempfile.TemporaryDirectory() as work:
-        status, detail = Judge(work, accuracy_count).outcome(mutant)
-    return mutant, status, detail
+def spec(mutants, accuracy_count):
+    records = [{"kind": "copy", "paths": [RUNTIME_FILE, TABLES_FILE]}] + checks(accuracy_count) + [sanity_mutant()]
+    lines = {}
+    for mutant in mutants:
+        source = lines.setdefault(mutant["file"], read_lines(os.path.join(REPO, mutant["file"])))
+        edit = line_edit(mutant["file"], source, mutant["line"] - 1, mutant["new"])
+        records.append({"kind": "mutant", "name": key_of(mutant), "edits": [edit]})
+    return records
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Mutation adequacy of the runtime math")
+    parser = argparse.ArgumentParser(description="Mutation adequacy of the runtime math: a spec for tools/mutants.zt")
     parser.add_argument("--family", default="all", choices=["routines", "tables", "all"])
     parser.add_argument("--count", type=int, default=300)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--accuracy-count", type=int, default=1000)
-    parser.add_argument("--log", default=os.path.join(tempfile.gettempdir(), "math_mutants.tsv"))
-    parser.add_argument("--workers", type=int, default=2)
-    parser.add_argument("--limit", type=int)
     parser.add_argument("--list", action="store_true")
-    parser.add_argument("--survivors-of", help="only mutants that survived in this earlier log")
+    parser.add_argument("--emit", metavar="FILE")
     options = parser.parse_args()
+    if not options.list and not options.emit:
+        parser.error("give --emit FILE or --list")
 
     mutants = []
     if options.family in ("routines", "all"):
@@ -190,30 +124,7 @@ def main():
             print(key_of(mutant), mutant["operator"], mutant["new"].strip())
         print(len(mutants), "mutants")
         return
-
-    with tempfile.TemporaryDirectory() as work:
-        sanity(Judge(work, options.accuracy_count))
-    done = logged(options.log)
-    if options.survivors_of:
-        survivors = {key for key, fields in logged(options.survivors_of).items() if fields[2] == "survived"}
-        mutants = [m for m in mutants if key_of(m) in survivors]
-    pending = [m for m in mutants if key_of(m) not in done][: options.limit]
-    print("math_mutants: %d mutants, %d already logged, running %d" % (len(mutants), len(done), len(pending)),
-          flush=True)
-    with open(options.log, "a") as log, concurrent.futures.ThreadPoolExecutor(options.workers) as pool:
-        futures = [pool.submit(judge_one, (m, options.accuracy_count)) for m in pending]
-        for future in concurrent.futures.as_completed(futures):
-            mutant, status, detail = future.result()
-            log.write("\t".join([key_of(mutant), mutant["operator"], status, detail,
-                                 mutant["new"].strip()]) + "\n")
-            log.flush()
-    counts = {}
-    for fields in logged(options.log).values():
-        counts[fields[2]] = counts.get(fields[2], 0) + 1
-    print("math_mutants:", ", ".join("%s %d" % item for item in sorted(counts.items())))
-    for fields in logged(options.log).values():
-        if fields[2] == "survived":
-            print("SURVIVED", fields[0], fields[1], fields[4])
+    write_spec(options.emit, spec(mutants, options.accuracy_count))
 
 
 if __name__ == "__main__":

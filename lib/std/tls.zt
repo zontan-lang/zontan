@@ -1,14 +1,16 @@
 module tls
 
-import std.native (poke, keep_object, take_object, object_at, task_identity)
+import std.native (poke, swap_item, slot_full, slot_get, slot_take, slot_put, fail, task_identity)
 import std.time (now_nanos)
 import std.tls_roots (ROOTS)
-import std.tls_cert (parse_ca_certs, parse_bundle_roots)
+import std.tls_cert (parse_ca_certs)
+import std.tls_store (parse_bundle_roots)
 import std.tls_client (Session, Trust, session, socket, production_randomness, production_params, production_scalars, client_hello, handshake, read_data, write_data, failure_of, close_session, BAD_CERTIFICATE, ERRNO)
 
 const SESSION_SLOT: Int = 0
 const OWNER_SLOT: Int = 2
 const NO_SESSION: Int = 0
+const SESSIONS: Str = "tls_sessions"
 const EBADF: Int = 9
 const STORE_TAG: Bytes = b"S"
 const OTHER_TASK_CODE: Str = "Oa TLS connection cannot be used from another task; connect in the task that uses it"
@@ -24,11 +26,39 @@ fn connected_session(fd: Int, host: Str, store: Bytes) -> Result[Session, Str] u
 pub fn hook_handshake(fd: Int, host: Str, store: Bytes, state: List[Int]) -> Str uses rand, time {
     match connected_session(fd, host, store) {
         Ok(s) => {
-            poke(state, SESSION_SLOT, keep_object(s))
+            poke(state, SESSION_SLOT, session_cell(s) + 1)
             ""
         }
         Err(code) => code,
     }
+}
+
+fn session_cell(s: Session) -> Int {
+    let mut cells: List[Option[Session]] = if slot_full(SESSIONS) { slot_take(SESSIONS) } else { [] }
+    let mut at = 0
+    while at < cells.len() && cells[at].is_some() {
+        at += 1
+    }
+    if at == cells.len() {
+        cells = cells.push(Some(s))
+    } else {
+        let was = swap_item(cells, at, Some(s))
+    }
+    slot_put(SESSIONS, cells)
+    at
+}
+
+fn taken_session(state: List[Int]) -> Session {
+    let cells: List[Option[Session]] = slot_get(SESSIONS)
+    match swap_item(cells, state[SESSION_SLOT] - 1, None) {
+        Some(s) => s,
+        None => fail("a TLS session was taken twice"),
+    }
+}
+
+fn kept_session(state: List[Int], s: Session) -> Unit {
+    let cells: List[Option[Session]] = slot_get(SESSIONS)
+    let was = swap_item(cells, state[SESSION_SLOT] - 1, Some(s))
 }
 
 fn from_other_task(state: List[Int]) -> Bool {
@@ -43,9 +73,9 @@ pub fn hook_read(state: List[Int]) -> Bytes uses time {
     if from_other_task(state) || state[SESSION_SLOT] == NO_SESSION {
         return b""
     }
-    let mut s: Session = take_object(state[SESSION_SLOT])
+    let mut s = taken_session(state)
     let data = read_data(mut s)
-    poke(state, SESSION_SLOT, keep_object(s))
+    kept_session(state, s)
     data
 }
 
@@ -56,8 +86,11 @@ pub fn hook_failure(state: List[Int]) -> Str {
     if state[SESSION_SLOT] == NO_SESSION {
         return no_session_code()
     }
-    let s: Session = object_at(state[SESSION_SLOT])
-    failure_of(s)
+    let cells: List[Option[Session]] = slot_get(SESSIONS)
+    match cells[state[SESSION_SLOT] - 1] {
+        Some(s) => failure_of(s),
+        None => no_session_code(),
+    }
 }
 
 pub fn hook_write(state: List[Int], data: Bytes) -> Str uses time {
@@ -67,9 +100,9 @@ pub fn hook_write(state: List[Int], data: Bytes) -> Str uses time {
     if state[SESSION_SLOT] == NO_SESSION {
         return no_session_code()
     }
-    let mut s: Session = take_object(state[SESSION_SLOT])
+    let mut s = taken_session(state)
     let code = write_data(mut s, data)
-    poke(state, SESSION_SLOT, keep_object(s))
+    kept_session(state, s)
     code
 }
 
@@ -77,7 +110,7 @@ pub fn hook_close(state: List[Int]) -> Unit uses time {
     if from_other_task(state) || state[SESSION_SLOT] == NO_SESSION {
         return
     }
-    let mut s: Session = take_object(state[SESSION_SLOT])
+    let mut s = taken_session(state)
     poke(state, SESSION_SLOT, NO_SESSION)
     close_session(mut s)
 }

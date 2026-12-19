@@ -29,7 +29,7 @@ conclusion.
 | 015 assembler, first try only | | 7/15 / 8/15 | 48827 / 22062 (2.2x) |
 | 016 calc-cond (edit of 450 lines), first try only | | 15/15 / 15/15 | 6458 / 2742 (2.4x) |
 | 017 mini-cond (edit of 1200 lines), first try only | | 15/15 / 13/15 (p 0.48) | 10758 / 5949 (1.8x) |
-| 018 mini-modules (017 split into 14 modules, the agent reads files with tools), first try only | ~2900 lines | 14/15 / 14/15 | 10473 / 8381 (1.25x) |
+| 018 mini-modules (017 split into 14 modules, the agent reads files with tools), first try only | 1567 Zontan lines | 14/15 / 14/15 | 10473 / 8381 (1.25x) |
 
 **The cost was measurable and stable.** Zontan took 1.8–3.5x the thinking of Python on every task, model and effort.
 The ratio falls as tasks grow (3.5x on small ones, about 2x at 1000 lines and more), because learning the language is a
@@ -96,9 +96,9 @@ Replacing a helper the agent writes anyway with a builtin does not reduce planni
 017 was split into 14 modules. The prompt held no code, the agent had to find the places to change with Read, Grep and
 Edit, and the Zontan checker reports 12 E0239 across 8 modules if they are missed. Result (Small low, 15 runs a side,
 first try only): 14/15 on both sides, and the checker rejected no Zontan draft. Every agent in both languages read
-**all 14 files** before editing, so "sees only part of the code" never happened: 2900 lines are still cheap to read
+**all 14 files** before editing, so "sees only part of the code" never happened: about 1500 lines are still cheap to read
 whole. The two failures were misread tasks, one a side.
 
 The hypothesis that the checker makes an agent write more correct code was not confirmed at any size measured (50 to
-2900 lines, one file or 14 modules). A codebase of tens of thousands of lines would be needed for an agent to leave
+about 1500 lines, one file or 14 modules). A codebase of tens of thousands of lines would be needed for an agent to leave
 code unread; it is expensive to build, and there is no concrete reason to expect a different result.

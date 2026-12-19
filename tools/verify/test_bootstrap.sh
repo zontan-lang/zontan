@@ -3,11 +3,11 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
-export ZT_LOCK_ROOT=$root/locks ZT_ORACLE=$root/oracle
+export ZT_LOCK_ROOT=$root/locks ZT_ORACLE=$root/oracle ZT_OUTSIDE_STAGED=$root/outside ZT_VERIFY_PASSED=$root/passed
 
 fail() { echo "test_bootstrap: FAIL $1"; cat "$root/out"; exit 1; }
 
-mkdir -p "$root/repo/compiler" "$root/repo/lib" "$root/repo/bootstrap"
+mkdir -p "$root/repo/compiler" "$root/repo/lib" "$root/repo/bootstrap" "$root/outside"
 cat > "$root/repo/bootstrap/bootstrap.sh" <<'EOF'
 mkdir -p "$ZONTAN_BOOTSTRAP_DIR" && cd "$ZONTAN_BOOTSTRAP_DIR"
 echo same > stage2

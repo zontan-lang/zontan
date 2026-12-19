@@ -1,26 +1,53 @@
 # Verdicts: lib/std/tls_crypto.zt (branch native-audit, line numbers of the tree at HEAD afd4947)
 
+Re-issued 2026-12-07 (memory-safety stage 3 part 2, step 5): `new_str`, `put_str`, `set_byte_len`, the `at` forms
+of `sys_read` and `sys_read_bytes`, and `sys_pread` no longer exist. Every row below that cites one of them now
+stands for a call of `str_with_room`, `zeroed_str`, `append_text`, `shorten`, `sys_read_more` or `sys_pread_more`
+at the same site, and its verdict is "checked inside the primitive" (contract table §2 of
+[native-audit](../native-audit.md)): the precondition the row argued from the caller's arithmetic is now tested by
+the callee, which aborts or returns -EINVAL / -ENOBUFS instead. `put_str_word`, `sys_recvfrom`, `sys_getdents` and
+`sys_readlinkat` rows likewise: bound by the length or the capacity of a writable buffer since groups B and C.
+Line numbers stay those of the commit named in the title.
+
+Re-issued 2026-12-08 (memory-safety stage 3 part 3, step 7): `raw_byte_at` no longer exists. Every row below that
+cites it now stands for `byte_at(s, i)` (a `Str`) or `b[i]` (a `Bytes`) at the same site (steps 2 and 3 of part 3,
+which also moved some lines), and its verdict is "checked at the read": the index is tested against the
+length unless the bounds analysis proves it, so the caller arithmetic the row argued from is now a proof or a check.
+Rows that cite `poke`, `str_from_bytes`, `put_le64`, `put_be64`, `put_le16` or `put_range` likewise: each is
+checked since steps 4 to 6 (contract table §2 of [native-audit](../native-audit.md)), so an argument outside the
+object aborts at the call instead of reading or writing outside it. Not covered by that: none of the writers tests
+that its buffer is writable (§2), so a row that argued "heap, unshared" still holds only by its caller.
+
 ## Kernel contracts (replace the "see §3" cells of the note's contract table)
 
-Source: compiler/aead_kernels.zt (arm64 code), argument shuffling in compiler/codegen.zt `aead_kernel_code`
-(~L6023). "Object" means the heap block of a `Bytes`; offsets are from the first data byte (object + 16); a length
-word is the 8 bytes at object + 8. Only the second argument of `gcm_aes_data` and the third of `gcm_aes_enc` are
-boxed when inline (`short_input_argument`); every other pointer argument is dereferenced as a heap object, so it
-must not be an inline value (7 bytes or fewer). x86-64: no kernel exists (`aead_kernel_code` emits
-`missing_kernel_abort`) and `crypto_kernels()` is 0 there, so `supports_aes_gcm()` is false and tls_crypto takes the
-generic path; arm64 Linux uses the kernels when AT_HWCAP has AES + PMULL; macOS arm64 always (constant 0x1200079).
-wasm: `wasm_codegen.zt` has no case for any of them (nor for `put_le64` / `put_range`); programs that use `std.net`
-are a build error there (docs/tls.md L90).
+Re-issued 2026-12-12 (memory-safety stage 3 part 4, step 7 draft, written against 3133c58b of branch
+`memsafe-s3p4`, step 5 still open): `gcm_aes_init`, `gcm_aes_data`, `gcm_aes_enc`, `gcm_aes_dec`, `gcm_aes_finish`,
+`expand_key_asm` and `encrypt_block_asm` no longer exist. compiler/gcm_kernels.zt emits `gcm_kernel_seal`,
+`gcm_kernel_open`, `gcm_kernel_check` and the two appending forms `gcm_kernel_seal_append` and `gcm_kernel_open_append`
+(lib/native.zt, called from lib/std/tls_cipher.zt). Every call site row below that names a deleted kernel stands for
+one of the new kernels at the same site (the key schedule, the product table, the counter block, the tag and the data
+passes are inside `gcm_kernel_seal` / `gcm_kernel_open` now; `gcm_kernel_check` serves the tests), and its verdict is
+"checked at the kernel entry": each call first runs an entry routine (compiler/rt.zt `emit_kernel_entry`, one per
+kernel, `gcm_seal_entry`, `gcm_open_entry`, `gcm_seal_append_entry`, `gcm_open_append_entry`, `gcm_check_entry`) that
+refuses before the kernel touches memory, so the argument the row derived from the caller's arithmetic is tested by
+the callee. Line numbers stay those of the commit named in the title. The entries are final (step 5, 2026-12-12): each
+kernel is preceded by an entry routine in compiler/rt.zt (`gcm_seal_entry`, `gcm_open_entry`, `gcm_check_entry`, `gcm_seal_append_entry`, `gcm_open_append_entry`); mutation results are in native-audit.md §7.
 
-| Kernel | Reads | Writes | Precondition at the call site |
+Source: compiler/gcm_kernels.zt (arm64 code) and the entries in compiler/rt.zt `gcm_entry`, `gcm_append_entry`,
+`gcm_check_entry`. "Object" means the heap block of a `Bytes`; offsets are from the first data byte (object + 16); a
+length word is the 8 bytes at object + 8. An inline argument is refused unless the kernel boxes it
+(`gcm_inline_arguments`: `aad` and `src` for seal, `aad` for open, `a` and `b` for check); the key, the nonce, the
+source of an open and every destination must be heap objects, and the entries test `INLINE_BIT` before they read a
+length word. Not re-checked in this re-issue: the x86-64 and wasm statements of the original audit (no kernel on
+x86-64, `crypto_kernels()` 0 there, `std.net` a build error on wasm).
+
+| Kernel | Reads | Writes | Refused by the entry unless (a refusal aborts with a message, nothing is read or written) |
 |---|---|---|---|
-| `expand_key_asm(rounds, key, enc)` | `key[0..16)` / `[0..24)` / `[0..32)` for rounds 10 / 12 / 14 (bit 1 of rounds clear selects 192, bits 1 and 2 set selects 256, anything else the 128 path); no length word | `enc[0..16 * (rounds + 1))` = 176 / 208 / 240 bytes; no length word | rounds in {10, 12, 14} (11 and 13 write 192 / 224 bytes, 0 or less never ends); len(key) >= 16 / 24 / 32; capacity(enc) >= 16 * (rounds + 1) |
-| `encrypt_block_asm(rounds, enc, dst, src)` | `enc[0..176)` if rounds < 12 (signed), `[0..208)` if rounds == 12, `[0..240)` if rounds > 12; `src[0..16)` | `dst[0..16)` | len(enc) >= the size above, len(src) >= 16, capacity(dst) >= 16; no boxing, all three heap |
-| `gcm_aes_init(table, ks)` | the length word of `ks`; `ks[0..176)`, plus `[176..208)` if bit 4 of len(ks) / 4 is set, plus `[208..240)` if bits 4 and 3 are set | `table[0..256)` | capacity(table) >= 256; len(ks) in {176, 208, 240} (then exactly len(ks) bytes are read; any len(ks) < 176 over-reads) |
-| `gcm_aes_data(table, data, tag)` | the length word of `data`, then exactly `data[0..len)` (128-byte groups, 16-byte blocks, a byte-wise tail, 13 bytes in one 8 + 4 + 1 step); `table[224..256)`, or `table[0..256)` when len >= 128; nothing but the length word for len = 0 | `tag[0..16)` (zeros for len = 0) | capacity(table) >= 256, capacity(tag) >= 16; `data` of any length, inline is boxed |
-| `gcm_aes_enc(table, dst, src, src_len, ctr, tag, ks, dst_at, src_at)` | `src[src_at..src_at + src_len)` exactly (tail loaded by 8 / 4 / 2 / 1-byte loads); `ctr[0..16)`; `tag[0..16)`; the length word of `ks` and `ks[0..176/208/240)` as in `gcm_aes_init`; `table[224..256)` or `[0..256)` when src_len >= 128 | `dst[dst_at..dst_at + 16 * ceil(src_len / 16))`: the last partial block is stored as a full 16-byte block whose bytes past src_len are zero, so up to 15 bytes past dst_at + src_len are overwritten; `tag[0..16)` | src_len >= 1 (every call site guards it); src_at + src_len <= len(src); capacity(dst) >= dst_at + 16 * ceil(src_len / 16); ctr, tag >= 16 bytes; len(ks) in {176, 208, 240}; src may be inline (boxed), dst, ctr, tag, ks, table may not |
-| `gcm_aes_dec(...)`, same arguments | `src[src_at..src_at + 16 * ceil(src_len / 16))`: the last partial block is loaded as a full 16-byte block, up to 15 bytes past src_at + src_len; `ctr`, `tag`, `ks`, `table` as in `gcm_aes_enc` | `dst[dst_at..dst_at + src_len)` exactly (8 / 4 / 2 / 1-byte tail stores); `tag[0..16)` | src_len >= 1; src_at + 16 * ceil(src_len / 16) <= len(src); capacity(dst) >= dst_at + src_len; src is not boxed, so it must be a heap object (len > 7); the rest as for enc |
-| `gcm_aes_finish(table, tag_mask, tag, plen, dlen)` | `table[224..256)`, `tag_mask[0..16)`, `tag[0..16)` | `tag[0..16)` | capacity(table) >= 256, tag_mask and tag >= 16 bytes; plen and dlen are only shifted left by 3 into the length block, no memory |
+| `gcm_kernel_seal(key, nonce, aad, src, src_at, len, dst, dst_at)` | `key[0..16)` or `[0..32)`; `nonce[0..12)`; `aad` over its whole length (inline boxed); `src[src_at..src_at + len)` (inline boxed) | `dst[dst_at..dst_at + len + 16)`: the ciphertext and the tag; the schedule, the product table and the counter live in the kernel's own 640-byte frame | key length 16 or 32; nonce heap with length >= 12; 0 <= src_at <= length(src) and len <=u length(src) - src_at (a negative len is refused by the unsigned compare); dst writable (heap, not shared, text-kind bits cleared), dst_at <=u length(dst) and len + 16 <=u length(dst) - dst_at |
+| `gcm_kernel_open(..)`, same arguments, returns 1 when the tag matches, 0 otherwise | `key`, `nonce`, `aad` as for seal; `src[src_at..src_at + len + 16)` (the ciphertext and the tag; `src` is not boxed) | `dst[dst_at..dst_at + len)` | key and nonce as for seal; `src` heap, src_at <=u length(src), length(src) - src_at >= 16 and len <=u length(src) - src_at - 16; dst writable, dst_at <=u length(dst) and len <=u length(dst) - dst_at |
+| `gcm_kernel_seal_append(key, nonce, aad, src, src_at, len, dst)` | as seal | `dst[length(dst)..length(dst) + len + 16)`, then the length word becomes length + len + 16 | key, nonce and `src` as for seal; dst writable and len + 16 <=u capacity(dst) - length(dst) (`appended_room`): the entry sets dst_at to the length and raises the length before the kernel runs, so every byte below the new length is written |
+| `gcm_kernel_open_append(..)`, same arguments, returns 1 or 0 | as open | `dst[length(dst)..length(dst) + len)`, the length raised as for seal_append | key, nonce and `src` as for open; dst writable and len <=u capacity(dst) - length(dst). A failed tag leaves the raised length over bytes the kernel wrote; the one call site, `gcm_open` in tls_cipher.zt, drops `out` and returns `None` on 0 (any other caller must do the same; in the step 5 tree `gcm_open` is the only caller in lib/std) |
+| `gcm_kernel_check(op, key, a, b, out)`, returns an Int | by op: 0 expand the key (`key` only), 1 encrypt one block (`a[0..16)`), 2 natural product (`a[0..16)`, `b[0..16)`), 3 GCM product, 4 RBIT (`a[0..16)`), 5 lengths (the length words of `a` and `b`) | `out`: the schedule 176 (16-byte key) or 240 bytes (32-byte key) for op 0, 16 bytes for ops 1 to 4, for op 5 at most length(a) + length(b) bytes of `out` (the sum the entry bounds) | op in 0..5 (unsigned); key length 16 or 32; for ops 1 to 4 `a` heap with length >= 16 and, except RBIT and the encrypt op, `b` too; `out` writable with length >= the size above (op 5: out writable, length(a) <=u length(out), length(b) <=u length(out) - length(a)). Used only in `test` blocks and the test helper `checked_kernel` of tls_cipher.zt |
 
 `put_le64(b, at, v)` stores 8 bytes at `b` + 16 + `at` (no length word touched); `put_range(dst, at, src, from, n)`
 copies `n` bytes from `src` + 16 + `from` to `dst` + 16 + `at`, boxing an inline `src` into `box_a` first (`dst` is never

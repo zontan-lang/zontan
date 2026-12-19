@@ -271,7 +271,9 @@ import groups for the web target and leaves `--target wasm` output byte-identica
 | `web_event(handler, value, key, bits, x, y) -> flags` | a DOM or window event; `bits` packs `checked`, the modifiers and the button; flags: 1 a message was produced (the host applies the default-action rule of §3.2), 2 a frame is wanted |
 | `web_frame()` | the animation frame after a wanted frame: `view`, diff, `web_apply`, then the step's commands |
 | `web_timer_done(id) -> flags`, `web_response(id, status, headers, body, failure) -> flags` | a command's answer |
-| `web_message(name, text) -> flags` | a message from the page's script (stage 9) |
+
+A message from the page's script needs no export: it is a `CustomEvent` `js:<name>` on `window`, delivered through
+`web_event` with the text as the value.
 
 Every argument is an `i32` or an `f64`; text travels as an address. `clock` keeps its `i64` result (a `BigInt` in
 JavaScript). No reference types, no new opcode: the engine's subset test stays the guard.
@@ -321,7 +323,7 @@ session of §3.8; `--target wasm` refuses it and names `--target web`.
 | Command | Result |
 |---|---|
 | `zontan build page.zt --target web` | `page.html`: doctype, charset, a viewport of the device's width (so a phone lays the page out at its own width), the module name as title, the host script inline, the module as base64, mounted on `body`. One file that opens from disk, the web's static executable |
-| `zontan build page.zt --target web -o site/page.js` | `page.js` (an ES module exporting `mount(element)`) and `page.wasm` beside it, loaded with streaming compilation; for a site with its own HTML, cache and content security policy |
+| `zontan build page.zt --target web -o site/page.js` | `page.js` (an ES module exporting `mount(element, handlers)`) and `page.wasm` beside it, loaded with streaming compilation; for a site with its own HTML, cache and content security policy |
 | any other `-o` extension, or a policy flag | usage error |
 | `zontan run page.zt` | native: the headless session below |
 | `zontan run page.wasm` | the same session through the engine, on the module of the `.js` form |
@@ -362,8 +364,10 @@ No watch mode, no development server, no browser launcher: the one-file page rel
 
 ### 3.9 Messages to the page's script (`js`, stage 9)
 
-`send_js(name: Str, text: Str)` (a plain call) hands text to a function the site registered under that name with
-`mount`; `listen_js(app, name, handle: fn(Str) -> Option[M])` receives text the script sends. Text only, usually
+Built 2026-12-10 with desktop stage 4 ([desktop-shell](desktop-shell.md) §16). `send_js(name: Str, text: Str)`, a
+command issued after the frame, hands text to the function the site registered under that name with
+`mount(element, handlers)`; `listen_js(app, name, handle: fn(Str) -> Option[M])` receives text the script sends
+with `send(name, text)`. Text only, usually
 JSON: no handles, no shared memory, no call that returns a JavaScript value. It is to a page what `std.process` is
 to a native program ([direction](../direction.md) §6.5, FFI row): the boundary where foreign code runs, visible as
 one effect on `main`. Canvas drawing, WebSocket, clipboard, file inputs and third-party widgets go through it, or
@@ -483,7 +487,7 @@ needs 2; stage 4 needs 3. Stage 5 is independent of 1-4 but rewrites the same pa
 stage adds an opcode: if one ever does, it adds the opcode to `wasm_load.zt` and `wasm_native.zt` in the same
 stage, as the engine's subset test demands. The wasm engine's stage 6 (numbers) touches only documents and may land
 at any time. Stages 6 and 8 need 4 and can run at the same time on different days of a quiet machine (both drive
-Chrome and time things). Stage 7 follows 6. Stage 9 waits for a program that needs it.
+Chrome and time things). Stage 7 follows 6. Stage 9 was built as part of desktop stage 4 ([desktop-shell](desktop-shell.md) §16).
 
 ## 10. Stage 1 as built
 

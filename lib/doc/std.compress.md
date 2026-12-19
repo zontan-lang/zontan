@@ -6,8 +6,8 @@ import std.compress (gzip, gunzip, zlib_compress, zlib_decompress, deflate, infl
 
 Compression of binary data in memory: gzip (RFC 1952, `.gz`, HTTP `gzip`), zlib (RFC 1950, PNG, HTTP `deflate`) and raw
 deflate (RFC 1951, zip entries), both directions, and the checksums CRC-32 and Adler-32. Pure: no effect, nothing to
-grant. Data is `Bytes`; a program that imports std.compress does not build for `--target wasm`, as with every program
-that uses `Bytes`.
+grant. Data is `Bytes`. On `--target wasm` the checksums build and run; compressing and decompressing do not build there
+yet (the error names the builtin the wasm backend lacks).
 
 | Item | Meaning |
 |---|---|

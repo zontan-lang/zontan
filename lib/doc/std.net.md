@@ -2,6 +2,7 @@
 
 ```
 import std.net (http_get, http_post, http_request, HttpResponse, NetError)
+import std.net (http_follow, http_follow_bytes, Followed, HttpResponse, HttpResponseBytes, NetError)
 import std.net (connect_tls, start_tls, set_ca_certs, write_request, read_response, close, Conn, NetError)
 import std.net (listen, accept, read_request, write_response, set_timeout, close, serve, Conn, Listener, HttpRequest, NetError)
 import std.net (http_get_bytes, read_request_bytes, write_response_bytes, HttpResponseBytes, HttpRequestBytes, NetError)
@@ -32,6 +33,10 @@ import std.net (connect_unix, listen_unix, accept, read, write, close, close_lis
 | `close_listener(listener: Listener) -> Unit uses net` | Stops listening |
 | `http_get(url: Str) -> Result[HttpResponse, NetError] uses net` | One GET request |
 | `http_post(url: Str, content_type: Str, body: Str) -> Result[HttpResponse, NetError] uses net` | One POST request |
+| `http_follow(url: Str) -> Result[Followed[HttpResponse], NetError] uses net` | A GET that follows redirects |
+| `http_follow(url: Str, headers: List[Str]) -> Result[Followed[HttpResponse], NetError] uses net` | The same with `"Name: value"` headers, sent only to the host and port of `url` |
+| `http_follow_bytes(url: Str) -> Result[Followed[HttpResponseBytes], NetError] uses net` | `http_follow` with a `Bytes` body; also takes `headers` |
+| `struct Followed[R] { url: Str, response: R }` | The last response and the URL it came from, without a fragment |
 | `http_request(method: Str, url: Str, headers: List[Str], body: Str) -> Result[HttpResponse, NetError] uses net` | Any request |
 | `write_request(conn: Conn, method: Str, url: Str, headers: List[Str], body: Str) -> Result[Unit, NetError] uses net` | Sends a request over an open connection |
 | `read_response(conn: Conn, method: Str) -> Result[HttpResponse, NetError] uses net` | Reads the response to it |
@@ -61,7 +66,8 @@ import std.net (connect_unix, listen_unix, accept, read, write, close, close_lis
   timeout by default.
 - Payloads name the endpoint as given (`Refused("127.0.0.1:8080")`, `BadAddress("db.internal:5432: no such host")`).
   `Closed` covers reset and broken pipe, which never kill the program.
-- The wasm target has no sockets: building a program that uses `std.net` for wasm is an error.
+- The wasm target has no sockets: building a program for wasm that reaches a `std.net` call, or passes one as a function
+  value, is E0304 at that place. Importing `std.net` alone is fine.
 
 ## UDP
 
@@ -104,7 +110,8 @@ close(socket)
 - `url` is `http://host[:port][/path][?query]` or `https://...` (port 443), the fragment is dropped, and spaces and
   non-ASCII bytes are percent-encoded.
 - `headers` are `"Name: value"` lines; `Host` is added unless given and `Content-Length` comes from the body.
-- Any status, 404 and 500 included, is an `Ok` response: check `response.status`. Redirects are not followed.
+- Any status, 404 and 500 included, is an `Ok` response: check `response.status`. These functions do not follow
+  redirects: a 3xx response comes back as it is (§ Redirects).
 - `headers` of the response maps lowercase names to values, repeated headers joined with `", "`:
   `response.headers.get("content-type")`. The body is decoded from `Content-Length`, chunked transfer encoding, or
   the stream up to close, and must be UTF-8; for a binary body (an image, an archive) call the twin `http_get_bytes`
@@ -113,6 +120,29 @@ close(socket)
   HTTP/1.1 or whose body is not UTF-8 is `BadResponse`.
 - `write_request(conn, ...)` and `read_response(conn, method)` do the two halves over a connection the program opened,
   for keep-alive; `read_response` needs the method because a `HEAD` response has no body.
+
+## Redirects
+
+`http_follow(url)` is `http_get` that follows redirects. It returns `Followed { url, response }`: resolve the links of
+a page against `page.url`, not against the URL you asked for.
+
+```
+let page = http_follow("https://example.com/docs")?
+let next = resolve_url(page.url, href)
+```
+
+- Statuses 301, 302, 303, 307 and 308 with a `location` header are followed, at most 10 in one call. Any other
+  response is the result. An eleventh redirect, or a loop, is `BadResponse`.
+- `headers` go to the host and port of the first URL only (its own step from `http` on port 80 to `https` on port 443
+  counts as the same place). After a hop to any other host or port no later request of the call carries them, also
+  not one back to the first host. So a token given for one API never reaches the storage host it redirects to; when
+  that host needs a header, read the 3xx from `http_request` and send the second request yourself.
+- `https` to `http` is refused (`BadResponse`). So is a `location` that is not an `http` or `https` URL with a host,
+  or that carries user info.
+- Every hop is a request like `http_get`: its own connection and certificate check, and the same `--allow-net` check.
+  A redirect to a host that is not granted is the denial a direct call gets, and nothing is sent there.
+- GET only, no cookies. To follow a POST, read its 3xx and give its `location` header to
+  `resolve_url(url, location)` (`zontan doc std.url`).
 
 ## HTTP server
 

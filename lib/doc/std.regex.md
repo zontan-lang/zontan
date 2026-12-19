@@ -24,8 +24,9 @@ search slow. Written in Zontan, it works on every target, `--target web` include
 | `escape_regex(text: Str) -> Str` | `text` with a `\` before each of `\ . + * ? ( ) \| [ ] { } ^ $`: a pattern that matches it literally |
 | `Match { text, byte_start, byte_end, groups, named }` | the matched text and its byte range in `text`; `groups[0]` the whole match, `groups[i]` the group of the `i`-th `(`; `named[name]` each named group; a group that took no part is `""` |
 
-- `Regex` is opaque: it comes only from `regex` or `compile_regex` and has no fields to read, no text form and no
-  `==` (E0247); print or compare the pattern you compiled it from.
+- `Regex` is opaque: it comes only from `regex` or `compile_regex` and has no fields to read, no text form, no
+  `==` and no `contains` (E0247, also through a generic function); print or compare the pattern you compiled it
+  from.
 - Every function takes the `Regex` first, so method syntax reads naturally: `re.is_match(line)`,
   `re.replace_all(line, "$2 $1")`.
 - The prelude's `find`, `replace`, `split` and `contains` work on `List` and `Str`, not on a `Regex`; the std.regex

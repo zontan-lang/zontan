@@ -1,0 +1,222 @@
+module url_agreement
+
+import std.io (print)
+import std.net (connect, listen, accept, read, close, close_listener, write_request, http_get, NetError, Conn)
+import std.url (parse_url, Url)
+
+struct Outcome { kind: Int, detail: Str }
+
+const BOTH_REFUSE: Int = 0
+const ONLY_PARSE_URL_REFUSES: Int = 1
+const ONLY_CLIENT_REFUSES: Int = 2
+const AGREE: Int = 3
+const DISAGREE: Int = 4
+
+const SEEDS: List[Str] = [
+    "http://example.com/",
+    "https://Example.COM:8443/a/b?x=1&y=2#frag",
+    "HTTP://EXAMPLE.com",
+    "http://example.com?q",
+    "http://example.com#f",
+    "http://example.com:80/a b/é?q=a b#f g",
+    "https://[2001:db8::2]:8443/p",
+    "http://[2001:db8::1]/",
+    "http://1.2.3.4:65535/x",
+    "http://user@example.com/",
+    "http://good.example@evil.example/",
+    "ftp://example.com/",
+    "http://example.com:/x",
+    "http://example.com:65536/",
+    "http:///x",
+    "http://ex%41mple.com/",
+    "http://exa!mple.com/",
+    "http://example.com/%zz/%41",
+    "http://example.com//a//b",
+    "http://example.com/a/../b/./c",
+    "example.com/x",
+    "http:example.com",
+    "https://a.b.c.d.example.org:1/?",
+    "http://é.example/",
+]
+
+const INSERTED: List[Str] = ["@", ":", "/", "?", "#", "[", "]", "\\", "%", " "]
+
+const SCHEMES: List[Str] = ["http", "HTTPS", "Http", "ftp", "ws"]
+const HOSTS: List[Str] = ["example.com", "EXAMPLE.Com", "[2001:db8::2]", "1.2.3.4", "[1.2.3.4]", "", "a_b", "a%2eb"]
+const PORTS: List[Str] = ["", ":", ":80", ":443", ":8080", ":0", ":65536", ":+1", ":x"]
+const PATHS: List[Str] = ["", "/", "/a", "/a b", "/é", "//", "/a/../b", "/%zz"]
+const QUERIES: List[Str] = ["", "?", "?a=b", "?a b"]
+const FRAGMENTS: List[Str] = ["", "#f"]
+
+fn shown(error: NetError) -> Str {
+    match error {
+        NetOther(payload) => payload,
+        BadRequest(payload) => "refused: ${payload}",
+        _ => "refused: other",
+    }
+}
+
+fn request_target(client: Conn, server: Conn, text: Str) -> Option[Str] uses io, net {
+    match write_request(client, "GET", text, [], "") {
+        Err(_) => None,
+        Ok(_) => {
+            let got = read(server).unwrap_or("")
+            match index_of(got, " HTTP/1.1") {
+                Some(end) => Some(slice(got, 4, end)),
+                None => None,
+            }
+        },
+    }
+}
+
+fn authority_key(text: Str) -> Str {
+    let start = match index_of(text, "://") {
+        Some(at) => at + 3,
+        None => return text,
+    }
+    let mut end = start
+    let size = len(text)
+    let chars = chars(text)
+    while end < size && chars[end] != "/" && chars[end] != "?" && chars[end] != "#" {
+        end += 1
+    }
+    slice(text, 0, end)
+}
+
+fn denied_authority(text: Str) -> Option[Str] uses net {
+    match http_get(text) {
+        Err(error) => {
+            let payload = shown(error)
+            match index_of(payload, ": not in ") {
+                Some(end) => Some(slice(payload, 0, end)),
+                None => None,
+            }
+        },
+        Ok(_) => None,
+    }
+}
+
+fn expected_target(text: Str, url: Url) -> Str {
+    let path = if url.path == "" { "/" } else { url.path }
+    let before_fragment = match index_of(text, "#") {
+        Some(at) => slice(text, 0, at),
+        None => text,
+    }
+    if contains(before_fragment, "?") { "${path}?${url.query}" } else { path }
+}
+
+fn judge(client: Conn, server: Conn, text: Str, seen: mut Map[Str, Option[Str]]) -> Outcome uses io, net {
+    let target = request_target(client, server, text)
+    let key = authority_key(text)
+    let authority = match seen.get(key) {
+        Some(known) => known,
+        None => {
+            let fresh = denied_authority(text)
+            seen = seen.insert(key, fresh)
+            fresh
+        },
+    }
+    let client_accepts = target.is_some() && authority.is_some()
+    let client_half = target.is_some() != authority.is_some()
+    if client_half {
+        return Outcome { kind: DISAGREE, detail: "${text}: write_request and http_get differ" }
+    }
+    match parse_url(text) {
+        Err(_) => {
+            let kind = if client_accepts { ONLY_PARSE_URL_REFUSES } else { BOTH_REFUSE }
+            Outcome { kind: kind, detail: "" }
+        },
+        Ok(url) => {
+            if !client_accepts {
+                return Outcome { kind: ONLY_CLIENT_REFUSES, detail: "" }
+            }
+            let seen_target = target.unwrap_or("")
+            let seen_authority = lower(authority.unwrap_or(""))
+            let wanted_authority = if url.port == 0 { url.host } else { "${url.host}:${url.port}" }
+            let scheme_ok = url.scheme == "http" || url.scheme == "https"
+            if !scheme_ok {
+                return Outcome { kind: DISAGREE, detail: "${text}: the client took scheme ${url.scheme}" }
+            }
+            if seen_authority != wanted_authority {
+                return Outcome { kind: DISAGREE, detail: "${text}: parse_url says ${wanted_authority}, the client ${seen_authority}" }
+            }
+            let wanted_target = expected_target(text, url)
+            if seen_target != wanted_target {
+                return Outcome { kind: DISAGREE, detail: "${text}: parse_url says ${wanted_target}, the client ${seen_target}" }
+            }
+            Outcome { kind: AGREE, detail: "" }
+        },
+    }
+}
+
+fn is_character_start(text: Str, at: Int) -> Bool {
+    let byte = byte_at(text, at)
+    byte < 128 || byte >= 192
+}
+
+fn corpus() -> List[Str] {
+    let mut texts: List[Str] = []
+    for scheme in SCHEMES {
+        for host in HOSTS {
+            for port in PORTS {
+                for path in PATHS {
+                    for query in QUERIES {
+                        for fragment in FRAGMENTS {
+                            texts = texts.push("${scheme}://${host}${port}${path}${query}${fragment}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for seed in SEEDS {
+        texts = texts.push(seed)
+        let size = byte_len(seed)
+        let mut at = 0
+        while at <= size {
+            if at == size || is_character_start(seed, at) {
+                let head = byte_slice(seed, 0, at)
+                let tail = byte_slice(seed, at, size)
+                for piece in INSERTED {
+                    texts = texts.push("${head}${piece}${tail}")
+                }
+                if at < size && byte_at(seed, at) < 128 {
+                    let here = byte_slice(seed, at, at + 1)
+                    if contains("@:/?#[]\\% ", here) {
+                        texts = texts.push("${head}${here}${tail}")
+                    }
+                }
+            }
+            at += 1
+        }
+    }
+    texts
+}
+
+fn main() -> Result[Unit, Str] uses io, net {
+    let listener = listen("127.0.0.1", 0).map_err(fn(e) { "listen failed" })?
+    let client = connect("127.0.0.1", listener.port).map_err(fn(e) { "connect failed" })?
+    let server = accept(listener).map_err(fn(e) { "accept failed" })?
+    let mut seen: Map[Str, Option[Str]] = empty_map()
+    let mut counts = [0, 0, 0, 0, 0]
+    let mut shown_disagreements = 0
+    let texts = corpus()
+    for text in texts {
+        let outcome = judge(client, server, text, mut seen)
+        counts[outcome.kind] += 1
+        if outcome.kind == DISAGREE && shown_disagreements < 5 {
+            print(outcome.detail)
+            shown_disagreements += 1
+        }
+    }
+    close(client)
+    close(server)
+    close_listener(listener)
+    print("texts: ${texts.len()}")
+    print("both accept and agree: ${counts[AGREE]}")
+    print("only parse_url refuses: ${counts[ONLY_PARSE_URL_REFUSES]}")
+    print("only the client refuses: ${counts[ONLY_CLIENT_REFUSES]}")
+    print("both refuse: ${counts[BOTH_REFUSE]}")
+    print("disagreements: ${counts[DISAGREE]}")
+    Ok(())
+}

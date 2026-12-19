@@ -1,0 +1,94 @@
+module builders_syscalls
+
+import std.native (str_with_room, zeroed_str, append_text, room, sys_read_more, ascii_char, sys_open, sys_write, sys_close, sys_unlink, sys_pread_more, sys_recvfrom, sys_getdents, sys_readlinkat, sys_symlinkat, sys_unlinkat)
+
+const STATIC_TEXT: Str = "a static text, longer than seven bytes"
+const EINVAL_RESULT: Int = -22
+const ENOBUFS_RESULT: Int = -105
+const CLOSED_FD: Int = 999_999
+const OPEN_READ: Int = 0
+const OPEN_CREATE_TRUNCATE: Int = 577
+const READ_FILE: Str = "builders_syscalls.tmp"
+const FILE_TEXT: Str = "hello, room buffer"
+
+fn full_buffer() -> Str {
+    let buffer = str_with_room(20)
+    while room(buffer) > 0 {
+        append_text(buffer, "z")
+    }
+    buffer
+}
+
+fn written_file(text: Str) -> Int {
+    let out = sys_open(READ_FILE, OPEN_CREATE_TRUNCATE)
+    let written = sys_write(out, text, 0, byte_len(text))
+    let closed = sys_close(out)
+    sys_open(READ_FILE, OPEN_READ)
+}
+
+fn finish_file(fd: Int) -> Unit {
+    let closed = sys_close(fd)
+    let removed = sys_unlink(nul_ended(READ_FILE))
+}
+
+const LINK_NAME: Str = "builders_link.tmp"
+const LINK_TARGET: Str = "a target path, été"
+
+fn nul_ended(name: Str) -> Str {
+    name + ascii_char(0)
+}
+
+test "a filling read refuses a buffer that is not writable before any system call" {
+    let address = zeroed_str(136)
+    for refused in [STATIC_TEXT, "ab"] {
+        assert sys_pread_more(CLOSED_FD, refused, 4, 0) == EINVAL_RESULT
+        assert sys_getdents(CLOSED_FD, refused) == EINVAL_RESULT
+        assert sys_readlinkat(CLOSED_FD, nul_ended(LINK_NAME), refused) == EINVAL_RESULT
+        assert sys_recvfrom(CLOSED_FD, refused, address) == EINVAL_RESULT
+    }
+    let kept = str_with_room(20)
+    append_text(kept, "ab")
+    assert sys_getdents(CLOSED_FD, kept) < 0
+    assert sys_readlinkat(CLOSED_FD, nul_ended(LINK_NAME), kept) < 0
+    assert sys_recvfrom(CLOSED_FD, kept, address) < 0
+    assert kept == "ab"
+    let buffer = str_with_room(20)
+    assert sys_pread_more(CLOSED_FD, buffer, -1, 0) == EINVAL_RESULT
+    assert sys_pread_more(CLOSED_FD, buffer, 4, -1) == EINVAL_RESULT
+    assert sys_pread_more(CLOSED_FD, full_buffer(), 4, 0) == ENOBUFS_RESULT
+    assert byte_len(buffer) == 0
+}
+
+test "a positioned read appends at the length and leaves the file offset alone" {
+    let fd = written_file(FILE_TEXT)
+    let buffer = str_with_room(100)
+    append_text(buffer, ">")
+    assert sys_pread_more(fd, buffer, 5, 7) == 5
+    assert buffer == ">room "
+    assert sys_pread_more(fd, buffer, 1000, 0) == byte_len(FILE_TEXT)
+    assert buffer == ">room ${FILE_TEXT}"
+    assert sys_pread_more(fd, buffer, 10, 1000) == 0
+    assert sys_read_more(fd, buffer, 5) == 5
+    assert buffer == ">room ${FILE_TEXT}hello"
+    finish_file(fd)
+}
+
+test "directory entries and a link target replace the length the buffer had" {
+    let dir = sys_open(".", OPEN_READ)
+    assert dir >= 0
+    let entries = str_with_room(4096)
+    append_text(entries, "old bytes")
+    let filled = sys_getdents(dir, entries)
+    assert filled > 0
+    assert byte_len(entries) == filled
+    let removed_before = sys_unlinkat(dir, nul_ended(LINK_NAME), 0)
+    assert sys_symlinkat(nul_ended(LINK_TARGET), dir, nul_ended(LINK_NAME)) == 0
+    let target = str_with_room(100)
+    append_text(target, "old bytes, longer than the target path")
+    assert target.chars().len() == 38
+    assert sys_readlinkat(dir, nul_ended(LINK_NAME), target) == byte_len(LINK_TARGET)
+    assert target == LINK_TARGET
+    assert target.chars().len() == LINK_TARGET.chars().len()
+    assert sys_unlinkat(dir, nul_ended(LINK_NAME), 0) == 0
+    let closed = sys_close(dir)
+}
