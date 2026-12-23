@@ -1,7 +1,7 @@
 module pipelines
 
 import ast (BinaryOp)
-import types (Ty, AdtDef)
+import types (Ty, AdtDef, AdtKind, FieldDef, nests_lists_at_most)
 import ir (Site, Target, Op, Edge, Term, Inst, Func, IrProgram, op_operands, term_uses, term_edges, inline_item_words)
 import legalize (Builder, no_site, deep_comparisons, new_builder, add_block, switch_to, add_inst, add_builtin, increment, finish)
 import closures (StateSlot, Walk, walk_from, count_up, step, add_to_sum, checked_sum, abort_sum_overflow)
@@ -12,6 +12,12 @@ fn pure_builtins() -> List[Str] {
     ["len", "to_str", "to_float", "max", "min", "is_some", "is_none", "is_ok", "is_err", "unwrap_or",
     "contains", "starts_with", "ends_with", "trim", "lower", "upper", "has_key", "get", "sqrt", "floor", "ceil", "byte_len"] + deep_comparisons()
 }
+
+fn deep_walks() -> List[Str] {
+    ["to_str", "contains", "has_key", "get"] + deep_comparisons()
+}
+
+const WALKED_LIST_LEVELS: Int = 16
 
 struct Callback {
     func: Int,
@@ -55,6 +61,12 @@ struct Fusion {
     made: List[Func],
 }
 
+struct FuncFacts {
+    types: List[Ty],
+    constants: Map[Int, Int],
+    closures: Map[Int, Callback],
+}
+
 struct Source {
     values: List[Int],
     range: Option[Int],
@@ -66,7 +78,7 @@ struct Kept {
 }
 
 pub fn fuse_pipelines(program: mut IrProgram) -> Unit {
-    let unsafe_funcs = program.funcs.map(may_misbehave)
+    let unsafe_funcs = program.funcs.map(fn(func) { may_misbehave(program.adts, func) })
     let cheap_funcs = range(0, program.funcs.len()).map(fn(f) { !unsafe_funcs[f] && allocation_free(program.funcs[f]) })
     let parallel = program.parallel > 0
     let pure = if parallel { pure_funcs(program) } else { [] }
@@ -77,11 +89,11 @@ pub fn fuse_pipelines(program: mut IrProgram) -> Unit {
     program.funcs = program.funcs + fusion.made
 }
 
-fn may_misbehave(func: Func) -> Bool {
+fn may_misbehave(adts: List[AdtDef], func: Func) -> Bool {
     let constants = int_constants(func)
     for b in range(0, func.blocks.len()) {
         let block = func.blocks[b]
-        if block.insts.any(fn(inst) { !harmless(func.value_types, constants, inst.op) }) {
+        if block.insts.any(fn(inst) { !harmless(adts, func.value_types, constants, inst.op) }) {
             return true
         }
         let ends_well = match block.term {
@@ -125,7 +137,7 @@ fn int_constants(func: Func) -> Map[Int, Int] {
     constants
 }
 
-fn harmless(types: List[Ty], constants: Map[Int, Int], op: Op) -> Bool {
+fn harmless(adts: List[AdtDef], types: List[Ty], constants: Map[Int, Int], op: Op) -> Bool {
     match op {
         OInt(_) => true,
         OFloat(_) => true,
@@ -145,9 +157,13 @@ fn harmless(types: List[Ty], constants: Map[Int, Int], op: Op) -> Bool {
         OSelect { .. } => true,
         OArith { op, lhs, rhs, .. } => types[lhs] == TyFloat || ((op == OpDiv || op == OpRem) && safe_divisor(constants, rhs)),
         ONeg { value, .. } => types[value] == TyFloat,
-        OBuiltin { name, .. } => pure_builtins().contains(name),
+        OBuiltin { name, args, .. } => pure_builtins().contains(name) && (!deep_walks().contains(name) || shallow(adts, types[args[args.len() - 1]])),
         _ => false,
     }
+}
+
+fn shallow(adts: List[AdtDef], walked: Ty) -> Bool {
+    nests_lists_at_most(adts, walked, WALKED_LIST_LEVELS)
 }
 
 fn safe_divisor(constants: Map[Int, Int], value: Int) -> Bool {
@@ -272,9 +288,35 @@ fn keeps_strict_order(unsafe_funcs: List[Bool], chain: Chain) -> Bool {
     risky + (if reduce_misbehaves(unsafe_funcs, chain.reduce) { 1 } else { 0 }) <= 1
 }
 
+fn risky_stage_can_wait(fusion: Fusion, facts: FuncFacts, defined_at: Map[Int, Int], insts: List[Inst], until: Int, chain: Chain, risky: Int) -> Bool {
+    if risky < 0 {
+        return true
+    }
+    match defined_at.get(chain.stages[risky].result) {
+        Some(at) => can_wait(fusion, facts, insts, at, until, []),
+        None => false,
+    }
+}
+
+fn can_wait(fusion: Fusion, facts: FuncFacts, insts: List[Inst], from: Int, until: Int, moving_along: List[Int]) -> Bool {
+    let between = insts.take(until).drop(from + 1).filter(fn(inst) { !inst.results.any(fn(result) { moving_along.contains(result) }) })
+    between.all(fn(inst) { order_free(fusion, facts, inst) })
+}
+
+fn order_free(fusion: Fusion, facts: FuncFacts, inst: Inst) -> Bool {
+    match inst.op {
+        OClosure { .. } => true,
+        _ => match stage_of(facts.types, facts.closures, inst) {
+            Some(stage) => !fusion.unsafe_funcs[stage.callback.func],
+            None => harmless(fusion.adts, facts.types, facts.constants, inst.op),
+        },
+    }
+}
+
 fn fuse_func(fusion: mut Fusion, start: Func) -> Func {
     let mut func = start
     let closures = closures_of(func)
+    let facts = FuncFacts { types: func.value_types, constants: int_constants(func), closures: closures }
     let mut counts = use_counts(func)
     let mut removed: Map[Int, Bool] = empty_map()
     for b in range(0, func.blocks.len()) {
@@ -293,17 +335,17 @@ fn fuse_func(fusion: mut Fusion, start: Func) -> Func {
                 None => plain_sum(fusion, terminal),
             }
             let chain = match found {
-                Some(chain) => ranged_chain(fusion, counts, defined_at, insts, chain),
+                Some(chain) => ranged_chain(fusion, facts, counts, defined_at, insts, at, chain),
                 None => continue,
             }
-            if !keeps_strict_order(fusion.unsafe_funcs, chain) {
+            let risky_through = last_risky_stage(fusion.unsafe_funcs, chain)
+            if !keeps_strict_order(fusion.unsafe_funcs, chain) || !risky_stage_can_wait(fusion, facts, defined_at, insts, at, chain, risky_through) {
                 continue
             }
             let result = insts[at].results[0]
             let unbranched = selects_kept_items(fusion.cheap_funcs, chain, func.value_types[result])
             let callee = fusion.first_new + fusion.made.len()
             let unit = if chain_in_parallel(fusion, chain) { Some(callee + 1) } else { None }
-            let risky_through = last_risky_stage(fusion.unsafe_funcs, chain)
             let site = terminal_site(insts[at].op)
             fusion.made = fusion.made.push(fused_func(func.value_types, chain, risky_through, unbranched, func.value_types[result], unit, site))
             if unit.is_some() {
@@ -323,7 +365,7 @@ fn fuse_func(fusion: mut Fusion, start: Func) -> Func {
             }
         }
     }
-    lower_lone_stages(mut fusion, mut func, closures, mut counts, mut removed)
+    lower_lone_stages(mut fusion, mut func, facts, mut counts, mut removed)
     for closure in closures.keys() {
         if counts[closure] == 0 {
             removed = removed.insert(closure, true)
@@ -342,7 +384,7 @@ fn plain_sum(fusion: Fusion, terminal: Terminal) -> Option[Chain] {
     }
 }
 
-fn ranged_chain(fusion: Fusion, counts: List[Int], defined_at: Map[Int, Int], insts: List[Inst], chain: Chain) -> Chain {
+fn ranged_chain(fusion: Fusion, facts: FuncFacts, counts: List[Int], defined_at: Map[Int, Int], insts: List[Inst], until: Int, chain: Chain) -> Chain {
     if !fusion.parallel || counts[chain.source] != 1 {
         return chain
     }
@@ -350,8 +392,9 @@ fn ranged_chain(fusion: Fusion, counts: List[Int], defined_at: Map[Int, Int], in
         Some(found) => found,
         None => return chain,
     }
+    let stages = chain.stages.map(fn(stage) { stage.result })
     match insts[at].op {
-        OBuiltin { name, args, .. } if name == "range" && args.len() == 2 => Chain { source: chain.source, bounds: args, stages: chain.stages, reduce: chain.reduce },
+        OBuiltin { name, args, .. } if name == "range" && args.len() == 2 && can_wait(fusion, facts, insts, at, until, stages) => Chain { source: chain.source, bounds: args, stages: chain.stages, reduce: chain.reduce },
         _ => chain,
     }
 }
@@ -365,7 +408,7 @@ fn chain_in_parallel(fusion: Fusion, chain: Chain) -> Bool {
     fusion.parallel && reduces_in_parallel && chain.stages.all(fn(stage) { fusion.pure_funcs[stage.callback.func] })
 }
 
-fn lower_lone_stages(fusion: mut Fusion, func: mut Func, closures: Map[Int, Callback], counts: mut List[Int], removed: mut Map[Int, Bool]) -> Unit {
+fn lower_lone_stages(fusion: mut Fusion, func: mut Func, facts: FuncFacts, counts: mut List[Int], removed: mut Map[Int, Bool]) -> Unit {
     let joined = joined_lists(func)
     for b in range(0, func.blocks.len()) {
         let insts = func.blocks[b].insts
@@ -377,14 +420,14 @@ fn lower_lone_stages(fusion: mut Fusion, func: mut Func, closures: Map[Int, Call
             if insts[at].results.any(fn(result) { removed.has_key(result) }) {
                 continue
             }
-            let stage = match stage_of(func.value_types, closures, insts[at]) {
+            let stage = match stage_of(func.value_types, facts.closures, insts[at]) {
                 Some(found) => found,
                 None => continue,
             }
             if !stage.keeps && counts[stage.result] == 1 && joined.has_key(stage.result) {
                 continue
             }
-            let source = source_of(func.value_types, counts, defined_at, insts, stage, stage_source(insts, at))
+            let source = source_of(fusion, facts, counts, defined_at, insts, at, stage)
             let callee = fusion.first_new + fusion.made.len()
             if runs_in_parallel(fusion, func.value_types, stage) {
                 fusion.made = fusion.made.push(lone_stage_func(func.value_types, stage, source, Some(callee + 1)))
@@ -419,9 +462,10 @@ fn fills_by_index(ty: Ty) -> Bool {
     ty == TyInt || ty == TyFloat || ty == TyBool
 }
 
-fn source_of(types: List[Ty], counts: List[Int], defined_at: Map[Int, Int], insts: List[Inst], stage: Stage, list: Int) -> Source {
+fn source_of(fusion: Fusion, facts: FuncFacts, counts: List[Int], defined_at: Map[Int, Int], insts: List[Inst], until: Int, stage: Stage) -> Source {
+    let list = stage_source(insts, until)
     let as_list = Source { values: [list], range: None }
-    if stage.keeps || !fills_by_index(element_of(types[stage.result])) || counts[list] != 1 {
+    if stage.keeps || !fills_by_index(element_of(facts.types[stage.result])) || counts[list] != 1 {
         return as_list
     }
     let at = match defined_at.get(list) {
@@ -429,7 +473,7 @@ fn source_of(types: List[Ty], counts: List[Int], defined_at: Map[Int, Int], inst
         None => return as_list,
     }
     match insts[at].op {
-        OBuiltin { name, args, .. } if name == "range" && args.len() == 2 => Source { values: args, range: Some(list) },
+        OBuiltin { name, args, .. } if name == "range" && args.len() == 2 && can_wait(fusion, facts, insts, at, until, []) => Source { values: args, range: Some(list) },
         _ => as_list,
     }
 }
@@ -996,4 +1040,34 @@ test "the gather of a filter reads from region_start of the slot its count comes
         assert starts.map(builtin_args) == totals.map(builtin_args)
         assert calls_to(joined, REGION_GATHER).map(fn(gather) { [builtin_args(gather)[1], builtin_args(gather)[3]] }) == [[starts[0].results[0], totals[0].results[0]]]
     }
+}
+
+test "a lookup or comparison is harmless unless the type it walks can nest without bound" {
+    let chain = AdtDef { name: "Chain", params: [], kind: AdtStruct([FieldDef { name: "next", ty: TyList(TyAdt(0, [])) }]) }
+    let types = [TyMap(TyStr, TyAdt(0, [])), TyStr, TyAdt(0, []), TyBytes]
+    let walks = fn(name: Str, args: List[Int]) { harmless([chain], types, empty_map(), OBuiltin { name: name, args: args, site: no_site() }) }
+    assert walks("get", [0, 1])
+    assert walks("deep_equal", [1, 1])
+    assert walks("deep_equal", [3, 3])
+    assert !walks("deep_equal", [2, 2])
+    assert !walks("to_str", [2])
+}
+
+fn helpers_after_fusing(between: Op, result: Ty) -> List[Str] {
+    let mut b = new_builder("counts", [TyList(TyInt)], TyInt)
+    let closure = b.add_inst(OClosure { target: TargetFunc(1), captures: [] }, TyFn([TyInt], TyBool))
+    let kept = b.add_builtin("filter", [b.func.blocks[0].params[0], closure], TyList(TyInt))
+    let _ = b.add_inst(between, result)
+    let count = b.add_builtin("len", [kept], TyInt)
+    b.finish(TReturn([count]))
+    let mut fusion = Fusion { first_new: 2, unsafe_funcs: [true, true], cheap_funcs: [false, false], pure_funcs: [], parallel: false, adts: [], made: [] }
+    let _ = fuse_func(mut fusion, b.func)
+    fusion.made.map(fn(made) { made.name })
+}
+
+test "a stage that is not harmless moves past order-free instructions and past nothing else" {
+    assert helpers_after_fusing(OInt(1), TyInt) == ["filter_len"]
+    assert helpers_after_fusing(OClosure { target: TargetFunc(1), captures: [] }, TyFn([TyInt], TyBool)) == ["filter_len"]
+    assert helpers_after_fusing(OBuiltin { name: "print", args: [0], site: no_site() }, TyUnit) == ["filter_each"]
+    assert helpers_after_fusing(OCall { func: 0, args: [0], site: no_site() }, TyInt) == ["filter_each"]
 }

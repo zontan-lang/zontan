@@ -584,6 +584,19 @@ other than 0 and -1, and a short list of pure builtins). A chain is fused only w
 `fold`) is not harmless; then the order of every abort and effect is the same as stage by stage, and the trace is
 too (the helper is transparent, each callback keeps its stage's site).
 
+The helper runs where the reducer stands, so fusing also moves a stage past the instructions written between it and
+the reducer: `let kept = xs.filter(f)`, `print(..)`, `kept.len()`. A stage that is not harmless moves only when
+everything it passes is order-free: a harmless instruction, a closure, or a `filter` or `map` whose callback is
+harmless (`can_wait`). A `range` that a chain or a lone `map` takes over moves under the same rule, because a range
+too wide for an Int aborts. Before 2026-12-23 neither was checked, and every release up to 0.3.0 runs such effects
+too late; `tests/native/pipeline_effect_order.zt` and three `abort_*_before_effect.zt` hold the cases.
+
+`==`, `to_str`, `contains`, `has_key` and `get` are harmless only when the type they walk cannot nest without bound
+(`shallow`): on a recursive type they can run out of call depth.
+
+Known limit: a call made within a few levels of the 10,000-call limit can itself overflow, and a harmless callback
+moved past a `print` then overflows after it. Holding that order too would mean moving no stage past an effect.
+
 An Int `sum` can overflow too, but the helper generates its check, so it does not count. When a stage is not
 harmless, an overflow at element i does not abort at once: stage by stage, that stage still runs over every later
 element before `sum` starts. The overflow branch drains instead: it runs the stages up to the last not-harmless one

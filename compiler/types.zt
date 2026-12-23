@@ -292,15 +292,21 @@ fn walkable_within(adts: List[AdtDef], ty: Ty, seen: mut List[Ty]) -> Bool {
     }
 }
 
+struct Nested {
+    ty: Ty,
+    levels: Int,
+}
+
 pub fn nests_lists_at_most(adts: List[AdtDef], ty: Ty, levels: Int) -> Bool {
-    nested_within(adts, ty, levels, [])
+    let mut accepted: List[Nested] = []
+    nested_within(adts, ty, levels, [], mut accepted)
 }
 
 fn holds_no_objects(ty: Ty) -> Bool {
     ty == TyInt || ty == TyFloat || ty == TyBool || ty == TyUnit || ty == TyFloat2
 }
 
-fn nested_within(adts: List[AdtDef], ty: Ty, levels: Int, path: List[Ty]) -> Bool {
+fn nested_within(adts: List[AdtDef], ty: Ty, levels: Int, path: List[Ty], accepted: mut List[Nested]) -> Bool {
     match ty {
         TyInt => true,
         TyFloat => true,
@@ -308,10 +314,12 @@ fn nested_within(adts: List[AdtDef], ty: Ty, levels: Int, path: List[Ty]) -> Boo
         TyStr => true,
         TyUnit => true,
         TyFloat2 => true,
-        TyList(element) => holds_no_objects(element) || levels > 0 && nested_within(adts, element, levels - 1, path),
+        TyBytes => true,
+        TyMap(key, value) => levels > 0 && nested_within(adts, key, levels - 1, path, mut accepted) && nested_within(adts, value, levels - 1, path, mut accepted),
+        TyList(element) => holds_no_objects(element) || levels > 0 && nested_within(adts, element, levels - 1, path, mut accepted),
         TyTuple(items) => {
             for item in items {
-                if !nested_within(adts, item, levels, path) {
+                if !nested_within(adts, item, levels, path, mut accepted) {
                     return false
                 }
             }
@@ -321,6 +329,9 @@ fn nested_within(adts: List[AdtDef], ty: Ty, levels: Int, path: List[Ty]) -> Boo
             if path.contains(ty) {
                 return false
             }
+            if accepted.any(fn(known) { known.ty == ty && known.levels <= levels }) {
+                return true
+            }
             let def = adts[id]
             let bindings = substitution(def, args)
             let parts = match def.kind {
@@ -329,10 +340,11 @@ fn nested_within(adts: List[AdtDef], ty: Ty, levels: Int, path: List[Ty]) -> Boo
             }
             let inside = path.push(ty)
             for part in parts {
-                if !nested_within(adts, substitute(part, bindings), levels, inside) {
+                if !nested_within(adts, substitute(part, bindings), levels, inside, mut accepted) {
                     return false
                 }
             }
+            accepted = accepted.push(Nested { ty: ty, levels: levels })
             true
         }
         _ => false,
