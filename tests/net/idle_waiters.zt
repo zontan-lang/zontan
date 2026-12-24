@@ -1,0 +1,83 @@
+module idle_waiters
+
+import std.io (print)
+import std.task (Shared, Change, Task, share, change, wait_until, spawn, wait)
+import std.time (sleep_millis)
+
+const ROUNDS: Int = 6
+const GATES: Int = 12
+const WAITERS_PER_GATE: Int = 2
+const IDLE_LIMIT_MILLIS: Int = 100
+const HEAD_START_STEP_MILLIS: Int = 5
+const REPLY_LISTS: Int = 1_000
+
+struct Gate { is_open: Bool }
+
+struct Start { arrived: Int }
+
+fn freed_burst(lists: Int) -> Int {
+    let burst = range(0, lists).map(fn(i) { range(0, 400 + i % 8) })
+    burst.map(fn(l) { l.len() }).fold(0, fn(a, b) { a + b })
+}
+
+fn all_arrived(start: Start) -> Option[Change[Start, Unit]] {
+    if start.arrived <= GATES * WAITERS_PER_GATE { None } else { Some(Change { state: start, reply: () }) }
+}
+
+fn arrive_and_wait_for_all(start: Shared[Start]) -> Unit uses task {
+    start.change(fn(s) { Change { state: Start { arrived: s.arrived + 1 }, reply: () } })
+    start.wait_until(all_arrived)
+}
+
+fn reply_lists() -> List[List[Int]] {
+    range(0, REPLY_LISTS).map(fn(i) { range(i, i + 400) })
+}
+
+fn reply_when_open(gate: Gate) -> Option[Change[Gate, List[List[Int]]]] {
+    if !gate.is_open {
+        return None
+    }
+    Some(Change { state: gate, reply: reply_lists() })
+}
+
+fn sum_of(lists: List[List[Int]]) -> Int {
+    lists.map(fn(l) { l.fold(0, fn(a, b) { a + b }) }).fold(0, fn(a, b) { a + b })
+}
+
+fn wait_with_freed_heap(start: Shared[Start], gate: Shared[Gate]) -> Int uses task {
+    let burst = freed_burst(3_000)
+    arrive_and_wait_for_all(start)
+    let reply = gate.wait_until(reply_when_open)
+    if burst > 0 { sum_of(reply) } else { 0 }
+}
+
+fn whole_replies(head_start_millis: Int) -> Result[Int, Str] uses task, time {
+    let expected = sum_of(reply_lists())
+    let start = share(Start { arrived: 0 })
+    let gates = range(0, GATES).map(fn(_) { share(Gate { is_open: false }) })
+    let mut waiters: List[Task[Int]] = []
+    for gate in gates {
+        for _ in range(0, WAITERS_PER_GATE) {
+            waiters = waiters.push(spawn(fn() { wait_with_freed_heap(start, gate) }))
+        }
+    }
+    arrive_and_wait_for_all(start)
+    sleep_millis(IDLE_LIMIT_MILLIS - head_start_millis)
+    for gate in gates {
+        gate.change(fn(g) { Change { state: Gate { is_open: true }, reply: () } })
+    }
+    let mut whole = 0
+    for waiter in waiters {
+        if wait(waiter)? == expected { whole += 1 }
+    }
+    Ok(whole)
+}
+
+fn main() -> Result[Unit, Str] uses io, task, time {
+    let mut whole = 0
+    for round in range(0, ROUNDS) {
+        whole += whole_replies(round * HEAD_START_STEP_MILLIS)?
+    }
+    print("whole replies: ${whole} of ${ROUNDS * GATES * WAITERS_PER_GATE}")
+    Ok(())
+}

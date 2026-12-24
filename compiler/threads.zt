@@ -15,6 +15,10 @@ const WAITER_APPLIED: Int = 48
 const WAITER_WAKE_NEXT: Int = 56
 pub const WAITER_SP: Int = 64
 pub const WAITER_DEPTH: Int = 72
+const WAITER_HEAP: Int = 80
+const HEAP_TRIMMING: Int = 1
+const HEAP_DELIVERING: Int = 2
+const HEAP_TRIMMED: Int = 3
 const SHARED_TAIL: Int = 0
 const SHARED_WOKEN: Int = 8
 const DELIVER_GAP: Int = 65_536
@@ -1538,8 +1542,72 @@ pub fn emit_shared_enter(rt: Rt, asm: mut Asm, record: Int, label: Int) -> Unit 
     emit(mut asm, mov_sp(SP, 11))
 }
 
+fn trim_unless_delivering(rt: Rt, asm: mut Asm, record: Int, waiter: Int) -> Unit {
+    let heap_word = 10
+    let old = 11
+    let status = 12
+    let semaphore = 13
+    let trimming = 14
+    let out = new_label(mut asm)
+    emit(mut asm, add_imm(heap_word, waiter, WAITER_HEAP))
+    mov_imm(mut asm, trimming, HEAP_TRIMMING)
+    let claim = here(mut asm)
+    emit(mut asm, ldaxr(old, heap_word))
+    cbnz(mut asm, old, out)
+    emit(mut asm, stlxr(status, trimming, heap_word))
+    cbnz(mut asm, status, claim)
+    bl(mut asm, rt.trim)
+    if asm.darwin {
+        offset_from(mut asm, semaphore, record, rt.wait_semaphore)
+        emit(mut asm, ldr(semaphore, semaphore, 0))
+    }
+    emit(mut asm, add_imm(heap_word, waiter, WAITER_HEAP))
+    swap_word(mut asm, old, heap_word, HEAP_TRIMMED)
+    emit(mut asm, cmp_imm(old, HEAP_DELIVERING))
+    b_cond(mut asm, NE, out)
+    if asm.darwin {
+        emit(mut asm, mov(0, semaphore))
+        darwin_call(mut asm, "_semaphore_signal")
+    } else {
+        futex_call(mut asm, heap_word, FUTEX_WAKE, 1)
+    }
+    bind(mut asm, out)
+}
+
+fn claim_heap_for_delivery(rt: Rt, asm: mut Asm, waiter: Int, reply: Int) -> Unit {
+    let heap_word = 10
+    let old = 11
+    let kept_reply = 12
+    let claimed = new_label(mut asm)
+    let trimmed = new_label(mut asm)
+    emit(mut asm, add_imm(heap_word, waiter, WAITER_HEAP))
+    emit(mut asm, ldar(old, heap_word))
+    emit(mut asm, cmp_imm(old, HEAP_DELIVERING))
+    b_cond(mut asm, HS, claimed)
+    swap_word(mut asm, old, heap_word, HEAP_DELIVERING)
+    emit(mut asm, cmp_imm(old, HEAP_TRIMMING))
+    b_cond(mut asm, NE, claimed)
+    emit(mut asm, mov(kept_reply, reply))
+    let check = here(mut asm)
+    emit(mut asm, ldar(old, heap_word))
+    emit(mut asm, cmp_imm(old, HEAP_TRIMMED))
+    b_cond(mut asm, EQ, trimmed)
+    if asm.darwin {
+        adr_context(mut asm, 0, rt.wait_semaphore)
+        emit(mut asm, ldr(0, 0, 0))
+        darwin_call(mut asm, "_semaphore_wait")
+    } else {
+        futex_call(mut asm, heap_word, FUTEX_WAIT, HEAP_DELIVERING)
+    }
+    b(mut asm, check)
+    bind(mut asm, trimmed)
+    emit(mut asm, mov(reply, kept_reply))
+    bind(mut asm, claimed)
+}
+
 pub fn emit_shared_deliver(rt: Rt, asm: mut Asm, waiter: Int, copy: Int) -> Unit {
     let below = 11
+    claim_heap_for_delivery(rt, mut asm, waiter, 0)
     emit(mut asm, ldr(below, waiter, WAITER_SP))
     mov_imm(mut asm, 10, DELIVER_GAP)
     emit(mut asm, sub(below, below, 10))
@@ -1709,16 +1777,33 @@ fn ensure_wait_semaphore(rt: Rt, asm: mut Asm, waiter: Int) -> Unit {
     bind(mut asm, have)
 }
 
-fn sleep_until_woken(rt: Rt, asm: mut Asm, waiter: Int, deadline: Int, timed_out: Int) -> Unit {
+fn sleep_until_woken(rt: Rt, asm: mut Asm, waiter: Int, deadline: Int, timed_out: Int, idle: Int) -> Unit {
+    let without_deadline = new_label(mut asm)
     let forever = new_label(mut asm)
     let slept = new_label(mut asm)
-    tbnz(mut asm, deadline, 63, forever)
+    tbnz(mut asm, deadline, 63, without_deadline)
     monotonic_nanos(mut asm, 11)
     emit(mut asm, subs(11, deadline, 11))
     b_cond(mut asm, LE, timed_out)
     mov_imm(mut asm, 10, NANOS_PER_SECOND)
     emit(mut asm, udiv(12, 11, 10))
     emit(mut asm, msub(13, 12, 10, 11))
+    sleep_at_most(rt, mut asm, waiter)
+    b(mut asm, slept)
+    bind(mut asm, without_deadline)
+    branch_unless_spare(rt, mut asm, 10, 11, forever)
+    mov_imm(mut asm, 12, 0)
+    mov_imm(mut asm, 13, IDLE_NANOS)
+    sleep_at_most(rt, mut asm, waiter)
+    compare_timed_out(mut asm)
+    b_cond(mut asm, EQ, idle)
+    b(mut asm, slept)
+    bind(mut asm, forever)
+    sleep_unlimited(rt, mut asm, waiter)
+    bind(mut asm, slept)
+}
+
+fn sleep_at_most(rt: Rt, asm: mut Asm, waiter: Int) -> Unit {
     if asm.darwin {
         wait_semaphore_of(rt, mut asm, 0, waiter)
         emit(mut asm, ldr(0, 0, 0))
@@ -1734,10 +1819,17 @@ fn sleep_until_woken(rt: Rt, asm: mut Asm, waiter: Int, deadline: Int, timed_out
         emit(mut asm, mov_sp(3, SP))
         syscall(mut asm, SYS_FUTEX)
     }
-    b(mut asm, slept)
-    bind(mut asm, forever)
-    sleep_until_done(rt, mut asm, waiter)
-    bind(mut asm, slept)
+}
+
+fn sleep_unlimited(rt: Rt, asm: mut Asm, waiter: Int) -> Unit {
+    if asm.darwin {
+        wait_semaphore_of(rt, mut asm, 0, waiter)
+        emit(mut asm, ldr(0, 0, 0))
+        darwin_call(mut asm, "_semaphore_wait")
+    } else {
+        emit(mut asm, add_imm(9, waiter, WAITER_DONE))
+        futex_call(mut asm, 9, FUTEX_WAIT, 0)
+    }
 }
 
 fn sleep_until_done(rt: Rt, asm: mut Asm, waiter: Int) -> Unit {
@@ -1746,17 +1838,14 @@ fn sleep_until_done(rt: Rt, asm: mut Asm, waiter: Int) -> Unit {
         wait_semaphore_of(rt, mut asm, 0, waiter)
         emit(mut asm, ldr(0, 0, 0))
         skip_wait_if_idle_woke(rt, mut asm, woken)
-        wait_semaphore_of(rt, mut asm, 0, waiter)
-        emit(mut asm, ldr(0, 0, 0))
-        darwin_call(mut asm, "_semaphore_wait")
     } else {
         emit(mut asm, add_imm(9, waiter, WAITER_DONE))
         emit(mut asm, mov(0, 9))
         mov_imm(mut asm, 1, bor(FUTEX_WAIT, FUTEX_PRIVATE))
         mov_imm(mut asm, 2, 0)
         skip_wait_if_idle_woke(rt, mut asm, woken)
-        futex_call(mut asm, 9, FUTEX_WAIT, 0)
     }
+    sleep_unlimited(rt, mut asm, waiter)
     bind(mut asm, woken)
 }
 
@@ -1769,6 +1858,10 @@ fn skip_wait_if_idle_woke(rt: Rt, asm: mut Asm, woken: Int) -> Unit {
 const SEMAPHORE_TIMED_OUT: Int = 49
 const ETIMEDOUT_MAGNITUDE: Int = 110
 
+fn compare_timed_out(asm: mut Asm) -> Unit {
+    if asm.darwin { emit(mut asm, cmp_imm(0, SEMAPHORE_TIMED_OUT)) } else { emit(mut asm, cmn_imm(0, ETIMEDOUT_MAGNITUDE)) }
+}
+
 fn emit_idle_wait(rt: Rt, asm: mut Asm) -> Unit {
     let again = new_label(mut asm)
     let woke = new_label(mut asm)
@@ -1780,7 +1873,6 @@ fn emit_idle_wait(rt: Rt, asm: mut Asm) -> Unit {
     if asm.darwin {
         mov_imm(mut asm, 1, shl(IDLE_NANOS, 32))
         darwin_call(mut asm, "_semaphore_timedwait")
-        emit(mut asm, cmp_imm(0, SEMAPHORE_TIMED_OUT))
     } else {
         emit(mut asm, sub_imm(SP, SP, 16))
         mov_imm(mut asm, 3, IDLE_NANOS)
@@ -1789,8 +1881,8 @@ fn emit_idle_wait(rt: Rt, asm: mut Asm) -> Unit {
         emit(mut asm, mov_sp(3, SP))
         syscall(mut asm, SYS_FUTEX)
         emit(mut asm, add_imm(SP, SP, 16))
-        emit(mut asm, cmn_imm(0, ETIMEDOUT_MAGNITUDE))
     }
+    compare_timed_out(mut asm)
     b_cond(mut asm, NE, woke)
     bl(mut asm, rt.trim)
     restore_idle_registers(mut asm)
@@ -1817,6 +1909,7 @@ fn emit_shared_sleep(rt: Rt, asm: mut Asm) -> Unit {
     let append = new_label(mut asm)
     let counted = new_label(mut asm)
     let relock = new_label(mut asm)
+    let idle = new_label(mut asm)
     let applied = new_label(mut asm)
     let woken = new_label(mut asm)
     let out = new_label(mut asm)
@@ -1827,15 +1920,19 @@ fn emit_shared_sleep(rt: Rt, asm: mut Asm) -> Unit {
     emit(mut asm, mov(record, 0))
     emit(mut asm, mov(waiter, 1))
     emit(mut asm, mov(deadline, 2))
+    trim_if_always(rt, mut asm)
     offset_from(mut asm, links, record, rt.shared_links)
     emit(mut asm, str(3, waiter, WAITER_TRY))
     emit(mut asm, str(ZR, waiter, WAITER_NEXT))
     emit(mut asm, str(ZR, waiter, WAITER_DONE))
     emit(mut asm, str(ZR, waiter, WAITER_APPLIED))
+    emit(mut asm, str(ZR, waiter, WAITER_HEAP))
     emit(mut asm, lsr_imm(9, deadline, 63))
     emit(mut asm, str(9, waiter, WAITER_COUNTED))
     if asm.darwin {
         ensure_wait_semaphore(rt, mut asm, waiter)
+        offset_from(mut asm, link, record, rt.waiter)
+        ensure_wait_semaphore(rt, mut asm, link)
     }
     tbz(mut asm, deadline, 63, timed)
     b(mut asm, tail)
@@ -1863,7 +1960,10 @@ fn emit_shared_sleep(rt: Rt, asm: mut Asm) -> Unit {
     adr_context(mut asm, 10, rt.task)
     emit(mut asm, ldr(11, 10, TASK_PENDING))
     cbnz(mut asm, 11, relock)
-    sleep_until_woken(rt, mut asm, waiter, deadline, relock)
+    sleep_until_woken(rt, mut asm, waiter, deadline, relock, idle)
+    b(mut asm, sleep)
+    bind(mut asm, idle)
+    trim_unless_delivering(rt, mut asm, record, waiter)
     b(mut asm, sleep)
     bind(mut asm, relock)
     take_lock(rt, mut asm, record)

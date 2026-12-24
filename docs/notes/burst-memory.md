@@ -120,6 +120,27 @@ A read or accept on a socket with a receive timeout waits up to 100 ms longer on
 out and trims (the next wait finds the spare under 8 MB). A join or `Shared` wait whose timed wait is woken
 returns to its loop, which checks again before waiting.
 
+A task parked in `wait_until` is the one waiter whose heap another thread writes: the task whose `change` lets it go
+copies the reply into the waiter's heap. Until 2026-12-24 the idle trim ran beside that copy, and a `change` about
+100 ms after the wait began could hand over a wrong reply or crash (releases 0.1.0 to 0.3.1). Now a word in the
+waiter's record, `WAITER_HEAP`, lets one side in at a time:
+
+| value | set by | meaning |
+|---|---|---|
+| 0 | the waiter, before it joins the state's list | nobody uses the heap |
+| `HEAP_TRIMMING` | the waiter, only from 0 | the trim runs |
+| `HEAP_DELIVERING` | the task that delivers | from 0: no trim starts any more; from `HEAP_TRIMMING`: the deliverer sleeps until the trim is over |
+| `HEAP_TRIMMED` | the waiter, after its trim | the trim is over; a wait trims at most once |
+
+The waiter never sleeps on this word, so the deliverer is the only sleeper, and the state's lock allows one deliverer
+per state: on macOS it sleeps on the wait semaphore of the state's own context. Trimming under the state's lock was
+built first and dropped: it held up every `change` of the state, 19 to 38 ms at worst with 12 waiters of 96 MB on
+x86-64, against under 0.1 ms with the word for a `change` that lets nobody go. A `change` that lets go a waiter in
+mid-trim waits, with the lock held, for the rest of that trim (up to 2.9 ms measured on macOS, 5.6 ms on Linux arm64).
+A `--trim-always` build trims before the waiter joins the list. Test:
+`tests/net/idle_waiters.zt`, which failed 12 of 12 runs on x86-64, 12 of 14 on macOS and 6 of 9 on Linux arm64 before
+the fix.
+
 Cost when the heap is under 8 MB of spare (servers at steady state: each connection task's heap is small): one
 load, compare and branch before each of these system calls. Over 8 MB while busy: one extra `poll` per wait until
 the program pauses for 100 ms.
