@@ -1,6 +1,6 @@
 module x64_translate
 
-import arm64 (Asm, is_bound, name_label, name_user_function, StopHandler, SignalHandler, RestoreHandler, CONTEXT_SPAN, BSS_FLAG, resolve_data, reserve_bss, new_asm, emit, add_imm, new_label, bind, b, here, cbz, cbnz, ldaxr, stlxr, yield_hint, scvtf, fsqrt, frintm, frinta, fadd, ldr_d, str_d, bl, fmov_dd, ubfx)
+import arm64 (Asm, is_bound, name_label, name_user_function, StopHandler, SignalHandler, RestoreHandler, CONTEXT_SPAN, BSS_FLAG, resolve_data, reserve_bss, new_asm, emit, add_imm, new_label, bind, b, here, cbz, cbnz, ldaxr, stlxr, yield_hint, scvtf, fsqrt, frintm, frinta, fadd, ldr_d, str_d, bl, fmov_dd, ubfx, stp_pre, FP, LR, SP)
 import elf (Image, Placed, text_offset, layout_for, data_size_of, placed_symbols, write_image)
 import x64 (lock_cmpxchg, rdtsc, nop, nop_fill, pause, X64, Operand, Target, new_x64, new_local, bind_local, mem, mem_index, fits_i32, mov_load, mov_store, mov_rr, mov_imm, mov_store_imm, test_imm, test_rr, movzx_byte, mov_store_byte, mov_store_byte_imm, movzx_word, mov_store_word, mov_store_word_imm, mov_store32, mov_store32_imm, lea, alu_rr, alu_imm, alu_rr32, imul32, shift_imm32, shrd_imm, cmc, imul, neg, imul_wide, mul_wide, div, idiv, cqo, shift_imm, shift_reg, shift_reg32, mov32, movsxd, alu_imm32, lzcnt, bswap, bt_imm, setcc, cmov, jmp, jcc, jmp_indirect, push_mem, pop_mem, pushfq, popfq, syscall, cpuid, mfence, ret, ud2, movsd_load, movsd_store, movupd_load, movupd_store, movq_to_xmm, movq_from_xmm, sse, movapd, movddup, cvtsi2sd, cvttsd2si, roundsd, RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15, CC_O, CC_NO, CC_B, CC_AE, CC_E, CC_NE, CC_BE, CC_A, CC_S, CC_NS, CC_P, CC_NP, CC_L, CC_GE, CC_LE, CC_G, ADD, OR, AND, SUB, CMP, ADC, SBB, ROR, SHR, SHL, SAR, P66, PF2, SSE_ADD, SSE_MUL, SSE_SQRT, SSE_AND, SSE_OR, SSE_XOR, SSE_UNPCKL, SSE_UNPCKH, SSE_HADD, SSE_UCOMI, SSE_ANDN, SSE_CMP, CMP_UNORD, sse_imm, ROUND_TRUNC)
 import x64_decode (Inst, Addr, Decoded, decode_all, SP_REG, ZR_REG, NO_REG, PRE_INDEX, POST_INDEX, F_ADD, F_MUL, ROUND_AWAY, ARITH_SUB)
@@ -2007,7 +2007,10 @@ fn address(tx: mut Tx, a: Addr) -> Operand {
 
 fn emit_pair(tx: mut Tx, load: Bool, rt: Int, rt2: Int, base: Int, disp: Int, writeback: Int) -> Unit {
     let b = read(mut tx, base)
-    let at = if writeback == POST_INDEX { 0 } else { disp }
+    if writeback == PRE_INDEX {
+        move_base(mut tx, base, b, disp)
+    }
+    let at = if writeback == 0 { disp } else { 0 }
     if load {
         if home(tx, rt) == b && rt != ZR_REG {
             load_pair_part(mut tx, rt2, b, at + 8)
@@ -2020,10 +2023,14 @@ fn emit_pair(tx: mut Tx, load: Bool, rt: Int, rt2: Int, base: Int, disp: Int, wr
         store_pair_part(mut tx, rt, b, at)
         store_pair_part(mut tx, rt2, b, at + 8)
     }
-    if writeback != 0 {
-        lea(mut tx.x, b, mem(b, disp))
-        store_result(mut tx, base, b)
+    if writeback == POST_INDEX {
+        move_base(mut tx, base, b, disp)
     }
+}
+
+fn move_base(tx: mut Tx, base: Int, b: Int, disp: Int) -> Unit {
+    lea(mut tx.x, b, mem(b, disp))
+    store_result(mut tx, base, b)
 }
 
 fn load_pair_part(tx: mut Tx, rt: Int, b: Int, disp: Int) -> Unit {
@@ -2587,6 +2594,21 @@ fn translated_words(words: List[Int]) -> List[Int] {
         Ok(translated) => translated.x.bytes,
         Err(message) => unreachable(message),
     }
+}
+
+fn stack_displacements(code: List[Int], disp: Int) -> Int {
+    let mut lowering = new_x64()
+    lea(mut lowering, RSP, mem(RSP, disp))
+    occurrences(code, lowering.bytes.slice(lowering.bytes.len() - 4, lowering.bytes.len()))
+}
+
+test "a pair pushed past the red zone lowers the stack pointer before it stores" {
+    let code = translated_code(stp_pre(FP, LR, SP, -144))
+    let mut lowering = new_x64()
+    lea(mut lowering, RSP, mem(RSP, -144))
+    assert occurrences(code, lowering.bytes) == 1
+    assert stack_displacements(code, -144) == 1
+    assert stack_displacements(code, -136) == 0
 }
 
 fn accumulating_loop(start: Int) -> List[Int] {

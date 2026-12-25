@@ -141,6 +141,22 @@ A `--trim-always` build trims before the waiter joins the list. Test:
 `tests/net/idle_waiters.zt`, which failed 12 of 12 runs on x86-64, 12 of 14 on macOS and 6 of 9 on Linux arm64 before
 the fix.
 
+An idle wait saves its registers in a frame of 144 bytes, pushed on arm64 by one instruction. The x86-64 translator
+stored FP and LR first and lowered the stack pointer after, so for a few instructions the two lay up to 144 bytes below
+it, and the kernel keeps only 128 bytes there when it delivers a signal. Until 2026-12-25 a signal at that point could
+overwrite them and the return went to a wrong address (releases 0.1.0 to 0.3.1; the memory charge of a `--max-memory`
+build pushes the same frame). Now a pre-index store lowers the stack pointer first, at every offset.
+
+- What the kernel overwrites, measured on the i5-10400 host (no protection keys): the low half of FP when the stack
+  pointer is 16 mod 64, nothing otherwise. With the 8 bytes of protection-key state the frame moves by 8 and the low
+  half of LR goes too; that is computed, and would explain why only the i5-13500 host crashed.
+- `tests/net/signals_storm.zt`, `--trim-always`, i5-10400, 800 runs a side at the same time, with the frame widened to
+  208 bytes so that LR is hit on this host too: 10 segfaults with the old order, 0 with the new one.
+- The default build of that test never passes 8 MB of spare. The crashes once recorded for the default and `--no-opt`
+  golden jobs fit the `--trim-always` run that golden does inside both; their logs do not say which run it was.
+- No store below 128 bytes is left in the x86-64 builds of the compiler, of this test and of one wasm engine program
+  (scan of the disassembly).
+
 Cost when the heap is under 8 MB of spare (servers at steady state: each connection task's heap is small): one
 load, compare and branch before each of these system calls. Over 8 MB while busy: one extra `poll` per wait until
 the program pauses for 100 ms.
